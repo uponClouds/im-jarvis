@@ -1,0 +1,15 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "declaration": false,
+    "noEmit": false,
+    "outDir": "../../packages/core/.build/p08-sandbox-selftest",
+    "rootDir": "../..",
+    "types": ["node"]
+  },
+  "include": [
+    "run.ts",
+    "../../packages/core/src/store/index.ts",
+    "../../packages/sandbox/src/selftest/index.ts"
+  ]
+}

@@ -53,11 +53,20 @@ export interface TaskInput {
   idempotencyKey: string;
 }
 
+export interface SelfTestRecordInput {
+  ts: number;
+  provider: string;
+  profile: string;
+  resultsJson: string;
+  passed: boolean;
+}
+
 export interface Store {
   insertMessage(input: MessageInput): InsertMessageResult;
   purgeExpired(now: number): number;
   upsertConversation(input: ConversationInput): void;
   createTask(input: TaskInput): void;
+  recordSelfTest(input: SelfTestRecordInput): number;
 }
 
 interface MigrationRow {
@@ -181,6 +190,15 @@ export function createStore(database: SqliteDatabase): Store {
       idempotency_key
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
+  const insertSelfTest = database.prepare(`
+    INSERT INTO selftests (
+      ts,
+      provider,
+      profile,
+      results_json,
+      passed
+    ) VALUES (?, ?, ?, ?, ?)
+  `);
 
   return {
     insertMessage(input) {
@@ -238,6 +256,17 @@ export function createStore(database: SqliteDatabase): Store {
         input.deadline ?? null,
         input.idempotencyKey,
       );
+    },
+
+    recordSelfTest(input) {
+      const inserted = insertSelfTest.run(
+        input.ts,
+        input.provider,
+        input.profile,
+        input.resultsJson,
+        input.passed ? 1 : 0,
+      );
+      return Number(inserted.lastInsertRowid);
     },
   };
 }

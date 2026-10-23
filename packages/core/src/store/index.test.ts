@@ -159,6 +159,28 @@ describe('openDatabase', () => {
 });
 
 describe('store repository', () => {
+  it('records sandbox self-test reports for agent-run gating', () => {
+    const database = migratedDatabase();
+    const store = createStore(database);
+
+    expect(
+      store.recordSelfTest({
+        ts: 1_000,
+        provider: 'synthetic-provider',
+        profile: 'secure-profile',
+        resultsJson: '{"passed":true}',
+        passed: true,
+      }),
+    ).toBe(1);
+    expect(database.prepare('SELECT * FROM selftests').get()).toMatchObject({
+      ts: 1_000,
+      provider: 'synthetic-provider',
+      profile: 'secure-profile',
+      results_json: '{"passed":true}',
+      passed: 1,
+    });
+  });
+
   it('deduplicates messages by platform and msg_id', () => {
     const database = migratedDatabase();
     const store = createStore(database);
