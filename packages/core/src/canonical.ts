@@ -43,10 +43,13 @@ function serialize(value: unknown, active: WeakSet<object>): string {
       throw new TypeError('canonical only supports plain objects and arrays');
     }
 
-    const entries = Object.keys(value).map((key) => ({
-      originalKey: key,
-      normalizedKey: key.normalize('NFC'),
-    }));
+    const entries: { normalizedKey: string; childValue: unknown }[] = [];
+    for (const key of Object.keys(value)) {
+      const childValue = value[key];
+      if (childValue !== undefined) {
+        entries.push({ normalizedKey: key.normalize('NFC'), childValue });
+      }
+    }
     entries.sort((left, right) => {
       if (left.normalizedKey < right.normalizedKey) {
         return -1;
@@ -65,8 +68,8 @@ function serialize(value: unknown, active: WeakSet<object>): string {
 
     return `{${entries
       .map(
-        ({ originalKey, normalizedKey }) =>
-          `${JSON.stringify(normalizedKey)}:${serialize(value[originalKey], active)}`,
+        ({ normalizedKey, childValue }) =>
+          `${JSON.stringify(normalizedKey)}:${serialize(childValue, active)}`,
       )
       .join(',')}}`;
   } finally {
