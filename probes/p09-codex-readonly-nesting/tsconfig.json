@@ -1,0 +1,11 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "declaration": false,
+    "noEmit": false,
+    "outDir": "../../.build/probes/p09-codex-readonly-nesting",
+    "rootDir": ".",
+    "types": ["node"]
+  },
+  "include": ["run.ts"]
+}
