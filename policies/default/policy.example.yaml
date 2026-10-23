@@ -67,7 +67,8 @@ triage_rules:
   - { id: external-secret-request, action: hold, when: { sender_tenant: external, text_matches: ['密钥', 'token', '密码'] } }
   - { id: permission-mention, action: tag, when: { text_matches: ['权限', 'permission'] } }
 
-defaults: { unclassified_tool: L2, expose_unclassified_to_agent: false }
+defaults: { unclassified_tool: L2, expose_unclassified_to_agent: false,
+            escalate_repeated_l1_writes: true }
 approval: { ttl_minutes: { L2: 120, L3: 240 }, l3_requires: [reason, double_confirm] }
 retention: { days: 7 }
 watch:

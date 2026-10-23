@@ -436,6 +436,10 @@
         "expose_unclassified_to_agent": {
           "const": false,
           "default": false
+        },
+        "escalate_repeated_l1_writes": {
+          "type": "boolean",
+          "default": true
         }
       }
     },

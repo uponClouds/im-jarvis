@@ -137,6 +137,7 @@ describe('loadConfig', () => {
     expect(result.config.host.profiles['linux-cloud']?.read_allow).toEqual([]);
     expect(result.config.defaults.unclassified_tool).toBe('L2');
     expect(result.config.defaults.expose_unclassified_to_agent).toBe(false);
+    expect(result.config.defaults.escalate_repeated_l1_writes).toBe(true);
     expect(result.config.mcp.exposed_tools).toEqual([]);
     expect(result.config.sandbox.self_test).toBe('required');
     expect(realpath).not.toHaveBeenCalled();

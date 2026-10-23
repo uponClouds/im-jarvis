@@ -8,3 +8,10 @@
 - 我倾向：B，类型更清楚，也能保持纯函数；但这会修改任务中给定的 API，所以不能自行决定。
 - 阻塞了什么：`resolveProfile` 的完整行为，以及 `read_allow` 对主目录/父目录的安全校验；因此阻塞 T02 实现。
 - 回答：选择 A；使用 `env.IM_STEWARD_PLATFORM` 与 `env.HOME`。
+
+## 2026-10-22 T05 组合效应的配置字段未定义
+- 背景：T05 要求“两个 L1 写之后再来一个 L1 写，至少上调到 L2（可配置，默认开）”，但 `Policy` API、`schemas/policy.schema.json` 和示例策略均未定义对应字段。
+- 我看到的选项：A / 在 `defaults` 下新增 `escalate_repeated_l1_writes: boolean`，schema 默认 `true`；B / 新增顶层 `combination_effects: { repeated_l1_writes: boolean }`，为后续组合规则预留扩展空间
+- 我倾向：A，改动最小，且安全默认值由 schema 明确为 `true`。
+- 阻塞了什么：T05 的 Policy 类型、schema 变更以及组合效应开关测试；其他策略语义可以按现有任务继续实现。
+- 回答：选择 A；新增 `defaults.escalate_repeated_l1_writes`，默认 `true`。

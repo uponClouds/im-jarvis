@@ -39,6 +39,7 @@ export interface Config {
   defaults: {
     unclassified_tool: 'L2' | 'L3' | 'L4';
     expose_unclassified_to_agent: false;
+    escalate_repeated_l1_writes: boolean;
   };
   [key: string]: unknown;
 }
@@ -105,6 +106,7 @@ function applySecureDefaults(raw: MutableRecord): void {
   const defaults = childRecord(raw, 'defaults');
   setDefault(defaults, 'unclassified_tool', 'L2');
   setDefault(defaults, 'expose_unclassified_to_agent', false);
+  setDefault(defaults, 'escalate_repeated_l1_writes', true);
 }
 
 function errorPath(error: ErrorObject): string {
