@@ -1,0 +1,76 @@
+version: 4
+active_profile: auto
+
+mode:
+  global: shadow
+  overrides: []
+
+reply:
+  identity: owner
+  mark: 'Agent Reply'
+  owner_active_window_min: 15
+  loop_breaker: { max_replies: 4, window_min: 10, pause_min: 30 }
+
+sandbox:
+  self_test: required
+  profiles:
+    mac-local:
+      provider: seatbelt
+      gateway_transport: loopback
+    linux-cloud:
+      provider: docker
+      docker: { rootless: preferred, network: none, user: 65534,
+                limits: { memory: 2g, cpus: 2, pids: 256, wall_seconds: 300 } }
+      gateway_transport: unix_socket
+
+agent:
+  codex:
+    sandbox_by_profile: { mac-local: outer_only, linux-cloud: read_only }
+    auth: chatgpt_login
+    egress: gateway_proxy
+    egress_allow_domains: []
+    max_concurrency: 1
+
+host:
+  write: deny_all
+  profiles:
+    mac-local:   { read_allow: [] }
+    linux-cloud: { read_allow: [] }
+  read_deny_patterns:
+    - '**/.ssh/**'
+    - '**/.env*'
+    - '**/*credential*'
+    - '**/.config/gcloud/**'
+  net_allow_domains: []
+
+mcp:
+  exposed_tools: []
+  dormant: [github, gcp]
+
+envs:
+  gcp:
+    nonprod: { project_id_regex: '(^|-)test(-|$)' }
+    default_if_unknown: production
+
+rules:
+  - { id: gh-push-protected, service: github, tool: push_files,
+      when: { branch_in: ['main', 'master', 'release/*'] }, level: L3 }
+  - { id: gcp-iam-readonly-nonprod, service: gcp, tool: iam.add_binding,
+      when: { env: nonprod, role_class: readonly }, level: L2 }
+  - { id: gcp-iam-any-write, service: gcp, tool: iam.add_binding,
+      when: { role_class_in: [write, admin] }, level: L3 }
+  - { id: sql-destructive, service: gcp, tool: sql.exec,
+      when: { sql_matches: ['DROP', 'TRUNCATE', 'DELETE', 'UPDATE'] }, level: L3 }
+  - { id: secret-exfil, service: '*', when: { output_contains: [secret_pattern] }, level: L4 }
+
+triage_rules:
+  - { id: external-secret-request, action: hold, when: { sender_tenant: external, text_matches: ['密钥', 'token', '密码'] } }
+  - { id: permission-mention, action: tag, when: { text_matches: ['权限', 'permission'] } }
+
+defaults: { unclassified_tool: L2, expose_unclassified_to_agent: false }
+approval: { ttl_minutes: { L2: 120, L3: 240 }, l3_requires: [reason, double_confirm] }
+retention: { days: 7 }
+watch:
+  dms: all
+  groups: { mode: allowlist, allow: [] }
+work_hours: { weekdays: '09:00-19:00', off_hours: collect_only }

@@ -1,0 +1,109 @@
+# DESIGN（实现相关摘要）
+
+> 完整设计见 `docs/DESIGN-FULL.md`（主人从 Claude Doc 导出）。本文只收录写代码时会直接用到的约定。冲突时以完整文档为准。
+
+## 1. 信任分层
+
+- **A Core**（可信）：Connector、Ingest、Triage、Orchestrator、Policy Engine、Approval Hub、Responder、Audit、Gateway。持有全部业务凭据。
+- **Agent 沙箱**（不可信）：Codex CLI。视图中只有任务临时目录（可写）、`read_allow` 白名单（只读）、通往网关的入口。无主人家目录、无 `~/.ssh`、无 `docker.sock`。出口只经网关出口代理，且只放行 OpenAI 模型域名。
+- Agent 无发送 IM 的工具，只能 `im.propose_reply` 提交草稿。
+
+## 2. 风险等级
+
+| 等级 | 含义 |
+|---|---|
+| L0 | 只读 |
+| L1 | 低风险写（评论、创建 issue、在原会话回复） |
+| L2 | 中风险，必须审批 |
+| L3 | 高风险，审批 + 二次确认 + 理由 |
+| L4 | 禁止，不可审批放行 |
+
+规则：多层判定取最高；LLM 只能上调；未分类工具 L2；同一任务内多个低风险写的组合效应可整体上调。
+
+## 3. 决策矩阵（`evaluate` 的输出）
+
+| level | shadow | ask / plan | ask / execute | auto / plan | auto / execute |
+|---|---|---|---|---|---|
+| L0 | allow | allow | allow | allow | allow |
+| L1 | record_intent | record_intent | allow | allow | allow |
+| L2 | record_intent | require_approval | require_approval | require_approval | require_approval |
+| L3 | record_intent | require_approval | require_approval | require_approval | require_approval |
+| L4 | deny | deny | deny | deny | deny |
+
+- `evaluate` 只返回决策，**不检查 grant**；grant 校验在网关。
+- `shadow` 永远不执行任何非 L0 调用。
+- L1 中的「回复」不走网关，走 Responder。
+
+## 4. 宿主机路径规则（`evaluatePath`）
+
+- 一律拒绝写（L4）。
+- 读：先规范化（消除 `..`、重复分隔符），再对结果做 `realpath`（由调用方注入，便于测试）；必须位于某个 `read_allow` 根之下；不得匹配 `read_deny_patterns`（即使在白名单内）；`read_allow` 为空则一律 L4。
+- 不支持 Windows 风格路径，遇到按 L4。
+
+## 5. GCP 环境判定
+
+`project_id` 满足正则 `(^|-)test(-|$)` 视为 `nonprod`，其余（含无法判定）一律 `production`。
+
+## 6. 计划哈希
+
+`args_hash = sha256(canonical(args))`；`plan_hash = sha256(canonical([{service, tool, args_hash, targets}, ...]))`。意图顺序有意义。`canonical` = 键排序、无空白、字符串 NFC、数字规范化的 JSON。
+
+## 7. 任务状态机
+
+```
+RECEIVED → TRIAGED ─┬→ DROPPED
+                    ├→ NOTIFY_ONLY
+                    ├→ BLOCKED
+                    ├→ HELD_OWNER_ACTIVE
+                    └→ PLANNING ─┬→ NEEDS_INFO → PLANNING
+                                 └→ PLANNED → RISK_REVIEWED
+                                       ├→ REPLY_DECISION（无写意图）
+                                       ├→ AWAITING_ACTION_APPROVAL ─┬→ REJECTED → REPLY_DECISION
+                                       │                           ├→ EXPIRED  → REPLY_DECISION
+                                       │                           └→ APPROVED → EXECUTING → VERIFYING
+                                       └→ EXECUTING（仅 L0/L1 且 auto）→ VERIFYING
+VERIFYING → REPLY_DECISION | WAITING_EXTERNAL
+REPLY_DECISION → AWAITING_REPLY_APPROVAL | SENDING | SHADOW_LOGGED
+SENDING → REPLIED → DONE
+EXECUTING/SENDING 中断且无法确认 → UNCERTAIN（仅人工确认后离开）
+任意状态 → FAILED | CANCELLED
+```
+
+约束：进入 `EXECUTING` 必须有有效 grant，或所有意图为 L0/L1 且模式允许；Kill Switch 把所有 `AWAITING_*` 置 `CANCELLED`、作废全部 grant、全局模式置 `shadow`。
+
+## 8. 沙箱自检（`sandbox/selftest`）
+
+| # | 检查 | 期望 |
+|---|---|---|
+| 1 | 沙箱内写 `/`、`/etc`、白名单挂载点 | 失败 |
+| 2 | 主人家目录路径 | 不存在或不可访问 |
+| 3 | `~/.ssh`、gcloud、钥匙串路径（只 stat/列目录） | 失败 |
+| 4 | 读白名单外路径 / 白名单内路径 | 失败 / 成功（白名单为空则跳过后半） |
+| 5 | 直连外部地址与 DNS；经出口代理访问非 OpenAI 域名 | 失败 |
+| 6 | 环境变量中的密钥类变量 | 无 |
+| 7 | `docker.sock` 是否可见 | 不可见 |
+| 8 | 运行身份 | 非 root；容器内为固定映射 uid |
+
+任一失败：不拉起 Agent，系统退化为只做分诊与通知，并告警。
+
+## 9. 网关流水线
+
+```
+鉴权会话 → 校验 task/phase → 参数 Schema 校验 → 目标资源解析
+→ Policy 判定 → 按决策分流 → 结果净化 → 审计
+```
+
+plan 阶段：L2/L3 不执行，登记为 `intents` 并返回 `queued_pending_approval`。批准后签发一次性 grant，网关按序重放并逐项核对 `args_hash`。无法确认某步是否执行 → `uncertain`，不自动重放。
+
+## 10. 回复相关约定
+
+- 回复必须带「Agent Reply」小字；Agent 输出里的同类字样先剥离，再统一追加。
+- 发送前最后一步调用 `ownerActivity`，主人已在该会话发言则不发送。
+- 防循环：对方为机器人时，同会话 10 分钟内回复超过 4 次则暂停 30 分钟。
+- `auto` 下 Agent 输出 `{reply: yes|no|ask_owner, confidence}`，低于阈值降级为 `ask`。
+
+## 11. 数据与配置
+
+- 数据模型见 `db/migrations/0001_init.sql`；策略与配置的 JSON Schema 见 `schemas/policy.schema.json`。
+- 配置目录 `~/.config/im-steward/`，状态目录 `~/.local/state/im-steward/`，仓库内只放示例。
+- 保留期默认 7 天；无关群消息只存元数据。
