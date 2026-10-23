@@ -60,7 +60,15 @@ interface DockerSecuritySummary {
 type GatewayEvent =
   | { event: 'ready' }
   | { allowed: boolean; event: 'connect'; host: string }
-  | { connected: boolean; event: 'upstream'; host: string };
+  | { connected: boolean; event: 'upstream'; host: string }
+  | {
+      clientBytes: number;
+      closedBy: 'client' | 'upstream';
+      durationMs: number;
+      event: 'tunnel';
+      host: string;
+      upstreamBytes: number;
+    };
 
 interface CodexFailureSummary {
   authentication: boolean;
@@ -268,6 +276,13 @@ export function parseUpstreamProxy(
   return { host, port };
 }
 
+export function shouldStartHostEgressProxy(input: {
+  platform: NodeJS.Platform;
+  rootlessAvailable: boolean;
+}): boolean {
+  return input.platform === 'darwin' && !input.rootlessAvailable;
+}
+
 function allowedModelHost(host: string): boolean {
   const normalized = host.toLowerCase();
   return [
@@ -438,6 +453,33 @@ export function parseGatewayEvents(value: string): GatewayEvent[] {
         connected: parsed.connected,
         event: 'upstream',
         host: parsed.host,
+      });
+      continue;
+    }
+    if (
+      parsed.event === 'tunnel' &&
+      Object.keys(parsed).sort().join(',') ===
+        'clientBytes,closedBy,durationMs,event,host,upstreamBytes' &&
+      Number.isSafeInteger(parsed.clientBytes) &&
+      (parsed.clientBytes as number) >= 0 &&
+      (parsed.clientBytes as number) <= 1_000_000_000 &&
+      (parsed.closedBy === 'client' || parsed.closedBy === 'upstream') &&
+      Number.isSafeInteger(parsed.durationMs) &&
+      (parsed.durationMs as number) >= 0 &&
+      (parsed.durationMs as number) <= 3_600_000 &&
+      typeof parsed.host === 'string' &&
+      SAFE_HOST.test(parsed.host) &&
+      Number.isSafeInteger(parsed.upstreamBytes) &&
+      (parsed.upstreamBytes as number) >= 0 &&
+      (parsed.upstreamBytes as number) <= 1_000_000_000
+    ) {
+      events.push({
+        clientBytes: parsed.clientBytes as number,
+        closedBy: parsed.closedBy,
+        durationMs: parsed.durationMs as number,
+        event: 'tunnel',
+        host: parsed.host,
+        upstreamBytes: parsed.upstreamBytes as number,
       });
       continue;
     }
@@ -749,7 +791,13 @@ async function main(): Promise<void> {
         process.env.http_proxy,
       process.platform,
     );
-    if (upstreamProxy === null && process.platform === 'darwin') {
+    if (
+      upstreamProxy === null &&
+      shouldStartHostEgressProxy({
+        platform: process.platform,
+        rootlessAvailable: securitySummary.rootlessAvailable,
+      })
+    ) {
       hostEgressProxy = await HostConnectProxy.start();
       upstreamProxy = {
         host: 'host.p11.internal',
@@ -921,6 +969,17 @@ async function main(): Promise<void> {
                       candidate.connected === item.connected,
                   ) === index,
               ),
+            tunnels: gatewayEvents.flatMap((event) =>
+              event.event === 'tunnel'
+                ? [{
+                    clientBytes: event.clientBytes,
+                    closedBy: event.closedBy,
+                    durationMs: event.durationMs,
+                    host: event.host,
+                    upstreamBytes: event.upstreamBytes,
+                  }]
+                : [],
+            ),
           },
         },
         null,

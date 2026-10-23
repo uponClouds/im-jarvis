@@ -18,11 +18,13 @@
 
 Agent 容器固定使用非 root UID 65534、只读根文件系统、`--cap-drop ALL`、`no-new-privileges`、`--network none`、tmpfs 写目录及 CPU/内存/pids 上限。Docker socket 从不挂入 Agent。
 
-在 macOS + Colima 上，可信网关通过 Docker `host-gateway` 到达一个只绑定宿主回环的短期白名单 CONNECT 出口；在原生 Linux 上默认由网关直接连接上游。也可用不含用户名和密码的 `P11_UPSTREAM_PROXY_URL=http://host:port` 显式指定可信网关的上游 HTTP 代理。
+在 macOS + 非 rootless Docker 上，可信网关通过 Docker `host-gateway` 到达一个只绑定宿主回环的短期白名单 CONNECT 出口；当 daemon 报告 rootless（包括 Colima Linux VM 内的 rootless daemon）或在原生 Linux 上运行时，网关默认直接连接上游。也可用不含用户名和密码的 `P11_UPSTREAM_PROXY_URL=http://host:port` 显式指定可信网关的上游 HTTP 代理。
 
 ## 运行
 
-需要 Linux Docker daemon、可用的本地基础镜像拉取网络，以及 Codex 登录文件。脚本只对登录文件做 `stat` 和只读挂载，不解析内容。
+需要 Linux Docker daemon、可用的本地基础镜像拉取网络，以及 Codex 登录文件。脚本继承 `DOCKER_HOST`，因此可指向受权限保护的 rootless Unix socket；不得把 daemon 暴露为未认证 TCP API。脚本只对登录文件做 `stat` 和只读挂载，不解析内容。
+
+镜像显式安装 `ca-certificates`，因为 Codex 原生客户端使用系统 CA 信任库；Node 基础镜像自身能发起 HTTPS 不代表原生 Codex 的 TLS 前提已经满足。
 
 ```sh
 pnpm exec tsc --project probes/p11-linux-rootless-docker/tsconfig.json

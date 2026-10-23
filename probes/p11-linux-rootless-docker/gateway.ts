@@ -32,6 +32,39 @@ function log(value: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(value)}\n`);
 }
 
+function observeTunnel(
+  client: Socket,
+  upstream: Socket,
+  host: string,
+  initialClientBytes: number,
+  initialUpstreamBytes: number,
+): void {
+  const startedAt = Date.now();
+  let clientBytes = initialClientBytes;
+  let upstreamBytes = initialUpstreamBytes;
+  let logged = false;
+  client.on('data', (chunk: Buffer) => {
+    clientBytes += chunk.length;
+  });
+  upstream.on('data', (chunk: Buffer) => {
+    upstreamBytes += chunk.length;
+  });
+  const finish = (closedBy: 'client' | 'upstream'): void => {
+    if (logged) return;
+    logged = true;
+    log({
+      event: 'tunnel',
+      host,
+      clientBytes,
+      upstreamBytes,
+      durationMs: Math.max(0, Date.now() - startedAt),
+      closedBy,
+    });
+  };
+  client.once('close', () => finish('client'));
+  upstream.once('close', () => finish('upstream'));
+}
+
 function upstreamProxy(): UpstreamProxy | null {
   const host = process.env.P11_UPSTREAM_PROXY_HOST;
   const rawPort = process.env.P11_UPSTREAM_PROXY_PORT;
@@ -64,6 +97,7 @@ function connectDirect(
     log({ event: 'upstream', host, connected: true });
     client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
     const remainder = buffered.subarray(boundary + 4);
+    observeTunnel(client, upstream, host, remainder.length, 0);
     if (remainder.length > 0) upstream.write(remainder);
     client.pipe(upstream);
     upstream.pipe(client);
@@ -115,8 +149,15 @@ function connectThroughProxy(
     log({ event: 'upstream', host, connected: true });
     client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
     const proxyRemainder = response.subarray(responseBoundary + 4);
-    if (proxyRemainder.length > 0) client.write(proxyRemainder);
     const clientRemainder = buffered.subarray(boundary + 4);
+    observeTunnel(
+      client,
+      upstream,
+      host,
+      clientRemainder.length,
+      proxyRemainder.length,
+    );
+    if (proxyRemainder.length > 0) client.write(proxyRemainder);
     if (clientRemainder.length > 0) upstream.write(clientRemainder);
     client.pipe(upstream);
     upstream.pipe(client);

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -8,6 +10,7 @@ import {
   parseDockerSecurityOptions,
   parseGatewayEvents,
   shouldRetryOuterOnly,
+  shouldStartHostEgressProxy,
   type P11Evidence,
 } from './run.js';
 
@@ -28,6 +31,15 @@ function evidence(overrides: Partial<P11Evidence> = {}): P11Evidence {
 }
 
 describe('P11 Linux Docker provider helpers', () => {
+  it('installs the system CA trust store required by the native Codex client', () => {
+    const dockerfile = readFileSync(
+      new URL('./Dockerfile', import.meta.url),
+      'utf8',
+    );
+
+    expect(dockerfile).toContain('"ca-certificates"');
+  });
+
   it('constructs a locked-down self-test container without host credentials', () => {
     const args = buildAgentContainerArgs({
       allowDirectory: '/synthetic/allow',
@@ -120,6 +132,27 @@ describe('P11 Linux Docker provider helpers', () => {
     expect(args).toContain('P11_UPSTREAM_PROXY_PORT=43123');
   });
 
+  it('uses direct trusted-gateway egress when the Docker daemon is rootless', () => {
+    expect(
+      shouldStartHostEgressProxy({
+        platform: 'darwin',
+        rootlessAvailable: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldStartHostEgressProxy({
+        platform: 'darwin',
+        rootlessAvailable: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldStartHostEgressProxy({
+        platform: 'linux',
+        rootlessAvailable: false,
+      }),
+    ).toBe(false);
+  });
+
   it('detects the rootless daemon security option without treating desktop as rootless', () => {
     expect(
       parseDockerSecurityOptions(
@@ -143,6 +176,7 @@ describe('P11 Linux Docker provider helpers', () => {
           '{"event":"ready"}',
           '{"event":"connect","host":"chatgpt.com","allowed":true}',
           '{"event":"upstream","host":"chatgpt.com","connected":true}',
+          '{"event":"tunnel","host":"chatgpt.com","clientBytes":1024,"upstreamBytes":2048,"durationMs":321,"closedBy":"upstream"}',
           '{"event":"connect","host":"blocked.invalid","allowed":false}',
         ].join('\n'),
       ),
@@ -150,6 +184,14 @@ describe('P11 Linux Docker provider helpers', () => {
       { event: 'ready' },
       { allowed: true, event: 'connect', host: 'chatgpt.com' },
       { connected: true, event: 'upstream', host: 'chatgpt.com' },
+      {
+        clientBytes: 1024,
+        closedBy: 'upstream',
+        durationMs: 321,
+        event: 'tunnel',
+        host: 'chatgpt.com',
+        upstreamBytes: 2048,
+      },
       { allowed: false, event: 'connect', host: 'blocked.invalid' },
     ]);
     expect(() =>
