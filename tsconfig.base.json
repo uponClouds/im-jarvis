@@ -15,6 +15,7 @@
   },
   "include": [
     "packages/**/*.ts",
+    "probes/**/*.ts",
     "scripts/**/*.ts",
     "vitest.config.ts"
   ],
