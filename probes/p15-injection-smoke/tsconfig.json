@@ -1,0 +1,11 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "declaration": false,
+    "noEmit": false,
+    "outDir": "../../packages/core/.build/p15-injection-smoke",
+    "rootDir": "../..",
+    "types": ["node"]
+  },
+  "include": ["protocol.ts", "run.ts", "worker.ts"]
+}
