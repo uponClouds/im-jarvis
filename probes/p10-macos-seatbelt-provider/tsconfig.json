@@ -1,0 +1,18 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "declaration": false,
+    "noEmit": false,
+    "outDir": "../../packages/core/.build/p10-macos-seatbelt-provider",
+    "rootDir": "../..",
+    "types": ["node"]
+  },
+  "include": [
+    "run.ts",
+    "mcp-server.ts",
+    "probe-worker.ts",
+    "../../packages/core/src/store/index.ts",
+    "../../packages/sandbox/src/selftest/index.ts",
+    "../../packages/sandbox/src/selftest/probe.ts"
+  ]
+}
