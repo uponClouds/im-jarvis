@@ -1,0 +1,11 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "declaration": false,
+    "noEmit": false,
+    "outDir": "../../.build/probes/p07-codex-tool-boundaries",
+    "rootDir": ".",
+    "types": ["node"]
+  },
+  "include": ["mcp-server.ts", "run.ts"]
+}
