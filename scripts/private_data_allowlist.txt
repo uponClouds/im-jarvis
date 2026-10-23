@@ -1,0 +1,3 @@
+# One JSON object per line. Every exception must identify the exact-match fingerprint and explain why it is safe.
+# {"rule":"<rule-id>","path":"<repository-relative-path>","sha256":"<lowercase-sha256>","reason":"<required-reason>"}
+{"rule":"email","path":"pnpm-lock.yaml","sha256":"b0373516d594ddd199b25c3655332b354837e065c5cc232f5043189897900ca7","reason":"Public maintainer contact embedded in upstream glob package deprecation metadata."}

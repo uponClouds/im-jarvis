@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "outDir": ".build",
+    "rootDir": "."
+  },
+  "include": ["scripts/check_private_data.ts"],
+  "exclude": ["node_modules", ".build"]
+}
