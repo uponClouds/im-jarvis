@@ -1,0 +1,11 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "declaration": false,
+    "noEmit": false,
+    "outDir": "../../packages/core/.build/p03-lark-send-rendering",
+    "rootDir": "../..",
+    "types": ["node"]
+  },
+  "include": ["run.ts"]
+}
