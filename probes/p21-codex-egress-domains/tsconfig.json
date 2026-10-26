@@ -1,0 +1,11 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "declaration": false,
+    "noEmit": false,
+    "outDir": "../../packages/core/.build/p21-codex-egress-domains",
+    "rootDir": "../..",
+    "types": ["node"]
+  },
+  "include": ["run.ts"]
+}
