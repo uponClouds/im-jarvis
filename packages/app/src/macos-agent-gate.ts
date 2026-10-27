@@ -91,7 +91,10 @@ export interface MacAgentGateDependencies {
     environment: NodeJS.ProcessEnv,
   ): Promise<string>;
   createWorkspace(): Promise<SeatbeltWorkspace>;
-  createProxy(allowHosts: readonly string[]): ProxyHandle;
+  createProxy(
+    allowHosts: readonly string[],
+    allowFakeIp: boolean,
+  ): ProxyHandle;
   stageRuntime(
     workspace: SeatbeltWorkspace,
     sourceCodexBinary: string,
@@ -319,7 +322,8 @@ function disallowedProbeHost(allowedHosts: readonly string[]): string {
 const defaultDependencies: MacAgentGateDependencies = {
   commandOutput,
   createWorkspace: createSeatbeltWorkspace,
-  createProxy: (allowHosts) => new ConnectProxy({ allowHosts }),
+  createProxy: (allowHosts, allowFakeIp) =>
+    new ConnectProxy({ allowHosts, allowFakeIp }),
   stageRuntime,
   async validateAndWriteProfile(workspace, input) {
     await validateSeatbeltProfileInput(input, resolvedOrNull);
@@ -470,7 +474,10 @@ class MacSandboxedCodexGate implements MacAgentGate {
     const workspace = await this.dependencies.createWorkspace();
     const allowedHosts =
       this.context.config.agent?.codex?.egress_allow_domains ?? [];
-    const proxy = this.dependencies.createProxy(allowedHosts);
+    const proxy = this.dependencies.createProxy(
+      allowedHosts,
+      runtime.codex.allow_fake_ip,
+    );
     try {
       const proxyUrl = await proxy.start();
       const port = proxyPort(proxyUrl);

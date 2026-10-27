@@ -68,17 +68,14 @@ describe('AppServerProtocolClient lifecycle', () => {
     expect(state.connection.sent[1]).toEqual({ method: 'initialized', params: {} });
 
     const start = state.client.startThread('/synthetic/task', 1_000);
-    expect(state.connection.sent[2]).toMatchObject({
+    expect(state.connection.sent[2]).toEqual({
       id: 2,
       method: 'thread/start',
       params: {
         approvalPolicy: 'never',
         approvalsReviewer: 'user',
         cwd: '/synthetic/task',
-        dynamicTools: [],
-        environments: [],
         ephemeral: true,
-        runtimeWorkspaceRoots: ['/synthetic/task'],
         sandbox: 'read-only',
       },
     });
@@ -90,7 +87,7 @@ describe('AppServerProtocolClient lifecycle', () => {
       '/synthetic/task',
       1_000,
     );
-    expect(state.connection.sent[3]).toMatchObject({
+    expect(state.connection.sent[3]).toEqual({
       id: 3,
       method: 'thread/resume',
       params: {
@@ -192,6 +189,7 @@ describe('AppServerProtocolClient event contract', () => {
 
     await expect(completed).resolves.toEqual({
       agentMessage: '{"reply":"synthetic"}',
+      errorKind: null,
       events: [
         {
           method: 'item/completed',
@@ -206,6 +204,64 @@ describe('AppServerProtocolClient event contract', () => {
       status: 'completed',
     });
     expect(JSON.stringify(await completed)).not.toContain('must not be retained');
+  });
+
+  it('retains only a fixed error category for failed turns', async () => {
+    const state = client();
+    const completed = state.client.waitForTurn('thread-1', 'turn-1', 1_000);
+    state.connection.emit({
+      method: 'turn/completed',
+      params: {
+        threadId: 'thread-1',
+        turn: {
+          id: 'turn-1',
+          status: 'failed',
+          items: [],
+          error: {
+            message: 'synthetic private upstream detail',
+            codexErrorInfo: {
+              httpConnectionFailed: { httpStatusCode: 599 },
+            },
+            additionalDetails: 'synthetic private detail',
+          },
+        },
+      },
+    });
+
+    await expect(completed).resolves.toEqual({
+      agentMessage: null,
+      errorKind: 'httpConnectionFailed',
+      events: [{ method: 'turn/completed', status: 'failed' }],
+      status: 'failed',
+    });
+    expect(JSON.stringify(await completed)).not.toContain('private');
+    expect(JSON.stringify(await completed)).not.toContain('599');
+  });
+
+  it('classifies an unstructured failure without retaining its text', async () => {
+    const state = client();
+    const completed = state.client.waitForTurn('thread-1', 'turn-1', 1_000);
+    state.connection.emit({
+      method: 'turn/completed',
+      params: {
+        threadId: 'thread-1',
+        turn: {
+          id: 'turn-1',
+          status: 'failed',
+          items: [],
+          error: {
+            message: 'MCP server synthetic private failure detail',
+            codexErrorInfo: 'other',
+          },
+        },
+      },
+    });
+
+    await expect(completed).resolves.toMatchObject({
+      errorKind: 'mcpFailure',
+      status: 'failed',
+    });
+    expect(JSON.stringify(await completed)).not.toContain('private');
   });
 
   it.each(['commandExecution', 'fileChange', 'dynamicToolCall', 'newLocalTool'])(

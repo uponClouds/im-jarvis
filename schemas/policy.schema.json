@@ -411,6 +411,10 @@
               "type": "integer",
               "minimum": 10,
               "maximum": 900
+            },
+            "allow_fake_ip": {
+              "type": "boolean",
+              "default": false
             }
           }
         },

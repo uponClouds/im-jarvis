@@ -19,6 +19,7 @@ export interface SafeCodexEvent {
 export interface CodexTurnCompletion {
   status: string;
   agentMessage: string | null;
+  errorKind: string | null;
   events: SafeCodexEvent[];
 }
 
@@ -43,6 +44,31 @@ const PASSIVE_ITEM_TYPES = new Set([
   'contextCompaction',
 ]);
 
+const SAFE_CODEX_ERROR_KINDS = new Set([
+  'contextWindowExceeded',
+  'sessionBudgetExceeded',
+  'usageLimitExceeded',
+  'rateLimitExceeded',
+  'flexUnavailable',
+  'serverOverloaded',
+  'cyberPolicy',
+  'misalignmentPolicyViolation',
+  'tooManyDenials',
+  'internalServerError',
+  'unauthorized',
+  'badRequest',
+  'threadRollbackFailed',
+  'sandboxError',
+  'other',
+]);
+const SAFE_CODEX_ERROR_OBJECT_KINDS = new Set([
+  'httpConnectionFailed',
+  'responseStreamConnectionFailed',
+  'responseStreamDisconnected',
+  'responseTooManyFailedAttempts',
+  'activeTurnNotSteerable',
+]);
+
 function isObject(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -55,6 +81,44 @@ function responseId(value: unknown): RequestId | undefined {
   return typeof value === 'string' || typeof value === 'number'
     ? value
     : undefined;
+}
+
+function classifyUnstructuredTurnError(error: JsonObject): string {
+  const message = typeof error.message === 'string'
+    ? error.message.toLocaleLowerCase('en-US').slice(0, 4_000)
+    : '';
+  if (/\bmcp\b|model context protocol/u.test(message)) return 'mcpFailure';
+  if (/proxy|connect|network|\bdns\b|\btls\b|\bhttp/u.test(message)) {
+    return 'networkFailure';
+  }
+  if (/auth|login|credential|unauthor/u.test(message)) {
+    return 'authenticationFailure';
+  }
+  if (/sandbox|seatbelt|permission denied/u.test(message)) {
+    return 'sandboxFailure';
+  }
+  if (/schema|structured output|invalid json/u.test(message)) {
+    return 'outputSchemaFailure';
+  }
+  if (/model|provider/u.test(message)) return 'modelFailure';
+  return 'other';
+}
+
+function safeTurnErrorKind(turn: JsonObject): string | null {
+  if (!isObject(turn.error)) return null;
+  const fallback = classifyUnstructuredTurnError(turn.error);
+  const info = turn.error.codexErrorInfo;
+  if (typeof info === 'string') {
+    if (info === 'other') return fallback;
+    return SAFE_CODEX_ERROR_KINDS.has(info) ? info : fallback;
+  }
+  if (isObject(info)) {
+    const key = Object.keys(info).find((candidate) =>
+      SAFE_CODEX_ERROR_OBJECT_KINDS.has(candidate),
+    );
+    return key ?? fallback;
+  }
+  return fallback;
 }
 
 export class AppServerProtocolClient {
@@ -105,10 +169,7 @@ export class AppServerProtocolClient {
         approvalPolicy: 'never',
         approvalsReviewer: 'user',
         cwd,
-        dynamicTools: [],
-        environments: [],
         ephemeral: true,
-        runtimeWorkspaceRoots: [cwd],
         sandbox: 'read-only',
       },
       timeoutMs,
@@ -134,7 +195,6 @@ export class AppServerProtocolClient {
         approvalPolicy: 'never',
         approvalsReviewer: 'user',
         cwd,
-        runtimeWorkspaceRoots: [cwd],
         sandbox: 'read-only',
         threadId,
       },
@@ -384,6 +444,7 @@ export class AppServerProtocolClient {
     const completion: CodexTurnCompletion = {
       status: turn.status,
       agentMessage: this.agentMessages.get(key) ?? null,
+      errorKind: safeTurnErrorKind(turn),
       events,
     };
     this.completions.set(key, completion);

@@ -96,7 +96,9 @@ export class CodexAppServerAdapter {
         throw new Error('Codex turn cancelled');
       }
       if (completion.status !== 'completed' || completion.agentMessage === null) {
-        throw new Error('Codex turn did not complete successfully');
+        throw new Error(
+          `Codex turn did not complete successfully: ${completion.errorKind ?? completion.status}`,
+        );
       }
       let proposal: unknown;
       try {

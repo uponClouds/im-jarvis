@@ -104,6 +104,10 @@ describe('CONNECT egress policy', () => {
     expect(resolvedAddressAllowed('::1', 6)).toBe(false);
     expect(resolvedAddressAllowed('fc00::1', 6)).toBe(false);
     expect(resolvedAddressAllowed('not-an-address', 4)).toBe(false);
+    expect(resolvedAddressAllowed('198.18.0.1', 4, true)).toBe(true);
+    expect(resolvedAddressAllowed('198.19.255.254', 4, true)).toBe(true);
+    expect(resolvedAddressAllowed('127.0.0.1', 4, true)).toBe(false);
+    expect(resolvedAddressAllowed('192.168.1.1', 4, true)).toBe(false);
   });
 
   it('forces all proxy variables while exempting loopback only', () => {

@@ -207,8 +207,26 @@ describe('loadConfig', () => {
 
     expect(result.config.runtime).toMatchObject({
       lark: { profile: 'synthetic-owner', max_chats: 50 },
-      codex: { auth_file: '/synthetic/private/codex/auth.json' },
+      codex: {
+        auth_file: '/synthetic/private/codex/auth.json',
+        allow_fake_ip: false,
+      },
     });
+
+    const fakeIpEnabled = loadConfig(
+      [
+        'version: 4',
+        'active_profile: mac-local',
+        'runtime:',
+        '  owner: { open_id: ou_synthetic_owner, tenant_key: tenant_synthetic, aliases: [], responsibility_keywords: [] }',
+        '  lark: { profile: synthetic-owner, initial_lookback_minutes: 30, poll_interval_seconds: 15, max_chats: 50, bot_ids: [], blocked_conversation_ids: [] }',
+        '  codex: { binary: /synthetic/bin/codex, auth_file: /synthetic/private/codex/auth.json, timeout_seconds: 120, allow_fake_ip: true }',
+        '  sandbox: { outside_read_canary: /synthetic/private/canary.txt, read_canaries: [] }',
+        '  ingest: { debounce_ms: 1000, max_messages_per_batch: 20, max_open_batches: 100 }',
+      ].join('\n'),
+      { ...baseOptions, repositoryRoot: '/synthetic/repository' },
+    );
+    expect(fakeIpEnabled.config.runtime?.codex.allow_fake_ip).toBe(true);
   });
 
   it('rejects production paths inside the repository or daily Codex login', () => {

@@ -34,6 +34,7 @@ export interface ProductionRuntimeConfig {
     binary: string;
     auth_file: string;
     timeout_seconds: number;
+    allow_fake_ip: boolean;
   };
   sandbox: {
     outside_read_canary: string;

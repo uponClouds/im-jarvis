@@ -28,6 +28,7 @@ export type LookupAll = (
 
 export interface ConnectProxyOptions {
   allowHosts: readonly string[];
+  allowFakeIp?: boolean;
   onDecision?: (decision: EgressDecision) => void;
   lookup?: LookupAll;
   connect?: (options: {
@@ -128,9 +129,22 @@ function privateAddressBlockList(): BlockList {
 }
 
 const privateAddresses = privateAddressBlockList();
+const fakeIpAddresses = new BlockList();
+fakeIpAddresses.addSubnet('198.18.0.0', 15, 'ipv4');
 
-export function resolvedAddressAllowed(address: string, family: 4 | 6): boolean {
+export function resolvedAddressAllowed(
+  address: string,
+  family: 4 | 6,
+  allowFakeIp = false,
+): boolean {
   if (isIP(address) !== family) return false;
+  if (
+    allowFakeIp &&
+    family === 4 &&
+    fakeIpAddresses.check(address, 'ipv4')
+  ) {
+    return true;
+  }
   return !privateAddresses.check(address, family === 4 ? 'ipv4' : 'ipv6');
 }
 
@@ -246,7 +260,11 @@ export class ConnectProxy {
     const selected = addresses.find(
       (entry) =>
         (entry.family === 4 || entry.family === 6) &&
-        resolvedAddressAllowed(entry.address, entry.family),
+        resolvedAddressAllowed(
+          entry.address,
+          entry.family,
+          this.options.allowFakeIp === true,
+        ),
     );
     if (selected === undefined || (selected.family !== 4 && selected.family !== 6)) {
       this.options.onDecision?.({ host: target.host, allowed: false });

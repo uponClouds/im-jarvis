@@ -38,6 +38,7 @@ runtime:
     binary: <absolute-normalized-codex-binary>
     auth_file: <absolute-dedicated-codex-home>/auth.json
     timeout_seconds: 120
+    allow_fake_ip: false
   sandbox:
     outside_read_canary: <absolute-owner-created-canary>
     read_canaries: []
@@ -58,6 +59,8 @@ runtime:
 - `reply.enabled: false`；
 - `agent.codex.version` 等于 `codex --version` 中的版本号；
 - `agent.codex.egress_allow_domains` 是 P21 得到的精确 hostname 集合，不含通配符；
+- `runtime.codex.allow_fake_ip` 默认 `false`；仅当 P21 确认本机系统代理使用
+  `198.18.0.0/15` fake-IP 时才设为 `true`，该开关不放行其他私网或保留地址；
 - `host.profiles.mac-local.read_allow` 只含 OWNER 审核过的只读目录，默认空数组。
 - `watch.groups.allow` 只写审核过的群聊 ID；全部真实 ID 只留在仓库外配置。
 

@@ -98,7 +98,7 @@ describe('macOS sandboxed Codex gate contracts', () => {
       'runtime:',
       '  owner: { open_id: ou_synthetic_owner, tenant_key: tenant_synthetic, aliases: [], responsibility_keywords: [] }',
       '  lark: { profile: synthetic-owner, initial_lookback_minutes: 30, poll_interval_seconds: 15, max_chats: 50, bot_ids: [], blocked_conversation_ids: [] }',
-      `  codex: { binary: ${JSON.stringify(join(root, 'codex'))}, auth_file: ${JSON.stringify(masterAuth)}, timeout_seconds: 10 }`,
+      `  codex: { binary: ${JSON.stringify(join(root, 'codex'))}, auth_file: ${JSON.stringify(masterAuth)}, timeout_seconds: 10, allow_fake_ip: true }`,
       `  sandbox: { outside_read_canary: ${JSON.stringify(join(root, 'outside-canary'))}, read_canaries: [] }`,
       '  ingest: { debounce_ms: 0, max_messages_per_batch: 20, max_open_batches: 100 }',
       '',
@@ -159,7 +159,8 @@ describe('macOS sandboxed Codex gate contracts', () => {
             },
           };
         },
-        createProxy() {
+        createProxy(_allowHosts, allowFakeIp) {
+          expect(allowFakeIp).toBe(true);
           return {
             async start() { return 'http://127.0.0.1:43123'; },
             stop: stopProxy,
