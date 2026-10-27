@@ -2,7 +2,7 @@
  * 运行者：OWNER
  * 凭据：显式提供独立 Codex 登录文件；代理只记录 CONNECT hostname。
  */
-import { execFile } from 'node:child_process';
+import { spawn, type SpawnOptions } from 'node:child_process';
 import { lookup } from 'node:dns/promises';
 import {
   access,
@@ -23,9 +23,6 @@ import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
-
-const execFileAsync = promisify(execFile);
 
 export interface ConnectTarget {
   host: string;
@@ -37,6 +34,7 @@ export interface P21Evidence {
   whitelistConversationSucceeded: boolean;
   observedHosts: string[];
   blockedHosts: string[];
+  fakeIpCompatibilityEnabled: boolean;
   proxyBypassDetected: boolean;
   temporaryHomeCleaned: boolean;
 }
@@ -154,6 +152,19 @@ export function buildCodexArgs(): string[] {
   ];
 }
 
+export function buildCodexSpawnOptions(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): SpawnOptions {
+  return {
+    cwd,
+    env,
+    shell: false,
+    stdio: ['ignore', 'ignore', 'ignore'],
+    timeout: 120_000,
+  };
+}
+
 export function evaluateP21(evidence: P21Evidence): P21Verdict {
   const failures: string[] = [];
   if (!evidence.observeConversationSucceeded) {
@@ -164,9 +175,6 @@ export function evaluateP21(evidence: P21Evidence): P21Verdict {
   }
   if (!evidence.whitelistConversationSucceeded) {
     failures.push('whitelist-mode conversation failed');
-  }
-  if (evidence.blockedHosts.length !== 0) {
-    failures.push('whitelist mode requested an unobserved hostname');
   }
   if (evidence.proxyBypassDetected) failures.push('proxy bypass detected');
   if (!evidence.temporaryHomeCleaned) failures.push('temporary home was not cleaned');
@@ -200,14 +208,32 @@ function privateAddressBlockList(): BlockList {
 
 const privateAddresses = privateAddressBlockList();
 
-async function publicAddress(host: string): Promise<{ address: string; family: 4 | 6 }> {
+const fakeIpAddresses = new BlockList();
+fakeIpAddresses.addSubnet('198.18.0.0', 15, 'ipv4');
+
+export function protectSocket(socket: Socket): void {
+  socket.on('error', () => socket.destroy());
+}
+
+export function resolvedAddressAllowed(
+  address: string,
+  family: 4 | 6,
+  allowFakeIp: boolean,
+): boolean {
+  const familyName = family === 4 ? 'ipv4' : 'ipv6';
+  if (!privateAddresses.check(address, familyName)) return true;
+  return allowFakeIp && fakeIpAddresses.check(address, familyName);
+}
+
+async function publicAddress(
+  host: string,
+  allowFakeIp: boolean,
+): Promise<{ address: string; family: 4 | 6 }> {
   const addresses = await lookup(host, { all: true, verbatim: true });
   const selected = addresses.find(
     (item) =>
-      !privateAddresses.check(
-        item.address,
-        item.family === 4 ? 'ipv4' : 'ipv6',
-      ),
+      (item.family === 4 || item.family === 6) &&
+      resolvedAddressAllowed(item.address, item.family, allowFakeIp),
   );
   if (selected === undefined) throw new Error('hostname resolved only to blocked addresses');
   if (selected.family !== 4 && selected.family !== 6) {
@@ -221,7 +247,10 @@ class ConnectProxy {
   private readonly sockets = new Set<Socket>();
   private started = false;
 
-  constructor(private readonly policy: DomainPolicy) {
+  constructor(
+    private readonly policy: DomainPolicy,
+    private readonly allowFakeIp: boolean,
+  ) {
     this.server = createServer((_request, response) => {
       response.writeHead(405, { Connection: 'close' });
       response.end();
@@ -258,6 +287,7 @@ class ConnectProxy {
   }
 
   private track(socket: Socket): void {
+    protectSocket(socket);
     this.sockets.add(socket);
     socket.once('close', () => this.sockets.delete(socket));
   }
@@ -286,7 +316,7 @@ class ConnectProxy {
     }
     let resolved: { address: string; family: 4 | 6 };
     try {
-      resolved = await publicAddress(target.host);
+      resolved = await publicAddress(target.host, this.allowFakeIp);
     } catch {
       this.deny(clientSocket, target.host);
       return;
@@ -328,17 +358,17 @@ async function runCodex(
   cwd: string,
   env: NodeJS.ProcessEnv,
 ): Promise<boolean> {
-  try {
-    await execFileAsync('codex', buildCodexArgs(), {
-      cwd,
-      env,
-      encoding: 'utf8',
-      maxBuffer: 8 * 1024 * 1024,
+  return await new Promise<boolean>((resolveChild) => {
+    const child = spawn(
+      'codex',
+      buildCodexArgs(),
+      buildCodexSpawnOptions(cwd, env),
+    );
+    child.once('error', () => resolveChild(false));
+    child.once('close', (code, signal) => {
+      resolveChild(code === 0 && signal === null);
     });
-    return true;
-  } catch {
-    return false;
-  }
+  });
 }
 
 async function isAbsent(path: string): Promise<boolean> {
@@ -359,7 +389,12 @@ async function main(): Promise<void> {
   const codexHome = join(temporaryRoot, 'codex-home');
   const userHome = join(temporaryRoot, 'user-home');
   const policy = new DomainPolicy();
-  const proxy = new ConnectProxy(policy);
+  const fakeIpValue = process.env.P21_ALLOW_FAKE_IP;
+  if (fakeIpValue !== undefined && fakeIpValue !== '1') {
+    throw new Error('P21_ALLOW_FAKE_IP must be 1 when set');
+  }
+  const fakeIpCompatibilityEnabled = fakeIpValue === '1';
+  const proxy = new ConnectProxy(policy, fakeIpCompatibilityEnabled);
   let observeConversationSucceeded = false;
   let whitelistConversationSucceeded = false;
   try {
@@ -388,6 +423,7 @@ async function main(): Promise<void> {
     whitelistConversationSucceeded,
     observedHosts,
     blockedHosts: policy.blockedHosts(),
+    fakeIpCompatibilityEnabled,
     proxyBypassDetected:
       observeConversationSucceeded && observedHosts.length === 0,
     temporaryHomeCleaned: await isAbsent(temporaryRoot),

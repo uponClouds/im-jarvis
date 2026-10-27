@@ -18,6 +18,10 @@
 
 这层拒绝在观察模式同样生效，防止探针成为本机或内网的开放代理。
 
+若 OWNER 的系统代理使用 `198.18.0.0/15` fake-IP，可显式设置
+`P21_ALLOW_FAKE_IP=1`。该开关只豁免这一段 fake-IP，其他回环、私网、文档与保留
+地址仍拒绝；默认不启用。
+
 ## 两阶段验证
 
 1. **观察模式**：所有安全的公开 hostname 均可连接；完成一次合成 Codex 对话并
@@ -26,7 +30,9 @@
    hostname，其他域名返回 403 并进入 `blockedHosts`。
 
 Codex 使用独立临时 `HOME` / `CODEX_HOME`，同时设置大小写形式的 `HTTP_PROXY`、
-`HTTPS_PROXY`、`ALL_PROXY`。模型 JSONL 被捕获但不打印。
+`HTTPS_PROXY`、`ALL_PROXY`。stdin 显式关闭、单轮上限 120 秒，模型 JSONL 不读取、
+不打印。转发 socket 的错误只销毁对应连接，避免客户端提前关闭触发未处理的
+`EPIPE`。
 
 ## OWNER 确认与运行
 
@@ -37,15 +43,19 @@ Codex 使用独立临时 `HOME` / `CODEX_HOME`，同时设置大小写形式的 
 pnpm exec tsc --project probes/p21-codex-egress-domains/tsconfig.json
 
 IM_STEWARD_OWNER_CONFIRMED=P21 \
+P21_ALLOW_FAKE_IP=1 \
 P21_CODEX_AUTH_FILE='<absolute-path-to-dedicated-auth.json>' \
 node packages/core/.build/p21-codex-egress-domains/probes/p21-codex-egress-domains/run.js
 ```
+
+仅在确认本机代理使用上述 fake-IP 网段时添加 `P21_ALLOW_FAKE_IP=1`。
 
 ## 通过标准
 
 - 观察模式对话成功且至少记录一个 hostname；
 - 白名单模式对话成功；
-- `blockedHosts` 为空；
+- 未观察到的 hostname 被拒绝；即使 `blockedHosts` 非空，只要白名单对话仍成功，
+  也证明冻结集合足以完成该次对话；
 - 未发现代理绕过，临时登录目录已清理；
 - `verdict.passed` 为 `true`。
 

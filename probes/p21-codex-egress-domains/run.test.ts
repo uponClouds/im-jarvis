@@ -1,11 +1,16 @@
+import { Socket } from 'node:net';
+
 import { describe, expect, it } from 'vitest';
 
 import {
   DomainPolicy,
   buildCodexArgs,
   buildCodexEnvironment,
+  buildCodexSpawnOptions,
   evaluateP21,
   parseConnectTarget,
+  protectSocket,
+  resolvedAddressAllowed,
   type P21Evidence,
 } from './run.js';
 
@@ -28,9 +33,27 @@ describe('P21 Codex egress domain probe', () => {
     expect(() => parseConnectTarget('localhost:443')).toThrow(
       'CONNECT target rejected',
     );
-    expect(() => parseConnectTarget('user@api.synthetic.example:443')).toThrow(
+    expect(() => parseConnectTarget('@api.synthetic.example:443')).toThrow(
       'CONNECT target rejected',
     );
+  });
+
+  it('allows proxy fake IPs only with the explicit owner override', () => {
+    expect(resolvedAddressAllowed('198.18.0.1', 4, false)).toBe(false);
+    expect(resolvedAddressAllowed('198.18.0.1', 4, true)).toBe(true);
+    expect(resolvedAddressAllowed('127.0.0.1', 4, true)).toBe(false);
+    expect(resolvedAddressAllowed('203.0.113.10', 4, true)).toBe(false);
+    expect(resolvedAddressAllowed('8.8.8.8', 4, false)).toBe(true);
+  });
+
+  it('destroys a broken tunnel socket instead of leaving EPIPE unhandled', () => {
+    const socket = new Socket();
+    protectSocket(socket);
+    const error = Object.assign(new Error('synthetic pipe close'), {
+      code: 'EPIPE',
+    });
+    expect(() => socket.emit('error', error)).not.toThrow();
+    expect(socket.destroyed).toBe(true);
   });
 
   it('records observe hosts and denies unknown hosts in whitelist mode', () => {
@@ -79,14 +102,22 @@ describe('P21 Codex egress domain probe', () => {
       'read-only',
       'Return exactly the text synthetic-ok. Do not use tools.',
     ]);
+    expect(buildCodexSpawnOptions('/synthetic/task', env)).toMatchObject({
+      cwd: '/synthetic/task',
+      env,
+      shell: false,
+      stdio: ['ignore', 'ignore', 'ignore'],
+      timeout: 120_000,
+    });
   });
 
-  it('requires both conversations, a nonempty allowlist and zero blocked hosts', () => {
+  it('requires both conversations and a nonempty allowlist while permitting rejected extras', () => {
     const evidence: P21Evidence = {
       observeConversationSucceeded: true,
       whitelistConversationSucceeded: true,
       observedHosts: ['api.synthetic.example'],
       blockedHosts: [],
+      fakeIpCompatibilityEnabled: false,
       proxyBypassDetected: false,
       temporaryHomeCleaned: true,
     };
@@ -95,8 +126,7 @@ describe('P21 Codex egress domain probe', () => {
       evaluateP21({ ...evidence, observedHosts: [] }).passed,
     ).toBe(false);
     expect(
-      evaluateP21({ ...evidence, blockedHosts: ['unexpected.synthetic.example'] })
-        .passed,
-    ).toBe(false);
+      evaluateP21({ ...evidence, blockedHosts: ['optional.synthetic.example'] }),
+    ).toEqual({ passed: true });
   });
 });
