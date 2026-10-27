@@ -42,6 +42,7 @@ describe('loadConfig', () => {
     expect(result.profile).toBe('mac-local');
     expect(result.warnings).toEqual([]);
     expect(result.config.mode.global).toBe('shadow');
+    expect(result.config.reply.enabled).toBe(false);
     expect(Object.isFrozen(result.config)).toBe(true);
     expect(Object.isFrozen(result.config.host)).toBe(true);
     expect(Object.isFrozen(result.config.host.profiles['mac-local']?.read_allow)).toBe(true);
@@ -140,7 +141,17 @@ describe('loadConfig', () => {
     expect(result.config.defaults.escalate_repeated_l1_writes).toBe(true);
     expect(result.config.mcp.exposed_tools).toEqual([]);
     expect(result.config.sandbox.self_test).toBe('required');
+    expect(result.config.reply.enabled).toBe(false);
     expect(realpath).not.toHaveBeenCalled();
+  });
+
+  it('only enables replies through an explicit local configuration value', () => {
+    const result = loadConfig(
+      'version: 4\nactive_profile: mac-local\nreply:\n  enabled: true\n',
+      baseOptions,
+    );
+
+    expect(result.config.reply.enabled).toBe(true);
   });
 
   it('requires HOME before validating a non-empty read_allow', () => {

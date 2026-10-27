@@ -6,6 +6,7 @@ mode:
   overrides: []
 
 reply:
+  enabled: false
   identity: owner
   mark: 'Agent Reply'
   owner_active_window_min: 15

@@ -66,7 +66,7 @@ describe('Node app actions', () => {
       },
     });
 
-    expect(await actions.migrate()).toEqual({ appliedMigrations: 1 });
+    expect(await actions.migrate()).toEqual({ appliedMigrations: 2 });
     expect(await actions.doctor()).toMatchObject({
       configValid: true,
       databaseReady: true,

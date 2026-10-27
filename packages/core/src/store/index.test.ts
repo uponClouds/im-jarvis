@@ -141,11 +141,14 @@ describe('runMigrations', () => {
   it('applies the repository migration repeatedly without side effects', () => {
     const database = trackedDatabase(join(temporaryDirectory(), 'state.sqlite'));
 
-    expect(runMigrations(database, projectMigrations)).toEqual(['0001_init.sql']);
+    expect(runMigrations(database, projectMigrations)).toEqual([
+      '0001_init.sql',
+      '0002_approval_responder.sql',
+    ]);
     expect(runMigrations(database, projectMigrations)).toEqual([]);
     expect(
       database.prepare('SELECT COUNT(*) AS count FROM schema_migrations').get(),
-    ).toEqual({ count: 1 });
+    ).toEqual({ count: 2 });
   });
 });
 
@@ -169,7 +172,7 @@ describe('openDatabase', () => {
     openDatabases.push(readonly);
     expect(
       readonly.prepare('SELECT COUNT(*) AS count FROM schema_migrations').get(),
-    ).toEqual({ count: 1 });
+    ).toEqual({ count: 2 });
     expect(() => readonly.exec('CREATE TABLE forbidden (id INTEGER)')).toThrow();
     expect(() => openReadOnlyDatabase(join(directory, 'missing.sqlite'))).toThrow();
   });

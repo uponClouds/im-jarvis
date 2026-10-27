@@ -21,6 +21,10 @@ export interface Config {
     global: Mode;
     overrides: unknown[];
   };
+  reply: {
+    enabled: boolean;
+    [key: string]: unknown;
+  };
   sandbox: {
     self_test: 'required';
     profiles?: Record<string, unknown>;
@@ -86,6 +90,9 @@ function applySecureDefaults(raw: MutableRecord): void {
   const mode = childRecord(raw, 'mode');
   setDefault(mode, 'global', 'shadow');
   setDefault(mode, 'overrides', []);
+
+  const reply = childRecord(raw, 'reply');
+  setDefault(reply, 'enabled', false);
 
   const sandbox = childRecord(raw, 'sandbox');
   setDefault(sandbox, 'self_test', 'required');
