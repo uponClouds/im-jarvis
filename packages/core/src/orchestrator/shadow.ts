@@ -1,0 +1,559 @@
+import { createHash } from 'node:crypto';
+
+import { appendAudit } from '../audit/index.js';
+import type {
+  BoundedIngestBuffer,
+  IngestBatch,
+  IngestMessage,
+} from '../ingest/index.js';
+import type { SqliteDatabase } from '../store/index.js';
+import type {
+  TriageDecision,
+  TriageEngine,
+} from '../../../triage/src/engine.js';
+import {
+  killSwitch,
+  transition,
+  type EventType,
+  type RiskLevel,
+  type State,
+} from './state.js';
+
+export interface ShadowPlanResult {
+  replyDraft: string | null;
+  planHash: string | null;
+  maxRisk: RiskLevel;
+  intentCount: number;
+  eventTypes: string[];
+  remoteWriteCount: 0;
+}
+
+export interface ShadowRunResult {
+  received: number;
+  planned: number;
+  dropped: number;
+  blocked: number;
+  notified: number;
+  heldOwnerActive: number;
+  failed: number;
+  recoveredUncertain: number;
+  remoteWriteCount: 0;
+}
+
+export interface ShadowSource {
+  poll(signal: AbortSignal): Promise<IngestMessage[]>;
+}
+
+export interface OwnerActivityCheck {
+  check(batch: IngestBatch, signal: AbortSignal): Promise<boolean>;
+}
+
+export interface FreshSelftest {
+  runFresh(
+    taskId: string,
+    signal: AbortSignal,
+  ): Promise<{ passed: boolean; selftestId: number }>;
+}
+
+export interface ShadowPlanner {
+  plan(input: {
+    taskId: string;
+    agentRunId: string;
+    batch: IngestBatch;
+    signal: AbortSignal;
+  }): Promise<ShadowPlanResult>;
+}
+
+export interface LocalAlert {
+  notify(reason: 'sandbox_selftest_failed'): void;
+}
+
+export interface ShadowOrchestratorOptions {
+  database: SqliteDatabase;
+  source: ShadowSource;
+  ingest: BoundedIngestBuffer;
+  triage: TriageEngine;
+  ownerActivity: OwnerActivityCheck;
+  selftest: FreshSelftest;
+  planner: ShadowPlanner;
+  alert: LocalAlert;
+  now: () => number;
+  retentionMs: number;
+  createId: (kind: 'task' | 'agent-run' | 'reply') => string;
+}
+
+interface TaskRow {
+  id: string;
+  state: State;
+}
+
+const riskLevels = new Set<RiskLevel>(['L0', 'L1', 'L2', 'L3', 'L4']);
+const riskOrder: readonly RiskLevel[] = ['L0', 'L1', 'L2', 'L3', 'L4'];
+
+function safeTime(value: number, label: string): number {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new TypeError(`${label} is invalid`);
+  }
+  return value;
+}
+
+function idempotencyKey(batch: IngestBatch): string {
+  const requests = batch.messages
+    .map((message) => [message.platform, message.messageId] as const)
+    .sort(([leftPlatform, leftId], [rightPlatform, rightId]) =>
+      leftPlatform.localeCompare(rightPlatform) || leftId.localeCompare(rightId),
+    );
+  return createHash('sha256')
+    .update(JSON.stringify(requests), 'utf8')
+    .digest('hex');
+}
+
+function assertPlanResult(value: ShadowPlanResult): ShadowPlanResult {
+  if (
+    value === null ||
+    typeof value !== 'object' ||
+    (value.replyDraft !== null && typeof value.replyDraft !== 'string') ||
+    (value.planHash !== null &&
+      (typeof value.planHash !== 'string' ||
+        !/^[a-f0-9]{64}$/u.test(value.planHash))) ||
+    !riskLevels.has(value.maxRisk) ||
+    !Number.isSafeInteger(value.intentCount) ||
+    value.intentCount < 0 ||
+    !Array.isArray(value.eventTypes) ||
+    value.eventTypes.length > 1_000 ||
+    !value.eventTypes.every(
+      (eventType) =>
+        typeof eventType === 'string' &&
+        /^[A-Za-z0-9][A-Za-z0-9/_.-]{0,127}$/u.test(eventType),
+    ) ||
+    value.remoteWriteCount !== 0
+  ) {
+    throw new Error('Agent proposal contract is invalid');
+  }
+  return value;
+}
+
+function highestRisk(...values: RiskLevel[]): RiskLevel {
+  return values.reduce((highest, value) =>
+    riskOrder.indexOf(value) > riskOrder.indexOf(highest) ? value : highest,
+  );
+}
+
+function newRunResult(): ShadowRunResult {
+  return {
+    received: 0,
+    planned: 0,
+    dropped: 0,
+    blocked: 0,
+    notified: 0,
+    heldOwnerActive: 0,
+    failed: 0,
+    recoveredUncertain: 0,
+    remoteWriteCount: 0,
+  };
+}
+
+export class ShadowOrchestrator {
+  constructor(private readonly options: ShadowOrchestratorOptions) {
+    safeTime(options.retentionMs, 'retention duration');
+  }
+
+  activateKillSwitch(): void {
+    const rows = this.options.database
+      .prepare<[], TaskRow>('SELECT id, state FROM tasks ORDER BY id')
+      .all();
+    const action = killSwitch(rows);
+    const apply = this.options.database.transaction(() => {
+      const cancel = this.options.database.prepare(
+        'UPDATE tasks SET state = ? WHERE id = ?',
+      );
+      for (const taskId of action.cancel) cancel.run('CANCELLED', taskId);
+      if (action.revokeGrants) {
+        this.options.database.prepare('UPDATE grants SET revoked = 1').run();
+      }
+      this.options.database.prepare(
+        `INSERT INTO settings (key, value, version)
+         VALUES ('global_mode', ?, 1)
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           version = settings.version + 1`,
+      ).run(action.setGlobalMode);
+      this.options.database.prepare(
+        `INSERT INTO settings (key, value, version)
+         VALUES ('kill_switch', 'on', 1)
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           version = settings.version + 1`,
+      ).run();
+    });
+    apply.immediate();
+    const now = safeTime(this.options.now(), 'current time');
+    const cancelled = new Set(action.cancel);
+    for (const row of rows) {
+      if (!cancelled.has(row.id)) continue;
+      appendAudit(
+        this.options.database,
+        {
+          kind: 'task.transition',
+          refId: row.id,
+          payload: { event: 'kill_switch', from: row.state, to: 'CANCELLED' },
+        },
+        now,
+      );
+    }
+    appendAudit(
+      this.options.database,
+      {
+        kind: 'runtime.kill_switch',
+        payload: { cancelledTaskCount: action.cancel.length, mode: 'shadow' },
+      },
+      now,
+    );
+  }
+
+  async runOnce(signal: AbortSignal): Promise<ShadowRunResult> {
+    const result = newRunResult();
+    result.recoveredUncertain = this.recoverInterrupted();
+    const messages = await this.options.source.poll(signal);
+    result.received = messages.length;
+    const batches: IngestBatch[] = [];
+    const now = safeTime(this.options.now(), 'current time');
+    for (const message of messages) {
+      const pushed = this.options.ingest.push(message, now);
+      batches.push(...pushed.ready);
+    }
+    batches.push(...this.options.ingest.flushAll());
+    for (const batch of batches) {
+      await this.processBatch(batch, signal, result);
+    }
+    return result;
+  }
+
+  private recoverInterrupted(): number {
+    const rows = this.options.database
+      .prepare<[], TaskRow>(
+        `SELECT id, state FROM tasks
+         WHERE state IN ('EXECUTING', 'SENDING')
+         ORDER BY id`,
+      )
+      .all();
+    if (rows.length === 0) return 0;
+    const recover = this.options.database.transaction(() => {
+      const markTask = this.options.database.prepare(
+        `UPDATE tasks SET state = 'UNCERTAIN' WHERE id = ?`,
+      );
+      const markIntents = this.options.database.prepare(
+        `UPDATE intents SET status = 'uncertain'
+         WHERE task_id = ? AND status NOT IN ('executed', 'skipped')`,
+      );
+      for (const row of rows) {
+        markTask.run(row.id);
+        if (row.state === 'EXECUTING') markIntents.run(row.id);
+      }
+    });
+    recover.immediate();
+    const now = safeTime(this.options.now(), 'current time');
+    for (const row of rows) {
+      appendAudit(
+        this.options.database,
+        {
+          kind: 'task.recovered_uncertain',
+          refId: row.id,
+          payload: { from: row.state, to: 'UNCERTAIN' },
+        },
+        now,
+      );
+    }
+    return rows.length;
+  }
+
+  private async processBatch(
+    batch: IngestBatch,
+    signal: AbortSignal,
+    result: ShadowRunResult,
+  ): Promise<void> {
+    if (batch.messages.length === 0) return;
+    this.persistMessages(batch);
+    const key = idempotencyKey(batch);
+    const existing = this.options.database
+      .prepare('SELECT id FROM tasks WHERE idempotency_key = ?')
+      .get(key);
+    if (existing !== undefined) return;
+
+    const decision = await this.options.triage.evaluate(batch, signal);
+    const taskId = this.options.createId('task');
+    this.recordTriage(taskId, key, batch, decision);
+    this.move(taskId, 'RECEIVED', 'triage');
+
+    if (decision.state === 'DROPPED') {
+      this.move(taskId, 'TRIAGED', 'drop');
+      result.dropped += 1;
+      return;
+    }
+    if (decision.state === 'NOTIFY_ONLY') {
+      this.move(taskId, 'TRIAGED', 'notify');
+      result.notified += 1;
+      return;
+    }
+    if (decision.state === 'BLOCKED') {
+      this.move(taskId, 'TRIAGED', 'block');
+      result.blocked += 1;
+      return;
+    }
+    if (await this.options.ownerActivity.check(batch, signal)) {
+      this.move(taskId, 'TRIAGED', 'hold_owner_active');
+      result.heldOwnerActive += 1;
+      return;
+    }
+    if (this.killSwitchActive()) {
+      this.move(taskId, 'TRIAGED', 'kill_switch');
+      return;
+    }
+
+    this.move(taskId, 'TRIAGED', 'start_planning');
+    let selftest: { passed: boolean; selftestId: number };
+    try {
+      selftest = await this.options.selftest.runFresh(taskId, signal);
+    } catch {
+      this.recordSelftestFailure(taskId);
+      result.failed += 1;
+      return;
+    }
+    if (!selftest.passed) {
+      this.recordSelftestFailure(taskId);
+      result.failed += 1;
+      return;
+    }
+
+    const agentRunId = this.options.createId('agent-run');
+    this.options.database.prepare(
+      `INSERT INTO agent_runs
+        (id, task_id, phase, adapter, sandbox_provider, selftest_id, started_at)
+       VALUES (?, ?, 'plan', 'codex-app-server', 'seatbelt', ?, ?)`,
+    ).run(agentRunId, taskId, selftest.selftestId, this.options.now());
+    let proposal: ShadowPlanResult;
+    try {
+      proposal = assertPlanResult(
+        await this.options.planner.plan({
+          taskId,
+          agentRunId,
+          batch,
+          signal,
+        }),
+      );
+    } catch {
+      this.finishAgentRun(agentRunId, 1, { outcome: 'failed' });
+      this.move(taskId, 'PLANNING', 'fail');
+      appendAudit(
+        this.options.database,
+        {
+          kind: 'agent.plan_failed',
+          refId: taskId,
+          payload: { outcome: 'failed' },
+        },
+        safeTime(this.options.now(), 'current time'),
+      );
+      result.failed += 1;
+      return;
+    }
+
+    const intentRisks = this.options.database
+      .prepare<[string], { level: RiskLevel }>(
+        'SELECT level FROM intents WHERE task_id = ?',
+      )
+      .all(taskId)
+      .map((row) => row.level);
+    const effectiveRisk = highestRisk(
+      decision.riskHint,
+      proposal.maxRisk,
+      ...intentRisks,
+    );
+    this.finishAgentRun(agentRunId, 0, {
+      eventTypes: proposal.eventTypes,
+      intentCount: proposal.intentCount,
+      maxRisk: effectiveRisk,
+      remoteWriteCount: 0,
+    });
+    this.options.database.prepare(
+      'UPDATE tasks SET risk_level = ?, plan_hash = ? WHERE id = ?',
+    ).run(effectiveRisk, proposal.planHash, taskId);
+    this.move(taskId, 'PLANNING', 'plan_ready');
+    this.move(taskId, 'PLANNED', 'review_risk');
+    this.move(taskId, 'RISK_REVIEWED', 'prepare_reply');
+    if (proposal.replyDraft !== null) {
+      this.options.database.prepare(
+        `INSERT INTO replies (id, task_id, draft, state)
+         VALUES (?, ?, ?, 'shadow_logged')`,
+      ).run(this.options.createId('reply'), taskId, proposal.replyDraft);
+    }
+    this.move(taskId, 'REPLY_DECISION', 'shadow_log');
+    this.move(taskId, 'SHADOW_LOGGED', 'complete');
+    appendAudit(
+      this.options.database,
+      {
+        kind: 'shadow.plan_recorded',
+        refId: taskId,
+        payload: {
+          eventTypes: proposal.eventTypes,
+          intentCount: proposal.intentCount,
+          maxRisk: effectiveRisk,
+          remoteWriteCount: 0,
+          replyLength: proposal.replyDraft?.length ?? 0,
+        },
+      },
+      safeTime(this.options.now(), 'current time'),
+    );
+    result.planned += 1;
+  }
+
+  private persistMessages(batch: IngestBatch): void {
+    const first = batch.messages[0]!;
+    this.options.database.prepare(
+      `INSERT INTO conversations (id, platform, type, paused_by_owner)
+       VALUES (?, ?, ?, 0)
+       ON CONFLICT(id) DO NOTHING`,
+    ).run(first.conversationId, first.platform, first.conversationType);
+    const insert = this.options.database.prepare(
+      `INSERT INTO messages
+        (platform, msg_id, conv_id, sender_id, sender_is_bot, sender_tenant,
+         text, mentions_json, ts, via, ingested_at, retention_until)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'poll', ?, ?)
+       ON CONFLICT(platform, msg_id) DO NOTHING`,
+    );
+    const now = safeTime(this.options.now(), 'current time');
+    for (const message of batch.messages) {
+      insert.run(
+        message.platform,
+        message.messageId,
+        message.conversationId,
+        message.senderId,
+        message.senderIsBot ? 1 : 0,
+        message.senderTenant,
+        message.text,
+        JSON.stringify(message.mentions),
+        message.timestamp,
+        now,
+        now + this.options.retentionMs,
+      );
+    }
+  }
+
+  private recordTriage(
+    taskId: string,
+    key: string,
+    batch: IngestBatch,
+    decision: TriageDecision,
+  ): void {
+    const now = safeTime(this.options.now(), 'current time');
+    const record = this.options.database.transaction(() => {
+      this.options.database.prepare(
+        `INSERT INTO tasks
+          (id, conv_id, request_ids_json, state, mode, risk_level, created_at,
+           idempotency_key)
+         VALUES (?, ?, ?, 'RECEIVED', 'shadow', ?, ?, ?)`,
+      ).run(
+        taskId,
+        batch.messages[0]!.conversationId,
+        JSON.stringify(batch.messages.map((message) => message.messageId)),
+        decision.riskHint,
+        now,
+        key,
+      );
+      const selectMessage = this.options.database.prepare<
+        [string, string],
+        { id: number }
+      >('SELECT id FROM messages WHERE platform = ? AND msg_id = ?');
+      const triage = this.options.database.prepare(
+        `INSERT INTO triage_results
+          (message_id, relevance, intent, risk_hint, injection_suspect,
+           rule_hits_json, model, ts)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const updateRetention = this.options.database.prepare(
+        `UPDATE messages SET text = ?, retention_until = ? WHERE id = ?`,
+      );
+      for (const message of batch.messages) {
+        const row = selectMessage.get(message.platform, message.messageId);
+        if (row === undefined) throw new Error('persisted message is missing');
+        triage.run(
+          row.id,
+          decision.relevance,
+          decision.intent,
+          decision.riskHint,
+          decision.injectionSuspect ? 1 : 0,
+          JSON.stringify(decision.ruleHits),
+          decision.model,
+          now,
+        );
+        updateRetention.run(
+          decision.retainText ? message.text : null,
+          now + this.options.retentionMs,
+          row.id,
+        );
+      }
+    });
+    record.immediate();
+  }
+
+  private finishAgentRun(
+    agentRunId: string,
+    exitCode: number,
+    output: Record<string, unknown>,
+  ): void {
+    this.options.database.prepare(
+      `UPDATE agent_runs
+       SET ended_at = ?, exit_code = ?, output_json = ?
+       WHERE id = ?`,
+    ).run(this.options.now(), exitCode, JSON.stringify(output), agentRunId);
+  }
+
+  private recordSelftestFailure(taskId: string): void {
+    this.move(taskId, 'PLANNING', 'fail');
+    this.options.alert.notify('sandbox_selftest_failed');
+    appendAudit(
+      this.options.database,
+      {
+        kind: 'sandbox.selftest_failed',
+        refId: taskId,
+        payload: { degradedTo: 'triage_only' },
+      },
+      safeTime(this.options.now(), 'current time'),
+    );
+  }
+
+  private killSwitchActive(): boolean {
+    const row = this.options.database
+      .prepare<[], { value: string }>(
+        `SELECT value FROM settings WHERE key = 'kill_switch'`,
+      )
+      .get();
+    return row?.value === 'on';
+  }
+
+  private move(taskId: string, from: State, event: EventType): State {
+    const outcome = transition(from, { type: event }, {
+      actor: null,
+      allIntentsLevel: null,
+      grantPlanHash: null,
+      grantValid: false,
+      mode: 'shadow',
+      planHash: null,
+      uncertainFrom: null,
+    });
+    if ('error' in outcome) throw new Error(outcome.error);
+    const changed = this.options.database.prepare(
+      'UPDATE tasks SET state = ? WHERE id = ? AND state = ?',
+    ).run(outcome.next, taskId, from);
+    if (changed.changes !== 1) throw new Error('task state changed concurrently');
+    appendAudit(
+      this.options.database,
+      {
+        kind: 'task.transition',
+        refId: taskId,
+        payload: { event, from, to: outcome.next },
+      },
+      safeTime(this.options.now(), 'current time'),
+    );
+    return outcome.next;
+  }
+}
