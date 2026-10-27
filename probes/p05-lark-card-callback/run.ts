@@ -32,12 +32,26 @@ export interface P05Evidence {
   duplicateRejected: boolean;
   relevantEventCount: number;
   rejectedEventCount: number;
+  rejectionReasonCounts?: Partial<Record<RejectionReason, number>>;
   elapsedMs: number;
 }
 
 export type P05Verdict =
   | { passed: true }
   | { passed: false; failures: string[] };
+
+export type RejectionReason =
+  | 'event_id'
+  | 'operator'
+  | 'message'
+  | 'action_tag'
+  | 'probe'
+  | 'action'
+  | 'nonce';
+
+export type CallbackDecision =
+  | { result: 'accepted' | 'duplicate'; rejectedBy: [] }
+  | { result: 'rejected'; rejectedBy: RejectionReason[] };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -155,7 +169,7 @@ export function buildListenerArgs(profile: string | undefined, timeout: string):
 }
 
 export function buildSendArgs(
-  ownerOpenId: string,
+  ownerChatId: string,
   runId: string,
   nonce: string,
   profile?: string,
@@ -165,8 +179,8 @@ export function buildSendArgs(
     '+messages-send',
     '--as',
     'bot',
-    '--user-id',
-    ownerOpenId,
+    '--chat-id',
+    ownerChatId,
     '--msg-type',
     'interactive',
     '--content',
@@ -237,21 +251,26 @@ export class CallbackGate {
   ) {}
 
   consume(event: CallbackEvent): 'accepted' | 'duplicate' | 'rejected' {
-    if (
-      this.seenEventIds.has(event.eventId) ||
-      event.operatorId !== this.ownerOpenId ||
-      event.messageId !== this.cardMessageId ||
-      event.actionTag !== 'button' ||
-      event.value.probe !== 'P05' ||
-      (event.value.action !== 'approve' && event.value.action !== 'reject') ||
-      event.value.nonce !== this.nonce
-    ) {
-      return 'rejected';
+    return this.consumeDetailed(event).result;
+  }
+
+  consumeDetailed(event: CallbackEvent): CallbackDecision {
+    const rejectedBy: RejectionReason[] = [];
+    if (this.seenEventIds.has(event.eventId)) rejectedBy.push('event_id');
+    if (event.operatorId !== this.ownerOpenId) rejectedBy.push('operator');
+    if (event.messageId !== this.cardMessageId) rejectedBy.push('message');
+    if (event.actionTag !== 'button') rejectedBy.push('action_tag');
+    if (event.value.probe !== 'P05') rejectedBy.push('probe');
+    if (event.value.action !== 'approve' && event.value.action !== 'reject') {
+      rejectedBy.push('action');
     }
+    if (event.value.nonce !== this.nonce) rejectedBy.push('nonce');
+    if (rejectedBy.length > 0) return { result: 'rejected', rejectedBy };
+
     this.seenEventIds.add(event.eventId);
-    if (this.consumed) return 'duplicate';
+    if (this.consumed) return { result: 'duplicate', rejectedBy: [] };
     this.consumed = true;
-    return 'accepted';
+    return { result: 'accepted', rejectedBy: [] };
   }
 }
 
@@ -376,11 +395,20 @@ function requiredOwnerOpenId(): string {
   return value;
 }
 
+function requiredOwnerChatId(): string {
+  const value = process.env.P05_OWNER_CHAT_ID;
+  if (value === undefined || !/^oc_[A-Za-z0-9_-]+$/u.test(value)) {
+    throw new Error('P05_OWNER_CHAT_ID must contain the existing owner p2p chat ID');
+  }
+  return value;
+}
+
 async function main(): Promise<void> {
   if (process.env.IM_STEWARD_OWNER_CONFIRMED !== 'P05') {
     throw new Error('OWNER confirmation missing');
   }
   const ownerOpenId = requiredOwnerOpenId();
+  const ownerChatId = requiredOwnerChatId();
   const profile = process.env.LARK_PROFILE;
   const timeoutSeconds = 180;
   const startedAt = Date.now();
@@ -393,7 +421,7 @@ async function main(): Promise<void> {
     try {
       ({ stdout } = await execFileAsync(
         'lark-cli',
-        buildSendArgs(ownerOpenId, runId, nonce, profile),
+        buildSendArgs(ownerChatId, runId, nonce, profile),
         { encoding: 'utf8', maxBuffer: 1024 * 1024 },
       ));
     } catch {
@@ -407,6 +435,15 @@ async function main(): Promise<void> {
     let accepted = false;
     let duplicateRejected = false;
     let rejectedEventCount = 0;
+    const rejectionReasonCounts: Record<RejectionReason, number> = {
+      event_id: 0,
+      operator: 0,
+      message: 0,
+      action_tag: 0,
+      probe: 0,
+      action: 0,
+      nonce: 0,
+    };
     let cursor = 0;
     const deadline = Date.now() + timeoutSeconds * 1_000;
     while ((!accepted || !duplicateRejected) && Date.now() <= deadline) {
@@ -414,10 +451,15 @@ async function main(): Promise<void> {
         const event = consumer.events[cursor];
         cursor += 1;
         if (event === undefined) continue;
-        const result = gate.consume(event);
-        if (result === 'accepted') accepted = true;
-        else if (result === 'duplicate') duplicateRejected = true;
-        else rejectedEventCount += 1;
+        const decision = gate.consumeDetailed(event);
+        if (decision.result === 'accepted') accepted = true;
+        else if (decision.result === 'duplicate') duplicateRejected = true;
+        else {
+          rejectedEventCount += 1;
+          for (const reason of decision.rejectedBy) {
+            rejectionReasonCounts[reason] += 1;
+          }
+        }
       }
       if (!accepted || !duplicateRejected) await delay(50);
     }
@@ -432,6 +474,7 @@ async function main(): Promise<void> {
       duplicateRejected,
       relevantEventCount,
       rejectedEventCount,
+      rejectionReasonCounts,
       elapsedMs: Date.now() - startedAt,
     };
     const verdict = evaluateP05(evidence);

@@ -1,7 +1,8 @@
 # P05 机器人卡片按钮回调（长连接）
 
 - 运行者：`OWNER`
-- 前置：P22 已启用 bot、`card.action.trigger` 回调和长连接；OWNER open_id 已知
+- 前置：P22 已启用 bot、`card.action.trigger` 回调和长连接；OWNER open_id 已知；
+  OWNER 已先向 bot 发过消息并建立测试私聊
 - 写操作：bot 向 OWNER 测试私聊发送 1 张合成审批卡片
 - 凭据：OWNER 本机 `lark-cli` 专用 profile
 
@@ -24,14 +25,17 @@ token、card content 或消息正文。脚本不会调用卡片更新 API。
 
 ## OWNER 确认与运行
 
-运行命令即表示 OWNER 已确认 bot 将向 `P05_OWNER_OPEN_ID` 对应的测试账号发送上述
-固定卡片。不要在其他账号或真实同事会话运行。
+运行命令即表示 OWNER 已确认 bot 将向 `P05_OWNER_CHAT_ID` 对应的既有 OWNER 测试
+私聊发送上述固定卡片。`P05_OWNER_OPEN_ID` 只用于核验回调操作者，不用于新建私聊；
+这是为了兼容 Lark 不允许当前 bot 通过 open_id 主动发起该私聊的限制。不要在其他
+账号或真实同事会话运行。
 
 ```sh
 pnpm exec tsc --project probes/p05-lark-card-callback/tsconfig.json
 
 IM_STEWARD_OWNER_CONFIRMED=P05 \
 P05_OWNER_OPEN_ID='<owner-test-open-id>' \
+P05_OWNER_CHAT_ID='<existing-owner-bot-chat-id>' \
 LARK_PROFILE='<owner-test-profile>' \
 node packages/core/.build/p05-lark-card-callback/probes/p05-lark-card-callback/run.js
 ```

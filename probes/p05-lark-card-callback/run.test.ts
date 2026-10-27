@@ -21,7 +21,7 @@ describe('P05 Lark card callback probe', () => {
     expect(serialized).toContain('"type":"callback"');
   });
 
-  it('starts a bounded bot listener and sends as bot to the owner', () => {
+  it('starts a bounded bot listener and sends as bot to an existing owner p2p chat', () => {
     expect(buildListenerArgs('synthetic-profile', '180s')).toEqual([
       'event',
       'consume',
@@ -36,15 +36,16 @@ describe('P05 Lark card callback probe', () => {
       'synthetic-profile',
     ]);
     const send = buildSendArgs(
-      'ou_synthetic_owner',
+      'oc_synthetic_owner_p2p',
       'synthetic-run',
       'synthetic-nonce',
       'synthetic-profile',
     );
     expect(send).toContain('--as');
     expect(send).toContain('bot');
-    expect(send).toContain('--user-id');
-    expect(send).toContain('ou_synthetic_owner');
+    expect(send).toContain('--chat-id');
+    expect(send).toContain('oc_synthetic_owner_p2p');
+    expect(send).not.toContain('--user-id');
     expect(send.at(-2)).toBe('--profile');
   });
 
@@ -81,6 +82,19 @@ describe('P05 Lark card callback probe', () => {
         value: { ...event.value, nonce: 'wrong' },
       }),
     ).toBe('rejected');
+    expect(
+      gate.consumeDetailed({
+        ...event,
+        eventId: 'synthetic-event-4',
+        operatorId: 'ou_other',
+        messageId: 'om_other',
+        actionTag: 'select_static',
+        value: { probe: 'other', action: 'other', nonce: 'wrong' },
+      }),
+    ).toEqual({
+      result: 'rejected',
+      rejectedBy: ['operator', 'message', 'action_tag', 'probe', 'action', 'nonce'],
+    });
   });
 
   it('requires callback validation and duplicate rejection', () => {
