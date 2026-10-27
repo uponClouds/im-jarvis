@@ -69,8 +69,13 @@ Seatbelt 自检。
 ```sh
 pnpm check
 pnpm im-steward -- migrate
+pnpm im-steward -- selftest
 pnpm im-steward -- doctor
 ```
+
+`selftest` 通过单主实例租约运行生产 Seatbelt 八项边界检查，把结果写入本机状态库，
+随后立即销毁代理、登录副本和临时工作区；该命令不会启动 Codex turn，也不会读取
+Lark 消息。自检失败时命令以非零状态退出，且不会留下可供 Agent 使用的会话。
 
 `doctor` 只输出布尔状态、计数和固定告警码，不输出身份详情、命令原始输出或凭据。
 发布门要求 `ready: true`，并逐项检查：配置、迁移、审计链、Lark user 身份、Codex

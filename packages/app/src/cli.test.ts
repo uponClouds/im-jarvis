@@ -12,6 +12,10 @@ function actions(calls: string[]): AppActions {
       calls.push('migrate');
       return { appliedMigrations: 1 };
     },
+    async selftest() {
+      calls.push('selftest');
+      return { passed: true as const, selftestId: 7 };
+    },
     async runOnce() {
       calls.push('run-once');
       return { active: true, cycleCompleted: true };
@@ -73,19 +77,21 @@ function actions(calls: string[]): AppActions {
 }
 
 describe('executeCli', () => {
-  it('routes doctor, migrate, run --once and run', async () => {
+  it('routes doctor, migrate, selftest, run --once and run', async () => {
     const calls: string[] = [];
     const output: string[] = [];
     const appActions = actions(calls);
 
     expect(await executeCli(['doctor'], appActions, output.push.bind(output))).toBe(0);
     expect(await executeCli(['migrate'], appActions, output.push.bind(output))).toBe(0);
+    expect(await executeCli(['selftest'], appActions, output.push.bind(output))).toBe(0);
     expect(await executeCli(['run', '--once'], appActions, output.push.bind(output))).toBe(0);
     expect(await executeCli(['run'], appActions, output.push.bind(output))).toBe(0);
-    expect(calls).toEqual(['doctor', 'migrate', 'run-once', 'run']);
+    expect(calls).toEqual(['doctor', 'migrate', 'selftest', 'run-once', 'run']);
     expect(output.map((line) => JSON.parse(line))).toEqual([
       expect.objectContaining({ ok: true, command: 'doctor' }),
       expect.objectContaining({ ok: true, command: 'migrate' }),
+      expect.objectContaining({ ok: true, command: 'selftest' }),
       expect.objectContaining({ ok: true, command: 'run --once' }),
       expect.objectContaining({ ok: true, command: 'run' }),
     ]);

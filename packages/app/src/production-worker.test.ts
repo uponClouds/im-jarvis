@@ -113,6 +113,7 @@ describe('production shadow worker composition', () => {
       eventTypes: ['turn/completed'],
       remoteWriteCount: 0 as const,
     }));
+    const verifyFresh = vi.fn(async () => ({ passed: true, selftestId: 9 }));
     const worker = createProductionRuntimeWorker({
       env: { HOME: '/synthetic/home' },
       signal: new AbortController().signal,
@@ -129,6 +130,7 @@ describe('production shadow worker composition', () => {
             return { passed: true, selftestId: Number(result.lastInsertRowid) };
           },
           plan,
+          verifyFresh,
         };
       },
       createId: (kind) => `${kind}-synthetic`,
@@ -148,6 +150,11 @@ describe('production shadow worker composition', () => {
     expect(runtime.database.prepare(
       `SELECT COUNT(*) AS count FROM intents WHERE status = 'executed'`,
     ).get()).toEqual({ count: 0 });
+    await expect(worker.selftest?.(runtime)).resolves.toEqual({
+      passed: true,
+      selftestId: 9,
+    });
+    expect(verifyFresh).toHaveBeenCalledOnce();
     runtime.database.close();
   });
 

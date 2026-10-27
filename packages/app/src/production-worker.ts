@@ -21,7 +21,12 @@ import type { RuntimeWorker } from './node-actions.js';
 import type { RuntimeContext } from './runtime.js';
 import { createPollingShadowRuntimeWorker } from './shadow-worker.js';
 
-export interface ProductionAgentGate extends FreshSelftest, ShadowPlanner {}
+export interface ProductionAgentGate extends FreshSelftest, ShadowPlanner {
+  verifyFresh(
+    taskId: string,
+    signal: AbortSignal,
+  ): Promise<{ passed: boolean; selftestId: number }>;
+}
 
 export interface ProductionRuntimeWorkerOptions {
   env: NodeJS.ProcessEnv;
@@ -41,6 +46,17 @@ function runtimeConfig(context: RuntimeContext) {
     throw new Error('production runtime requires mac-local');
   }
   return runtime;
+}
+
+function createGate(
+  context: RuntimeContext,
+  options: ProductionRuntimeWorkerOptions,
+): ProductionAgentGate {
+  const gate = options.createAgentGate?.(context);
+  if (gate === undefined) {
+    throw new Error('production Seatbelt Codex gate is not configured');
+  }
+  return gate;
 }
 
 function toIngest(
@@ -89,10 +105,7 @@ function createCycle(
     }),
     transport,
   });
-  const gate = options.createAgentGate?.(context);
-  if (gate === undefined) {
-    throw new Error('production Seatbelt Codex gate is not configured');
-  }
+  const gate = createGate(context, options);
   const ownerActiveWindowMs =
     (context.config.reply.owner_active_window_min ?? 15) * 60_000;
   return new ShadowOrchestrator({
@@ -204,7 +217,7 @@ export function createProductionRuntimeWorker(
   options: ProductionRuntimeWorkerOptions,
 ): RuntimeWorker {
   const transport = options.transport ?? createLarkCliTransport({ env: options.env });
-  return createPollingShadowRuntimeWorker(
+  const polling = createPollingShadowRuntimeWorker(
     (context) => createCycle(context, options, transport),
     options.signal,
     (context) => runtimeConfig(context).lark.poll_interval_seconds * 1_000,
@@ -216,4 +229,14 @@ export function createProductionRuntimeWorker(
       );
     },
   );
+  return {
+    ...polling,
+    async selftest(context) {
+      runtimeConfig(context);
+      return await createGate(context, options).verifyFresh(
+        options.createId?.('task') ?? randomUUID(),
+        options.signal,
+      );
+    },
+  };
 }

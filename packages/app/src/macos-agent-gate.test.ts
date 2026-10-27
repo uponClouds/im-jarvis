@@ -214,6 +214,21 @@ describe('macOS sandboxed Codex gate contracts', () => {
     expect(stopProxy).toHaveBeenCalledOnce();
     expect(existsSync(disposableRoot)).toBe(false);
     expect(existsSync(masterAuth)).toBe(true);
+
+    await expect(gate.verifyFresh(
+      'standalone-selftest-synthetic',
+      new AbortController().signal,
+    )).resolves.toMatchObject({ passed: true });
+    expect(order).toEqual([
+      'profile',
+      'selftest',
+      'turn',
+      'profile',
+      'selftest',
+    ]);
+    expect(runTurn).toHaveBeenCalledOnce();
+    expect(stopProxy).toHaveBeenCalledTimes(2);
+    expect(existsSync(disposableRoot)).toBe(false);
     database.close();
     rmSync(root, { recursive: true, force: true });
   });

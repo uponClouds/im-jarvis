@@ -23,6 +23,11 @@ export interface MigrationResult {
   appliedMigrations: number;
 }
 
+export interface SelftestActionResult {
+  passed: true;
+  selftestId: number;
+}
+
 export interface RunOnceActionResult {
   active: boolean;
   cycleCompleted: boolean;
@@ -76,6 +81,7 @@ export interface ShadowAcceptanceActionResult {
 export interface AppActions {
   doctor(): Promise<DoctorResult>;
   migrate(): Promise<MigrationResult>;
+  selftest(): Promise<SelftestActionResult>;
   runOnce(): Promise<RunOnceActionResult>;
   run(): Promise<RunActionResult>;
   health(): Promise<HealthActionResult>;
@@ -93,7 +99,7 @@ export interface AppActions {
 }
 
 type Command =
-  | { name: 'doctor' | 'migrate' | 'run --once' | 'run' | 'health' | 'cleanup' | 'kill-switch' | 'launch-agent generate' | 'launch-agent uninstall' | 'launch-agent status' | 'shadow-acceptance start' | 'shadow-acceptance finish' }
+  | { name: 'doctor' | 'migrate' | 'selftest' | 'run --once' | 'run' | 'health' | 'cleanup' | 'kill-switch' | 'launch-agent generate' | 'launch-agent uninstall' | 'launch-agent status' | 'shadow-acceptance start' | 'shadow-acceptance finish' }
   | {
       name: 'launch-agent install';
       reviewedPlistSha256: string;
@@ -106,6 +112,7 @@ function parseCommand(argv: readonly string[]): Command | undefined {
   const normalized = argv[0] === '--' ? argv.slice(1) : argv;
   if (normalized.length === 1 && normalized[0] === 'doctor') return { name: 'doctor' };
   if (normalized.length === 1 && normalized[0] === 'migrate') return { name: 'migrate' };
+  if (normalized.length === 1 && normalized[0] === 'selftest') return { name: 'selftest' };
   if (
     (normalized.length === 2 || normalized.length === 3) &&
     normalized[0] === 'run' &&
@@ -165,6 +172,7 @@ async function executeCommand(
 ): Promise<unknown> {
   if (command.name === 'doctor') return await actions.doctor();
   if (command.name === 'migrate') return await actions.migrate();
+  if (command.name === 'selftest') return await actions.selftest();
   if (command.name === 'run --once') return await actions.runOnce();
   if (command.name === 'run') return await actions.run();
   if (command.name === 'health') return await actions.health();

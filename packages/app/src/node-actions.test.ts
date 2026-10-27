@@ -68,6 +68,10 @@ describe('Node app actions', () => {
       signal: controller.signal,
       worker: {
         components: [],
+        async selftest(context) {
+          cycles.push(`selftest:${context.profile}`);
+          return { passed: true, selftestId: 7 };
+        },
         async runOnce(context) {
           cycles.push(context.profile);
         },
@@ -75,6 +79,7 @@ describe('Node app actions', () => {
     });
 
     expect(await actions.migrate()).toEqual({ appliedMigrations: 2 });
+    expect(await actions.selftest()).toEqual({ passed: true, selftestId: 7 });
     expect(await actions.doctor()).toMatchObject({
       configValid: true,
       databaseReady: true,
@@ -87,7 +92,7 @@ describe('Node app actions', () => {
       active: true,
       cycleCompleted: true,
     });
-    expect(cycles).toEqual(['mac-local']);
+    expect(cycles).toEqual(['selftest:mac-local', 'mac-local']);
     expect(await actions.run()).toEqual({ stopped: true, active: true });
   });
 

@@ -28,6 +28,7 @@ import type {
   MigrationResult,
   RunActionResult,
   RunOnceActionResult,
+  SelftestActionResult,
 } from './cli.js';
 import {
   LaunchAgentManager,
@@ -63,6 +64,9 @@ export interface NodePaths {
 
 export interface RuntimeWorker {
   components: readonly RuntimeComponent[];
+  selftest?(
+    context: RuntimeContext,
+  ): Promise<{ passed: boolean; selftestId: number }>;
   runOnce(context: RuntimeContext): Promise<void>;
 }
 
@@ -605,6 +609,37 @@ export function createNodeActions(options: NodeActionOptions): AppActions {
       } finally {
         database.close();
       }
+    },
+
+    async selftest(): Promise<SelftestActionResult> {
+      if (worker.selftest === undefined) {
+        throw new Error('production self-test worker is not configured');
+      }
+      const loaded = loadNodeConfig(paths, options);
+      const database = openStateDatabase(paths);
+      const captured: { value?: SelftestActionResult } = {};
+      const execution = await runOnceRuntime(
+        runtimeInput(paths, options, loaded, database, worker, []),
+        async (context) => {
+          const report = await worker.selftest!(context);
+          if (
+            !report.passed ||
+            !Number.isSafeInteger(report.selftestId) ||
+            report.selftestId <= 0
+          ) {
+            throw new Error('production Seatbelt self-test failed');
+          }
+          captured.value = { passed: true, selftestId: report.selftestId };
+        },
+      );
+      if (
+        !execution.active ||
+        !execution.cycleCompleted ||
+        captured.value === undefined
+      ) {
+        throw new Error('production Seatbelt self-test did not run');
+      }
+      return captured.value;
     },
 
     async runOnce(): Promise<RunOnceActionResult> {

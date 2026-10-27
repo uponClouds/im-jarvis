@@ -17,10 +17,15 @@
 
 ```sh
 pnpm im-steward -- migrate
+pnpm im-steward -- selftest
 pnpm im-steward -- doctor
 pnpm im-steward -- run --once
 pnpm im-steward -- run
 ```
+
+`selftest` 使用与生产 Agent 相同的 Seatbelt profile 和专用登录副本，运行八项边界
+检查后立即销毁工作区；它不会启动 Codex turn。首次安装和 macOS/Codex 版本变化后，
+应先运行它，再用 `doctor` 检查自检新鲜度。
 
 默认配置文件为 `~/.config/im-steward/config.yaml`，状态目录为
 `~/.local/state/im-steward/`。测试或隔离运行可设置绝对路径：

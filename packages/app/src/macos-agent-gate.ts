@@ -72,6 +72,13 @@ export interface MacAgentGateOptions {
   dependencies?: Partial<MacAgentGateDependencies>;
 }
 
+export interface MacAgentGate extends ProductionAgentGate {
+  verifyFresh(
+    taskId: string,
+    signal: AbortSignal,
+  ): Promise<{ passed: boolean; selftestId: number }>;
+}
+
 interface ProxyHandle {
   start(): Promise<string>;
   stop(): Promise<void>;
@@ -352,7 +359,7 @@ const defaultDependencies: MacAgentGateDependencies = {
   },
 };
 
-class MacSandboxedCodexGate implements ProductionAgentGate {
+class MacSandboxedCodexGate implements MacAgentGate {
   private readonly sessions = new Map<string, PreparedSession>();
   private readonly loginManager: CodexLoginManager;
   private readonly dependencies: MacAgentGateDependencies;
@@ -387,6 +394,18 @@ class MacSandboxedCodexGate implements ProductionAgentGate {
       await lifecycle.catch(() => undefined);
       throw new Error('Seatbelt task preparation failed');
     }
+  }
+
+  async verifyFresh(taskId: string, signal: AbortSignal) {
+    const report = await this.runFresh(taskId, signal);
+    if (!report.passed) return report;
+    const session = this.sessions.get(taskId);
+    if (session === undefined || session.lifecycle === undefined) {
+      throw new Error('fresh Seatbelt self-test session is unavailable');
+    }
+    session.release();
+    await session.lifecycle;
+    return report;
   }
 
   async plan(input: Parameters<ShadowPlanner['plan']>[0]): Promise<ShadowPlanResult> {
@@ -569,6 +588,6 @@ class MacSandboxedCodexGate implements ProductionAgentGate {
 export function createMacAgentGate(
   context: RuntimeContext,
   options: MacAgentGateOptions,
-): ProductionAgentGate {
+): MacAgentGate {
   return new MacSandboxedCodexGate(context, options);
 }
