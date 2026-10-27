@@ -26,8 +26,6 @@ export interface LaunchAgentPlistInput {
   configFile: string;
   stateDirectory: string;
   migrationsDirectory: string;
-  codexHome: string;
-  larkProfile: string;
   homeDirectory: string;
 }
 
@@ -69,8 +67,6 @@ export function buildLaunchAgentPlist(input: LaunchAgentPlistInput): string {
     ['IM_STEWARD_CONFIG_FILE', input.configFile],
     ['IM_STEWARD_STATE_DIR', input.stateDirectory],
     ['IM_STEWARD_MIGRATIONS_DIR', input.migrationsDirectory],
-    ['IM_STEWARD_CODEX_HOME', input.codexHome],
-    ['IM_STEWARD_LARK_PROFILE', input.larkProfile],
     ['HOME', input.homeDirectory],
     ['PATH', '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin'],
   ] as const;

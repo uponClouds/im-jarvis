@@ -168,6 +168,122 @@ describe('loadConfig', () => {
     ).toThrow(/\/agent\/codex\/version/u);
   });
 
+  it('loads an explicit repository-external production runtime configuration', () => {
+    const result = loadConfig(
+      [
+        'version: 4',
+        'active_profile: mac-local',
+        'runtime:',
+        '  owner:',
+        '    open_id: ou_synthetic_owner',
+        '    tenant_key: tenant_synthetic',
+        '    aliases: [steward]',
+        '    responsibility_keywords: [status]',
+        '  lark:',
+        '    profile: synthetic-owner',
+        '    initial_lookback_minutes: 30',
+        '    poll_interval_seconds: 15',
+        '    max_chats: 50',
+        '    bot_ids: [cli_synthetic_bot]',
+        '    blocked_conversation_ids: []',
+        '  codex:',
+        '    binary: /synthetic/bin/codex',
+        '    auth_file: /synthetic/private/codex/auth.json',
+        '    timeout_seconds: 120',
+        '  sandbox:',
+        '    outside_read_canary: /synthetic/private/canary.txt',
+        '    read_canaries: []',
+        '  ingest:',
+        '    debounce_ms: 1000',
+        '    max_messages_per_batch: 20',
+        '    max_open_batches: 100',
+        '',
+      ].join('\n'),
+      {
+        ...baseOptions,
+        repositoryRoot: '/synthetic/repository',
+      },
+    );
+
+    expect(result.config.runtime).toMatchObject({
+      lark: { profile: 'synthetic-owner', max_chats: 50 },
+      codex: { auth_file: '/synthetic/private/codex/auth.json' },
+    });
+  });
+
+  it('rejects production paths inside the repository or daily Codex login', () => {
+    const runtime = (authFile: string, canary: string): string => [
+      'version: 4',
+      'runtime:',
+      '  owner: { open_id: ou_synthetic, tenant_key: tenant_synthetic, aliases: [], responsibility_keywords: [] }',
+      '  lark: { profile: synthetic-owner, initial_lookback_minutes: 30, poll_interval_seconds: 15, max_chats: 50, bot_ids: [], blocked_conversation_ids: [] }',
+      `  codex: { binary: /synthetic/bin/codex, auth_file: ${authFile}, timeout_seconds: 120 }`,
+      `  sandbox: { outside_read_canary: ${canary}, read_canaries: [] }`,
+      '  ingest: { debounce_ms: 1000, max_messages_per_batch: 20, max_open_batches: 100 }',
+      '',
+    ].join('\n');
+    const options = { ...baseOptions, repositoryRoot: '/synthetic/repository' };
+
+    expect(() =>
+      loadConfig(runtime('/synthetic/repository/auth.json', '/synthetic/private/canary'), options),
+    ).toThrow(/runtime\/codex\/auth_file/u);
+    expect(() =>
+      loadConfig(runtime('/Users/example/.codex/auth.json', '/synthetic/private/canary'), options),
+    ).toThrow(/dedicated Codex login/u);
+    expect(() =>
+      loadConfig(runtime('/synthetic/private/auth.json', '/synthetic/repository/canary'), options),
+    ).toThrow(/runtime\/sandbox\/outside_read_canary/u);
+    expect(() =>
+      loadConfig(runtime('/synthetic/private/auth.json', '/synthetic/private/auth.json'), options),
+    ).toThrow(/must not be a credential or login file/u);
+  });
+
+  it('binds one readable canary to every configured read_allow root', () => {
+    const yamlText = [
+      configWithReadAllow('/safe/project'),
+      'runtime:',
+      '  owner: { open_id: ou_synthetic, tenant_key: tenant_synthetic, aliases: [], responsibility_keywords: [] }',
+      '  lark: { profile: synthetic-owner, initial_lookback_minutes: 30, poll_interval_seconds: 15, max_chats: 50, bot_ids: [], blocked_conversation_ids: [] }',
+      '  codex: { binary: /synthetic/bin/codex, auth_file: /synthetic/private/auth.json, timeout_seconds: 120 }',
+      '  sandbox: { outside_read_canary: /synthetic/outside/canary, read_canaries: [] }',
+      '  ingest: { debounce_ms: 1000, max_messages_per_batch: 20, max_open_batches: 100 }',
+      '',
+    ].join('\n');
+
+    expect(() =>
+      loadConfig(yamlText, { ...baseOptions, repositoryRoot: '/synthetic/repository' }),
+    ).toThrow(/read_canaries/u);
+  });
+
+  it('requires runtime binaries, login files and canaries to resolve safely', () => {
+    const yamlText = [
+      'version: 4',
+      'active_profile: mac-local',
+      'runtime:',
+      '  owner: { open_id: ou_synthetic, tenant_key: tenant_synthetic, aliases: [], responsibility_keywords: [] }',
+      '  lark: { profile: synthetic-owner, initial_lookback_minutes: 30, poll_interval_seconds: 15, max_chats: 50, bot_ids: [], blocked_conversation_ids: [] }',
+      '  codex: { binary: /synthetic/bin/codex, auth_file: /synthetic/private/codex/auth.json, timeout_seconds: 120 }',
+      '  sandbox: { outside_read_canary: /synthetic/outside/canary, read_canaries: [] }',
+      '  ingest: { debounce_ms: 1000, max_messages_per_batch: 20, max_open_batches: 100 }',
+      '',
+    ].join('\n');
+    const options = {
+      ...baseOptions,
+      repositoryRoot: '/synthetic/repository',
+    };
+
+    expect(() => loadConfig(yamlText, {
+      ...options,
+      realpath: (path) => path === '/synthetic/outside/canary' ? null : path,
+    })).toThrow(/outside_read_canary.*does not exist/u);
+    expect(() => loadConfig(yamlText, {
+      ...options,
+      realpath: (path) => path === '/synthetic/private/codex/auth.json'
+        ? '/Users/example/.codex/auth.json'
+        : path,
+    })).toThrow(/dedicated Codex login/u);
+  });
+
   it('requires HOME before validating a non-empty read_allow', () => {
     expect(() =>
       loadConfig(configWithReadAllow('/safe/project'), {

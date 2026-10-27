@@ -3,7 +3,9 @@ import { hostname, platform } from 'node:os';
 import { pathToFileURL } from 'node:url';
 
 import { executeCli } from './cli.js';
+import { createMacAgentGate } from './macos-agent-gate.js';
 import { createNodeActions } from './node-actions.js';
+import { createProductionRuntimeWorker } from './production-worker.js';
 
 export async function main(argv: readonly string[]): Promise<number> {
   const controller = new AbortController();
@@ -11,13 +13,24 @@ export async function main(argv: readonly string[]): Promise<number> {
   process.once('SIGINT', abort);
   process.once('SIGTERM', abort);
   try {
+    const now = Date.now;
+    const worker = createProductionRuntimeWorker({
+      env: process.env,
+      signal: controller.signal,
+      now,
+      createAgentGate: (context) => createMacAgentGate(context, {
+        env: process.env,
+        now,
+      }),
+    });
     const actions = createNodeActions({
       env: process.env,
       hostname: hostname(),
       instanceId: randomUUID(),
-      now: Date.now,
+      now,
       platform: platform(),
       signal: controller.signal,
+      worker,
     });
     return await executeCli(argv, actions, (line) => {
       process.stdout.write(`${line}\n`);

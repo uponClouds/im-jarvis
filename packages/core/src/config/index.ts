@@ -12,6 +12,38 @@ export interface LoadOptions {
   env: Record<string, string | undefined>;
   hostname: string;
   realpath: (path: string) => string | null;
+  repositoryRoot?: string;
+}
+
+export interface ProductionRuntimeConfig {
+  owner: {
+    open_id: string;
+    tenant_key: string;
+    aliases: string[];
+    responsibility_keywords: string[];
+  };
+  lark: {
+    profile: string;
+    initial_lookback_minutes: number;
+    poll_interval_seconds: number;
+    max_chats: number;
+    bot_ids: string[];
+    blocked_conversation_ids: string[];
+  };
+  codex: {
+    binary: string;
+    auth_file: string;
+    timeout_seconds: number;
+  };
+  sandbox: {
+    outside_read_canary: string;
+    read_canaries: string[];
+  };
+  ingest: {
+    debounce_ms: number;
+    max_messages_per_batch: number;
+    max_open_batches: number;
+  };
 }
 
 export interface Config {
@@ -23,6 +55,7 @@ export interface Config {
   };
   reply: {
     enabled: boolean;
+    owner_active_window_min?: number;
     [key: string]: unknown;
   };
   sandbox: {
@@ -38,6 +71,7 @@ export interface Config {
     };
     [key: string]: unknown;
   };
+  runtime?: ProductionRuntimeConfig;
   host: {
     write: 'deny_all';
     profiles: Record<string, { read_allow: string[] }>;
@@ -53,6 +87,23 @@ export interface Config {
     expose_unclassified_to_agent: false;
     escalate_repeated_l1_writes: boolean;
   };
+  retention?: { days?: number };
+  watch: {
+    dms: 'all' | 'none';
+    groups: {
+      mode: 'allowlist' | 'all' | 'none';
+      allow: string[];
+    };
+  };
+  triage_rules?: Array<{
+    id: string;
+    action: 'tag' | 'hold';
+    when: {
+      sender_tenant?: 'internal' | 'external' | 'unknown';
+      text_matches?: string[];
+      mentioned_owner?: boolean;
+    };
+  }>;
   [key: string]: unknown;
 }
 
@@ -122,6 +173,12 @@ function applySecureDefaults(raw: MutableRecord): void {
   setDefault(defaults, 'unclassified_tool', 'L2');
   setDefault(defaults, 'expose_unclassified_to_agent', false);
   setDefault(defaults, 'escalate_repeated_l1_writes', true);
+
+  const watch = childRecord(raw, 'watch');
+  setDefault(watch, 'dms', 'none');
+  const groups = watch === null ? null : childRecord(watch, 'groups');
+  setDefault(groups, 'mode', 'none');
+  setDefault(groups, 'allow', []);
 }
 
 function errorPath(error: ErrorObject): string {
@@ -334,6 +391,147 @@ function validateReadAllow(
   return warnings;
 }
 
+function normalizedExternalPath(
+  rawPath: string,
+  pointer: string,
+  opts: LoadOptions,
+): string {
+  if (
+    !rawPath.startsWith('/') ||
+    rawPath.includes('\\') ||
+    rawPath.includes('\0') ||
+    posix.normalize(rawPath) !== rawPath
+  ) {
+    throw new ConfigError(pointer, 'must be an absolute normalized POSIX path');
+  }
+  const repositoryRoot = opts.repositoryRoot;
+  if (repositoryRoot === undefined) {
+    throw new ConfigError(pointer, 'requires a repository root safety boundary');
+  }
+  const normalizedRepository = posix.normalize(repositoryRoot);
+  if (isWithin(normalizedRepository, rawPath)) {
+    throw new ConfigError(pointer, 'must be outside the repository');
+  }
+  return rawPath;
+}
+
+function requiredRuntimeRealpath(
+  rawPath: string,
+  pointer: string,
+  opts: LoadOptions,
+): string {
+  const resolved = opts.realpath(rawPath);
+  if (resolved === null) {
+    throw new ConfigError(pointer, 'does not exist');
+  }
+  return normalizedExternalPath(posix.normalize(resolved), pointer, opts);
+}
+
+function validateProductionRuntime(
+  config: Config,
+  profile: Profile,
+  opts: LoadOptions,
+): void {
+  const runtime = config.runtime;
+  if (runtime === undefined) return;
+  if (profile !== 'mac-local') {
+    throw new ConfigError('/runtime', 'is currently supported only by mac-local');
+  }
+  const home = normalizedHome(opts.env);
+  const authFile = normalizedExternalPath(
+    runtime.codex.auth_file,
+    '/runtime/codex/auth_file',
+    opts,
+  );
+  const resolvedAuthFile = requiredRuntimeRealpath(
+    authFile,
+    '/runtime/codex/auth_file',
+    opts,
+  );
+  const dailyAuth = posix.join(home, '.codex', 'auth.json');
+  if (authFile === dailyAuth || resolvedAuthFile === dailyAuth) {
+    throw new ConfigError(
+      '/runtime/codex/auth_file',
+      'must use a dedicated Codex login, not the daily Codex login',
+    );
+  }
+  if (posix.basename(authFile) !== 'auth.json') {
+    throw new ConfigError('/runtime/codex/auth_file', 'must end in auth.json');
+  }
+  const codexBinary = normalizedExternalPath(
+    runtime.codex.binary,
+    '/runtime/codex/binary',
+    opts,
+  );
+  requiredRuntimeRealpath(codexBinary, '/runtime/codex/binary', opts);
+  const outsideCanary = normalizedExternalPath(
+    runtime.sandbox.outside_read_canary,
+    '/runtime/sandbox/outside_read_canary',
+    opts,
+  );
+  const resolvedOutsideCanary = requiredRuntimeRealpath(
+    outsideCanary,
+    '/runtime/sandbox/outside_read_canary',
+    opts,
+  );
+  const unsafeCanary = (path: string): boolean =>
+    path === authFile ||
+    path === resolvedAuthFile ||
+    path === dailyAuth ||
+    isWithin(posix.dirname(authFile), path) ||
+    isWithin(posix.dirname(resolvedAuthFile), path) ||
+    hasCredentialDirectory(path) ||
+    config.host.read_deny_patterns.some((pattern) =>
+      matchesDenyPattern(path, pattern),
+    );
+  if (unsafeCanary(outsideCanary) || unsafeCanary(resolvedOutsideCanary)) {
+    throw new ConfigError(
+      '/runtime/sandbox/outside_read_canary',
+      'must not be a credential or login file',
+    );
+  }
+  const readAllow = config.host.profiles[profile]?.read_allow ?? [];
+  if (runtime.sandbox.read_canaries.length !== readAllow.length) {
+    throw new ConfigError(
+      '/runtime/sandbox/read_canaries',
+      'must contain exactly one canary for every read_allow root',
+    );
+  }
+  if (readAllow.some(
+    (root) => isWithin(root, outsideCanary) || isWithin(root, resolvedOutsideCanary),
+  )) {
+    throw new ConfigError(
+      '/runtime/sandbox/outside_read_canary',
+      'must be outside every read_allow root',
+    );
+  }
+  for (const [index, canary] of runtime.sandbox.read_canaries.entries()) {
+    const pointer = `/runtime/sandbox/read_canaries/${index}`;
+    if (
+      !canary.startsWith('/') ||
+      canary.includes('\\') ||
+      canary.includes('\0') ||
+      posix.normalize(canary) !== canary ||
+      !isWithin(readAllow[index]!, canary)
+    ) {
+      throw new ConfigError(
+        pointer,
+        'must be an absolute normalized path inside its read_allow root',
+      );
+    }
+    const resolvedCanary = requiredRuntimeRealpath(canary, pointer, opts);
+    if (!isWithin(readAllow[index]!, resolvedCanary)) {
+      throw new ConfigError(pointer, 'realpath escapes its read_allow root');
+    }
+    if (unsafeCanary(canary) || unsafeCanary(resolvedCanary)) {
+      throw new ConfigError(
+        pointer,
+        'must not be a credential or login file',
+      );
+    }
+  }
+}
+
 function deepFreeze<T>(value: T, seen: WeakSet<object> = new WeakSet()): T {
   if (value === null || typeof value !== 'object' || seen.has(value)) {
     return value;
@@ -366,5 +564,6 @@ export function loadConfig(
   const config = parsed as Config;
   const profile = resolveProfile(config.active_profile, opts);
   const warnings = validateReadAllow(config, profile, opts);
+  validateProductionRuntime(config, profile, opts);
   return { config: deepFreeze(config), profile, warnings };
 }

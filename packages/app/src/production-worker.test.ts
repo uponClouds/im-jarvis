@@ -1,0 +1,175 @@
+import { fileURLToPath } from 'node:url';
+
+import { describe, expect, it, vi } from 'vitest';
+
+import type { LarkCliTransport } from '../../connectors/lark/src/cli.js';
+import { loadConfig } from '../../core/src/config/index.js';
+import {
+  createStore,
+  openDatabase,
+  runMigrations,
+} from '../../core/src/store/index.js';
+import type { RuntimeContext } from './runtime.js';
+import { createProductionRuntimeWorker } from './production-worker.js';
+
+const migrations = fileURLToPath(
+  new URL('../../../db/migrations/', import.meta.url),
+);
+
+function configText(): string {
+  return [
+    'version: 4',
+    'active_profile: mac-local',
+    'mode: { global: shadow, overrides: [] }',
+    'agent:',
+    '  codex:',
+    '    version: synthetic-codex-1',
+    '    egress_allow_domains: [api.synthetic.invalid]',
+    'host:',
+    '  write: deny_all',
+    '  profiles: { mac-local: { read_allow: [] } }',
+    'runtime:',
+    '  owner: { open_id: ou_synthetic_owner, tenant_key: tenant_synthetic, aliases: [steward], responsibility_keywords: [status] }',
+    '  lark: { profile: synthetic-owner, initial_lookback_minutes: 30, poll_interval_seconds: 15, max_chats: 50, bot_ids: [], blocked_conversation_ids: [] }',
+    '  codex: { binary: /synthetic/bin/codex, auth_file: /synthetic/private/codex/auth.json, timeout_seconds: 120 }',
+    '  sandbox: { outside_read_canary: /synthetic/private/canary, read_canaries: [] }',
+    '  ingest: { debounce_ms: 0, max_messages_per_batch: 20, max_open_batches: 100 }',
+    'watch:',
+    '  dms: all',
+    '  groups: { mode: allowlist, allow: [] }',
+    '',
+  ].join('\n');
+}
+
+function context(): RuntimeContext {
+  const database = openDatabase(':memory:');
+  runMigrations(database, migrations);
+  const loaded = loadConfig(configText(), {
+    env: { HOME: '/synthetic/home', IM_STEWARD_PLATFORM: 'darwin' },
+    hostname: 'synthetic-host',
+    realpath: (path) => path,
+    repositoryRoot: '/synthetic/repository',
+  });
+  return {
+    config: loaded.config,
+    profile: loaded.profile,
+    warnings: loaded.warnings,
+    database,
+    store: createStore(database),
+    lease: {} as never,
+  };
+}
+
+describe('production shadow worker composition', () => {
+  it('discovers and polls real connector shapes, then records a zero-write proposal', async () => {
+    const runtime = context();
+    const commands: string[][] = [];
+    const outputs = [
+      JSON.stringify({
+        ok: true,
+        data: {
+          chats: [{
+            chat_id: 'oc_synthetic_dm',
+            chat_mode: 'p2p',
+            chat_status: 'normal',
+          }],
+        },
+        meta: { pagination: { complete: true } },
+      }),
+      JSON.stringify({
+        ok: true,
+        data: {
+          items: [{
+            message_id: 'om_synthetic_message',
+            chat_id: 'oc_synthetic_dm',
+            msg_type: 'text',
+            create_time: '1792922400',
+            sender: {
+              id: 'ou_synthetic_requester',
+              sender_type: 'user',
+              tenant_key: 'tenant_synthetic',
+            },
+            body: { content: '{"text":"What is the synthetic status?"}' },
+          }],
+          has_more: false,
+        },
+      }),
+      JSON.stringify({ ok: true, data: { items: [], has_more: false } }),
+    ];
+    const transport: LarkCliTransport = {
+      async execute(args) {
+        commands.push([...args]);
+        const output = outputs.shift();
+        if (output === undefined) throw new Error('synthetic output exhausted');
+        return output;
+      },
+      stream: () => async function* () {}(),
+    };
+    const plan = vi.fn(async () => ({
+      replyDraft: 'Synthetic local-only draft',
+      planHash: null,
+      maxRisk: 'L2' as const,
+      intentCount: 0,
+      eventTypes: ['turn/completed'],
+      remoteWriteCount: 0 as const,
+    }));
+    const worker = createProductionRuntimeWorker({
+      env: { HOME: '/synthetic/home' },
+      signal: new AbortController().signal,
+      now: () => 1_792_922_500_000,
+      transport,
+      createAgentGate(current) {
+        return {
+          async runFresh() {
+            const result = current.database.prepare(
+              `INSERT INTO selftests
+                (ts, provider, profile, results_json, passed)
+               VALUES (?, 'seatbelt', 'synthetic-profile', '{}', 1)`,
+            ).run(1_792_922_500_000);
+            return { passed: true, selftestId: Number(result.lastInsertRowid) };
+          },
+          plan,
+        };
+      },
+      createId: (kind) => `${kind}-synthetic`,
+    });
+
+    await worker.runOnce(runtime);
+
+    expect(commands[0]).toContain('+chat-list');
+    expect(commands[1]).toContain('/open-apis/im/v1/messages');
+    expect(plan).toHaveBeenCalledOnce();
+    expect(runtime.database.prepare('SELECT state, mode FROM tasks').get()).toEqual({
+      state: 'DONE',
+      mode: 'shadow',
+    });
+    expect(runtime.database.prepare('SELECT COUNT(*) AS count FROM replies').get())
+      .toEqual({ count: 1 });
+    expect(runtime.database.prepare(
+      `SELECT COUNT(*) AS count FROM intents WHERE status = 'executed'`,
+    ).get()).toEqual({ count: 0 });
+    runtime.database.close();
+  });
+
+  it('fails closed when the external production runtime configuration is absent', async () => {
+    const runtime = context();
+    runtime.config = loadConfig('version: 4\nactive_profile: mac-local\n', {
+      env: { HOME: '/synthetic/home', IM_STEWARD_PLATFORM: 'darwin' },
+      hostname: 'synthetic-host',
+      realpath: (path) => path,
+      repositoryRoot: '/synthetic/repository',
+    }).config;
+    const worker = createProductionRuntimeWorker({
+      env: {},
+      signal: new AbortController().signal,
+      now: () => 1_000,
+      transport: {} as never,
+      createAgentGate: () => ({} as never),
+    });
+
+    await expect(worker.runOnce(runtime)).rejects.toThrow(
+      'production runtime configuration is required',
+    );
+    runtime.database.close();
+  });
+});

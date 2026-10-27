@@ -387,4 +387,21 @@ describe('ShadowOrchestrator end-to-end', () => {
       ).get(),
     ).toEqual({ count: 1 });
   });
+
+  it('honors the operations kill-switch value before selftest or Agent startup', async () => {
+    const state = harness();
+    state.database.prepare(
+      `INSERT INTO settings (key, value, version)
+       VALUES ('kill_switch', 'enabled', 1)`,
+    ).run();
+
+    const result = await state.orchestrator.runOnce(new AbortController().signal);
+
+    expect(result).toMatchObject({ planned: 0, remoteWriteCount: 0 });
+    expect(taskState(state.database)).toBe('CANCELLED');
+    expect(state.plan).not.toHaveBeenCalled();
+    expect(
+      state.database.prepare('SELECT COUNT(*) AS count FROM selftests').get(),
+    ).toEqual({ count: 0 });
+  });
 });

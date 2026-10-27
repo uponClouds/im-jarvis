@@ -5,8 +5,10 @@ OWNER 审核本机配置与生成的 plist 后安装。生成命令不会安装�
 
 ## 1. 本机配置
 
-在仓库外准备配置文件、状态目录和 Codex 专用登录目录。不要复用日常 Codex 登录
-目录，也不要把登录文件、Lark profile 内容或真实会话 ID 放进仓库。
+在仓库外准备配置文件、状态目录、Seatbelt canary 和 Codex 专用登录文件。不要复用
+日常 Codex 登录目录，也不要把登录文件、Lark profile 内容、OWNER ID 或真实会话 ID
+放进仓库。生产参数以本机配置文件为唯一来源，并进入配置 SHA-256 审核；不再通过
+`IM_STEWARD_CODEX_HOME` 或 `IM_STEWARD_LARK_PROFILE` 注入。
 
 运行前设置以下环境变量；这些变量只含路径或 profile 名，不含令牌：
 
@@ -14,9 +16,40 @@ OWNER 审核本机配置与生成的 plist 后安装。生成命令不会安装�
 export IM_STEWARD_CONFIG_FILE='<absolute-config-path>'
 export IM_STEWARD_STATE_DIR='<absolute-state-directory>'
 export IM_STEWARD_MIGRATIONS_DIR="$PWD/db/migrations"
-export IM_STEWARD_CODEX_HOME='<absolute-dedicated-codex-home>'
-export IM_STEWARD_LARK_PROFILE='<owner-profile-name>'
 ```
+
+在本机配置中显式加入以下 `runtime` 段；尖括号值由 OWNER 在仓库外文件中替换：
+
+```yaml
+runtime:
+  owner:
+    open_id: <owner-open-id>
+    tenant_key: <owner-tenant-key>
+    aliases: [<owner-alias>]
+    responsibility_keywords: [<responsibility-keyword>]
+  lark:
+    profile: <lark-user-profile>
+    initial_lookback_minutes: 30
+    poll_interval_seconds: 15
+    max_chats: 50
+    bot_ids: []
+    blocked_conversation_ids: []
+  codex:
+    binary: <absolute-normalized-codex-binary>
+    auth_file: <absolute-dedicated-codex-home>/auth.json
+    timeout_seconds: 120
+  sandbox:
+    outside_read_canary: <absolute-owner-created-canary>
+    read_canaries: []
+  ingest:
+    debounce_ms: 1000
+    max_messages_per_batch: 20
+    max_open_batches: 100
+```
+
+`outside_read_canary` 必须是 OWNER 预先创建、且不在任何 `read_allow` 下的无敏感内容
+文件。每增加一个 `read_allow` 根，就必须在 `read_canaries` 同一位置增加一个位于该根
+内的无敏感内容 canary；两数组按索引绑定。自检只读取 canary，不读取凭据内容。
 
 本机配置必须保持：
 
@@ -26,6 +59,7 @@ export IM_STEWARD_LARK_PROFILE='<owner-profile-name>'
 - `agent.codex.version` 等于 `codex --version` 中的版本号；
 - `agent.codex.egress_allow_domains` 是 P21 得到的精确 hostname 集合，不含通配符；
 - `host.profiles.mac-local.read_allow` 只含 OWNER 审核过的只读目录，默认空数组。
+- `watch.groups.allow` 只写审核过的群聊 ID；全部真实 ID 只留在仓库外配置。
 
 升级 macOS、Codex、认证方式或出口区域后，旧版本绑定失效，必须重跑 P10/P21 和
 Seatbelt 自检。
@@ -41,8 +75,8 @@ pnpm im-steward -- doctor
 `doctor` 只输出布尔状态、计数和固定告警码，不输出身份详情、命令原始输出或凭据。
 发布门要求 `ready: true`，并逐项检查：配置、迁移、审计链、Lark user 身份、Codex
 专用登录、Codex 版本绑定、Seatbelt 自检新鲜度、出口白名单和单主租约。
-生产组合根未注入真实 shadow worker 时还会返回 `runtime_worker_unconfigured`，并拒绝
-验收与 LaunchAgent 安装；不能用空 worker 绕过该发布门。
+缺少完整 `runtime` 段时会返回 `runtime_worker_unconfigured`，并拒绝验收与
+LaunchAgent 安装；不能用空 worker 绕过该发布门。
 
 还应按各探针 README 完成真实验证：
 
@@ -92,7 +126,8 @@ pnpm im-steward -- launch-agent generate
 
 - plist 仅运行绝对路径的 Node 与编译入口；
 - 参数固定为 `run --shadow`；
-- 环境中只有路径、profile 名和固定 PATH，没有令牌；
+- 环境中只有配置/状态/迁移路径、HOME 和固定 PATH，没有令牌、Codex 登录路径或
+  Lark profile；这些生产参数只来自已审核配置；
 - stdout/stderr 仅写状态目录下的 JSONL；
 - 配置仍满足第 1 节的安全默认值。
 

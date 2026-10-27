@@ -34,6 +34,12 @@
         "linux-cloud"
       ]
     },
+    "boundedIdentity": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[^\\s\\u0000]+$"
+    },
     "dockerOpts": {
       "type": "object",
       "additionalProperties": false,
@@ -284,6 +290,174 @@
               "minimum": 1,
               "maximum": 1,
               "default": 1
+            }
+          }
+        }
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "owner",
+        "lark",
+        "codex",
+        "sandbox",
+        "ingest"
+      ],
+      "properties": {
+        "owner": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "open_id",
+            "tenant_key",
+            "aliases",
+            "responsibility_keywords"
+          ],
+          "properties": {
+            "open_id": {
+              "$ref": "#/definitions/boundedIdentity"
+            },
+            "tenant_key": {
+              "$ref": "#/definitions/boundedIdentity"
+            },
+            "aliases": {
+              "type": "array",
+              "maxItems": 64,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "responsibility_keywords": {
+              "type": "array",
+              "maxItems": 128,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            }
+          }
+        },
+        "lark": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "profile",
+            "initial_lookback_minutes",
+            "poll_interval_seconds",
+            "max_chats",
+            "bot_ids",
+            "blocked_conversation_ids"
+          ],
+          "properties": {
+            "profile": {
+              "$ref": "#/definitions/boundedIdentity"
+            },
+            "initial_lookback_minutes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10080
+            },
+            "poll_interval_seconds": {
+              "type": "integer",
+              "minimum": 5,
+              "maximum": 3600
+            },
+            "max_chats": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500
+            },
+            "bot_ids": {
+              "type": "array",
+              "maxItems": 128,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/definitions/boundedIdentity"
+              }
+            },
+            "blocked_conversation_ids": {
+              "type": "array",
+              "maxItems": 500,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/definitions/boundedIdentity"
+              }
+            }
+          }
+        },
+        "codex": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "binary",
+            "auth_file",
+            "timeout_seconds"
+          ],
+          "properties": {
+            "binary": {
+              "$ref": "#/definitions/absPath"
+            },
+            "auth_file": {
+              "$ref": "#/definitions/absPath"
+            },
+            "timeout_seconds": {
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 900
+            }
+          }
+        },
+        "sandbox": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "outside_read_canary",
+            "read_canaries"
+          ],
+          "properties": {
+            "outside_read_canary": {
+              "$ref": "#/definitions/absPath"
+            },
+            "read_canaries": {
+              "type": "array",
+              "maxItems": 128,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/definitions/absPath"
+              }
+            }
+          }
+        },
+        "ingest": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "debounce_ms",
+            "max_messages_per_batch",
+            "max_open_batches"
+          ],
+          "properties": {
+            "debounce_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 60000
+            },
+            "max_messages_per_batch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "max_open_batches": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
             }
           }
         }

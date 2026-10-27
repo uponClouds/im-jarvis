@@ -100,21 +100,25 @@ describe('LarkConnector reliable polling', () => {
       }),
     });
 
-    await expect(
-      connector.poll({
+    const result = await connector.poll({
         conversationId: 'oc_synthetic_chat',
         conversationType: 'group',
         initialSinceMs: 1_792_922_400_000,
         untilMs: 1_792_922_500_000,
         signal: new AbortController().signal,
-      }),
-    ).resolves.toEqual({
+      });
+    expect(result).toMatchObject({
       fetchedCount: 4,
       uniqueCount: 3,
       insertedCount: 3,
       rejectedCount: 0,
       cursorMs: 1_792_922_500_000,
     });
+    expect(result.messages.map((message) => message.messageId)).toEqual([
+      'om_synthetic_a',
+      'om_synthetic_b',
+      'om_synthetic_c',
+    ]);
     expect(commands).toHaveLength(2);
     const secondParamsIndex = commands[1]?.indexOf('--params') ?? -1;
     expect(JSON.parse(commands[1]?.[secondParamsIndex + 1] ?? '{}')).toMatchObject({
@@ -173,15 +177,17 @@ describe('LarkConnector reliable polling', () => {
       store,
     });
 
-    await expect(
-      second.poll({
+    const result = await second.poll({
         conversationId: 'oc_synthetic_chat',
         conversationType: 'p2p',
         initialSinceMs: 0,
         untilMs: 1_792_922_600_000,
         signal: new AbortController().signal,
-      }),
-    ).resolves.toMatchObject({ insertedCount: 1, uniqueCount: 2 });
+      });
+    expect(result).toMatchObject({ insertedCount: 1, uniqueCount: 2 });
+    expect(result.messages.map((message) => message.messageId)).toEqual([
+      'om_synthetic_b',
+    ]);
     const paramsIndex = commands[1]?.indexOf('--params') ?? -1;
     expect(JSON.parse(commands[1]?.[paramsIndex + 1] ?? '{}')).toMatchObject({
       start_time: '1792922499',

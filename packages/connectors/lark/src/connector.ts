@@ -28,6 +28,7 @@ export interface LarkPollResult {
   insertedCount: number;
   rejectedCount: number;
   cursorMs: number;
+  messages: readonly NormalizedLarkMessage[];
 }
 
 export interface OwnerActivityInput {
@@ -96,6 +97,10 @@ export class LarkConnector {
         left.timestamp - right.timestamp ||
         left.messageId.localeCompare(right.messageId),
     );
+    const unseen = unique.filter(
+      (message) =>
+        !this.options.store.hasMessage(message.platform, message.messageId),
+    );
     const insertedCount = this.options.store.commitPoll({
       conversationId: input.conversationId,
       conversationType: input.conversationType,
@@ -108,6 +113,7 @@ export class LarkConnector {
       insertedCount,
       rejectedCount: fetched.rejectedCount,
       cursorMs: untilMs,
+      messages: unseen,
     };
   }
 

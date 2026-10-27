@@ -527,7 +527,7 @@ export class ShadowOrchestrator {
         `SELECT value FROM settings WHERE key = 'kill_switch'`,
       )
       .get();
-    return row?.value === 'on';
+    return row?.value === 'on' || row?.value === 'enabled';
   }
 
   private move(taskId: string, from: State, event: EventType): State {

@@ -7,7 +7,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { openDatabase } from '../../core/src/store/index.js';
 import { runOnce, startRuntime } from './runtime.js';
 
-import { createShadowRuntimeWorker } from './shadow-worker.js';
+import {
+  createPollingShadowRuntimeWorker,
+  createShadowRuntimeWorker,
+} from './shadow-worker.js';
 
 describe('shadow runtime worker', () => {
   it('runs exactly one orchestrator cycle and exposes no responder component', async () => {
@@ -29,6 +32,33 @@ describe('shadow runtime worker', () => {
     await expect(worker.runOnce({} as never)).rejects.toThrow(
       'shadow cycle attempted a remote write',
     );
+  });
+
+  it('runs continuous cycles serially until the runtime component stops', async () => {
+    let concurrent = 0;
+    let maximumConcurrent = 0;
+    const runCycle = vi.fn(async () => {
+      concurrent += 1;
+      maximumConcurrent = Math.max(maximumConcurrent, concurrent);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      concurrent -= 1;
+      return { remoteWriteCount: 0 };
+    });
+    const worker = createPollingShadowRuntimeWorker(
+      () => ({ runOnce: runCycle }),
+      new AbortController().signal,
+      1,
+    );
+    const context = {} as never;
+
+    await worker.components[0]!.start(context);
+    await vi.waitFor(() => expect(runCycle.mock.calls.length).toBeGreaterThan(1));
+    await worker.components[0]!.stop(context);
+
+    expect(maximumConcurrent).toBe(1);
+    const stoppedAt = runCycle.mock.calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(runCycle).toHaveBeenCalledTimes(stoppedAt);
   });
 
   it('lets only the lease holder run the shadow cycle', async () => {

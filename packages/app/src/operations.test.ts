@@ -56,8 +56,6 @@ describe('LaunchAgent operations', () => {
       configFile: '/synthetic/config/config.yaml',
       stateDirectory: '/synthetic/state',
       migrationsDirectory: '/synthetic/app/db/migrations',
-      codexHome: '/synthetic/codex-home',
-      larkProfile: 'synthetic-owner',
       homeDirectory: '/synthetic/home',
     });
 
@@ -65,6 +63,8 @@ describe('LaunchAgent operations', () => {
     expect(plist).toContain('<key>KeepAlive</key>');
     expect(plist).not.toContain('sudo');
     expect(plist).not.toMatch(/token|password|authorization/iu);
+    expect(plist).not.toContain('IM_STEWARD_CODEX_HOME');
+    expect(plist).not.toContain('IM_STEWARD_LARK_PROFILE');
   });
 
   it('generates a draft only, then requires both reviewed hashes to install', async () => {

@@ -13,6 +13,7 @@ export interface PollCommitInput {
 
 export interface LarkPollStore {
   cursor(conversationId: string): number | undefined;
+  hasMessage(platform: string, messageId: string): boolean;
   commitPoll(input: PollCommitInput): number;
 }
 
@@ -85,6 +86,12 @@ export class SqliteLarkPollStore implements LarkPollStore {
     return row?.cursor === null || row?.cursor === undefined
       ? undefined
       : decodeCursor(row.cursor);
+  }
+
+  hasMessage(platform: string, messageId: string): boolean {
+    return this.database.prepare<[string, string], { found: number }>(
+      `SELECT 1 AS found FROM messages WHERE platform = ? AND msg_id = ?`,
+    ).get(platform, messageId) !== undefined;
   }
 
   commitPoll(input: PollCommitInput): number {

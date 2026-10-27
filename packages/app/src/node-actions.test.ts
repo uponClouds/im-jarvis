@@ -1,4 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -85,6 +91,44 @@ describe('Node app actions', () => {
     expect(await actions.run()).toEqual({ stopped: true, active: true });
   });
 
+  it('does not start continuous worker components for a once-only run', async () => {
+    const root = temporaryDirectory();
+    const configFile = join(root, 'config.yaml');
+    writeFileSync(configFile, 'version: 4\nactive_profile: mac-local\n', 'utf8');
+    let componentStarts = 0;
+    let cycles = 0;
+    const actions = createNodeActions({
+      env: {
+        HOME: root,
+        IM_STEWARD_CONFIG_FILE: configFile,
+        IM_STEWARD_STATE_DIR: join(root, 'state'),
+        IM_STEWARD_MIGRATIONS_DIR: fileURLToPath(
+          new URL('../../../db/migrations/', import.meta.url),
+        ),
+      },
+      hostname: 'synthetic-host',
+      instanceId: 'synthetic-instance',
+      now: () => 1_000,
+      platform: 'darwin',
+      signal: new AbortController().signal,
+      worker: {
+        components: [{
+          name: 'continuous-loop',
+          async start() { componentStarts += 1; },
+          async stop() {},
+        }],
+        async runOnce() { cycles += 1; },
+      },
+    });
+
+    await expect(actions.runOnce()).resolves.toEqual({
+      active: true,
+      cycleCompleted: true,
+    });
+    expect(componentStarts).toBe(0);
+    expect(cycles).toBe(1);
+  });
+
   it('reports an absent database without creating it during doctor', async () => {
     const root = temporaryDirectory();
     const configFile = join(root, 'config.yaml');
@@ -134,6 +178,32 @@ describe('Node app actions', () => {
     await expect(actions.runOnce()).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  it('refuses a production configuration stored inside the repository root', async () => {
+    const root = temporaryDirectory();
+    const configFile = join(root, 'config.yaml');
+    writeFileSync(configFile, 'version: 4\nactive_profile: mac-local\n', 'utf8');
+    const actions = createNodeActions({
+      cwd: root,
+      env: {
+        HOME: join(root, 'home'),
+        IM_STEWARD_CONFIG_FILE: configFile,
+        IM_STEWARD_STATE_DIR: join(root, 'state'),
+        IM_STEWARD_MIGRATIONS_DIR: fileURLToPath(
+          new URL('../../../db/migrations/', import.meta.url),
+        ),
+      },
+      hostname: 'synthetic-host',
+      instanceId: 'synthetic-instance',
+      now: () => 1_000,
+      platform: 'darwin',
+      signal: new AbortController().signal,
+    });
+
+    await expect(actions.runOnce()).rejects.toThrow(
+      'configuration file must be outside the repository',
+    );
+  });
+
   it('stops a running instance when the injected signal aborts', async () => {
     const root = temporaryDirectory();
     const configFile = join(root, 'config.yaml');
@@ -166,6 +236,8 @@ describe('Node app actions', () => {
     const configFile = join(root, 'config.yaml');
     const stateDirectory = join(root, 'state');
     const codexHome = join(root, 'dedicated-codex');
+    const codexBinary = join(root, 'bin', 'codex');
+    const outsideCanary = join(root, 'outside-canary');
     const migrationsDirectory = fileURLToPath(
       new URL('../../../db/migrations/', import.meta.url),
     );
@@ -178,10 +250,22 @@ describe('Node app actions', () => {
         '  codex:',
         '    version: synthetic-codex-1',
         '    egress_allow_domains: [api.synthetic.invalid]',
+        'runtime:',
+        '  owner: { open_id: ou_synthetic_owner, tenant_key: tenant_synthetic, aliases: [], responsibility_keywords: [] }',
+        '  lark: { profile: synthetic-owner, initial_lookback_minutes: 30, poll_interval_seconds: 15, max_chats: 50, bot_ids: [], blocked_conversation_ids: [] }',
+        `  codex: { binary: ${JSON.stringify(codexBinary)}, auth_file: ${JSON.stringify(join(codexHome, 'auth.json'))}, timeout_seconds: 120 }`,
+        `  sandbox: { outside_read_canary: ${JSON.stringify(outsideCanary)}, read_canaries: [] }`,
+        '  ingest: { debounce_ms: 1000, max_messages_per_batch: 20, max_open_batches: 100 }',
+        'watch: { dms: all, groups: { mode: allowlist, allow: [] } }',
         '',
       ].join('\n'),
       'utf8',
     );
+    mkdirSync(codexHome, { recursive: true });
+    mkdirSync(join(root, 'bin'), { recursive: true });
+    writeFileSync(join(codexHome, 'auth.json'), '{}', { mode: 0o600 });
+    writeFileSync(codexBinary, 'synthetic executable', { mode: 0o700 });
+    writeFileSync(outsideCanary, 'synthetic canary', { mode: 0o600 });
     const commandEnvironments: Array<{
       file: string;
       env: Record<string, string | undefined>;
@@ -193,10 +277,10 @@ describe('Node app actions', () => {
     ) => {
       commandEnvironments.push({ file, env: commandOptions.env });
       if (file === 'sw_vers') return { exitCode: 0, stdout: 'synthetic-macos-1\n' };
-      if (file === 'codex' && args[0] === '--version') {
+      if (file === codexBinary && args[0] === '--version') {
         return { exitCode: 0, stdout: 'codex-cli synthetic-codex-1\n' };
       }
-      if (file === 'codex' && args[0] === 'login') {
+      if (file === codexBinary && args[0] === 'login') {
         return { exitCode: 0, stdout: 'private login detail ignored' };
       }
       if (file === 'lark-cli') {
@@ -212,8 +296,6 @@ describe('Node app actions', () => {
         IM_STEWARD_CONFIG_FILE: configFile,
         IM_STEWARD_STATE_DIR: stateDirectory,
         IM_STEWARD_MIGRATIONS_DIR: migrationsDirectory,
-        IM_STEWARD_CODEX_HOME: codexHome,
-        IM_STEWARD_LARK_PROFILE: 'synthetic-owner',
         UNRELATED_ENV: 'synthetic-value',
       },
       hostname: 'synthetic-host',
@@ -304,7 +386,7 @@ describe('Node app actions', () => {
       loaded: false,
     });
     for (const command of commandEnvironments.filter(
-      (entry) => entry.file === 'codex' || entry.file === 'lark-cli',
+      (entry) => entry.file === codexBinary || entry.file === 'lark-cli',
     )) {
       expect(command.env.UNRELATED_ENV).toBeUndefined();
       expect(command.env.IM_STEWARD_LARK_PROFILE).toBeUndefined();

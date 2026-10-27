@@ -7,12 +7,13 @@ import {
   realpathSync,
 } from 'node:fs';
 import { execFile } from 'node:child_process';
-import { isAbsolute, join, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 
 import { appendAudit, verifyChain } from '../../core/src/audit/index.js';
 import {
   loadConfig,
   type LoadOptions,
+  type ProductionRuntimeConfig,
   type Profile,
 } from '../../core/src/config/index.js';
 import {
@@ -106,6 +107,8 @@ interface LoadedNodeConfig {
   codexVersion: string | null;
   egressDomains: readonly string[];
   retentionDays: number;
+  runtime: ProductionRuntimeConfig | null;
+  watchConfigured: boolean;
 }
 
 interface MigrationNameRow {
@@ -198,6 +201,16 @@ function loadNodeConfig(
   paths: NodePaths,
   options: NodeActionOptions,
 ): LoadedNodeConfig {
+  const repositoryRoot = injectedRealpath(resolve(options.cwd ?? process.cwd())) ??
+    resolve(options.cwd ?? process.cwd());
+  const configFile = injectedRealpath(resolve(paths.configFile)) ??
+    resolve(paths.configFile);
+  if (
+    configFile === repositoryRoot ||
+    configFile.startsWith(`${repositoryRoot}${sep}`)
+  ) {
+    throw new Error('configuration file must be outside the repository');
+  }
   const configText = readFileSync(paths.configFile, 'utf8');
   const loadOptions: LoadOptions = {
     env: {
@@ -206,6 +219,7 @@ function loadNodeConfig(
     },
     hostname: options.hostname,
     realpath: injectedRealpath,
+    repositoryRoot,
   };
   const loaded = loadConfig(configText, loadOptions);
   const retention = loaded.config.retention;
@@ -221,6 +235,12 @@ function loadNodeConfig(
     egressDomains: Object.freeze([
       ...(loaded.config.agent?.codex?.egress_allow_domains ?? []),
     ]),
+    runtime: loaded.config.runtime ?? null,
+    watchConfigured:
+      loaded.config.watch.dms === 'all' ||
+      loaded.config.watch.groups.mode === 'all' ||
+      (loaded.config.watch.groups.mode === 'allowlist' &&
+        loaded.config.watch.groups.allow.length > 0),
     retentionDays:
       typeof retention === 'object' &&
       retention !== null &&
@@ -264,11 +284,12 @@ function parseSelfTestReport(value: string): SandboxSelfTestReport | null {
 }
 
 function dedicatedCodexHome(
+  authFile: string | undefined,
   env: Record<string, string | undefined>,
   forbiddenRoot: string,
 ): string | null {
   const home = env.HOME;
-  const codexHome = env.IM_STEWARD_CODEX_HOME;
+  const codexHome = authFile === undefined ? undefined : dirname(authFile);
   const normalizedCodexHome = resolve(codexHome ?? '.');
   const dailyCodexHome = resolve(home ?? '.', '.codex');
   const resolvedCodexHome = injectedRealpath(normalizedCodexHome) ?? normalizedCodexHome;
@@ -360,6 +381,7 @@ function runtimeInput(
   loaded: LoadedNodeConfig,
   database: SqliteDatabase,
   worker: RuntimeWorker,
+  components: readonly RuntimeComponent[] = worker.components,
 ): RuntimeInput {
   return {
     configText: loaded.configText,
@@ -373,7 +395,7 @@ function runtimeInput(
     },
     leaseTtlMs: options.leaseTtlMs ?? 30_000,
     now: options.now,
-    components: worker.components,
+    components,
   };
 }
 
@@ -421,8 +443,13 @@ export function createNodeActions(options: NodeActionOptions): AppActions {
     loaded: LoadedNodeConfig,
     database: SqliteDatabase | null,
   ): Promise<OperationalCheckSummary> => {
-    const larkProfile = options.env.IM_STEWARD_LARK_PROFILE;
-    const codexHome = dedicatedCodexHome(options.env, workingDirectory);
+    const larkProfile = loaded.runtime?.lark.profile;
+    const codexBinary = loaded.runtime?.codex.binary;
+    const codexHome = dedicatedCodexHome(
+      loaded.runtime?.codex.auth_file,
+      options.env,
+      workingDirectory,
+    );
     const baseCommandEnv = subprocessEnvironment(options.env);
     const codexEnv = subprocessEnvironment(options.env, {
       CODEX_HOME: codexHome ?? undefined,
@@ -438,10 +465,10 @@ export function createNodeActions(options: NodeActionOptions): AppActions {
           ),
         codexHome === null
           ? Promise.resolve({ exitCode: 1, stdout: '' })
-          : safeCommand('codex', ['login', 'status'], codexEnv),
+          : safeCommand(codexBinary ?? '', ['login', 'status'], codexEnv),
         codexHome === null
           ? Promise.resolve({ exitCode: 1, stdout: '' })
-          : safeCommand('codex', ['--version'], codexEnv),
+          : safeCommand(codexBinary ?? '', ['--version'], codexEnv),
         options.platform === 'darwin' && codexHome !== null
           ? safeCommand('sw_vers', ['-productVersion'], baseCommandEnv)
           : Promise.resolve({ exitCode: 1, stdout: '' }),
@@ -486,7 +513,10 @@ export function createNodeActions(options: NodeActionOptions): AppActions {
       egressAllowlistValid: egressAllowlistValid(loaded.egressDomains),
       singleInstanceLeaseValid:
         database !== null && leaseValid(database, options.now(), loaded.profile),
-      runtimeWorkerConfigured: options.worker !== undefined,
+      runtimeWorkerConfigured:
+        options.worker !== undefined &&
+        loaded.runtime !== null &&
+        loaded.watchConfigured,
     };
   };
 
@@ -581,7 +611,7 @@ export function createNodeActions(options: NodeActionOptions): AppActions {
       const loaded = loadNodeConfig(paths, options);
       const database = openStateDatabase(paths);
       return await runOnceRuntime(
-        runtimeInput(paths, options, loaded, database, worker),
+        runtimeInput(paths, options, loaded, database, worker, []),
         worker.runOnce,
       );
     },
@@ -676,13 +706,7 @@ export function createNodeActions(options: NodeActionOptions): AppActions {
       if (loaded.mode !== 'shadow') {
         throw new Error('LaunchAgent requires shadow mode');
       }
-      const codexHome = dedicatedCodexHome(options.env, workingDirectory);
-      const larkProfile = options.env.IM_STEWARD_LARK_PROFILE;
-      if (
-        codexHome === null ||
-        larkProfile === undefined ||
-        larkProfile.length === 0
-      ) {
+      if (loaded.runtime === null) {
         throw new Error('LaunchAgent runtime identity is incomplete');
       }
       const plist = buildLaunchAgentPlist({
@@ -701,8 +725,6 @@ export function createNodeActions(options: NodeActionOptions): AppActions {
         configFile: paths.configFile,
         stateDirectory: paths.stateDirectory,
         migrationsDirectory: paths.migrationsDirectory,
-        codexHome,
-        larkProfile,
         homeDirectory: requiredAbsolutePath(options.env.HOME, 'HOME'),
       });
       return launchAgentManager().generate(plist);

@@ -35,3 +35,4 @@
 - 我看到的选项：A / 在仓库外本机配置中新增 `runtime.owner`、`runtime.lark.discovery`、批处理边界和专用登录路径等显式字段，schema 只验证结构，真实值永不入仓库；B / 全部改用 `IM_STEWARD_*` 环境变量，并由 user 身份的 Lark `/im/v1/chats` 发现 DM、与 `watch.groups.allow` 合并后轮询
 - 我倾向：A；配置可审核、可做哈希绑定，也不会让 LaunchAgent 依赖大量易漂移的环境变量。登录路径仍只作为路径使用，不读取或输出凭据内容。
 - 阻塞了什么：生产 `main.ts` 注入真实 shadow worker；因此阻塞真实 `run --once --shadow`、完整工作时段影子验收和 LaunchAgent 安装，不阻塞 C09 运维代码、测试和文档提交。
+- 回答：选择 A；在仓库外本机配置中新增并校验生产 runtime 配置，纳入配置哈希与 OWNER 审核门。
