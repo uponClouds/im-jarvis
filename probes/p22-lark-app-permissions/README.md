@@ -21,7 +21,7 @@ check` 能确认 `im:chat:read`、`im:message:readonly`；P03 还需要用户身
 | 以本人身份发送 | user | `im:message` | P03、P16 |
 | 以本人身份发送 | user | `im:message.send_as_user` | P03、P16 |
 | 机器人接收私聊消息事件 | bot | `im:message.p2p_msg:readonly` | P02 |
-| 机器人发送卡片 | bot | `im:message:send_as_bot` | P03、P05 |
+| 机器人发送审批卡片 | bot | `im:message:send_as_bot` | P05 |
 | 卡片回调补取原卡内容 | bot | `im:message:readonly` | P05 |
 | 消息事件 | bot | 后台订阅 `im.message.receive_v1`，使用长连接 | P02 |
 | 卡片回调 | bot | 后台启用回调并订阅 `card.action.trigger`，使用长连接 | P05 |
