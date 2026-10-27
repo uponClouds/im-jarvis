@@ -55,33 +55,43 @@ function timestamp(value: unknown): number | undefined {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
+function historyTimestampMs(value: unknown): number | undefined {
+  const parsed = timestamp(value);
+  if (parsed === undefined) return undefined;
+  return parsed < 100_000_000_000 ? parsed * 1_000 : parsed;
+}
+
 export function buildHistoryArgs(
   chatId: string,
   start: string,
   end: string,
   profile?: string,
+  pageToken?: string,
 ): string[] {
+  const startMs = new Date(start).getTime();
+  const endMs = new Date(end).getTime();
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) {
+    throw new Error('invalid history time range');
+  }
+  const params: Record<string, string | number> = {
+    container_id_type: 'chat',
+    container_id: chatId,
+    start_time: `${Math.floor(startMs / 1_000)}`,
+    end_time: `${Math.floor(endMs / 1_000)}`,
+    sort_type: 'ByCreateTimeAsc',
+    page_size: 50,
+  };
+  if (pageToken !== undefined) params.page_token = pageToken;
   const args = [
-    'im',
-    '+chat-messages-list',
+    'api',
+    'GET',
+    '/open-apis/im/v1/messages',
     '--as',
     'user',
-    '--chat-id',
-    chatId,
-    '--start',
-    start,
-    '--end',
-    end,
-    '--order',
-    'asc',
-    '--page-size',
-    '50',
-    '--no-reactions',
+    '--params',
+    JSON.stringify(params),
     '--format',
     'json',
-    '--page-all',
-    '--page-limit',
-    '20',
   ];
   if (profile !== undefined) args.push('--profile', profile);
   return args;
@@ -97,13 +107,16 @@ export function parseHistoryMessages(stdout: string): HistoryMessage[] {
   if (!isRecord(parsed) || parsed.ok !== true || !isRecord(parsed.data)) {
     throw new Error('lark-cli history request failed');
   }
-  if (!Array.isArray(parsed.data.messages)) {
+  const rawMessages = Array.isArray(parsed.data.items)
+    ? parsed.data.items
+    : parsed.data.messages;
+  if (!Array.isArray(rawMessages)) {
     throw new Error('lark-cli history response shape changed');
   }
   const messages: HistoryMessage[] = [];
-  for (const raw of parsed.data.messages) {
+  for (const raw of rawMessages) {
     if (!isRecord(raw) || typeof raw.message_id !== 'string') continue;
-    const createTimeMs = timestamp(raw.create_time);
+    const createTimeMs = historyTimestampMs(raw.create_time);
     if (createTimeMs === undefined) continue;
     messages.push({ messageId: raw.message_id, createTimeMs });
   }
@@ -272,17 +285,38 @@ async function fetchCatchUp(
   end: string,
   profile: string | undefined,
 ): Promise<HistoryMessage[]> {
-  let stdout: string;
-  try {
-    ({ stdout } = await execFileAsync(
-      'lark-cli',
-      buildHistoryArgs(chatId, start, end, profile),
-      { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 },
-    ));
-  } catch {
-    throw new Error('lark-cli catch-up command failed');
+  const messages: HistoryMessage[] = [];
+  const seenPageTokens = new Set<string>();
+  let pageToken: string | undefined;
+  for (let page = 0; page < 20; page += 1) {
+    let stdout: string;
+    try {
+      ({ stdout } = await execFileAsync(
+        'lark-cli',
+        buildHistoryArgs(chatId, start, end, profile, pageToken),
+        { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 },
+      ));
+    } catch {
+      throw new Error('lark-cli catch-up command failed');
+    }
+    messages.push(...parseHistoryMessages(stdout));
+    const parsed = JSON.parse(stdout) as unknown;
+    if (!isRecord(parsed) || !isRecord(parsed.data)) {
+      throw new Error('lark-cli history response shape changed');
+    }
+    if (parsed.data.has_more !== true) return messages;
+    const nextToken = parsed.data.page_token;
+    if (
+      typeof nextToken !== 'string' ||
+      nextToken.length === 0 ||
+      seenPageTokens.has(nextToken)
+    ) {
+      throw new Error('lark-cli history pagination invalid');
+    }
+    seenPageTokens.add(nextToken);
+    pageToken = nextToken;
   }
-  return parseHistoryMessages(stdout);
+  throw new Error('lark-cli history page limit exceeded');
 }
 
 async function main(): Promise<void> {

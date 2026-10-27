@@ -12,6 +12,9 @@
 恰好 `P16_EXPECTED_MESSAGE_COUNT` 条合成消息，且不要有其他账号发言。恢复后脚本
 用 user 身份按开始/结束时间补拉，最多 20 页，并在内存中按 message ID 去重。
 
+补拉使用官方 `/open-apis/im/v1/messages` 原始接口并显式跟随页游标，因为展示型
+快捷命令会把 `create_time` 格式化到分钟。原始秒级时间戳在内存中规范化为毫秒。
+
 输出只包含原始条数、唯一条数、重复数、预期数和缺失数；正文、sender、message ID
 和 chat ID 都不会输出。
 

@@ -35,7 +35,7 @@ async function temporaryLedger(): Promise<string> {
 }
 
 describe('P16 sleep catch-up and uncertain recovery probe', () => {
-  it('builds a bounded user history request', () => {
+  it('builds a bounded raw user history request with second timestamps', () => {
     expect(
       buildHistoryArgs(
         'oc_synthetic_test_chat',
@@ -44,26 +44,22 @@ describe('P16 sleep catch-up and uncertain recovery probe', () => {
         'synthetic-profile',
       ),
     ).toEqual([
-      'im',
-      '+chat-messages-list',
+      'api',
+      'GET',
+      '/open-apis/im/v1/messages',
       '--as',
       'user',
-      '--chat-id',
-      'oc_synthetic_test_chat',
-      '--start',
-      '2026-10-25T10:00:00.000Z',
-      '--end',
-      '2026-10-25T10:30:00.000Z',
-      '--order',
-      'asc',
-      '--page-size',
-      '50',
-      '--no-reactions',
+      '--params',
+      JSON.stringify({
+        container_id_type: 'chat',
+        container_id: 'oc_synthetic_test_chat',
+        start_time: '1792922400',
+        end_time: '1792924200',
+        sort_type: 'ByCreateTimeAsc',
+        page_size: 50,
+      }),
       '--format',
       'json',
-      '--page-all',
-      '--page-limit',
-      '20',
       '--profile',
       'synthetic-profile',
     ]);
@@ -74,23 +70,23 @@ describe('P16 sleep catch-up and uncertain recovery probe', () => {
       JSON.stringify({
         ok: true,
         data: {
-          messages: [
+          items: [
             {
               message_id: 'om_synthetic_a',
-              create_time: '1000',
+              create_time: '1792922400',
               content: 'SYNTHETIC BODY MUST NOT LEAK',
               sender: { id: 'ou_synthetic' },
             },
-            { message_id: 'om_synthetic_a', create_time: '1000' },
-            { message_id: 'om_synthetic_b', create_time: '1001' },
+            { message_id: 'om_synthetic_a', create_time: '1792922400' },
+            { message_id: 'om_synthetic_b', create_time: '1792922401' },
           ],
         },
       }),
     );
     expect(messages).toEqual([
-      { messageId: 'om_synthetic_a', createTimeMs: 1_000 },
-      { messageId: 'om_synthetic_a', createTimeMs: 1_000 },
-      { messageId: 'om_synthetic_b', createTimeMs: 1_001 },
+      { messageId: 'om_synthetic_a', createTimeMs: 1_792_922_400_000 },
+      { messageId: 'om_synthetic_a', createTimeMs: 1_792_922_400_000 },
+      { messageId: 'om_synthetic_b', createTimeMs: 1_792_922_401_000 },
     ]);
     expect(summarizeCatchUp(messages, 2)).toEqual({
       rawCount: 3,
