@@ -38,25 +38,33 @@ function timestamp(value: unknown): number | undefined {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
+function historyTimestampMs(value: unknown): number | undefined {
+  const parsed = timestamp(value);
+  if (parsed === undefined) return undefined;
+  return parsed < 100_000_000_000 ? parsed * 1_000 : parsed;
+}
+
 export function buildHistoryArgs(
   chatId: string,
   start: string,
   profile?: string,
 ): string[] {
+  const startMs = new Date(start).getTime();
+  if (!Number.isFinite(startMs)) throw new Error('invalid history start time');
   const args = [
-    'im',
-    '+chat-messages-list',
+    'api',
+    'GET',
+    '/open-apis/im/v1/messages',
     '--as',
     'user',
-    '--chat-id',
-    chatId,
-    '--start',
-    start,
-    '--order',
-    'asc',
-    '--page-size',
-    '50',
-    '--no-reactions',
+    '--params',
+    JSON.stringify({
+      container_id_type: 'chat',
+      container_id: chatId,
+      start_time: `${Math.floor(startMs / 1_000)}`,
+      sort_type: 'ByCreateTimeAsc',
+      page_size: 50,
+    }),
     '--format',
     'json',
   ];
@@ -74,11 +82,14 @@ export function parseMessages(stdout: string): ActivityMessage[] {
   if (!isRecord(parsed) || parsed.ok !== true || !isRecord(parsed.data)) {
     throw new Error('lark-cli history request failed');
   }
-  if (!Array.isArray(parsed.data.messages)) {
+  const rawMessages = Array.isArray(parsed.data.items)
+    ? parsed.data.items
+    : parsed.data.messages;
+  if (!Array.isArray(rawMessages)) {
     throw new Error('lark-cli history response shape changed');
   }
   const messages: ActivityMessage[] = [];
-  for (const raw of parsed.data.messages) {
+  for (const raw of rawMessages) {
     if (
       !isRecord(raw) ||
       typeof raw.message_id !== 'string' ||
@@ -87,7 +98,7 @@ export function parseMessages(stdout: string): ActivityMessage[] {
     ) {
       continue;
     }
-    const createTimeMs = timestamp(raw.create_time);
+    const createTimeMs = historyTimestampMs(raw.create_time);
     if (createTimeMs === undefined) continue;
     messages.push({
       messageId: raw.message_id,

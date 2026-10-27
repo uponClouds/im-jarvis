@@ -9,7 +9,7 @@ import {
 } from './run.js';
 
 describe('P14 owner activity probe', () => {
-  it('builds a bounded user-identity history request', () => {
+  it('builds a bounded raw user-identity history request with second timestamps', () => {
     expect(
       buildHistoryArgs(
         'oc_synthetic_test_chat',
@@ -17,19 +17,19 @@ describe('P14 owner activity probe', () => {
         'synthetic-profile',
       ),
     ).toEqual([
-      'im',
-      '+chat-messages-list',
+      'api',
+      'GET',
+      '/open-apis/im/v1/messages',
       '--as',
       'user',
-      '--chat-id',
-      'oc_synthetic_test_chat',
-      '--start',
-      '2026-10-25T10:00:00.000Z',
-      '--order',
-      'asc',
-      '--page-size',
-      '50',
-      '--no-reactions',
+      '--params',
+      JSON.stringify({
+        container_id_type: 'chat',
+        container_id: 'oc_synthetic_test_chat',
+        start_time: '1792922400',
+        sort_type: 'ByCreateTimeAsc',
+        page_size: 50,
+      }),
       '--format',
       'json',
       '--profile',
@@ -42,10 +42,10 @@ describe('P14 owner activity probe', () => {
       JSON.stringify({
         ok: true,
         data: {
-          messages: [
+          items: [
             {
               message_id: 'om_synthetic',
-              create_time: '1000',
+              create_time: '1792922400',
               sender: { id: 'ou_synthetic_owner', name: 'Synthetic Owner' },
               content: 'SYNTHETIC BODY MUST NOT LEAK',
             },
@@ -57,7 +57,7 @@ describe('P14 owner activity probe', () => {
       {
         messageId: 'om_synthetic',
         senderId: 'ou_synthetic_owner',
-        createTimeMs: 1_000,
+        createTimeMs: 1_792_922_400_000,
       },
     ]);
     expect(JSON.stringify(parsed)).not.toContain('SYNTHETIC BODY');

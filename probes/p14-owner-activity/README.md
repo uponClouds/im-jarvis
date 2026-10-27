@@ -11,6 +11,10 @@
 轮询并在内存中按 OWNER open_id 找到该消息，然后用 API 返回的真实 `create_time`
 构造三个确定性用例：
 
+轮询使用官方 `/open-apis/im/v1/messages` 原始接口，因为 `+chat-messages-list` 的展示型
+输出会把 `create_time` 格式化到分钟，无法验证毫秒级窗口边界。原始接口的秒级时间戳
+会在内存中规范化为毫秒。
+
 1. `sinceTs` 在消息前 1 ms：应判定已发言；
 2. `sinceTs` 在消息后 1 ms：应判定未发言；
 3. 合成当前时间恰为消息时间 + 15 分钟：`sinceTs` 等于消息时间，应判定已发言。
