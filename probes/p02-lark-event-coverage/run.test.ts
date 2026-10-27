@@ -34,19 +34,13 @@ describe('P02 Lark event coverage probe', () => {
         'synthetic-profile',
       ),
     ).toEqual([
-      'im',
-      '+chat-messages-list',
+      'api',
+      'GET',
+      '/open-apis/im/v1/messages',
       '--as',
       'user',
-      '--chat-id',
-      'oc_synthetic_chat',
-      '--start',
-      '2026-10-25T10:00:00.000Z',
-      '--order',
-      'asc',
-      '--page-size',
-      '50',
-      '--no-reactions',
+      '--params',
+      '{"container_id_type":"chat","container_id":"oc_synthetic_chat","start_time":"1792922400","sort_type":"ByCreateTimeAsc","page_size":50}',
       '--format',
       'json',
       '--profile',
@@ -68,11 +62,11 @@ describe('P02 Lark event coverage probe', () => {
       JSON.stringify({
         ok: true,
         data: {
-          messages: [
+          items: [
             {
               chat_id: 'oc_synthetic',
               message_id: 'om_synthetic',
-              create_time: '1000',
+              create_time: '1793070000',
               content: 'SYNTHETIC BODY MUST NOT LEAK',
               sender: { id: 'ou_synthetic' },
             },
@@ -83,7 +77,7 @@ describe('P02 Lark event coverage probe', () => {
     expect(messages).toEqual([
       {
         messageId: 'om_synthetic',
-        createTimeMs: 1_000,
+        createTimeMs: 1_793_070_000_000,
       },
     ]);
     expect(JSON.stringify(messages)).not.toContain('SYNTHETIC BODY');

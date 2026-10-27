@@ -14,8 +14,10 @@
 3. 未加入测试应用 bot 的测试群。
 
 脚本先启动 `im.message.receive_v1` bot 长连接，看到 CLI 的 ready marker 后才提示
-OWNER 发消息。随后用 user 身份轮询三个会话，按消息 ID 在内存中关联事件与轮询
-发现时间。事件消费者固定用 jq 投影，只接收 `chat_id`、`message_id`、
+OWNER 发消息。随后用 user 身份调用官方只读消息历史 API 轮询三个会话，按消息 ID
+在内存中关联事件与轮询发现时间。这里不使用 `+chat-messages-list` 的展示层输出，
+因为它会把 `create_time` 格式化到分钟，无法计算事件/轮询延迟。事件消费者固定用
+jq 投影，只接收 `chat_id`、`message_id`、
 `create_time`；消息正文不会进入探针事件缓冲区。
 
 ## 运行

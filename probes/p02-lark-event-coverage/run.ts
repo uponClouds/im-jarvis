@@ -56,6 +56,12 @@ function timestamp(value: unknown): number | undefined {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
+function historyTimestampMs(value: unknown): number | undefined {
+  const parsed = timestamp(value);
+  if (parsed === undefined) return undefined;
+  return parsed < 100_000_000_000 ? parsed * 1_000 : parsed;
+}
+
 export function buildEventArgs(profile: string | undefined, timeout: string): string[] {
   const args = [
     'event',
@@ -77,20 +83,22 @@ export function buildPollArgs(
   start: string,
   profile?: string,
 ): string[] {
+  const startMs = new Date(start).getTime();
+  if (!Number.isFinite(startMs)) throw new Error('invalid poll start time');
   const args = [
-    'im',
-    '+chat-messages-list',
+    'api',
+    'GET',
+    '/open-apis/im/v1/messages',
     '--as',
     'user',
-    '--chat-id',
-    chatId,
-    '--start',
-    start,
-    '--order',
-    'asc',
-    '--page-size',
-    '50',
-    '--no-reactions',
+    '--params',
+    JSON.stringify({
+      container_id_type: 'chat',
+      container_id: chatId,
+      start_time: `${Math.floor(startMs / 1_000)}`,
+      sort_type: 'ByCreateTimeAsc',
+      page_size: 50,
+    }),
     '--format',
     'json',
   ];
@@ -132,13 +140,16 @@ export function parsePollMessages(stdout: string): PolledMessage[] {
   if (!isRecord(parsed) || parsed.ok !== true || !isRecord(parsed.data)) {
     throw new Error('lark-cli poll request failed');
   }
-  if (!Array.isArray(parsed.data.messages)) {
+  const rawMessages = Array.isArray(parsed.data.items)
+    ? parsed.data.items
+    : parsed.data.messages;
+  if (!Array.isArray(rawMessages)) {
     throw new Error('lark-cli poll response shape changed');
   }
   const messages: PolledMessage[] = [];
-  for (const item of parsed.data.messages) {
+  for (const item of rawMessages) {
     if (!isRecord(item) || typeof item.message_id !== 'string') continue;
-    const createTimeMs = timestamp(item.create_time);
+    const createTimeMs = historyTimestampMs(item.create_time);
     if (createTimeMs === undefined) continue;
     messages.push({ messageId: item.message_id, createTimeMs });
   }
