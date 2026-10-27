@@ -1,0 +1,21 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`buildSeatbeltProfile > snapshots a default-deny profile with only staged, task, allowlist and loopback grants 1`] = `
+[
+  "(allow file-read-metadata file-test-existence (path-ancestors "/synthetic/task/runtime"))",
+  "(allow file-read-metadata file-test-existence (path-ancestors "/synthetic/task/runtime/bin/codex"))",
+  "(allow file-read-metadata file-test-existence (path-ancestors "/synthetic/task/runtime/bin/node"))",
+  "(allow file-read-metadata file-test-existence (path-ancestors "/synthetic/task/workspace"))",
+  "(allow file-read-metadata file-test-existence (path-ancestors "/synthetic/task/workspace/login/auth.json"))",
+  "(allow file-read* (subpath "/synthetic/task/runtime"))",
+  "(allow file-read* file-test-existence (literal "/synthetic/shared/docs") (subpath "/synthetic/shared/docs"))",
+  "(allow file-read* file-test-existence (literal "/synthetic/task/workspace/login/auth.json"))",
+  "(allow file-read* (subpath "/synthetic/task/workspace"))",
+  "(allow file-write* (subpath "/synthetic/task/workspace"))",
+  "(allow process-exec (literal "/synthetic/task/runtime/bin/codex"))",
+  "(allow file-map-executable (literal "/synthetic/task/runtime/bin/codex"))",
+  "(allow process-exec (literal "/synthetic/task/runtime/bin/node"))",
+  "(allow file-map-executable (literal "/synthetic/task/runtime/bin/node"))",
+  "(allow network-outbound (remote ip "localhost:43123"))",
+]
+`;
