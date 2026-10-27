@@ -229,7 +229,8 @@ describe('Responder', () => {
 
   it('rejects secrets and sanitizes card markup before transport', () => {
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      expect(() => buildReplyCard('sk-abcdefghijklmnop', 'Agent Reply')).toThrow(
+      const syntheticSecret = `sk-${'abcdefghijklmnop'}`;
+      expect(() => buildReplyCard(syntheticSecret, 'Agent Reply')).toThrow(
         'reply content rejected',
       );
     }

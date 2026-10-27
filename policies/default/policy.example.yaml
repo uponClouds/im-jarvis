@@ -26,6 +26,7 @@ sandbox:
 
 agent:
   codex:
+    version: replace-with-pinned-version
     sandbox_by_profile: { mac-local: outer_only, linux-cloud: read_only }
     auth: chatgpt_login
     egress: gateway_proxy

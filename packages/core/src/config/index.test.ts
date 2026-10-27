@@ -154,6 +154,20 @@ describe('loadConfig', () => {
     expect(result.config.reply.enabled).toBe(true);
   });
 
+  it('accepts only a bounded pinned Codex version value', () => {
+    const result = loadConfig(
+      'version: 4\nagent:\n  codex:\n    version: synthetic-codex-1\n',
+      baseOptions,
+    );
+    expect(result.config.agent?.codex?.version).toBe('synthetic-codex-1');
+    expect(() =>
+      loadConfig(
+        'version: 4\nagent:\n  codex:\n    version: invalid/version\n',
+        baseOptions,
+      ),
+    ).toThrow(/\/agent\/codex\/version/u);
+  });
+
   it('requires HOME before validating a non-empty read_allow', () => {
     expect(() =>
       loadConfig(configWithReadAllow('/safe/project'), {

@@ -252,6 +252,12 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "version": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[0-9A-Za-z.-]+$"
+            },
             "sandbox_by_profile": {
               "type": "object",
               "additionalProperties": {

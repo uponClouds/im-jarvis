@@ -29,3 +29,9 @@
 - 我倾向：A；无需引入新的可信组件，且不改变既有安全模型。若后续频繁运行，再单独设计 B。
 - 阻塞了什么：P01 及其余 `[OWNER]` 探针的真实账号执行；脚本、测试、结果审核和分支管理不受阻塞。
 - 回答：OWNER 明确授权本次由 Agent 代跑；使用仅存在于 `os.tmpdir()` 的临时 runner，真实凭据不读取、不打印，真实 ID 不进入仓库，外部写入只允许隔离测试会话和固定合成内容。
+
+## 2026-10-27 C09 生产组合根缺少 OWNER 身份与会话发现来源
+- 背景：C07 已实现可注入的 Connector → Ingest → Triage → Selftest → Agent plan 编排，但 `main.ts` 没有足够的冻结输入来构造生产 worker。当前 schema 未定义 OWNER open_id/tenant、DM 会话发现策略、机器人 ID、初始轮询窗口，也未定义专用 Codex 主登录文件如何从本机配置传给组合根；因此默认 CLI 只能使用空 worker。C09 的 `doctor` 已把 `runtime_worker_unconfigured` 设为安装硬失败，避免安装一个只持有租约但不处理消息的 LaunchAgent。
+- 我看到的选项：A / 在仓库外本机配置中新增 `runtime.owner`、`runtime.lark.discovery`、批处理边界和专用登录路径等显式字段，schema 只验证结构，真实值永不入仓库；B / 全部改用 `IM_STEWARD_*` 环境变量，并由 user 身份的 Lark `/im/v1/chats` 发现 DM、与 `watch.groups.allow` 合并后轮询
+- 我倾向：A；配置可审核、可做哈希绑定，也不会让 LaunchAgent 依赖大量易漂移的环境变量。登录路径仍只作为路径使用，不读取或输出凭据内容。
+- 阻塞了什么：生产 `main.ts` 注入真实 shadow worker；因此阻塞真实 `run --once --shadow`、完整工作时段影子验收和 LaunchAgent 安装，不阻塞 C09 运维代码、测试和文档提交。

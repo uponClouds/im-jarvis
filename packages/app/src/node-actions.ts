@@ -6,9 +6,10 @@ import {
   readdirSync,
   realpathSync,
 } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { execFile } from 'node:child_process';
+import { isAbsolute, join, resolve, sep } from 'node:path';
 
-import { verifyChain } from '../../core/src/audit/index.js';
+import { appendAudit, verifyChain } from '../../core/src/audit/index.js';
 import {
   loadConfig,
   type LoadOptions,
@@ -27,6 +28,23 @@ import type {
   RunActionResult,
   RunOnceActionResult,
 } from './cli.js';
+import {
+  LaunchAgentManager,
+  applyKillSwitch,
+  buildLaunchAgentPlist,
+  cleanupExpiredState,
+  collectHealthSnapshot,
+  rotateStructuredLogs,
+  finishShadowAcceptance,
+  startShadowAcceptance,
+  writeHealthSnapshot,
+  type OperationalCheckSummary,
+} from './operations.js';
+import {
+  bindSeatbeltProfile,
+  evaluateSeatbeltSelfTestFreshness,
+} from '../../sandbox/src/providers/seatbelt/freshness.js';
+import type { SandboxSelfTestReport } from '../../sandbox/src/selftest/index.js';
 import {
   runOnce as runOnceRuntime,
   startRuntime,
@@ -58,7 +76,25 @@ export interface NodeActionOptions {
   heartbeatIntervalMs?: number;
   leaseTtlMs?: number;
   worker?: RuntimeWorker;
+  uid?: number;
+  selfTestMaxAgeMs?: number;
+  commandRunner?: SystemCommandRunner;
+  shadowAcceptanceMinDurationMs?: number;
 }
+
+export interface SystemCommandResult {
+  exitCode: number;
+  stdout: string;
+}
+
+export type SystemCommandRunner = (
+  file: string,
+  args: readonly string[],
+  options: {
+    env: Record<string, string | undefined>;
+    signal: AbortSignal;
+  },
+) => Promise<SystemCommandResult>;
 
 interface LoadedNodeConfig {
   configText: string;
@@ -67,6 +103,9 @@ interface LoadedNodeConfig {
   mode: 'shadow' | 'ask' | 'auto';
   readAllowCount: number;
   warningCount: number;
+  codexVersion: string | null;
+  egressDomains: readonly string[];
+  retentionDays: number;
 }
 
 interface MigrationNameRow {
@@ -77,6 +116,36 @@ const emptyWorker: RuntimeWorker = {
   components: [],
   async runOnce() {},
 };
+const launchAgentLabel = 'com.im-steward.agent';
+const exactHostnamePattern = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+
+function defaultSystemCommandRunner(
+  file: string,
+  args: readonly string[],
+  options: { env: Record<string, string | undefined>; signal: AbortSignal },
+): Promise<SystemCommandResult> {
+  return new Promise((resolveResult) => {
+    execFile(
+      file,
+      [...args],
+      {
+        encoding: 'utf8',
+        env: options.env,
+        maxBuffer: 64 * 1024,
+        signal: options.signal,
+        timeout: 10_000,
+      },
+      (error, stdout) => {
+        const exitCode = error === null
+          ? 0
+          : typeof (error as NodeJS.ErrnoException & { code?: unknown }).code === 'number'
+            ? (error as NodeJS.ErrnoException & { code: number }).code
+            : 1;
+        resolveResult({ exitCode, stdout: typeof stdout === 'string' ? stdout : '' });
+      },
+    );
+  });
+}
 
 function requiredAbsolutePath(path: string | undefined, label: string): string {
   if (path === undefined || path.length === 0 || !isAbsolute(path)) {
@@ -139,6 +208,7 @@ function loadNodeConfig(
     realpath: injectedRealpath,
   };
   const loaded = loadConfig(configText, loadOptions);
+  const retention = loaded.config.retention;
   return {
     configText,
     options: loadOptions,
@@ -147,7 +217,108 @@ function loadNodeConfig(
     readAllowCount:
       loaded.config.host.profiles[loaded.profile]?.read_allow.length ?? 0,
     warningCount: loaded.warnings.length,
+    codexVersion: loaded.config.agent?.codex?.version ?? null,
+    egressDomains: Object.freeze([
+      ...(loaded.config.agent?.codex?.egress_allow_domains ?? []),
+    ]),
+    retentionDays:
+      typeof retention === 'object' &&
+      retention !== null &&
+      'days' in retention &&
+      typeof retention.days === 'number'
+        ? retention.days
+        : 7,
   };
+}
+
+function egressAllowlistValid(domains: readonly string[]): boolean {
+  return (
+    domains.length > 0 &&
+    new Set(domains).size === domains.length &&
+    domains.every(
+      (domain) => domain === domain.toLowerCase() && exactHostnamePattern.test(domain),
+    )
+  );
+}
+
+function parseCodexVersion(stdout: string): string | null {
+  return stdout.trim().match(/^codex-cli ([0-9A-Za-z.-]+)$/u)?.[1] ?? null;
+}
+
+function parseSelfTestReport(value: string): SandboxSelfTestReport | null {
+  try {
+    const parsed = JSON.parse(value) as Partial<SandboxSelfTestReport>;
+    return parsed !== null &&
+      typeof parsed === 'object' &&
+      parsed.schemaVersion === 1 &&
+      typeof parsed.provider === 'string' &&
+      typeof parsed.profile === 'string' &&
+      typeof parsed.timestamp === 'number' &&
+      Array.isArray(parsed.checks) &&
+      typeof parsed.passed === 'boolean'
+      ? parsed as SandboxSelfTestReport
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function dedicatedCodexHome(
+  env: Record<string, string | undefined>,
+  forbiddenRoot: string,
+): string | null {
+  const home = env.HOME;
+  const codexHome = env.IM_STEWARD_CODEX_HOME;
+  const normalizedCodexHome = resolve(codexHome ?? '.');
+  const dailyCodexHome = resolve(home ?? '.', '.codex');
+  const resolvedCodexHome = injectedRealpath(normalizedCodexHome) ?? normalizedCodexHome;
+  const resolvedDailyCodexHome = injectedRealpath(dailyCodexHome) ?? dailyCodexHome;
+  const resolvedForbiddenRoot =
+    injectedRealpath(resolve(forbiddenRoot)) ?? resolve(forbiddenRoot);
+  if (
+    home === undefined ||
+    codexHome === undefined ||
+    !isAbsolute(codexHome) ||
+    resolve(codexHome) !== codexHome ||
+    resolvedCodexHome === resolvedDailyCodexHome ||
+    resolvedCodexHome === resolvedForbiddenRoot ||
+    resolvedCodexHome.startsWith(`${resolvedForbiddenRoot}${sep}`)
+  ) {
+    return null;
+  }
+  return codexHome;
+}
+
+function subprocessEnvironment(
+  source: Record<string, string | undefined>,
+  extra: Record<string, string | undefined> = {},
+): Record<string, string | undefined> {
+  const environment: Record<string, string | undefined> = {};
+  for (const key of [
+    'HOME',
+    'PATH',
+    'LANG',
+    'LC_ALL',
+    'LC_CTYPE',
+    'TMPDIR',
+    'XDG_CONFIG_HOME',
+  ]) {
+    if (source[key] !== undefined) environment[key] = source[key];
+  }
+  return { ...environment, ...extra };
+}
+
+function leaseValid(
+  database: SqliteDatabase,
+  now: number,
+  profile: Profile,
+): boolean {
+  const rows = database.prepare<[], { profile: string; expires_at: number }>(
+    'SELECT profile, expires_at FROM instance_lease',
+  ).all();
+  return rows.length <= 1 && rows.every(
+    (row) => row.expires_at <= now || row.profile === profile,
+  );
 }
 
 function prepareStateDirectory(paths: NodePaths): void {
@@ -229,12 +400,127 @@ async function waitForStop(
 }
 
 export function createNodeActions(options: NodeActionOptions): AppActions {
-  const paths = resolveNodePaths(options.env, options.cwd ?? process.cwd());
+  const workingDirectory = options.cwd ?? process.cwd();
+  const paths = resolveNodePaths(options.env, workingDirectory);
   const worker = options.worker ?? emptyWorker;
-  return {
+  const commandRunner = options.commandRunner ?? defaultSystemCommandRunner;
+
+  const safeCommand = async (
+    file: string,
+    args: readonly string[],
+    env: Record<string, string | undefined> = options.env,
+  ): Promise<SystemCommandResult> => {
+    try {
+      return await commandRunner(file, args, { env, signal: options.signal });
+    } catch {
+      return { exitCode: 1, stdout: '' };
+    }
+  };
+
+  const inspectOperational = async (
+    loaded: LoadedNodeConfig,
+    database: SqliteDatabase | null,
+  ): Promise<OperationalCheckSummary> => {
+    const larkProfile = options.env.IM_STEWARD_LARK_PROFILE;
+    const codexHome = dedicatedCodexHome(options.env, workingDirectory);
+    const baseCommandEnv = subprocessEnvironment(options.env);
+    const codexEnv = subprocessEnvironment(options.env, {
+      CODEX_HOME: codexHome ?? undefined,
+    });
+    const [lark, codexLogin, codexVersionResult, macosVersionResult] =
+      await Promise.all([
+        larkProfile === undefined || larkProfile.length === 0
+          ? Promise.resolve({ exitCode: 1, stdout: '' })
+          : safeCommand(
+            'lark-cli',
+            ['auth', 'status', '--json', '--verify', '--profile', larkProfile],
+            baseCommandEnv,
+          ),
+        codexHome === null
+          ? Promise.resolve({ exitCode: 1, stdout: '' })
+          : safeCommand('codex', ['login', 'status'], codexEnv),
+        codexHome === null
+          ? Promise.resolve({ exitCode: 1, stdout: '' })
+          : safeCommand('codex', ['--version'], codexEnv),
+        options.platform === 'darwin' && codexHome !== null
+          ? safeCommand('sw_vers', ['-productVersion'], baseCommandEnv)
+          : Promise.resolve({ exitCode: 1, stdout: '' }),
+      ]);
+    const codexVersion = codexVersionResult.exitCode === 0
+      ? parseCodexVersion(codexVersionResult.stdout)
+      : null;
+    const macosVersion = macosVersionResult.exitCode === 0
+      ? macosVersionResult.stdout.trim()
+      : '';
+    let seatbeltSelfTestFresh = false;
+    if (
+      database !== null &&
+      codexVersion !== null &&
+      macosVersion.length > 0
+    ) {
+      const row = database.prepare<[], { results_json: string }>(
+        `SELECT results_json FROM selftests
+         WHERE provider = 'seatbelt'
+         ORDER BY ts DESC, id DESC LIMIT 1`,
+      ).get();
+      const report = row === undefined
+        ? null
+        : parseSelfTestReport(row.results_json);
+      if (report !== null) {
+        seatbeltSelfTestFresh = evaluateSeatbeltSelfTestFreshness(report, {
+          currentProfile: bindSeatbeltProfile({
+            macosVersion,
+            codexVersion,
+          }),
+          maxAgeMs: options.selfTestMaxAgeMs ?? 86_400_000,
+          now: options.now(),
+        }).fresh;
+      }
+    }
+    return {
+      larkIdentityValid: lark.exitCode === 0,
+      codexLoginValid: codexLogin.exitCode === 0,
+      codexVersionBound:
+        loaded.codexVersion !== null && codexVersion === loaded.codexVersion,
+      seatbeltSelfTestFresh,
+      egressAllowlistValid: egressAllowlistValid(loaded.egressDomains),
+      singleInstanceLeaseValid:
+        database !== null && leaseValid(database, options.now(), loaded.profile),
+      runtimeWorkerConfigured: options.worker !== undefined,
+    };
+  };
+
+  const launchAgentManager = (): LaunchAgentManager => {
+    if (options.platform !== 'darwin') {
+      throw new Error('LaunchAgent operations require macOS');
+    }
+    const home = requiredAbsolutePath(options.env.HOME, 'HOME');
+    const uid = options.uid ?? process.getuid?.();
+    if (uid === undefined) throw new Error('current uid is unavailable');
+    return new LaunchAgentManager({
+      draftPath: join(
+        paths.stateDirectory,
+        'launch-agent',
+        `${launchAgentLabel}.plist`,
+      ),
+      installedPath: join(
+        home,
+        'Library',
+        'LaunchAgents',
+        `${launchAgentLabel}.plist`,
+      ),
+      configFile: paths.configFile,
+      label: launchAgentLabel,
+      uid,
+      run: async (file, args) => await safeCommand(file, args),
+    });
+  };
+
+  const actions: AppActions = {
     async doctor(): Promise<DoctorResult> {
       const loaded = loadNodeConfig(paths, options);
       if (!existsSync(paths.databaseFile)) {
+        const operational = await inspectOperational(loaded, null);
         return {
           configValid: true,
           databaseReady: false,
@@ -243,6 +529,9 @@ export function createNodeActions(options: NodeActionOptions): AppActions {
           profile: loaded.profile,
           readAllowCount: loaded.readAllowCount,
           warningCount: loaded.warningCount,
+          ready: false,
+          operational,
+          alerts: ['database_unavailable'],
         };
       }
       const database = openReadOnlyDatabase(paths.databaseFile);
@@ -251,14 +540,27 @@ export function createNodeActions(options: NodeActionOptions): AppActions {
           database,
           paths.migrationsDirectory,
         );
+        const auditChainValid = databaseReady && verifyChain(database).ok;
+        const operational = await inspectOperational(
+          loaded,
+          databaseReady ? database : null,
+        );
+        const health = collectHealthSnapshot(database, options.now(), operational);
         return {
           configValid: true,
           databaseReady,
-          auditChainValid: databaseReady && verifyChain(database).ok,
+          auditChainValid,
           mode: loaded.mode,
           profile: loaded.profile,
           readAllowCount: loaded.readAllowCount,
           warningCount: loaded.warningCount,
+          ready:
+            loaded.mode === 'shadow' &&
+            databaseReady &&
+            auditChainValid &&
+            health.healthy,
+          operational,
+          alerts: health.alerts,
         };
       } finally {
         database.close();
@@ -303,5 +605,160 @@ export function createNodeActions(options: NodeActionOptions): AppActions {
         await runtime.stop();
       }
     },
+
+    async health() {
+      const doctor = await actions.doctor();
+      if (!doctor.databaseReady || doctor.operational === undefined) {
+        throw new Error('health database is unavailable');
+      }
+      const database = openReadOnlyDatabase(paths.databaseFile);
+      try {
+        const snapshot = collectHealthSnapshot(
+          database,
+          options.now(),
+          doctor.operational,
+        );
+        writeHealthSnapshot(join(paths.stateDirectory, 'health.json'), snapshot);
+        return snapshot;
+      } finally {
+        database.close();
+      }
+    },
+
+    async cleanup() {
+      const loaded = loadNodeConfig(paths, options);
+      const database = openStateDatabase(paths);
+      try {
+        runMigrations(database, paths.migrationsDirectory);
+        const state = cleanupExpiredState(database, options.now());
+        const logs = rotateStructuredLogs(
+          join(paths.stateDirectory, 'logs'),
+          options.now(),
+          {
+            maxBytes: 5 * 1024 * 1024,
+            retentionMs: loaded.retentionDays * 86_400_000,
+          },
+        );
+        appendAudit(
+          database,
+          {
+            kind: 'operations.cleanup',
+            payload: {
+              deletedMessages: state.deletedMessages,
+              deletedLogs: logs.deleted,
+              rotatedLogs: logs.rotated,
+            },
+          },
+          options.now(),
+        );
+        return {
+          deletedMessages: state.deletedMessages,
+          rotatedLogs: logs.rotated,
+          deletedLogs: logs.deleted,
+        };
+      } finally {
+        database.close();
+      }
+    },
+
+    async killSwitch() {
+      const database = openStateDatabase(paths);
+      try {
+        runMigrations(database, paths.migrationsDirectory);
+        return applyKillSwitch(database, options.now());
+      } finally {
+        database.close();
+      }
+    },
+
+    async launchAgentGenerate() {
+      const loaded = loadNodeConfig(paths, options);
+      if (loaded.mode !== 'shadow') {
+        throw new Error('LaunchAgent requires shadow mode');
+      }
+      const codexHome = dedicatedCodexHome(options.env, workingDirectory);
+      const larkProfile = options.env.IM_STEWARD_LARK_PROFILE;
+      if (
+        codexHome === null ||
+        larkProfile === undefined ||
+        larkProfile.length === 0
+      ) {
+        throw new Error('LaunchAgent runtime identity is incomplete');
+      }
+      const plist = buildLaunchAgentPlist({
+        label: launchAgentLabel,
+        nodePath: process.execPath,
+        mainPath: join(
+          workingDirectory,
+          '.build',
+          'runtime',
+          'packages',
+          'app',
+          'src',
+          'main.js',
+        ),
+        workingDirectory,
+        configFile: paths.configFile,
+        stateDirectory: paths.stateDirectory,
+        migrationsDirectory: paths.migrationsDirectory,
+        codexHome,
+        larkProfile,
+        homeDirectory: requiredAbsolutePath(options.env.HOME, 'HOME'),
+      });
+      return launchAgentManager().generate(plist);
+    },
+
+    async launchAgentInstall(reviewedPlistSha256, reviewedConfigSha256) {
+      const doctor = await actions.doctor();
+      if (doctor.ready !== true) {
+        throw new Error('doctor must pass before LaunchAgent installation');
+      }
+      return await launchAgentManager().install({
+        reviewedPlistSha256,
+        reviewedConfigSha256,
+      });
+    },
+
+    async launchAgentUninstall() {
+      return await launchAgentManager().uninstall();
+    },
+
+    async launchAgentStatus() {
+      return await launchAgentManager().status();
+    },
+
+    async shadowAcceptanceStart() {
+      const doctor = await actions.doctor();
+      if (doctor.ready !== true || doctor.mode !== 'shadow') {
+        throw new Error('doctor must pass in shadow mode before acceptance');
+      }
+      const now = options.now();
+      const database = openStateDatabase(paths);
+      try {
+        runMigrations(database, paths.migrationsDirectory);
+        startShadowAcceptance(database, now);
+        return { started: true, startedAt: now };
+      } finally {
+        database.close();
+      }
+    },
+
+    async shadowAcceptanceFinish() {
+      const doctor = await actions.doctor();
+      const database = openStateDatabase(paths);
+      try {
+        runMigrations(database, paths.migrationsDirectory);
+        return finishShadowAcceptance(database, {
+          now: options.now(),
+          minimumDurationMs:
+            options.shadowAcceptanceMinDurationMs ?? 8 * 60 * 60 * 1_000,
+          logDirectory: join(paths.stateDirectory, 'logs'),
+          operationalReady: doctor.ready === true && doctor.mode === 'shadow',
+        });
+      } finally {
+        database.close();
+      }
+    },
   };
+  return actions;
 }

@@ -14,6 +14,7 @@
     "check": "pnpm typecheck && pnpm build:runtime && pnpm lint && pnpm test && pnpm check:private-data",
     "im-steward": "pnpm build:runtime && node .build/runtime/packages/app/src/main.js",
     "lint": "eslint . --ext .ts --max-warnings 0",
+    "macos:acceptance": "sh scripts/macos-shadow-acceptance.sh",
     "start": "pnpm im-steward -- run",
     "test": "vitest run",
     "typecheck": "tsc --project tsconfig.base.json --noEmit"

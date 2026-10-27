@@ -30,6 +30,14 @@ export interface Config {
     profiles?: Record<string, unknown>;
     [key: string]: unknown;
   };
+  agent?: {
+    codex?: {
+      version?: string;
+      egress_allow_domains?: string[];
+      [key: string]: unknown;
+    };
+    [key: string]: unknown;
+  };
   host: {
     write: 'deny_all';
     profiles: Record<string, { read_allow: string[] }>;

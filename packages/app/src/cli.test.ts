@@ -20,6 +20,55 @@ function actions(calls: string[]): AppActions {
       calls.push('run');
       return { stopped: true };
     },
+    async health() {
+      calls.push('health');
+      return { healthy: true, pendingApprovalCount: 0, overdueApprovalCount: 0, alerts: [] };
+    },
+    async cleanup() {
+      calls.push('cleanup');
+      return { deletedMessages: 0, rotatedLogs: 0, deletedLogs: 0 };
+    },
+    async killSwitch() {
+      calls.push('kill-switch');
+      return { cancelledTasks: 0, revokedGrants: 0 };
+    },
+    async launchAgentGenerate() {
+      calls.push('launch-agent-generate');
+      return {
+        generated: true as const,
+        plistSha256: 'a'.repeat(64),
+        configSha256: 'b'.repeat(64),
+      };
+    },
+    async launchAgentInstall(plistSha256, configSha256) {
+      calls.push(`launch-agent-install:${plistSha256}:${configSha256}`);
+      return { installed: true as const, loaded: true as const };
+    },
+    async launchAgentUninstall() {
+      calls.push('launch-agent-uninstall');
+      return { installed: false as const, loaded: false as const };
+    },
+    async launchAgentStatus() {
+      calls.push('launch-agent-status');
+      return { installed: false, loaded: false };
+    },
+    async shadowAcceptanceStart() {
+      calls.push('shadow-acceptance-start');
+      return { started: true as const, startedAt: 1_000 };
+    },
+    async shadowAcceptanceFinish() {
+      calls.push('shadow-acceptance-finish');
+      return {
+        passed: true,
+        durationMs: 10_000,
+        sentReplies: 0,
+        executedIntents: 0,
+        nonShadowTasks: 0,
+        plaintextLogViolations: 0,
+        auditChainValid: true,
+        operationalReady: true,
+      };
+    },
   };
 }
 
@@ -62,6 +111,64 @@ describe('executeCli', () => {
       await executeCli(['--', 'doctor'], actions(calls), output.push.bind(output)),
     ).toBe(0);
     expect(calls).toEqual(['doctor']);
+  });
+
+  it('supports explicit shadow runs and all C09 owner operations', async () => {
+    const calls: string[] = [];
+    const output: string[] = [];
+    const appActions = actions(calls);
+    const plistHash = 'a'.repeat(64);
+    const configHash = 'b'.repeat(64);
+
+    for (const command of [
+      ['run', '--shadow'],
+      ['run', '--once', '--shadow'],
+      ['health'],
+      ['cleanup'],
+      ['kill-switch'],
+      ['launch-agent', 'generate'],
+      ['launch-agent', 'status'],
+      ['launch-agent', 'uninstall'],
+      ['shadow-acceptance', 'start'],
+      ['shadow-acceptance', 'finish'],
+      [
+        'launch-agent',
+        'install',
+        '--reviewed-plist-sha256',
+        plistHash,
+        '--reviewed-config-sha256',
+        configHash,
+      ],
+    ]) {
+      expect(await executeCli(command, appActions, output.push.bind(output))).toBe(0);
+    }
+
+    expect(calls).toEqual([
+      'run',
+      'run-once',
+      'health',
+      'cleanup',
+      'kill-switch',
+      'launch-agent-generate',
+      'launch-agent-status',
+      'launch-agent-uninstall',
+      'shadow-acceptance-start',
+      'shadow-acceptance-finish',
+      `launch-agent-install:${plistHash}:${configHash}`,
+    ]);
+  });
+
+  it('requires both review hashes before a LaunchAgent install', async () => {
+    const calls: string[] = [];
+    const output: string[] = [];
+    expect(
+      await executeCli(
+        ['launch-agent', 'install', '--reviewed-plist-sha256', 'a'.repeat(64)],
+        actions(calls),
+        output.push.bind(output),
+      ),
+    ).toBe(2);
+    expect(calls).toEqual([]);
   });
 
   it('does not expose thrown error messages', async () => {

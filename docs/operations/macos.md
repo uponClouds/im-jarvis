@@ -1,0 +1,133 @@
+# macOS 本机运维手册
+
+本手册用于 `mac-local` 的 shadow-first 部署。LaunchAgent 只能在 C09 验收通过、且
+OWNER 审核本机配置与生成的 plist 后安装。生成命令不会安装或启动任何服务。
+
+## 1. 本机配置
+
+在仓库外准备配置文件、状态目录和 Codex 专用登录目录。不要复用日常 Codex 登录
+目录，也不要把登录文件、Lark profile 内容或真实会话 ID 放进仓库。
+
+运行前设置以下环境变量；这些变量只含路径或 profile 名，不含令牌：
+
+```sh
+export IM_STEWARD_CONFIG_FILE='<absolute-config-path>'
+export IM_STEWARD_STATE_DIR='<absolute-state-directory>'
+export IM_STEWARD_MIGRATIONS_DIR="$PWD/db/migrations"
+export IM_STEWARD_CODEX_HOME='<absolute-dedicated-codex-home>'
+export IM_STEWARD_LARK_PROFILE='<owner-profile-name>'
+```
+
+本机配置必须保持：
+
+- `active_profile: mac-local`；
+- `mode.global: shadow`，所有 override 也为 `shadow`；
+- `reply.enabled: false`；
+- `agent.codex.version` 等于 `codex --version` 中的版本号；
+- `agent.codex.egress_allow_domains` 是 P21 得到的精确 hostname 集合，不含通配符；
+- `host.profiles.mac-local.read_allow` 只含 OWNER 审核过的只读目录，默认空数组。
+
+升级 macOS、Codex、认证方式或出口区域后，旧版本绑定失效，必须重跑 P10/P21 和
+Seatbelt 自检。
+
+## 2. 发布前诊断
+
+```sh
+pnpm check
+pnpm im-steward -- migrate
+pnpm im-steward -- doctor
+```
+
+`doctor` 只输出布尔状态、计数和固定告警码，不输出身份详情、命令原始输出或凭据。
+发布门要求 `ready: true`，并逐项检查：配置、迁移、审计链、Lark user 身份、Codex
+专用登录、Codex 版本绑定、Seatbelt 自检新鲜度、出口白名单和单主租约。
+生产组合根未注入真实 shadow worker 时还会返回 `runtime_worker_unconfigured`，并拒绝
+验收与 LaunchAgent 安装；不能用空 worker 绕过该发布门。
+
+还应按各探针 README 完成真实验证：
+
+- `probes/p01-lark-history/README.md`：只读 Lark 拉取；
+- `probes/p10-macos-seatbelt-provider/README.md`：真实 Seatbelt 八项自检与合成 Codex turn；
+- `probes/p21-codex-egress-domains/README.md`：冻结精确出口域名。
+
+探针输出只记录结构化结论，不要把真实 ID、账号信息、路径或原始响应复制进仓库。
+
+## 3. 前台 shadow 验收
+
+先登记验收起点：
+
+```sh
+sh scripts/macos-shadow-acceptance.sh start
+pnpm im-steward -- run --shadow
+```
+
+保持前台运行至少 8 小时，覆盖一个完整工作时段。需要停止时发送 `SIGINT` 或
+`SIGTERM`；运行时会停止接收新任务、逆序关闭组件并释放实例租约。然后执行：
+
+```sh
+sh scripts/macos-shadow-acceptance.sh finish
+```
+
+只有结果满足下列全部条件才算通过：
+
+- `passed: true` 且 `operationalReady: true`；
+- `sentReplies: 0`；
+- `executedIntents: 0`、`nonShadowTasks: 0`；
+- `plaintextLogViolations: 0`；
+- `auditChainValid: true`。
+
+验收器只读取结构化日志；任意非 JSON 行、或未经 `[TEXT len=N]` 处理的正文键都会使
+验收失败。
+
+## 4. 生成、审核与安装 LaunchAgent
+
+验收通过后生成草稿：
+
+```sh
+pnpm im-steward -- launch-agent generate
+```
+
+输出包含配置与 plist 的 SHA-256。草稿位于状态目录的 `launch-agent/` 子目录；此时
+`~/Library/LaunchAgents` 未被修改，服务也未启动。OWNER 应检查：
+
+- plist 仅运行绝对路径的 Node 与编译入口；
+- 参数固定为 `run --shadow`；
+- 环境中只有路径、profile 名和固定 PATH，没有令牌；
+- stdout/stderr 仅写状态目录下的 JSONL；
+- 配置仍满足第 1 节的安全默认值。
+
+审核完成后，把生成命令输出的两个哈希原样传给安装命令：
+
+```sh
+pnpm im-steward -- launch-agent install \
+  --reviewed-plist-sha256 '<plist-sha256>' \
+  --reviewed-config-sha256 '<config-sha256>'
+```
+
+安装命令会重新计算两个哈希并再次要求 `doctor.ready: true`；任一变化都会拒绝。安装
+使用当前用户的 `launchctl bootstrap gui/<uid>` 与 `kickstart`，不使用 `sudo`。
+
+```sh
+pnpm im-steward -- launch-agent status
+pnpm im-steward -- launch-agent uninstall
+```
+
+卸载只对精确的用户级 plist 执行 `bootout`，成功后删除该文件，不删除配置、状态库
+或日志。
+
+## 5. 日常健康、清理与紧急停止
+
+```sh
+pnpm im-steward -- health
+pnpm im-steward -- cleanup
+pnpm im-steward -- kill-switch
+```
+
+`health` 写入脱敏的 `health.json`，告警覆盖 Lark token/身份失效、Codex 专用登录、
+版本漂移、Seatbelt 自检过期、出口白名单、实例租约和过期审批积压。`cleanup` 按配置
+的保留天数（默认 7 天）清理过期消息，轮换 5 MiB 以上 JSONL 并删除过期轮换文件；
+审计哈希链永不删除。
+
+Kill Switch 会原子取消全部 `AWAITING_*` 任务、撤销未撤销 grant，并将持久状态标记
+为 `enabled`；`UNCERTAIN` 保持不变，必须人工核实现实状态。紧急情况下随后执行
+`launch-agent uninstall`，并保留数据库和日志用于审计。
