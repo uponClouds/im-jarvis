@@ -1,0 +1,411 @@
+export type JsonObject = Record<string, unknown>;
+type RequestId = number | string;
+
+export interface AppServerConnection {
+  send(message: JsonObject): void;
+  onMessage(listener: (message: unknown) => void): void;
+  onClose(listener: (error: Error) => void): void;
+  close(): Promise<void>;
+}
+
+export interface SafeCodexEvent {
+  method: string;
+  itemType?: string;
+  status?: string;
+  server?: string;
+  tool?: string;
+}
+
+export interface CodexTurnCompletion {
+  status: string;
+  agentMessage: string | null;
+  events: SafeCodexEvent[];
+}
+
+interface PendingRequest {
+  method: string;
+  resolve(value: unknown): void;
+  reject(error: Error): void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface TurnWaiter {
+  resolve(value: CodexTurnCompletion): void;
+  reject(error: Error): void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+const PASSIVE_ITEM_TYPES = new Set([
+  'userMessage',
+  'agentMessage',
+  'plan',
+  'reasoning',
+  'contextCompaction',
+]);
+
+function isObject(value: unknown): value is JsonObject {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function turnKey(threadId: string, turnId: string): string {
+  return `${threadId}\0${turnId}`;
+}
+
+function responseId(value: unknown): RequestId | undefined {
+  return typeof value === 'string' || typeof value === 'number'
+    ? value
+    : undefined;
+}
+
+export class AppServerProtocolClient {
+  private nextRequestId = 1;
+  private fatalError: Error | undefined;
+  private readonly pending = new Map<RequestId, PendingRequest>();
+  private readonly waiters = new Map<string, TurnWaiter>();
+  private readonly completions = new Map<string, CodexTurnCompletion>();
+  private readonly events = new Map<string, SafeCodexEvent[]>();
+  private readonly agentMessages = new Map<string, string>();
+  private readonly enabledTools: ReadonlySet<string>;
+
+  constructor(
+    private readonly connection: AppServerConnection,
+    private readonly contract: {
+      gatewayServer: string;
+      enabledTools: readonly string[];
+    },
+  ) {
+    this.enabledTools = new Set(contract.enabledTools);
+    connection.onMessage((message) => this.handleMessage(message));
+    connection.onClose((error) => this.failAll(error));
+  }
+
+  async initialize(timeoutMs: number): Promise<void> {
+    await this.request(
+      'initialize',
+      {
+        clientInfo: {
+          name: 'im_steward',
+          title: 'IM Steward',
+          version: '0.0.0',
+        },
+        capabilities: {
+          experimentalApi: false,
+          requestAttestation: false,
+        },
+      },
+      timeoutMs,
+    );
+    this.connection.send({ method: 'initialized', params: {} });
+  }
+
+  async startThread(cwd: string, timeoutMs: number): Promise<string> {
+    const result = await this.request(
+      'thread/start',
+      {
+        approvalPolicy: 'never',
+        approvalsReviewer: 'user',
+        cwd,
+        dynamicTools: [],
+        environments: [],
+        ephemeral: true,
+        runtimeWorkspaceRoots: [cwd],
+        sandbox: 'read-only',
+      },
+      timeoutMs,
+    );
+    if (
+      !isObject(result) ||
+      !isObject(result.thread) ||
+      typeof result.thread.id !== 'string'
+    ) {
+      throw new Error('invalid app-server thread/start response');
+    }
+    return result.thread.id;
+  }
+
+  async resumeThread(
+    threadId: string,
+    cwd: string,
+    timeoutMs: number,
+  ): Promise<string> {
+    const result = await this.request(
+      'thread/resume',
+      {
+        approvalPolicy: 'never',
+        approvalsReviewer: 'user',
+        cwd,
+        runtimeWorkspaceRoots: [cwd],
+        sandbox: 'read-only',
+        threadId,
+      },
+      timeoutMs,
+    );
+    if (
+      !isObject(result) ||
+      !isObject(result.thread) ||
+      typeof result.thread.id !== 'string'
+    ) {
+      throw new Error('invalid app-server thread/resume response');
+    }
+    return result.thread.id;
+  }
+
+  async startTurn(
+    threadId: string,
+    prompt: string,
+    outputSchema: JsonObject,
+    timeoutMs: number,
+  ): Promise<string> {
+    const result = await this.request(
+      'turn/start',
+      {
+        threadId,
+        input: [{ type: 'text', text: prompt, text_elements: [] }],
+        outputSchema,
+      },
+      timeoutMs,
+    );
+    if (
+      !isObject(result) ||
+      !isObject(result.turn) ||
+      typeof result.turn.id !== 'string'
+    ) {
+      throw new Error('invalid app-server turn/start response');
+    }
+    return result.turn.id;
+  }
+
+  async interruptTurn(
+    threadId: string,
+    turnId: string,
+    timeoutMs: number,
+  ): Promise<void> {
+    await this.request('turn/interrupt', { threadId, turnId }, timeoutMs);
+  }
+
+  waitForTurn(
+    threadId: string,
+    turnId: string,
+    timeoutMs: number,
+  ): Promise<CodexTurnCompletion> {
+    if (this.fatalError !== undefined) return Promise.reject(this.fatalError);
+    const key = turnKey(threadId, turnId);
+    const existing = this.completions.get(key);
+    if (existing !== undefined) return Promise.resolve(existing);
+    if (this.waiters.has(key)) {
+      return Promise.reject(new Error('turn waiter already exists'));
+    }
+    return new Promise((resolve, reject) => {
+      const waiter: TurnWaiter = {
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          this.waiters.delete(key);
+          reject(new Error('timed out waiting for turn/completed'));
+        }, timeoutMs),
+      };
+      this.waiters.set(key, waiter);
+    });
+  }
+
+  async close(): Promise<void> {
+    await this.connection.close();
+  }
+
+  private request(
+    method: string,
+    params: JsonObject,
+    timeoutMs: number,
+  ): Promise<unknown> {
+    if (this.fatalError !== undefined) return Promise.reject(this.fatalError);
+    const id = this.nextRequestId;
+    this.nextRequestId += 1;
+    return new Promise((resolve, reject) => {
+      const pending: PendingRequest = {
+        method,
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          this.pending.delete(id);
+          reject(new Error(`app-server request timed out: ${method}`));
+        }, timeoutMs),
+      };
+      this.pending.set(id, pending);
+      try {
+        this.connection.send({ id, method, params });
+      } catch {
+        clearTimeout(pending.timer);
+        this.pending.delete(id);
+        reject(new Error(`app-server request failed: ${method}`));
+      }
+    });
+  }
+
+  private handleMessage(value: unknown): void {
+    if (!isObject(value)) {
+      this.failAll(new Error('invalid app-server message'));
+      return;
+    }
+    const id = responseId(value.id);
+    const method = typeof value.method === 'string' ? value.method : undefined;
+    if (id !== undefined && method !== undefined) {
+      this.handleServerRequest(id, method);
+      return;
+    }
+    if (id !== undefined) {
+      const pending = this.pending.get(id);
+      if (pending === undefined) return;
+      this.pending.delete(id);
+      clearTimeout(pending.timer);
+      if (value.error !== undefined) {
+        pending.reject(
+          new Error(`app-server request returned an error: ${pending.method}`),
+        );
+      } else {
+        pending.resolve(value.result);
+      }
+      return;
+    }
+    if (method === undefined || !isObject(value.params)) {
+      this.failAll(new Error('invalid app-server message'));
+      return;
+    }
+    if (method === 'item/started' || method === 'item/completed') {
+      this.handleItem(method, value.params);
+      return;
+    }
+    if (method === 'turn/completed') {
+      this.handleTurnCompleted(value.params);
+    }
+  }
+
+  private handleServerRequest(id: RequestId, method: string): void {
+    if (
+      method === 'item/commandExecution/requestApproval' ||
+      method === 'item/fileChange/requestApproval'
+    ) {
+      this.connection.send({ id, result: { decision: 'decline' } });
+      return;
+    }
+    if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
+      this.connection.send({
+        id,
+        result: {
+          decision: { denied: { rejection: 'policy_denied' } },
+        },
+      });
+      return;
+    }
+    if (method === 'item/permissions/requestApproval') {
+      this.connection.send({
+        id,
+        result: { permissions: {}, scope: 'turn' },
+      });
+      return;
+    }
+    this.connection.send({
+      id,
+      error: { code: -32_601, message: 'unsupported request' },
+    });
+    this.failAll(new Error('app-server requested an unsupported local tool'));
+  }
+
+  private handleItem(method: string, params: JsonObject): void {
+    const threadId = params.threadId;
+    const turnId = params.turnId;
+    const item = params.item;
+    if (
+      typeof threadId !== 'string' ||
+      typeof turnId !== 'string' ||
+      !isObject(item) ||
+      typeof item.type !== 'string'
+    ) {
+      this.failAll(new Error('invalid app-server item notification'));
+      return;
+    }
+    const key = turnKey(threadId, turnId);
+    let safe: SafeCodexEvent;
+    if (item.type === 'mcpToolCall') {
+      if (
+        item.server !== this.contract.gatewayServer ||
+        typeof item.tool !== 'string' ||
+        typeof item.status !== 'string' ||
+        !this.enabledTools.has(item.tool)
+      ) {
+        this.failAll(new Error('gateway MCP contract violation'));
+        return;
+      }
+      safe = {
+        method,
+        itemType: item.type,
+        status: item.status,
+        server: item.server,
+        tool: item.tool,
+      };
+    } else if (PASSIVE_ITEM_TYPES.has(item.type)) {
+      safe = { method, itemType: item.type };
+      if (item.type === 'agentMessage' && typeof item.text === 'string') {
+        this.agentMessages.set(key, item.text);
+      }
+    } else {
+      this.failAll(new Error(`Codex local tool contract violation: ${item.type}`));
+      return;
+    }
+    const events = this.events.get(key) ?? [];
+    events.push(safe);
+    this.events.set(key, events);
+  }
+
+  private handleTurnCompleted(params: JsonObject): void {
+    const threadId = params.threadId;
+    const turn = params.turn;
+    if (
+      typeof threadId !== 'string' ||
+      !isObject(turn) ||
+      typeof turn.id !== 'string' ||
+      typeof turn.status !== 'string'
+    ) {
+      this.failAll(new Error('invalid turn/completed notification'));
+      return;
+    }
+    const key = turnKey(threadId, turn.id);
+    if (Array.isArray(turn.items)) {
+      for (const item of turn.items) {
+        this.handleItem('item/completed', {
+          threadId,
+          turnId: turn.id,
+          item,
+        });
+        if (this.fatalError !== undefined) return;
+      }
+    }
+    const events = this.events.get(key) ?? [];
+    events.push({ method: 'turn/completed', status: turn.status });
+    const completion: CodexTurnCompletion = {
+      status: turn.status,
+      agentMessage: this.agentMessages.get(key) ?? null,
+      events,
+    };
+    this.completions.set(key, completion);
+    const waiter = this.waiters.get(key);
+    if (waiter !== undefined) {
+      this.waiters.delete(key);
+      clearTimeout(waiter.timer);
+      waiter.resolve(completion);
+    }
+  }
+
+  private failAll(error: Error): void {
+    if (this.fatalError === undefined) this.fatalError = error;
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.pending.clear();
+    for (const waiter of this.waiters.values()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(error);
+    }
+    this.waiters.clear();
+  }
+}
