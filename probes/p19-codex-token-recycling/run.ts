@@ -2,7 +2,7 @@
  * 运行者：OWNER
  * 凭据：OWNER 显式提供独立登录 auth.json；不得使用日常 Codex 登录文件。
  */
-import { execFile } from 'node:child_process';
+import { spawn, type SpawnOptions } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmod,
@@ -16,9 +16,6 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
-
-const execFileAsync = promisify(execFile);
 
 interface AuthInspection {
   hashPrefix: string;
@@ -78,6 +75,25 @@ export function buildCodexArgs(): string[] {
   ];
 }
 
+export function buildCodexSpawnOptions(
+  taskRoot: string,
+  codexHome: string,
+  userHome: string,
+): SpawnOptions {
+  return {
+    cwd: taskRoot,
+    env: {
+      CODEX_HOME: codexHome,
+      HOME: userHome,
+      LANG: 'en_US.UTF-8',
+      PATH: process.env.PATH,
+    },
+    shell: false,
+    stdio: ['ignore', 'ignore', 'ignore'],
+    timeout: 120_000,
+  };
+}
+
 export function evaluateP19(iterations: IterationEvidence[]): P19Verdict {
   const failures: string[] = [];
   if (iterations.length !== 5) failures.push('expected exactly five iterations');
@@ -131,22 +147,17 @@ function expectedAuthKey(): string {
 }
 
 async function runCodex(taskRoot: string, codexHome: string, userHome: string): Promise<boolean> {
-  try {
-    await execFileAsync('codex', buildCodexArgs(), {
-      cwd: taskRoot,
-      encoding: 'utf8',
-      maxBuffer: 8 * 1024 * 1024,
-      env: {
-        CODEX_HOME: codexHome,
-        HOME: userHome,
-        LANG: 'en_US.UTF-8',
-        PATH: process.env.PATH,
-      },
+  return await new Promise<boolean>((resolveChild) => {
+    const child = spawn(
+      'codex',
+      buildCodexArgs(),
+      buildCodexSpawnOptions(taskRoot, codexHome, userHome),
+    );
+    child.once('error', () => resolveChild(false));
+    child.once('close', (code, signal) => {
+      resolveChild(code === 0 && signal === null);
     });
-    return true;
-  } catch {
-    return false;
-  }
+  });
 }
 
 async function main(): Promise<void> {

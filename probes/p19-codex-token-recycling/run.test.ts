@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   buildCodexArgs,
+  buildCodexSpawnOptions,
   evaluateP19,
   inspectAuthFile,
   type IterationEvidence,
@@ -50,6 +51,19 @@ describe('P19 Codex token recycling probe', () => {
       'read-only',
       'Return exactly the text synthetic-ok. Do not use tools.',
     ]);
+  });
+
+  it('closes stdin and bounds every Codex run', () => {
+    expect(buildCodexSpawnOptions('/synthetic/task', '/synthetic/codex', '/synthetic/home')).toMatchObject({
+      cwd: '/synthetic/task',
+      shell: false,
+      stdio: ['ignore', 'ignore', 'ignore'],
+      timeout: 120_000,
+      env: {
+        CODEX_HOME: '/synthetic/codex',
+        HOME: '/synthetic/home',
+      },
+    });
   });
 
   it('requires five successful iterations with valid auth structure', () => {

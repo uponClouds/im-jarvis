@@ -13,6 +13,7 @@
 1. 把 master `auth.json` 复制到新的临时 `CODEX_HOME`；
 2. 记录复制前 SHA-256 前 8 位，并只检查预期顶层 JSON key 是否存在；
 3. 用独立 `HOME` / `CODEX_HOME` 执行一次 `codex exec --ephemeral --sandbox read-only`；
+   stdin 显式关闭，单轮上限 120 秒；
 4. 记录运行后哈希与 key 布尔值；
 5. 原子回收任务副本，更新临时 master；
 6. 删除该轮任务目录，再开始下一轮。
