@@ -50,7 +50,11 @@ importers:
 
   packages/approval: {}
 
-  packages/connectors/lark: {}
+  packages/connectors/lark:
+    dependencies:
+      '@im-steward/core':
+        specifier: workspace:*
+        version: link:../../core
 
   packages/core:
     dependencies:
