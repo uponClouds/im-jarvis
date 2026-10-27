@@ -8,12 +8,20 @@
     "node": ">=20"
   },
   "scripts": {
+    "build:runtime": "tsc --project packages/app/tsconfig.json",
     "build:private-data": "tsc --project tsconfig.check-private-data.json",
     "check:private-data": "pnpm build:private-data && node .build/scripts/check_private_data.js",
-    "check": "pnpm typecheck && pnpm lint && pnpm test && pnpm check:private-data",
+    "check": "pnpm typecheck && pnpm build:runtime && pnpm lint && pnpm test && pnpm check:private-data",
+    "im-steward": "pnpm build:runtime && node .build/runtime/packages/app/src/main.js",
     "lint": "eslint . --ext .ts --max-warnings 0",
+    "start": "pnpm im-steward -- run",
     "test": "vitest run",
     "typecheck": "tsc --project tsconfig.base.json --noEmit"
+  },
+  "dependencies": {
+    "ajv": "^8.17.1",
+    "better-sqlite3": "^12.11.1",
+    "yaml": "^2.7.0"
   },
   "devDependencies": {
     "@types/node": "^20.17.10",

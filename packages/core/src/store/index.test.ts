@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   createStore,
   openDatabase,
+  openReadOnlyDatabase,
   runMigrations,
   type MessageInput,
   type SqliteDatabase,
@@ -155,6 +156,22 @@ describe('openDatabase', () => {
     expect(database.pragma('journal_mode', { simple: true })).toBe('wal');
     expect(database.pragma('foreign_keys', { simple: true })).toBe(1);
     expect(database.pragma('busy_timeout', { simple: true })).toBeGreaterThan(0);
+  });
+
+  it('opens an existing database read-only and refuses to create a missing one', () => {
+    const directory = temporaryDirectory();
+    const filename = join(directory, 'state.sqlite');
+    const writable = trackedDatabase(filename);
+    runMigrations(writable, projectMigrations);
+    writable.close();
+
+    const readonly = openReadOnlyDatabase(filename);
+    openDatabases.push(readonly);
+    expect(
+      readonly.prepare('SELECT COUNT(*) AS count FROM schema_migrations').get(),
+    ).toEqual({ count: 1 });
+    expect(() => readonly.exec('CREATE TABLE forbidden (id INTEGER)')).toThrow();
+    expect(() => openReadOnlyDatabase(join(directory, 'missing.sqlite'))).toThrow();
   });
 });
 

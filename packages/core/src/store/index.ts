@@ -101,6 +101,18 @@ export function openDatabase(filename: string): SqliteDatabase {
   }
 }
 
+export function openReadOnlyDatabase(filename: string): SqliteDatabase {
+  const database = new Database(filename, { fileMustExist: true, readonly: true });
+  try {
+    database.pragma('foreign_keys = ON');
+    database.pragma('busy_timeout = 5000');
+    return database;
+  } catch (error) {
+    database.close();
+    throw error;
+  }
+}
+
 export function runMigrations(database: SqliteDatabase, directory: string): string[] {
   database.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
