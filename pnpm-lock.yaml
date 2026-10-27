@@ -72,7 +72,17 @@ importers:
         specifier: ^9.6.0
         version: 9.6.0
 
-  packages/gateway: {}
+  packages/gateway:
+    dependencies:
+      '@im-steward/core':
+        specifier: workspace:*
+        version: link:../core
+      '@im-steward/policy':
+        specifier: workspace:*
+        version: link:../policy
+      ajv:
+        specifier: ^8.17.1
+        version: 8.20.0
 
   packages/policy: {}
 
