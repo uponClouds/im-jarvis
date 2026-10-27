@@ -192,6 +192,24 @@ describe('Responder', () => {
     ).get()).toEqual({ state: 'DONE' });
   });
 
+  it('does not treat an awaiting task without a bound approval as owner authorization', async () => {
+    const state = setup({ ownerActive: true, now: 900_000 });
+    state.database.prepare(
+      `UPDATE tasks SET state = 'AWAITING_REPLY_APPROVAL' WHERE id = 'task-1'`,
+    ).run();
+
+    await expect(state.responder.send({
+      taskId: 'task-1',
+      replyId: 'reply-1',
+      conversationId: 'conversation-1',
+      requesterIsBot: false,
+      text: 'Synthetic answer',
+      signal: new AbortController().signal,
+    })).resolves.toEqual({ status: 'owner_active' });
+
+    expect(state.sendCard).not.toHaveBeenCalled();
+  });
+
   it('marks an unknown send outcome UNCERTAIN and never automatically replays it', async () => {
     const state = setup({ transportError: true });
     const input = {

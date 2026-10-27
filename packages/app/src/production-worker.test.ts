@@ -164,48 +164,49 @@ describe('production shadow worker composition', () => {
   it('sends an L0 draft only to the owner approval Bot in ask mode', async () => {
     const runtime = context('ask');
     const commands: string[][] = [];
-    const outputs = [
-      JSON.stringify({
-        ok: true,
-        data: {
-          chats: [{
-            chat_id: 'oc_synthetic_dm',
-            chat_mode: 'p2p',
-            chat_status: 'normal',
-          }],
-        },
-        meta: { pagination: { complete: true } },
-      }),
-      JSON.stringify({
-        ok: true,
-        data: {
-          items: [{
-            message_id: 'om_synthetic_message',
-            chat_id: 'oc_synthetic_dm',
-            msg_type: 'text',
-            create_time: '1792922400',
-            sender: {
-              id: 'ou_synthetic_requester',
-              sender_type: 'user',
-              tenant_key: 'tenant_synthetic',
-            },
-            body: { content: '{"text":"What is the synthetic status?"}' },
-          }],
-          has_more: false,
-        },
-      }),
-      JSON.stringify({ ok: true, data: { items: [], has_more: false } }),
-      JSON.stringify({
-        ok: true,
-        data: { message_id: 'om_synthetic_approval_card' },
-      }),
-    ];
     const transport: LarkCliTransport = {
       async execute(args) {
         commands.push([...args]);
-        const output = outputs.shift();
-        if (output === undefined) throw new Error('synthetic output exhausted');
-        return output;
+        if (args.includes('+chat-list')) {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              chats: [{
+                chat_id: 'oc_synthetic_dm',
+                chat_mode: 'p2p',
+                chat_status: 'normal',
+              }],
+            },
+            meta: { pagination: { complete: true } },
+          });
+        }
+        if (args.includes('/open-apis/im/v1/messages')) {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              items: [{
+                message_id: 'om_synthetic_message',
+                chat_id: 'oc_synthetic_dm',
+                msg_type: 'text',
+                create_time: '1792922400',
+                sender: {
+                  id: 'ou_synthetic_requester',
+                  sender_type: 'user',
+                  tenant_key: 'tenant_synthetic',
+                },
+                body: { content: '{"text":"What is the synthetic status?"}' },
+              }],
+              has_more: false,
+            },
+          });
+        }
+        if (args.includes('+messages-send')) {
+          return JSON.stringify({
+            ok: true,
+            data: { message_id: 'om_synthetic_approval_card' },
+          });
+        }
+        throw new Error('unexpected synthetic Lark command');
       },
       stream: () => async function* () {}(),
     };

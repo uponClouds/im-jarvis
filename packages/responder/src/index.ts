@@ -37,6 +37,8 @@ interface ReplyRow {
   conv_id: string;
   state: string;
   send_attempts: number;
+  task_mode: string;
+  task_state: string;
 }
 
 const secretPatterns = [
@@ -271,6 +273,7 @@ export class Responder {
       return { status: 'uncertain_no_replay' };
     }
     if (row.state !== 'approved') return { status: 'not_sendable' };
+    const ownerApproved = this.hasBoundOwnerApproval(row);
     const card = buildReplyCard(input.text, this.options.mark);
     const paused = this.pauseUntil(input.conversationId, now);
     if (paused !== null) return { status: 'loop_paused', until: paused };
@@ -307,7 +310,7 @@ export class Responder {
     } catch {
       return { status: 'owner_activity_unavailable' };
     }
-    if (ownerActive) {
+    if (ownerActive && !ownerApproved) {
       const hold = this.options.database.transaction(() => {
         this.options.database.prepare(
           `UPDATE replies SET state = 'held_owner_active'
@@ -329,6 +332,17 @@ export class Responder {
         now,
       );
       return { status: 'owner_active' };
+    }
+    if (ownerActive) {
+      appendAudit(
+        this.options.database,
+        {
+          kind: 'reply.owner_active_approved',
+          refId: input.taskId,
+          payload: { action: 'authorized_by_bound_owner_approval' },
+        },
+        now,
+      );
     }
 
     const idempotencyKey = safeIdentifier(
@@ -435,12 +449,32 @@ export class Responder {
   private reply(replyId: string): ReplyRow | undefined {
     return this.options.database
       .prepare<[string], ReplyRow>(
-        `SELECT r.id, r.task_id, t.conv_id, r.state, r.send_attempts
+        `SELECT r.id, r.task_id, t.conv_id, r.state, r.send_attempts,
+                t.mode AS task_mode, t.state AS task_state
          FROM replies r
          JOIN tasks t ON t.id = r.task_id
          WHERE r.id = ?`,
       )
       .get(replyId);
+  }
+
+  private hasBoundOwnerApproval(row: ReplyRow): boolean {
+    if (
+      row.task_mode !== 'ask' ||
+      row.task_state !== 'AWAITING_REPLY_APPROVAL'
+    ) {
+      return false;
+    }
+    return this.options.database.prepare<
+      [string, string],
+      { found: number }
+    >(
+      `SELECT 1 AS found
+       FROM approvals
+       WHERE task_id = ? AND reply_id = ? AND kind = 'reply'
+         AND state = 'approved' AND decided_at IS NOT NULL
+       LIMIT 1`,
+    ).get(row.task_id, row.id)?.found === 1;
   }
 
   private pauseUntil(conversationId: string, now: number): number | null {

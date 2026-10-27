@@ -231,6 +231,25 @@ describe('ShadowOrchestrator end-to-end', () => {
     });
   });
 
+  it('requires approval instead of holding an ask-mode draft when the owner is active', async () => {
+    const issue = vi.fn(async () => undefined);
+    const state = harness({
+      mode: 'ask',
+      ownerActive: true,
+      issueReplyApproval: issue,
+    });
+
+    const result = await state.orchestrator.runOnce(new AbortController().signal);
+
+    expect(result).toMatchObject({
+      approvalRequested: 1,
+      heldOwnerActive: 0,
+      planned: 1,
+      remoteWriteCount: 1,
+    });
+    expect(issue).toHaveBeenCalledOnce();
+  });
+
   it('never creates an approval request for an L4 proposal', async () => {
     const issue = vi.fn(async () => undefined);
     const state = harness({
@@ -273,7 +292,7 @@ describe('ShadowOrchestrator end-to-end', () => {
     expect(state.plan).not.toHaveBeenCalled();
   });
 
-  it('holds planning when the owner has already been active', async () => {
+  it('holds shadow planning when the owner has already been active', async () => {
     const state = harness({ ownerActive: true });
     const result = await state.orchestrator.runOnce(new AbortController().signal);
 

@@ -481,7 +481,8 @@ interface IMConnector {
 - 一个 `Task` 对应一个或多个合并后的请求，驱动第 5 节状态机。
 - 并发：全局上限；同一请求者、同一会话串行。
 - 幂等键：`task_id + step_index`；网关要求每次副作用调用带幂等键，重复请求返回缓存结果。
-- 主人忙碌窗口内，对该会话的任务保持 `HELD_OWNER_ACTIVE`，窗口结束后重新评估。
+- 主人忙碌窗口内，`ask` 任务继续生成草稿，但必须取得绑定该草稿的 OWNER 回复审批
+  才能发送；非 `ask` 任务保持 `HELD_OWNER_ACTIVE`，窗口结束后重新评估。
 
 ### 3.5 Agent Adapter
 
@@ -587,7 +588,7 @@ Agent 输出：
 RECEIVED → TRIAGED ─┬→ DROPPED
                     ├→ NOTIFY_ONLY
                     ├→ BLOCKED（L4 或 hold，告警）
-                    ├→ HELD_OWNER_ACTIVE（主人刚发言，窗口后重评）
+                    ├→ HELD_OWNER_ACTIVE（非 ask；主人刚发言，窗口后重评）
                     └→ PLANNING ─┬→ NEEDS_INFO → (请求者答复 → PLANNING)
                                  └→ PLANNED → RISK_REVIEWED
                                        ├→ (无写意图) → REPLY_DECISION
@@ -767,8 +768,9 @@ Seatbelt 骨架（放行项在 M0 用日志逐项调试）：
 同事私聊 → poll → Ingest 去重 → Triage(intent=question)
 → Orchestrator 建任务 → 沙箱自检通过 → Agent[plan]：im.read_context、fs.read（白名单内）
 → im.propose_reply 提交草稿 → Responder 自检
-→ ownerActivity 检查（主人未发言）→ 机器人向主人发草稿卡片
-→ 主人点「发送」→ 以主人身份发送（带 Agent Reply）→ 审计
+→ 机器人向主人发草稿卡片（主人活跃窗口内也照常生成并送审）
+→ 主人点「发送」→ ownerActivity 与绑定审批复核 → 以主人身份发送（带 Agent Reply）
+→ 审计
 ```
 
 **8.2 权限申请（首批，无上游）**
@@ -815,7 +817,7 @@ Triage(intent=permission) → Agent[plan] 校验信息完整性与重复授权
 | token 刷新 | refresh\_token 自动续期，失败时机器人通知重新授权 | 过期窗口与告警 |
 | 离线补拉 | 每会话持久化游标；启动时按重叠时间窗口拉取 | P16 实测休眠 30 分钟不丢不重；落库成功后才推进游标 |
 | 群聊 @ 识别 | 解析 mentions 匹配主人 open\_id，兼容 @all | 文本中的 @ 占位格式 |
-| 主人是否已发言 | `ownerActivity` 使用原始 API 查询最近消息 | P14 已验证 15 分钟包含起点边界，展示型快捷命令的分钟时间戳不可用于判定 |
+| 主人是否已发言 | `ownerActivity` 使用原始 API 查询最近消息；`ask` 在活跃窗口内继续生成草稿，但发送必须有绑定的 OWNER 回复审批 | P14 已验证 15 分钟包含起点边界，展示型快捷命令的分钟时间戳不可用于判定 |
 
 参考项目 sheepdog（Apache-2.0）的做法也是本人身份每分钟轮询、机器人身份实时收事件，并以本人身份发带小字标记的卡片，这支持上述方案可行，但仍须在你的租户与权限下实测。
 

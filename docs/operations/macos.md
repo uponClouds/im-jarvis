@@ -81,8 +81,10 @@ reply:
 `ask` 的每一条非空草稿（包括 L0/L1）都会先由 Gentle's Bot 私聊发送 Card 2.0
 审批卡。只有 OWNER open_id 对绑定卡片执行“Send reply”，且 task、草稿哈希、卡片
 message ID、一次性 nonce 和有效期均匹配时，Responder 才会再次检查 owner activity
-与实例租约，然后以 user 身份发送带 `Agent Reply` 标记的回复。“Discard”、过期、
-重复点击、非 OWNER 点击、草稿变化或 L4 都不会发送。`auto` 尚未实现并会被启动门拒绝。
+与实例租约，然后以 user 身份发送带 `Agent Reply` 标记的回复。主人处于活跃窗口时
+仍会生成草稿并送审，但只有上述绑定审批可以授权发送；不会自动发送。“Discard”、
+过期、重复点击、非 OWNER 点击、草稿变化或 L4 都不会发送。`auto` 尚未实现并会被
+启动门拒绝。
 
 升级 macOS、Codex、认证方式或出口区域后，旧版本绑定失效，必须重跑 P10/P21 和
 Seatbelt 自检。

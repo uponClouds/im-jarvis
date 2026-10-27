@@ -8,7 +8,7 @@ import { ReplyApprovalController } from './reply-approval-controller.js';
 
 const migrations = new URL('../../../db/migrations/', import.meta.url).pathname;
 
-async function setup() {
+async function setup(input: { ownerActive?: boolean } = {}) {
   const database = openDatabase(':memory:');
   runMigrations(database, migrations);
   database.prepare(
@@ -62,7 +62,9 @@ async function setup() {
     enabled: true,
     database,
     lease,
-    ownerActivity: { check: vi.fn(async () => false) },
+    ownerActivity: {
+      check: vi.fn(async () => input.ownerActive ?? false),
+    },
     transport: { sendCard },
     now: () => 2_000,
     ownerActivityWindowMs: 900_000,
@@ -110,6 +112,24 @@ describe('ReplyApprovalController', () => {
       new AbortController().signal,
     )).resolves.toEqual({ status: 'duplicate' });
     expect(state.sendCard).toHaveBeenCalledOnce();
+  });
+
+  it('lets a bound owner approval authorize sending during the active window', async () => {
+    const state = await setup({ ownerActive: true });
+
+    await expect(state.controller.handleLine(
+      callbackLine(state.issued.callbackValue, 'approve'),
+      new AbortController().signal,
+    )).resolves.toEqual({ status: 'sent', messageId: 'sent-reply-1' });
+
+    expect(state.sendCard).toHaveBeenCalledOnce();
+    expect(state.database.prepare(
+      `SELECT state FROM tasks WHERE id = 'task-1'`,
+    ).get()).toEqual({ state: 'DONE' });
+    expect(state.database.prepare(
+      `SELECT COUNT(*) AS count FROM audit_log
+       WHERE kind = 'reply.owner_active_approved'`,
+    ).get()).toEqual({ count: 1 });
   });
 
   it('does not send when the owner discards the draft', async () => {

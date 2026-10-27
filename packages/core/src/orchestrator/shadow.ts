@@ -329,7 +329,10 @@ export class ShadowOrchestrator {
       result.blocked += 1;
       return;
     }
-    if (await this.options.ownerActivity.check(batch, signal)) {
+    if (
+      this.options.mode !== 'ask' &&
+      await this.options.ownerActivity.check(batch, signal)
+    ) {
       this.move(taskId, 'TRIAGED', 'hold_owner_active');
       result.heldOwnerActive += 1;
       return;
