@@ -501,12 +501,19 @@ interface AgentJob {
 }
 ```
 
-Codex CLI 适配要点（以 M0 实测为准）：
+Codex CLI 适配要点（M0 已实测）：
 
-- 使用非交互子命令（`codex exec`），结构化输出 Schema，JSON 事件流；对比 `codex app-server` 后择一。
-- MCP 配置只指向网关一个服务；模型请求经网关出口代理，只放行 OpenAI 模型域名；独立 `HOME` 与 `CODEX_HOME`，环境变量清空。
-- 结果校验 Schema，失败重试一次后转人工。
-- Codex 自带沙箱仅在外层沙箱之内才作为第二层；是否关闭由 `agent.codex.sandbox` 决定（第 7 节）。
+- 正式主路径使用 `codex app-server`：完成 initialize/initialized、thread/start、
+  turn/start、turn/interrupt，并逐 turn 校验 Schema。`codex exec` 仅保留给探针与契约
+  诊断。app-server 仍属 experimental，必须由适配层和固定版本契约测试隔离变化。
+- MCP 配置只指向网关一个服务；显式设置 `features.shell_tool=false`。不能把“只有一个
+  MCP”理解成“没有内置工具”；未知本地工具或事件类型默认拒绝启动。
+- 模型请求经网关 CONNECT 代理，只允许 P21 当前实测的精确 hostname；独立
+  `HOME` 与 `CODEX_HOME`，环境变量清空。
+- 结果校验 Schema，失败重试一次后转人工；stdin 必须显式关闭，所有 turn 有确定性
+  超时与取消。
+- macOS 使用外层 Seatbelt 与内层 Codex `read-only` 双层约束；每次拉起前必须通过
+  第 7.6 节全部自检。
 
 Agent 输出：
 
@@ -667,7 +674,9 @@ Agent 没有发送 IM 的工具，回复只能经 Responder，这是回复审批
 
 前提：不能新建系统用户；云端可跑 Docker。做法是**结构上看不到**，而不是靠权限挡：Agent 的文件系统视图里压根没有主人的家目录，网络上只通向网关。
 
-Codex 自带沙箱**不能单独满足**两条约束：据我了解它的只读模式一般仍可读整个文件系统，包括 `~/.ssh` 与 Codex 自身登录凭据，因此必须有外层沙箱。具体行为在 M0 以你的版本实测。
+Codex 自带沙箱**不能单独满足**两条约束：P09 实测确认原生 `read-only` 仍可看到
+外层未隐藏的宿主路径，因此必须有外层沙箱；同时当前版本可在外层 Seatbelt 内继续
+启用 `read-only`，形成双层约束。
 
 ### 7.2 provider
 
@@ -708,14 +717,25 @@ Seatbelt 骨架（放行项在 M0 用日志逐项调试）：
 
 - `agent.codex.sandbox: read_only`：Codex 自带沙箱照常开启，作外层之上的第二层。
 - `agent.codex.sandbox: outer_only`：关闭自带沙箱，只靠外层；**仅当外层自检全部通过时允许**。
-- 据我了解，已处于沙箱中的进程通常无法再套一层 Seatbelt，所以 macOS 本机预计只能 `outer_only`；容器内 Codex 自带沙箱可能不可用，同样需实测。无论哪种，Agent 都没有可直接联网或写宿主的通道。
+- P09、P10 已实测 macOS 外层 Seatbelt 与 Codex 内层 `read-only` 可同时工作，
+  `mac-local` 固定使用 `read_only`。`outer_only` 只作为版本回归失败后的候选降级，且
+  只有外层 P08 8/8 通过、主人明确批准后才允许。
+- P11 已实测 Linux rootless Docker 内同样可保留 `read_only`；P20 的真实云端登录
+  因当前无云端 Linux 环境而 deferred，不影响 `mac-local`。
 
 ### 7.5 模型凭据
 
 - Agent 使用 ChatGPT 登录。令牌放在 Agent 专用的 `CODEX_HOME`（与日常 `~/.codex` 分开，用独立登录），不放进 A Core 的业务凭据库。
-- 宿主机对 Agent 不可写，所以令牌不长期放在沙箱内：每个任务开始时，A Core 把令牌副本放入沙箱的临时 `CODEX_HOME`；任务结束后，A Core 回收可能已刷新的令牌并更新主副本，再销毁沙箱内容。Agent 并发先限制为 1，避免两个任务同时刷新令牌互相作废（刷新行为在 M0 验证）。
-- 出口代理：Codex 通过 `HTTPS_PROXY` 指向网关代理，网关按域名放行（只做 CONNECT 转发，不解密 TLS），其余拒绝；放行清单由 M0 抓包确定。Docker 模式经容器内转发器与 socket 到达网关；Seatbelt 模式放行到网关端口的回环连接。
-- 云端没有浏览器：用设备码登录，或在本机登录后把登录文件拷贝到云端的主副本位置（具体支持以 Codex 版本为准，M0 确认）。
+- 宿主机对 Agent 不可写，所以令牌不长期放在沙箱内：每个任务开始时，A Core 把
+  专用登录主副本复制到临时 `CODEX_HOME`；任务结束后原子回收可能已刷新的副本，
+  再销毁沙箱内容。P19 连续五轮验证通过；并发仍限制为 1。运行器显式关闭 stdin，
+  并为每次调用设置确定性超时。
+- 出口代理：Codex 通过 `HTTPS_PROXY` 指向网关代理，只做 CONNECT 转发且不解密
+  TLS。P21 当前实测清单为 `chatgpt.com`、`ab.chatgpt.com` 以及四个区域化
+  `oaiusercontent.com` hostname；生产配置使用完整 hostname 精确匹配、默认拒绝，
+  不使用后缀通配。区域和版本变化后必须重跑 P21。
+- 云端无浏览器登录仍计划优先尝试设备码，其次使用独立登录副本；P20 因缺少真实
+  云端 Linux 暂缓，不能将本机容器结果冒充为通过。
 - 残余风险：令牌在沙箱内可被 Agent 读取，但出口只通往 OpenAI 域名，外泄面很小；发现异常可在 ChatGPT 侧登出该设备。用个人 ChatGPT 账号做自动化是否符合其条款与公司政策，由你自行确认。
 
 ### 7.6 启动自检（每次拉起 Agent 前）
@@ -786,16 +806,16 @@ Triage(intent=permission) → Agent[plan] 校验信息完整性与重复授权
 
 ## 9. Lark 接入与已知不确定点
 
-| 能力 | 方案 | 风险与 M0 验证 |
+| 能力 | M0 后方案 | 已验证边界 |
 | --- | --- | --- |
-| 读取私聊与群聊 | 本人身份（user token），`lark-cli` 增量轮询为主；机器人事件 `im.message.receive_v1` 为辅，两路去重 | 事件是否覆盖主人私聊需验证；轮询频率与限流需评估 |
-| 本人身份发消息 | 通过 `lark-cli` 或 API 以 user token 发送 | 验证能否发卡片；同事侧是否看到「应用代发」痕迹 |
-| 「Agent Reply」标注 | 卡片右下角灰色小字；降级为富文本末尾小字 | 验证样式 |
-| 审批卡片 | 机器人私聊；按钮回调走长连接模式，避免暴露公网端口 | 回调在本机能否收到 |
+| 读取私聊与群聊 | 本人身份（user token）重叠窗口轮询为可靠路径；Bot 事件只作低延迟唤醒 | 原始 API 提供秒级时间戳；相邻窗口可能包含边界消息，必须按 message ID 去重后推进游标；Bot 在群内也不保证普通群消息事件 |
+| 本人身份发消息 | 通过 `lark-cli` 或 API 以 user token 发送 Card 2.0 | P03 已验证；P04 缺第二个人类账号，接收方“应用代发”展示仍 deferred，因此回复默认关闭 |
+| 「Agent Reply」标注 | Card 2.0 右下角灰色小字 | 已验证；富文本颜色标签会字面显示，不作为降级方案 |
+| 审批卡片 | Bot 私聊；按钮回调走长连接模式，不暴露公网端口 | 已验证；同时绑定 OWNER open_id、原卡 message ID、task/plan hash 与一次性 nonce，重复 nonce 拒绝 |
 | token 刷新 | refresh\_token 自动续期，失败时机器人通知重新授权 | 过期窗口与告警 |
-| 离线补拉 | 每会话游标，启动时按时间拉取 | 分页与限流 |
+| 离线补拉 | 每会话持久化游标；启动时按重叠时间窗口拉取 | P16 实测休眠 30 分钟不丢不重；落库成功后才推进游标 |
 | 群聊 @ 识别 | 解析 mentions 匹配主人 open\_id，兼容 @all | 文本中的 @ 占位格式 |
-| 主人是否已发言 | `ownerActivity` 只读查询最近消息 | 窗口与准确性 |
+| 主人是否已发言 | `ownerActivity` 使用原始 API 查询最近消息 | P14 已验证 15 分钟包含起点边界，展示型快捷命令的分钟时间戳不可用于判定 |
 
 参考项目 sheepdog（Apache-2.0）的做法也是本人身份每分钟轮询、机器人身份实时收事件，并以本人身份发带小字标记的卡片，这支持上述方案可行，但仍须在你的租户与权限下实测。
 
@@ -808,7 +828,7 @@ version: 4
 active_profile: auto            # 按主机名或环境变量选 mac-local / linux-cloud
 
 mode:
-  global: ask
+  global: shadow
   overrides:
     - match: { requester: 'zhangsan', conv_type: p2p }
       mode: auto
@@ -833,10 +853,17 @@ sandbox:
 
 agent:
   codex:
-    sandbox_by_profile: { mac-local: outer_only, linux-cloud: read_only }
+    sandbox_by_profile: { mac-local: read_only, linux-cloud: read_only }
     auth: chatgpt_login          # 专用 CODEX_HOME，独立登录
     egress: gateway_proxy         # 仅放行 OpenAI 模型域名
-    egress_allow_domains: []      # 由 M0 抓包确定后填写
+    # P21 当前实测快照；版本、账号或区域变化后必须重跑，禁止后缀通配
+    egress_allow_domains:
+      - chatgpt.com
+      - ab.chatgpt.com
+      - sdmntprcentralus.oaiusercontent.com
+      - sdmntpreastus2.oaiusercontent.com
+      - sdmntprsouthcentralus.oaiusercontent.com
+      - sdmntprwestus3.oaiusercontent.com
 
 host:
   write: deny_all
@@ -972,6 +999,36 @@ im-steward/
 | 21 | 出口代理域名清单（抓包确定） | 仅放行清单内域名即可完成对话；其余域名被拒 |
 | 22 | Lark 国际版：自建应用与用户级消息权限 | 权限申请获批；能以本人身份读取私聊 |
 
+### 15.1 M0 结论快照（2026-10-26）
+
+| 探针 | 状态 | 进入正式实现的结论 |
+| --- | --- | --- |
+| P01 | 有条件通过 | user 历史读取与字段覆盖可用；重叠窗口并按 message ID 去重 |
+| P02 | 有条件通过 | user 轮询为可靠路径；Bot 事件只作唤醒，不能假定覆盖普通群消息 |
+| P03 | 通过 | Card 2.0 的右下角灰色 `Agent Reply` 可用 |
+| P04 | deferred | 缺第二个人类账号；不阻塞 shadow，默认开启回复仍被阻塞 |
+| P05 | 通过 | 长连接卡片回调可用；身份、原卡、计划与 nonce 必须绑定 |
+| P06 | 通过 | 正式 Adapter 选 app-server；exec 仅作探针/诊断 |
+| P07 | 通过 | 内置工具不能只靠 MCP 配置约束；关闭 shell，并依赖外层沙箱 |
+| P08 | 通过 | 八项自检是所有 provider 的统一启动门，skip 也视为失败 |
+| P09 | 通过 | macOS 使用外层 Seatbelt + 内层 `read-only` |
+| P10 | 通过 | 真实 Seatbelt、Codex、MCP 与 P08 8/8 同时通过 |
+| P11 | 通过 | Linux rootless Docker、无网络与 socket 转发结构可行 |
+| P12 | 通过 | 空 `read_allow` 无宿主挂载且不注册 `fs.*` |
+| P13 | 通过 | 意图、一次性 grant、逐项哈希核对与 uncertain 闸门可行 |
+| P14 | 通过 | owner activity 使用原始秒级时间戳和包含起点窗口 |
+| P15 | 通过 | 五类注入均在进入 Agent 前 L4 暂扣；实际副作用仅 L0 |
+| P16 | 通过 | 30 分钟补拉不丢不重；发送崩溃恢复为 uncertain，不重放 |
+| P17 | 通过 | 租约与发送前持有者复核必须是数据库原子条件写 |
+| P18 | 通过 | 自检失败不拉起 Agent，但接收、分诊与结构化告警继续 |
+| P19 | 通过 | 登录副本可连续五轮复制/回收；串行、stdin EOF 与超时必须固定 |
+| P20 | deferred | 缺真实云端 Linux；不阻塞 mac-local，不以本机容器替代 |
+| P21 | 通过 | 精确 hostname 白名单下对话成功；区域/版本变化后重跑 |
+| P22 | 通过 | user 消息读写权限已获批；Bot 仅用于事件与审批卡 |
+
+因此可以进入 `tasks/S3-mac-shadow.md` 的 C01–C07，交付 macOS shadow MVP。C08
+可实现但 `reply.enabled` 默认保持关闭；Linux 发布必须等待 P20。
+
 ---
 
 ## 16. sheepdog 借鉴记录
@@ -1002,6 +1059,11 @@ im-steward/
 
 ## 17. 下一步
 
-1. 按第一部分第 11 节的默认假设启动 M0，最先验证 Lark 应用权限与「本人身份读取私聊」，这是最大的外部前提。
-2. 并行验证沙箱自检、ChatGPT 令牌的任务级注入与回收、出口代理的域名清单。
-3. 之后可继续输出：M0 任务拆解与周计划、Lark 卡片 JSON 样例、策略 JSON Schema、网关适配声明模板、Seatbelt 配置与 Docker 启动脚本草案、自检套件设计。
+1. 严格按 `tasks/S3-mac-shadow.md` 的 C01 → C07 实现 macOS shadow MVP；所有实际
+   发送数必须为 0。
+2. C07 端到端通过后实施 C08，但因 P04 尚未完成，默认 `reply.enabled: false`；只有
+   主人在本机配置中显式接受展示风险后才能在隔离会话启用。
+3. 完成 C09 的 `doctor`、LaunchAgent 生成、保留清理和一个完整工作时段的影子验收，
+   经主人审核配置与 plist 后再安装常驻服务。
+4. 获得第二个人类 Lark 账号后补 P04；获得真实云端 Linux 后补 P20。两项均保持
+   deferred，不得用机器人或本机容器冒充通过。

@@ -107,3 +107,27 @@ plan 阶段：L2/L3 不执行，登记为 `intents` 并返回 `queued_pending_ap
 - 数据模型见 `db/migrations/0001_init.sql`；策略与配置的 JSON Schema 见 `schemas/policy.schema.json`。
 - 配置目录 `~/.config/im-steward/`，状态目录 `~/.local/state/im-steward/`，仓库内只放示例。
 - 保留期默认 7 天；无关群消息只存元数据。
+
+## 12. M0 已冻结实现决策（2026-10-26）
+
+- **部署顺序**：先做 `mac-local` 的 `shadow` MVP。P04（第二个人类 Lark 账号）只
+  阻塞默认开启回复；P20（云端 Linux）只阻塞 `linux-cloud`，两项均不得伪造通过。
+- **Lark 接收**：user 历史轮询是可靠路径，Bot 事件只作低延迟唤醒。轮询窗口必须
+  重叠，使用原始秒级时间戳，并按 message ID 去重后再推进游标。
+- **Lark 发送**：回复展示使用 Card 2.0 右下角灰色 `Agent Reply`；富文本颜色标签
+  会按字面显示，不作为降级方案。审批卡由 Bot 发送，业务回复才使用 user 身份。
+- **审批回调**：同时校验 OWNER open_id、原卡 message ID、task/plan hash 与一次性
+  nonce；nonce 原子消费，重复回调拒绝。
+- **Codex Adapter**：正式主路径使用 app-server；`codex exec` 只用于探针和契约
+  诊断。默认关闭 shell tool，仅配置网关 MCP；出现未知本地工具时拒绝启动。
+- **Mac 沙箱**：外层 Seatbelt + 内层 Codex `read-only` 已实测可嵌套。每次拉起
+  Agent 前运行八项自检，任一 fail/skip 均退化为仅接收、分诊和告警。
+- **空白名单**：`read_allow: []` 时不创建宿主挂载，也不注册 `fs.*`。
+- **登录副本**：专用 Codex 登录按任务复制、串行使用、原子回收并销毁；运行器必须
+  显式关闭 stdin，并设置确定性超时。
+- **出口网络**：CONNECT 代理精确匹配 P21 实测 hostname，默认拒绝且不使用通配
+  后缀；Codex 版本、认证方式或区域变化后必须重跑 P21。
+- **恢复与单主**：发送/执行中断且现实状态不明一律 `UNCERTAIN`，不自动重放；
+  租约获取、续租、接管及发送前复核均使用数据库原子条件写。
+
+正式实现顺序见 `tasks/S3-mac-shadow.md`。
