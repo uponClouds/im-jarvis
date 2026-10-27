@@ -56,7 +56,15 @@ export interface Config {
   };
   reply: {
     enabled: boolean;
+    identity?: 'owner' | 'bot' | 'auto_by_scope';
+    mark?: string;
+    approval_ttl_minutes?: number;
     owner_active_window_min?: number;
+    loop_breaker?: {
+      max_replies?: number;
+      window_min?: number;
+      pause_min?: number;
+    };
     [key: string]: unknown;
   };
   sandbox: {

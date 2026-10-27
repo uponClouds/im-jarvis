@@ -159,6 +159,12 @@
           "minimum": 0,
           "default": 15
         },
+        "approval_ttl_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1440,
+          "default": 30
+        },
         "loop_breaker": {
           "type": "object",
           "additionalProperties": false,

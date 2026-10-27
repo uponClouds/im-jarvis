@@ -1,0 +1,136 @@
+import { describe, expect, it, vi } from 'vitest';
+
+import { ReplyApprovalHub } from '../../approval/src/index.js';
+import { InstanceLease } from '../../core/src/lease/index.js';
+import { openDatabase, runMigrations } from '../../core/src/store/index.js';
+import { Responder } from '../../responder/src/index.js';
+import { ReplyApprovalController } from './reply-approval-controller.js';
+
+const migrations = new URL('../../../db/migrations/', import.meta.url).pathname;
+
+async function setup() {
+  const database = openDatabase(':memory:');
+  runMigrations(database, migrations);
+  database.prepare(
+    `INSERT INTO conversations (id, platform, type, paused_by_owner)
+     VALUES ('conversation-1', 'synthetic-im', 'p2p', 0)`,
+  ).run();
+  database.prepare(
+    `INSERT INTO messages
+      (platform, msg_id, conv_id, sender_id, sender_is_bot, text, mentions_json,
+       ts, via, ingested_at, retention_until)
+     VALUES ('synthetic-im', 'request-message-1', 'conversation-1',
+             'requester-1', 0, 'Synthetic request', '[]', 1000, 'poll', 1000, 9000)`,
+  ).run();
+  database.prepare(
+    `INSERT INTO tasks
+      (id, conv_id, request_ids_json, state, mode, risk_level, plan_hash,
+       created_at, idempotency_key)
+     VALUES ('task-1', 'conversation-1', '["request-message-1"]',
+             'REPLY_DECISION', 'ask', 'L1', ?, 1000, 'task-key-1')`,
+  ).run('a'.repeat(64));
+  database.prepare(
+    `INSERT INTO replies (id, task_id, draft, state, created_at)
+     VALUES ('reply-1', 'task-1', 'Synthetic approved reply', 'drafted', 1000)`,
+  ).run();
+  const approvalHub = new ReplyApprovalHub({
+    database,
+    ownerOpenId: 'owner-1',
+    transport: {
+      sendCard: vi.fn(async () => ({ messageId: 'approval-card-1' })),
+      updateCard: vi.fn(async () => undefined),
+    },
+    now: () => 2_000,
+    policyVersion: 'policy-v1',
+    createNonce: () => 'nonce-1',
+  });
+  const issued = await approvalHub.issueReply({
+    approvalId: 'approval-1',
+    taskId: 'task-1',
+    replyId: 'reply-1',
+    expiresAt: 10_000,
+    requestSummary: 'Synthetic request',
+  });
+  const lease = new InstanceLease(
+    database,
+    { holder: 'instance-1', host: 'synthetic-host', profile: 'mac-local' },
+    10_000,
+  );
+  lease.tryAcquire(2_000);
+  const sendCard = vi.fn(async () => ({ messageId: 'sent-reply-1' }));
+  const responder = new Responder({
+    enabled: true,
+    database,
+    lease,
+    ownerActivity: { check: vi.fn(async () => false) },
+    transport: { sendCard },
+    now: () => 2_000,
+    ownerActivityWindowMs: 900_000,
+    loopBreaker: { maxReplies: 4, windowMs: 600_000, pauseMs: 1_800_000 },
+    mark: 'Agent Reply',
+    createIdempotencyKey: () => 'send-key-1',
+  });
+  const controller = new ReplyApprovalController({
+    approvalHub,
+    database,
+    responder,
+  });
+  return { controller, database, issued, sendCard };
+}
+
+function callbackLine(
+  callbackValue: Awaited<ReturnType<ReplyApprovalHub['issueReply']>>['callbackValue'],
+  action: 'approve' | 'reject',
+): string {
+  return JSON.stringify({
+    event_id: `${action}-event-1`,
+    operator_id: 'owner-1',
+    message_id: 'approval-card-1',
+    action_tag: 'button',
+    token: 'update-token-1',
+    action_value: JSON.stringify({ ...callbackValue, action }),
+  });
+}
+
+describe('ReplyApprovalController', () => {
+  it('sends exactly once as the owner after a valid Bot card approval', async () => {
+    const state = await setup();
+
+    await expect(state.controller.handleLine(
+      callbackLine(state.issued.callbackValue, 'approve'),
+      new AbortController().signal,
+    )).resolves.toEqual({ status: 'sent', messageId: 'sent-reply-1' });
+
+    expect(state.sendCard).toHaveBeenCalledOnce();
+    expect(state.database.prepare(
+      `SELECT state FROM tasks WHERE id = 'task-1'`,
+    ).get()).toEqual({ state: 'DONE' });
+    await expect(state.controller.handleLine(
+      callbackLine(state.issued.callbackValue, 'approve'),
+      new AbortController().signal,
+    )).resolves.toEqual({ status: 'duplicate' });
+    expect(state.sendCard).toHaveBeenCalledOnce();
+  });
+
+  it('does not send when the owner discards the draft', async () => {
+    const state = await setup();
+
+    await expect(state.controller.handleLine(
+      callbackLine(state.issued.callbackValue, 'reject'),
+      new AbortController().signal,
+    )).resolves.toEqual({ status: 'rejected_by_owner' });
+    expect(state.sendCard).not.toHaveBeenCalled();
+    expect(state.database.prepare(
+      `SELECT state FROM replies WHERE id = 'reply-1'`,
+    ).get()).toEqual({ state: 'rejected' });
+  });
+
+  it('ignores malformed callback data without exposing it to the responder', async () => {
+    const state = await setup();
+    await expect(state.controller.handleLine(
+      '{"malformed":"private synthetic callback"}',
+      new AbortController().signal,
+    )).resolves.toEqual({ status: 'rejected' });
+    expect(state.sendCard).not.toHaveBeenCalled();
+  });
+});

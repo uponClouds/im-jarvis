@@ -308,10 +308,17 @@ export class Responder {
       return { status: 'owner_activity_unavailable' };
     }
     if (ownerActive) {
-      this.options.database.prepare(
-        `UPDATE replies SET state = 'held_owner_active'
-         WHERE id = ? AND state = 'approved'`,
-      ).run(input.replyId);
+      const hold = this.options.database.transaction(() => {
+        this.options.database.prepare(
+          `UPDATE replies SET state = 'held_owner_active'
+           WHERE id = ? AND state = 'approved'`,
+        ).run(input.replyId);
+        this.options.database.prepare(
+          `UPDATE tasks SET state = 'DONE'
+           WHERE id = ? AND state IN ('REPLY_DECISION', 'AWAITING_REPLY_APPROVAL')`,
+        ).run(input.taskId);
+      });
+      hold.immediate();
       appendAudit(
         this.options.database,
         {
@@ -338,7 +345,8 @@ export class Responder {
       ).run(idempotencyKey, now, input.replyId, input.taskId);
       const updateTask = this.options.database.prepare(
         `UPDATE tasks SET state = 'SENDING'
-         WHERE id = ? AND state = 'REPLY_DECISION'`,
+         WHERE id = ?
+           AND state IN ('REPLY_DECISION', 'AWAITING_REPLY_APPROVAL')`,
       ).run(input.taskId);
       if (updateReply.changes !== 1 || updateTask.changes !== 1) {
         throw new Error('reply ledger changed concurrently');

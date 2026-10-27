@@ -84,6 +84,15 @@ function harness(input: {
   selftestPassed?: boolean;
   selftestError?: boolean;
   plan?: () => Promise<ShadowPlanResult>;
+  mode?: 'shadow' | 'ask';
+  issueReplyApproval?: (input: {
+    approvalId: string;
+    taskId: string;
+    replyId: string;
+    expiresAt: number;
+    requestSummary: string;
+    signal: AbortSignal;
+  }) => Promise<void>;
 } = {}): {
   database: SqliteDatabase;
   orchestrator: ShadowOrchestrator;
@@ -155,6 +164,11 @@ function harness(input: {
     alert: { notify: alert },
     now: () => 2_000,
     retentionMs: 10_000,
+    mode: input.mode,
+    approvalTtlMs: 30_000,
+    ...(input.issueReplyApproval === undefined
+      ? {}
+      : { replyApproval: { issue: input.issueReplyApproval } }),
     createId: (kind) => `${kind}-${++id}`,
   });
   return { database, orchestrator, plan, alert, poll };
@@ -188,6 +202,48 @@ describe('ShadowOrchestrator end-to-end', () => {
     expect(audit.map((row) => row.kind)).toContain('shadow.plan_recorded');
     expect(JSON.stringify(audit)).not.toContain('synthetic question');
     expect(JSON.stringify(audit)).not.toContain('Synthetic local-only draft');
+  });
+
+  it('routes every ask-mode draft, including L0, through reply approval', async () => {
+    const holder: { database?: SqliteDatabase } = {};
+    const issue = vi.fn(async (input: { replyId: string }) => {
+      expect(holder.database?.prepare(
+        'SELECT state FROM replies WHERE id = ?',
+      ).get(input.replyId)).toEqual({ state: 'drafted' });
+    });
+    const state = harness({
+      mode: 'ask',
+      plan: async () => plannerResult({ maxRisk: 'L0', intentCount: 0 }),
+      issueReplyApproval: issue,
+    });
+    holder.database = state.database;
+
+    const result = await state.orchestrator.runOnce(new AbortController().signal);
+
+    expect(result).toMatchObject({
+      approvalRequested: 1,
+      planned: 1,
+      remoteWriteCount: 1,
+    });
+    expect(issue).toHaveBeenCalledOnce();
+    expect(state.database.prepare('SELECT mode FROM tasks').get()).toEqual({
+      mode: 'ask',
+    });
+  });
+
+  it('never creates an approval request for an L4 proposal', async () => {
+    const issue = vi.fn(async () => undefined);
+    const state = harness({
+      mode: 'ask',
+      plan: async () => plannerResult({ maxRisk: 'L4' }),
+      issueReplyApproval: issue,
+    });
+
+    const result = await state.orchestrator.runOnce(new AbortController().signal);
+
+    expect(result).toMatchObject({ failed: 1, approvalRequested: 0 });
+    expect(taskState(state.database)).toBe('FAILED');
+    expect(issue).not.toHaveBeenCalled();
   });
 
   it('drops irrelevant group messages without selftest or Agent startup', async () => {

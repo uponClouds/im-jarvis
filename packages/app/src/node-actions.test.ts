@@ -78,7 +78,7 @@ describe('Node app actions', () => {
       },
     });
 
-    expect(await actions.migrate()).toEqual({ appliedMigrations: 2 });
+    expect(await actions.migrate()).toEqual({ appliedMigrations: 3 });
     expect(await actions.selftest()).toEqual({ passed: true, selftestId: 7 });
     expect(await actions.doctor()).toMatchObject({
       configValid: true,

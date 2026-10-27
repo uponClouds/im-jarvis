@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   buildEventArgs,
@@ -187,6 +187,49 @@ describe('Lark CLI transport', () => {
         void line;
       }
     }).rejects.toThrow('output exceeded its bound');
+  });
+
+  it('keeps stdin open for unbounded lark event consumers', async () => {
+    const lines: string[] = [];
+    for await (const line of nodeLineSpawner(
+      process.execPath,
+      [
+        '-e',
+        'process.stdin.resume(); setTimeout(() => { process.stdout.write(process.stdin.readableEnded ? "ended\\n" : "open\\n"); process.exit(0); }, 20)',
+      ],
+      {
+        env: { PATH: process.env.PATH },
+        maxBuffer: 8_192,
+        shell: false,
+        signal: new AbortController().signal,
+      },
+    )) {
+      lines.push(line);
+    }
+    expect(lines).toEqual(['open']);
+  });
+
+  it('reports the fixed event ready marker before consuming callbacks', async () => {
+    const ready = vi.fn();
+    const lines: string[] = [];
+    for await (const line of nodeLineSpawner(
+      process.execPath,
+      [
+        '-e',
+        'process.stderr.write("[event] ready event_key=card.action.trigger\\n"); process.stdout.write("{}\\n")',
+      ],
+      {
+        env: { PATH: process.env.PATH },
+        maxBuffer: 8_192,
+        shell: false,
+        signal: new AbortController().signal,
+        onReady: ready,
+      },
+    )) {
+      lines.push(line);
+    }
+    expect(ready).toHaveBeenCalledOnce();
+    expect(lines).toEqual(['{}']);
   });
 
   it('redacts injected stream failures and rejects invalid resource bounds', async () => {

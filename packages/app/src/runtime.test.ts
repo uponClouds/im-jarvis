@@ -160,7 +160,7 @@ describe('runtime composition', () => {
     expect(database.open).toBe(false);
   });
 
-  it('refuses ask or auto configuration before the reply task is complete', async () => {
+  it('refuses ask unless owner-identity replies are explicitly enabled', async () => {
     const database = openDatabase(':memory:');
     await expect(
       startRuntime({
@@ -186,8 +186,62 @@ describe('runtime composition', () => {
         now: () => 1_000,
         components: [],
       }),
-    ).rejects.toThrow('runtime requires shadow-only configuration');
+    ).rejects.toThrow('ask runtime requires explicitly enabled owner replies');
     expect(database.open).toBe(false);
+  });
+
+  it('starts explicit full-approval ask mode but continues to refuse auto', async () => {
+    const askDatabase = openDatabase(':memory:');
+    const runtime = await startRuntime({
+      configText: [
+        'version: 4',
+        'active_profile: mac-local',
+        'mode: { global: ask, overrides: [] }',
+        'reply: { enabled: true, identity: owner }',
+      ].join('\n'),
+      configOptions: {
+        env: { IM_STEWARD_PLATFORM: 'darwin' },
+        hostname: 'synthetic-host',
+        realpath: () => null,
+      },
+      database: askDatabase,
+      migrationsDirectory: new URL('../../../db/migrations/', import.meta.url),
+      identity: {
+        holder: 'instance-a',
+        host: 'synthetic-host',
+        profile: 'mac-local',
+      },
+      leaseTtlMs: 30_000,
+      now: () => 1_000,
+      components: [],
+    });
+    expect(runtime.context.config.mode.global).toBe('ask');
+    await runtime.stop();
+
+    const autoDatabase = openDatabase(':memory:');
+    await expect(startRuntime({
+      configText: [
+        'version: 4',
+        'active_profile: mac-local',
+        'mode: { global: auto, overrides: [] }',
+        'reply: { enabled: true, identity: owner }',
+      ].join('\n'),
+      configOptions: {
+        env: { IM_STEWARD_PLATFORM: 'darwin' },
+        hostname: 'synthetic-host',
+        realpath: () => null,
+      },
+      database: autoDatabase,
+      migrationsDirectory: new URL('../../../db/migrations/', import.meta.url),
+      identity: {
+        holder: 'instance-a',
+        host: 'synthetic-host',
+        profile: 'mac-local',
+      },
+      leaseTtlMs: 30_000,
+      now: () => 1_000,
+      components: [],
+    })).rejects.toThrow('runtime mode is not implemented');
   });
 
   it('heartbeats only while running and reports component cleanup failure safely', async () => {

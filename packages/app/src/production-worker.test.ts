@@ -16,11 +16,14 @@ const migrations = fileURLToPath(
   new URL('../../../db/migrations/', import.meta.url),
 );
 
-function configText(): string {
+function configText(mode: 'shadow' | 'ask' = 'shadow'): string {
   return [
     'version: 4',
     'active_profile: mac-local',
-    'mode: { global: shadow, overrides: [] }',
+    `mode: { global: ${mode}, overrides: [] }`,
+    ...(mode === 'ask'
+      ? ['reply: { enabled: true, identity: owner, approval_ttl_minutes: 30 }']
+      : []),
     'agent:',
     '  codex:',
     '    version: synthetic-codex-1',
@@ -41,10 +44,10 @@ function configText(): string {
   ].join('\n');
 }
 
-function context(): RuntimeContext {
+function context(mode: 'shadow' | 'ask' = 'shadow'): RuntimeContext {
   const database = openDatabase(':memory:');
   runMigrations(database, migrations);
-  const loaded = loadConfig(configText(), {
+  const loaded = loadConfig(configText(mode), {
     env: { HOME: '/synthetic/home', IM_STEWARD_PLATFORM: 'darwin' },
     hostname: 'synthetic-host',
     realpath: (path) => path,
@@ -155,6 +158,107 @@ describe('production shadow worker composition', () => {
       selftestId: 9,
     });
     expect(verifyFresh).toHaveBeenCalledOnce();
+    runtime.database.close();
+  });
+
+  it('sends an L0 draft only to the owner approval Bot in ask mode', async () => {
+    const runtime = context('ask');
+    const commands: string[][] = [];
+    const outputs = [
+      JSON.stringify({
+        ok: true,
+        data: {
+          chats: [{
+            chat_id: 'oc_synthetic_dm',
+            chat_mode: 'p2p',
+            chat_status: 'normal',
+          }],
+        },
+        meta: { pagination: { complete: true } },
+      }),
+      JSON.stringify({
+        ok: true,
+        data: {
+          items: [{
+            message_id: 'om_synthetic_message',
+            chat_id: 'oc_synthetic_dm',
+            msg_type: 'text',
+            create_time: '1792922400',
+            sender: {
+              id: 'ou_synthetic_requester',
+              sender_type: 'user',
+              tenant_key: 'tenant_synthetic',
+            },
+            body: { content: '{"text":"What is the synthetic status?"}' },
+          }],
+          has_more: false,
+        },
+      }),
+      JSON.stringify({ ok: true, data: { items: [], has_more: false } }),
+      JSON.stringify({
+        ok: true,
+        data: { message_id: 'om_synthetic_approval_card' },
+      }),
+    ];
+    const transport: LarkCliTransport = {
+      async execute(args) {
+        commands.push([...args]);
+        const output = outputs.shift();
+        if (output === undefined) throw new Error('synthetic output exhausted');
+        return output;
+      },
+      stream: () => async function* () {}(),
+    };
+    const worker = createProductionRuntimeWorker({
+      env: { HOME: '/synthetic/home' },
+      signal: new AbortController().signal,
+      now: () => 1_792_922_500_000,
+      transport,
+      createAgentGate(current) {
+        return {
+          async runFresh() {
+            const result = current.database.prepare(
+              `INSERT INTO selftests
+                (ts, provider, profile, results_json, passed)
+               VALUES (?, 'seatbelt', 'synthetic-profile', '{}', 1)`,
+            ).run(1_792_922_500_000);
+            return { passed: true, selftestId: Number(result.lastInsertRowid) };
+          },
+          async plan() {
+            return {
+              replyDraft: 'Synthetic approval-only draft',
+              planHash: null,
+              maxRisk: 'L0',
+              intentCount: 0,
+              eventTypes: ['turn/completed'],
+              remoteWriteCount: 0,
+            };
+          },
+          async verifyFresh() {
+            return { passed: true, selftestId: 9 };
+          },
+        };
+      },
+      createId: (kind) => `${kind}-ask-synthetic`,
+    });
+
+    await worker.runOnce(runtime);
+
+    expect(runtime.database.prepare(
+      'SELECT state, mode FROM tasks',
+    ).get()).toEqual({ state: 'AWAITING_REPLY_APPROVAL', mode: 'ask' });
+    expect(runtime.database.prepare(
+      'SELECT state FROM replies',
+    ).get()).toEqual({ state: 'awaiting_approval' });
+    expect(runtime.database.prepare(
+      `SELECT kind, state FROM approvals`,
+    ).get()).toEqual({ kind: 'reply', state: 'pending' });
+    const approvalArgs = commands.at(-1) ?? [];
+    expect(approvalArgs).toContain('bot');
+    expect(approvalArgs).toContain('--user-id');
+    expect(approvalArgs).toContain('ou_synthetic_owner');
+    expect(commands.some((args) => args.includes('user') && args.includes('+messages-send')))
+      .toBe(false);
     runtime.database.close();
   });
 

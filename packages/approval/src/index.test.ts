@@ -6,10 +6,13 @@ import {
 } from '../../core/src/store/index.js';
 import {
   ApprovalHub,
+  ReplyApprovalHub,
   buildLarkApprovalEventArgs,
   buildApprovalCard,
+  buildReplyApprovalCard,
   createLarkApprovalTransport,
   parseLarkApprovalCallback,
+  replyApprovalHash,
   type ApprovalCardValue,
 } from './index.js';
 
@@ -347,6 +350,25 @@ describe('Lark approval transport', () => {
     expect(execute.mock.calls[1]?.[0]).toContain('POST');
   });
 
+  it('can address a private approval card directly to the owner user', async () => {
+    const execute = vi.fn<
+      (args: readonly string[], signal: AbortSignal) => Promise<string>
+    >(async () => JSON.stringify({ ok: true, data: { message_id: 'message-1' } }));
+    const transport = createLarkApprovalTransport({ execute }, 'owner-profile');
+
+    await transport.sendCard({
+      userId: 'synthetic-owner',
+      card: { schema: '2.0' },
+      idempotencyKey: 'reply-approval-idempotency',
+      signal: new AbortController().signal,
+    });
+
+    const args = execute.mock.calls[0]?.[0] ?? [];
+    expect(args).toContain('--user-id');
+    expect(args).toContain('synthetic-owner');
+    expect(args).not.toContain('--chat-id');
+  });
+
   it('parses the projected callback contract and listens as bot', () => {
     const value: ApprovalCardValue = {
       action: 'approve',
@@ -379,5 +401,178 @@ describe('Lark approval transport', () => {
     expect(args).toContain('card.action.trigger');
     expect(args).toContain('bot');
     expect(args).toContain('owner-profile');
+  });
+});
+
+function setupReplyApproval(riskLevel: 'L0' | 'L1' | 'L2' | 'L3' | 'L4' = 'L0') {
+  const database = openDatabase(':memory:');
+  runMigrations(database, migrations);
+  database.prepare(
+    `INSERT INTO conversations (id, platform, type, paused_by_owner)
+     VALUES ('conversation-reply', 'synthetic-im', 'p2p', 0)`,
+  ).run();
+  database.prepare(
+    `INSERT INTO tasks
+      (id, conv_id, request_ids_json, state, mode, risk_level, plan_hash,
+       created_at, idempotency_key)
+     VALUES ('task-reply', 'conversation-reply', '[]', 'REPLY_DECISION', 'ask',
+             ?, ?, 1000, 'task-reply-key')`,
+  ).run(riskLevel, planHash);
+  database.prepare(
+    `INSERT INTO replies (id, task_id, draft, state, created_at)
+     VALUES ('reply-1', 'task-reply', 'Synthetic proposed reply', 'drafted', 1000)`,
+  ).run();
+  const sendCard = vi.fn(async () => ({ messageId: 'reply-card-message' }));
+  let currentTime = 2_000;
+  let nonce = 0;
+  const hub = new ReplyApprovalHub({
+    database,
+    ownerOpenId: 'owner-1',
+    transport: { sendCard, updateCard: vi.fn(async () => undefined) },
+    now: () => currentTime,
+    policyVersion: 'policy-v1',
+    createNonce: () => `reply-nonce-${++nonce}`,
+  });
+  return {
+    database,
+    hub,
+    sendCard,
+    setNow(value: number) {
+      currentTime = value;
+    },
+  };
+}
+
+async function issueReply(hub: ReplyApprovalHub) {
+  return await hub.issueReply({
+    approvalId: 'reply-approval-1',
+    taskId: 'task-reply',
+    replyId: 'reply-1',
+    expiresAt: 5_000,
+    requestSummary: 'Synthetic untrusted request',
+  });
+}
+
+describe('ReplyApprovalHub', () => {
+  it('binds every reply approval to owner, card, task, draft hash and nonce', async () => {
+    const state = setupReplyApproval('L0');
+    const issued = await issueReply(state.hub);
+    const approve = { ...issued.callbackValue, action: 'approve' as const };
+
+    expect(state.sendCard).toHaveBeenCalledWith(expect.objectContaining({
+      userId: 'owner-1',
+    }));
+    expect(state.hub.handleCardCallback({
+      eventId: 'wrong-owner',
+      operatorId: 'not-owner',
+      messageId: 'reply-card-message',
+      actionTag: 'button',
+      value: approve,
+    })).toEqual({ status: 'rejected' });
+    expect(state.hub.handleCardCallback({
+      eventId: 'approve-event',
+      operatorId: 'owner-1',
+      messageId: 'reply-card-message',
+      actionTag: 'button',
+      value: approve,
+    })).toEqual({ status: 'approved', replyId: 'reply-1' });
+    expect(state.hub.handleCardCallback({
+      eventId: 'approve-event',
+      operatorId: 'owner-1',
+      messageId: 'reply-card-message',
+      actionTag: 'button',
+      value: approve,
+    })).toEqual({ status: 'duplicate' });
+    expect(state.database.prepare(
+      `SELECT state FROM replies WHERE id = 'reply-1'`,
+    ).get()).toEqual({ state: 'approved' });
+    expect(state.database.prepare(
+      `SELECT state FROM tasks WHERE id = 'task-reply'`,
+    ).get()).toEqual({ state: 'AWAITING_REPLY_APPROVAL' });
+  });
+
+  it('rejects a changed draft and requires a new approval', async () => {
+    const state = setupReplyApproval();
+    const issued = await issueReply(state.hub);
+    state.database.prepare(
+      `UPDATE replies SET draft = 'Changed after approval request' WHERE id = 'reply-1'`,
+    ).run();
+
+    expect(state.hub.handleCardCallback({
+      eventId: 'changed-draft-event',
+      operatorId: 'owner-1',
+      messageId: 'reply-card-message',
+      actionTag: 'button',
+      value: { ...issued.callbackValue, action: 'approve' },
+    })).toEqual({ status: 'rejected' });
+    expect(state.database.prepare(
+      `SELECT state FROM replies WHERE id = 'reply-1'`,
+    ).get()).toEqual({ state: 'awaiting_approval' });
+  });
+
+  it('rejects or expires without sending and never offers L4 for approval', async () => {
+    const rejected = setupReplyApproval();
+    const issued = await issueReply(rejected.hub);
+    expect(rejected.hub.handleCardCallback({
+      eventId: 'reject-event',
+      operatorId: 'owner-1',
+      messageId: 'reply-card-message',
+      actionTag: 'button',
+      value: { ...issued.callbackValue, action: 'reject' },
+    })).toEqual({ status: 'rejected_by_owner' });
+    expect(rejected.database.prepare(
+      `SELECT state FROM tasks WHERE id = 'task-reply'`,
+    ).get()).toEqual({ state: 'DONE' });
+
+    const expired = setupReplyApproval();
+    await issueReply(expired.hub);
+    expired.setNow(5_000);
+    expect(expired.hub.expireDue()).toBe(1);
+    expect(expired.database.prepare(
+      `SELECT state FROM replies WHERE id = 'reply-1'`,
+    ).get()).toEqual({ state: 'expired' });
+
+    const l4 = setupReplyApproval('L4');
+    await expect(issueReply(l4.hub)).rejects.toThrow(
+      'L4 reply cannot be approved',
+    );
+    expect(l4.sendCard).not.toHaveBeenCalled();
+  });
+
+  it('renders a sanitized two-action Card 2.0 and hashes draft changes', () => {
+    const first = replyApprovalHash({
+      taskId: 'task-1',
+      replyId: 'reply-1',
+      taskPlanHash: planHash,
+      draft: 'First draft',
+    });
+    const second = replyApprovalHash({
+      taskId: 'task-1',
+      replyId: 'reply-1',
+      taskPlanHash: planHash,
+      draft: 'Second draft',
+    });
+    expect(first).toMatch(/^[a-f0-9]{64}$/u);
+    expect(first).not.toBe(second);
+    const card = buildReplyApprovalCard({
+      requestSummary: '<at user_id="owner">request</at>',
+      draft: '<script>reply</script>',
+      riskLevel: 'L1',
+      planHash: first,
+      callbackValue: {
+        action: 'approve',
+        approvalId: 'approval-1',
+        taskId: 'task-1',
+        planHash: first,
+        nonce: 'nonce-1',
+        confirmation: 1,
+      },
+    });
+    const serialized = JSON.stringify(card);
+    expect(card.schema).toBe('2.0');
+    expect(serialized).not.toContain('<at');
+    expect(serialized).not.toContain('<script>');
+    expect(serialized).toContain('Send reply');
+    expect(serialized).toContain('Discard');
   });
 });

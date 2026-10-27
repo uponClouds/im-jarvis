@@ -1,7 +1,11 @@
+import { createHash } from 'node:crypto';
+
 import { appendAudit } from '../../core/src/audit/index.js';
+import { canonical } from '../../core/src/canonical.js';
 import type { SqliteDatabase } from '../../core/src/store/index.js';
 
 export type ApprovalRisk = 'L2' | 'L3';
+export type ReplyApprovalRisk = 'L0' | 'L1' | 'L2' | 'L3';
 export type ApprovalAction = 'approve' | 'reject';
 
 export interface ApprovalCardValue {
@@ -26,8 +30,10 @@ export interface ApprovalCardInput {
 }
 
 export interface ApprovalTransport {
-  sendCard(input: {
-    chatId: string;
+  sendCard(input: ({ chatId: string; userId?: never } | {
+    userId: string;
+    chatId?: never;
+  }) & {
     card: unknown;
     idempotencyKey: string;
     signal: AbortSignal;
@@ -73,8 +79,20 @@ interface ApprovalRow {
 
 interface TaskRow {
   state: string;
+  mode?: string;
   plan_hash: string | null;
   risk_level: 'L0' | 'L1' | 'L2' | 'L3' | 'L4' | null;
+}
+
+interface ReplyApprovalRow extends ApprovalRow {
+  reply_id: string | null;
+}
+
+interface ReplyRow {
+  id: string;
+  task_id: string;
+  draft: string | null;
+  state: string;
 }
 
 const planHashPattern = /^[a-f0-9]{64}$/u;
@@ -243,6 +261,112 @@ export function buildApprovalCard(input: ApprovalCardInput) {
   } as const;
 }
 
+export function replyApprovalHash(input: {
+  taskId: string;
+  replyId: string;
+  taskPlanHash: string | null;
+  draft: string;
+}): string {
+  return createHash('sha256')
+    .update(canonical({
+      draft: input.draft,
+      reply_id: input.replyId,
+      task_id: input.taskId,
+      task_plan_hash: input.taskPlanHash,
+    }), 'utf8')
+    .digest('hex');
+}
+
+export function buildReplyApprovalCard(input: {
+  requestSummary: string;
+  draft: string;
+  riskLevel: ReplyApprovalRisk;
+  planHash: string;
+  callbackValue: ApprovalCardValue;
+}) {
+  const approve = { ...input.callbackValue, action: 'approve' as const };
+  const reject = { ...input.callbackValue, action: 'reject' as const };
+  return {
+    schema: '2.0',
+    config: {
+      update_multi: true,
+      width_mode: 'default',
+      style: {
+        text_size: {
+          caption: {
+            default: 'notation',
+            pc: 'notation',
+            mobile: 'notation',
+          },
+        },
+      },
+    },
+    header: {
+      title: { tag: 'plain_text', content: 'Reply approval' },
+      subtitle: { tag: 'plain_text', content: 'Gentle\'s Bot · pending' },
+      template: 'blue',
+      icon: { tag: 'standard_icon', token: 'approval_colorful' },
+      text_tag_list: [{
+        tag: 'text_tag',
+        text: { tag: 'plain_text', content: input.riskLevel },
+        color: input.riskLevel === 'L3' ? 'red' : 'blue',
+      }],
+    },
+    body: {
+      direction: 'vertical',
+      padding: '12px 12px 20px 12px',
+      vertical_spacing: '12px',
+      elements: [
+        {
+          tag: 'column_set',
+          flex_mode: 'none',
+          columns: [{
+            tag: 'column',
+            width: 'weighted',
+            weight: 1,
+            background_style: 'grey-50',
+            padding: '12px 12px 12px 12px',
+            vertical_spacing: '4px',
+            elements: [
+              { tag: 'markdown', content: '**Untrusted request summary**' },
+              { tag: 'markdown', content: sanitizeDisplay(input.requestSummary) },
+            ],
+          }],
+        },
+        {
+          tag: 'column_set',
+          flex_mode: 'none',
+          columns: [{
+            tag: 'column',
+            width: 'weighted',
+            weight: 1,
+            background_style: 'blue-50',
+            padding: '12px 12px 12px 12px',
+            vertical_spacing: '4px',
+            elements: [
+              { tag: 'markdown', content: '**Proposed reply**' },
+              { tag: 'markdown', content: sanitizeDisplay(input.draft) },
+              {
+                tag: 'markdown',
+                content: `<font color='grey'>Approval hash ${sanitizeDisplay(input.planHash)}</font>`,
+                text_size: 'caption',
+              },
+            ],
+          }],
+        },
+        {
+          tag: 'column_set',
+          flex_mode: 'bisect',
+          columns: [
+            { tag: 'column', elements: [button('Send reply', 'primary_filled', approve)] },
+            { tag: 'column', elements: [button('Discard', 'danger', reject)] },
+          ],
+        },
+      ],
+    },
+  } as const;
+}
+
 function confirmationCard(value: ApprovalCardValue) {
   return {
     schema: '2.0',
@@ -380,13 +504,15 @@ export function createLarkApprovalTransport(
 ): ApprovalTransport {
   return {
     async sendCard(input) {
+      const target = input.chatId !== undefined
+        ? ['--chat-id', safeIdentifier(input.chatId, 'chat ID')]
+        : ['--user-id', safeIdentifier(input.userId, 'user ID')];
       const args = [
         'im',
         '+messages-send',
         '--as',
         'bot',
-        '--chat-id',
-        safeIdentifier(input.chatId, 'chat ID'),
+        ...target,
         '--msg-type',
         'interactive',
         '--content',
@@ -870,5 +996,312 @@ export class ApprovalHub {
          FROM approvals WHERE id = ? AND kind = 'action'`,
       )
       .get(approvalId);
+  }
+}
+
+export type ReplyApprovalDecision =
+  | { status: 'approved'; replyId: string }
+  | { status: 'rejected_by_owner' }
+  | { status: 'expired' }
+  | { status: 'duplicate' }
+  | { status: 'rejected' };
+
+export class ReplyApprovalHub {
+  constructor(
+    private readonly options: {
+      database: SqliteDatabase;
+      ownerOpenId: string;
+      transport: ApprovalTransport;
+      now: () => number;
+      policyVersion: string;
+      createNonce: () => string;
+    },
+  ) {
+    safeIdentifier(options.ownerOpenId, 'owner ID');
+    safeIdentifier(options.policyVersion, 'policy version');
+  }
+
+  async issueReply(input: {
+    approvalId: string;
+    taskId: string;
+    replyId: string;
+    expiresAt: number;
+    requestSummary: string;
+    signal?: AbortSignal;
+  }): Promise<{
+    approvalId: string;
+    cardMessageId: string;
+    callbackValue: ApprovalCardValue;
+  }> {
+    const now = safeTimestamp(this.options.now(), 'approval timestamp');
+    safeTimestamp(input.expiresAt, 'approval expiry');
+    if (input.expiresAt <= now) throw new Error('approval expiry must be in the future');
+    const task = this.replyTask(input.taskId);
+    const reply = this.reply(input.replyId);
+    if (
+      task?.state !== 'REPLY_DECISION' ||
+      task.mode !== 'ask' ||
+      reply?.task_id !== input.taskId ||
+      reply.state !== 'drafted' ||
+      reply.draft === null
+    ) {
+      throw new Error('reply approval binding is invalid');
+    }
+    if (task.risk_level === 'L4') throw new Error('L4 reply cannot be approved');
+    const riskLevel = task.risk_level ?? 'L3';
+    const hash = replyApprovalHash({
+      taskId: input.taskId,
+      replyId: input.replyId,
+      taskPlanHash: task.plan_hash,
+      draft: reply.draft,
+    });
+    const nonce = safeIdentifier(this.options.createNonce(), 'approval nonce');
+    const callbackValue: ApprovalCardValue = {
+      action: 'approve',
+      approvalId: input.approvalId,
+      taskId: input.taskId,
+      planHash: hash,
+      nonce,
+      confirmation: 1,
+    };
+    const card = buildReplyApprovalCard({
+      requestSummary: input.requestSummary,
+      draft: reply.draft,
+      riskLevel,
+      planHash: hash,
+      callbackValue,
+    });
+    const prepare = this.options.database.transaction(() => {
+      this.options.database.prepare(
+        `INSERT INTO approvals
+          (id, task_id, kind, plan_hash, state, nonce, policy_version,
+           expires_at, reply_id)
+         VALUES (?, ?, 'reply', ?, 'pending', ?, ?, ?, ?)`,
+      ).run(
+        input.approvalId,
+        input.taskId,
+        hash,
+        nonce,
+        this.options.policyVersion,
+        input.expiresAt,
+        input.replyId,
+      );
+      const replyChanged = this.options.database.prepare(
+        `UPDATE replies SET state = 'awaiting_approval'
+         WHERE id = ? AND task_id = ? AND state = 'drafted'`,
+      ).run(input.replyId, input.taskId);
+      const taskChanged = this.options.database.prepare(
+        `UPDATE tasks SET state = 'AWAITING_REPLY_APPROVAL'
+         WHERE id = ? AND state = 'REPLY_DECISION' AND mode = 'ask'`,
+      ).run(input.taskId);
+      if (replyChanged.changes !== 1 || taskChanged.changes !== 1) {
+        throw new Error('reply approval changed concurrently');
+      }
+    });
+    prepare.immediate();
+    appendAudit(
+      this.options.database,
+      {
+        kind: 'reply.approval_requested',
+        refId: input.taskId,
+        payload: { approvalId: input.approvalId, riskLevel },
+      },
+      now,
+    );
+    let messageId: string;
+    try {
+      ({ messageId } = await this.options.transport.sendCard({
+        userId: this.options.ownerOpenId,
+        card,
+        idempotencyKey: `reply-approval-${input.approvalId}`,
+        signal: input.signal ?? new AbortController().signal,
+      }));
+    } catch {
+      const fail = this.options.database.transaction(() => {
+        this.options.database.prepare(
+          `UPDATE approvals SET state = 'cancelled', decided_at = ? WHERE id = ?`,
+        ).run(now, input.approvalId);
+        this.options.database.prepare(
+          `UPDATE replies SET state = 'failed' WHERE id = ?`,
+        ).run(input.replyId);
+        this.options.database.prepare(
+          `UPDATE tasks SET state = 'FAILED'
+           WHERE id = ? AND state = 'AWAITING_REPLY_APPROVAL'`,
+        ).run(input.taskId);
+      });
+      fail.immediate();
+      appendAudit(
+        this.options.database,
+        {
+          kind: 'reply.approval_delivery_failed',
+          refId: input.taskId,
+          payload: { approvalId: input.approvalId },
+        },
+        now,
+      );
+      throw new Error('reply approval card delivery failed');
+    }
+    const bound = this.options.database.prepare(
+      `UPDATE approvals SET card_msg_id = ?
+       WHERE id = ? AND state = 'pending' AND card_msg_id IS NULL`,
+    ).run(messageId, input.approvalId);
+    if (bound.changes !== 1) throw new Error('reply approval card binding failed');
+    return { approvalId: input.approvalId, cardMessageId: messageId, callbackValue };
+  }
+
+  handleCardCallback(event: ApprovalCallbackEvent): ReplyApprovalDecision {
+    const now = safeTimestamp(this.options.now(), 'approval timestamp');
+    if (this.options.database.prepare(
+      'SELECT event_id FROM approval_events WHERE event_id = ?',
+    ).get(event.eventId) !== undefined) return { status: 'duplicate' };
+    const row = this.approval(event.value.approvalId);
+    if (row === undefined) return { status: 'rejected' };
+    if (row.state !== 'pending') return { status: 'duplicate' };
+    const task = this.replyTask(row.task_id);
+    const reply = row.reply_id === null ? undefined : this.reply(row.reply_id);
+    const currentHash = reply?.draft === null || reply?.draft === undefined
+      ? null
+      : replyApprovalHash({
+        taskId: row.task_id,
+        replyId: reply.id,
+        taskPlanHash: task?.plan_hash ?? null,
+        draft: reply.draft,
+      });
+    if (
+      event.operatorId !== this.options.ownerOpenId ||
+      event.messageId !== row.card_msg_id ||
+      event.actionTag !== 'button' ||
+      event.value.approvalId !== row.id ||
+      event.value.taskId !== row.task_id ||
+      event.value.planHash !== row.plan_hash ||
+      event.value.nonce !== row.nonce ||
+      event.value.confirmation !== 1 ||
+      currentHash !== row.plan_hash ||
+      task?.state !== 'AWAITING_REPLY_APPROVAL' ||
+      task.mode !== 'ask' ||
+      task.risk_level === 'L4' ||
+      reply?.state !== 'awaiting_approval'
+    ) {
+      return { status: 'rejected' };
+    }
+    if (row.expires_at === null || row.expires_at <= now) {
+      this.expireOne(row, now);
+      return { status: 'expired' };
+    }
+    if (event.value.action === 'reject') {
+      const reject = this.options.database.transaction(() => {
+        this.recordEvent(event.eventId, row.id, now);
+        this.options.database.prepare(
+          `UPDATE approvals SET state = 'rejected', decided_at = ?
+           WHERE id = ? AND state = 'pending'`,
+        ).run(now, row.id);
+        this.options.database.prepare(
+          `UPDATE replies SET state = 'rejected'
+           WHERE id = ? AND state = 'awaiting_approval'`,
+        ).run(reply.id);
+        this.options.database.prepare(
+          `UPDATE tasks SET state = 'DONE'
+           WHERE id = ? AND state = 'AWAITING_REPLY_APPROVAL'`,
+        ).run(row.task_id);
+      });
+      reject.immediate();
+      this.auditDecision(row, 'rejected', now);
+      return { status: 'rejected_by_owner' };
+    }
+    if (event.value.action !== 'approve') return { status: 'rejected' };
+    const approve = this.options.database.transaction(() => {
+      this.recordEvent(event.eventId, row.id, now);
+      const approval = this.options.database.prepare(
+        `UPDATE approvals SET state = 'approved', decided_at = ?
+         WHERE id = ? AND state = 'pending' AND nonce = ?`,
+      ).run(now, row.id, row.nonce);
+      const replyChanged = this.options.database.prepare(
+        `UPDATE replies SET state = 'approved'
+         WHERE id = ? AND state = 'awaiting_approval'`,
+      ).run(reply.id);
+      if (approval.changes !== 1 || replyChanged.changes !== 1) {
+        throw new Error('reply approval changed concurrently');
+      }
+    });
+    approve.immediate();
+    this.auditDecision(row, 'approved', now);
+    return { status: 'approved', replyId: reply.id };
+  }
+
+  expireDue(): number {
+    const now = safeTimestamp(this.options.now(), 'approval timestamp');
+    const rows = this.options.database.prepare<[number], ReplyApprovalRow>(
+      `SELECT id, task_id, plan_hash, state, card_msg_id, nonce, reason,
+              expires_at, risk_level, confirmation_count, grant_id,
+              grant_expires_at, reply_id
+       FROM approvals
+       WHERE kind = 'reply' AND state = 'pending' AND expires_at <= ?`,
+    ).all(now);
+    for (const row of rows) this.expireOne(row, now);
+    return rows.length;
+  }
+
+  private expireOne(row: ReplyApprovalRow, now: number): void {
+    const expire = this.options.database.transaction(() => {
+      this.options.database.prepare(
+        `UPDATE approvals SET state = 'expired', decided_at = ? WHERE id = ?`,
+      ).run(now, row.id);
+      if (row.reply_id !== null) {
+        this.options.database.prepare(
+          `UPDATE replies SET state = 'expired'
+           WHERE id = ? AND state = 'awaiting_approval'`,
+        ).run(row.reply_id);
+      }
+      this.options.database.prepare(
+        `UPDATE tasks SET state = 'DONE'
+         WHERE id = ? AND state = 'AWAITING_REPLY_APPROVAL'`,
+      ).run(row.task_id);
+    });
+    expire.immediate();
+    this.auditDecision(row, 'expired', now);
+  }
+
+  private recordEvent(eventId: string, approvalId: string, now: number): void {
+    this.options.database.prepare(
+      `INSERT INTO approval_events (event_id, approval_id, received_at)
+       VALUES (?, ?, ?)`,
+    ).run(safeIdentifier(eventId, 'event ID'), approvalId, now);
+  }
+
+  private auditDecision(
+    row: ReplyApprovalRow,
+    decision: 'approved' | 'rejected' | 'expired',
+    now: number,
+  ): void {
+    appendAudit(
+      this.options.database,
+      {
+        kind: `reply.approval_${decision}`,
+        refId: row.task_id,
+        payload: { approvalId: row.id, decision },
+      },
+      now,
+    );
+  }
+
+  private replyTask(taskId: string): TaskRow | undefined {
+    return this.options.database.prepare<[string], TaskRow>(
+      'SELECT state, mode, plan_hash, risk_level FROM tasks WHERE id = ?',
+    ).get(taskId);
+  }
+
+  private reply(replyId: string): ReplyRow | undefined {
+    return this.options.database.prepare<[string], ReplyRow>(
+      'SELECT id, task_id, draft, state FROM replies WHERE id = ?',
+    ).get(replyId);
+  }
+
+  private approval(approvalId: string): ReplyApprovalRow | undefined {
+    return this.options.database.prepare<[string], ReplyApprovalRow>(
+      `SELECT id, task_id, plan_hash, state, card_msg_id, nonce, reason,
+              expires_at, risk_level, confirmation_count, grant_id,
+              grant_expires_at, reply_id
+       FROM approvals WHERE id = ? AND kind = 'reply'`,
+    ).get(approvalId);
   }
 }

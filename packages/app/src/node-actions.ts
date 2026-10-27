@@ -106,6 +106,8 @@ interface LoadedNodeConfig {
   options: LoadOptions;
   profile: Profile;
   mode: 'shadow' | 'ask' | 'auto';
+  replyEnabled: boolean;
+  replyIdentity: 'owner' | 'bot' | 'auto_by_scope';
   readAllowCount: number;
   warningCount: number;
   codexVersion: string | null;
@@ -232,6 +234,8 @@ function loadNodeConfig(
     options: loadOptions,
     profile: loaded.profile,
     mode: loaded.config.mode.global,
+    replyEnabled: loaded.config.reply.enabled,
+    replyIdentity: loaded.config.reply.identity ?? 'owner',
     readAllowCount:
       loaded.config.host.profiles[loaded.profile]?.read_allow.length ?? 0,
     warningCount: loaded.warnings.length,
@@ -589,7 +593,10 @@ export function createNodeActions(options: NodeActionOptions): AppActions {
           readAllowCount: loaded.readAllowCount,
           warningCount: loaded.warningCount,
           ready:
-            loaded.mode === 'shadow' &&
+            (loaded.mode === 'shadow' ||
+              (loaded.mode === 'ask' &&
+                loaded.replyEnabled &&
+                loaded.replyIdentity === 'owner')) &&
             databaseReady &&
             auditChainValid &&
             health.healthy,

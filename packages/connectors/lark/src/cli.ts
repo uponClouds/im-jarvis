@@ -13,6 +13,7 @@ export interface LineSpawnOptions {
   maxBuffer: number;
   shell: false;
   signal: AbortSignal;
+  onReady?: () => void;
 }
 
 export type CommandExecutor = (
@@ -29,7 +30,11 @@ export type LineSpawner = (
 
 export interface LarkCliTransport {
   execute(args: readonly string[], signal: AbortSignal): Promise<string>;
-  stream(args: readonly string[], signal: AbortSignal): AsyncIterable<string>;
+  stream(
+    args: readonly string[],
+    signal: AbortSignal,
+    onReady?: () => void,
+  ): AsyncIterable<string>;
 }
 
 export interface LarkCliTransportOptions {
@@ -155,10 +160,28 @@ export const nodeLineSpawner: LineSpawner = async function* (
   const child = spawn(file, [...args], {
     env: options.env,
     shell: options.shell,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['pipe', 'pipe', 'pipe'],
   });
   child.stdout.setEncoding('utf8');
-  child.stderr.resume();
+  child.stderr.setEncoding('utf8');
+  let stderrBuffer = '';
+  let readyReported = false;
+  child.stderr.on('data', (chunk: string) => {
+    stderrBuffer = `${stderrBuffer}${chunk}`.slice(-4_096);
+    let newline = stderrBuffer.indexOf('\n');
+    while (newline >= 0) {
+      const line = stderrBuffer.slice(0, newline).trim();
+      stderrBuffer = stderrBuffer.slice(newline + 1);
+      if (
+        !readyReported &&
+        /^\[event\] ready event_key=[A-Za-z0-9._-]+$/u.test(line)
+      ) {
+        readyReported = true;
+        options.onReady?.();
+      }
+      newline = stderrBuffer.indexOf('\n');
+    }
+  });
   let processError = false;
   let closed = false;
   const close = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
@@ -173,7 +196,10 @@ export const nodeLineSpawner: LineSpawner = async function* (
     },
   );
   const abort = (): void => {
-    if (!closed) child.kill('SIGTERM');
+    if (!closed) {
+      child.stdin.end();
+      child.kill('SIGTERM');
+    }
   };
   options.signal.addEventListener('abort', abort, { once: true });
   if (options.signal.aborted) abort();
@@ -204,7 +230,10 @@ export const nodeLineSpawner: LineSpawner = async function* (
     }
   } finally {
     options.signal.removeEventListener('abort', abort);
-    if (!closed) child.kill('SIGTERM');
+    if (!closed) {
+      child.stdin.end();
+      child.kill('SIGTERM');
+    }
   }
 };
 
@@ -237,7 +266,7 @@ export function createLarkCliTransport(
         throw new Error('lark-cli command failed');
       }
     },
-    stream(args, signal) {
+    stream(args, signal, onReady) {
       return async function* () {
         try {
           const source = spawner('lark-cli', args, {
@@ -245,6 +274,7 @@ export function createLarkCliTransport(
             maxBuffer,
             shell: false,
             signal,
+            ...(onReady === undefined ? {} : { onReady }),
           });
           yield* source;
         } catch {

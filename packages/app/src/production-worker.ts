@@ -1,6 +1,11 @@
 import { randomUUID } from 'node:crypto';
 
 import {
+  ReplyApprovalHub,
+  buildLarkApprovalEventArgs,
+  createLarkApprovalTransport,
+} from '../../approval/src/index.js';
+import {
   buildChatListArgs,
   createLarkCliTransport,
   LarkConnector,
@@ -17,9 +22,14 @@ import {
   type ShadowPlanner,
 } from '../../core/src/orchestrator/shadow.js';
 import { TriageEngine, type TriageIntent } from '../../triage/src/engine.js';
+import {
+  Responder,
+  createLarkResponderTransport,
+} from '../../responder/src/index.js';
 import type { RuntimeWorker } from './node-actions.js';
+import { ReplyApprovalController } from './reply-approval-controller.js';
 import type { RuntimeContext } from './runtime.js';
-import { createPollingShadowRuntimeWorker } from './shadow-worker.js';
+import { createPollingRuntimeWorker } from './shadow-worker.js';
 
 export interface ProductionAgentGate extends FreshSelftest, ShadowPlanner {
   verifyFresh(
@@ -34,7 +44,8 @@ export interface ProductionRuntimeWorkerOptions {
   now: () => number;
   transport?: LarkCliTransport;
   createAgentGate?: (context: RuntimeContext) => ProductionAgentGate;
-  createId?: (kind: 'task' | 'agent-run' | 'reply') => string;
+  createId?: (kind: 'task' | 'agent-run' | 'reply' | 'approval') => string;
+  callbackReadyTimeoutMs?: number;
 }
 
 function runtimeConfig(context: RuntimeContext) {
@@ -106,9 +117,22 @@ function createCycle(
     transport,
   });
   const gate = createGate(context, options);
+  const createId = options.createId ?? (() => randomUUID());
+  const mode = context.config.mode.global;
+  if (mode === 'auto') throw new Error('auto runtime is not implemented');
+  const approvalHub = mode === 'ask'
+    ? new ReplyApprovalHub({
+      database: context.database,
+      ownerOpenId: runtime.owner.open_id,
+      transport: createLarkApprovalTransport(transport, runtime.lark.profile),
+      now: options.now,
+      policyVersion: `policy-v${context.config.version}`,
+      createNonce: () => randomUUID(),
+    })
+    : undefined;
   const ownerActiveWindowMs =
     (context.config.reply.owner_active_window_min ?? 15) * 60_000;
-  return new ShadowOrchestrator({
+  const orchestrator = new ShadowOrchestrator({
     database: context.database,
     source: {
       async poll(signal) {
@@ -209,28 +233,217 @@ function createCycle(
     alert: { notify() {} },
     now: options.now,
     retentionMs,
-    createId: options.createId ?? (() => randomUUID()),
+    mode,
+    ...(mode === 'ask'
+      ? {
+        approvalTtlMs:
+          (context.config.reply.approval_ttl_minutes ?? 30) * 60_000,
+        replyApproval: {
+          async issue(input) {
+            await approvalHub!.issueReply(input);
+          },
+        },
+      }
+      : {}),
+    createId,
   });
+  return {
+    async runOnce(signal: AbortSignal) {
+      approvalHub?.expireDue();
+      const result = await orchestrator.runOnce(signal);
+      if (mode === 'shadow' && result.remoteWriteCount !== 0) {
+        throw new Error('shadow cycle attempted a remote write');
+      }
+      return result;
+    },
+  };
+}
+
+function abortableDelay(milliseconds: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolveDelay) => {
+    const timer = setTimeout(done, milliseconds);
+    function done(): void {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolveDelay();
+    }
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
+
+function createReplyApprovalComponent(
+  options: ProductionRuntimeWorkerOptions,
+  transport: LarkCliTransport,
+) {
+  let controller: AbortController | undefined;
+  let loop: Promise<void> | undefined;
+  let detachOuterAbort: (() => void) | undefined;
+  return {
+    name: 'reply-approval-callback-loop',
+    async start(context: RuntimeContext) {
+      if (context.config.mode.global !== 'ask') return;
+      if (loop !== undefined) throw new Error('reply approval loop already started');
+      const runtime = runtimeConfig(context);
+      const local = new AbortController();
+      controller = local;
+      const abort = (): void => local.abort();
+      options.signal.addEventListener('abort', abort, { once: true });
+      detachOuterAbort = () => options.signal.removeEventListener('abort', abort);
+      if (options.signal.aborted) local.abort();
+      const connector = new LarkConnector({
+        profile: runtime.lark.profile,
+        store: new SqliteLarkPollStore(context.database, {
+          now: options.now,
+          retentionMs: (context.config.retention?.days ?? 7) * 86_400_000,
+          retainText: false,
+        }),
+        transport,
+      });
+      const approvalHub = new ReplyApprovalHub({
+        database: context.database,
+        ownerOpenId: runtime.owner.open_id,
+        transport: createLarkApprovalTransport(transport, runtime.lark.profile),
+        now: options.now,
+        policyVersion: `policy-v${context.config.version}`,
+        createNonce: () => randomUUID(),
+      });
+      const loopBreaker = context.config.reply.loop_breaker;
+      const responder = new Responder({
+        enabled: context.config.reply.enabled,
+        database: context.database,
+        lease: context.lease,
+        ownerActivity: {
+          async check(conversationId, sinceMs, untilMs, signal) {
+            return (await connector.ownerActivity({
+              conversationId,
+              ownerId: runtime.owner.open_id,
+              sinceMs,
+              untilMs,
+              signal,
+            })).active;
+          },
+        },
+        transport: createLarkResponderTransport(transport, runtime.lark.profile),
+        now: options.now,
+        ownerActivityWindowMs:
+          (context.config.reply.owner_active_window_min ?? 15) * 60_000,
+        loopBreaker: {
+          maxReplies: loopBreaker?.max_replies ?? 4,
+          windowMs: (loopBreaker?.window_min ?? 10) * 60_000,
+          pauseMs: (loopBreaker?.pause_min ?? 30) * 60_000,
+        },
+        mark: context.config.reply.mark ?? 'Agent Reply',
+        createIdempotencyKey: () => randomUUID(),
+      });
+      const callback = new ReplyApprovalController({
+        approvalHub,
+        database: context.database,
+        responder,
+        now: options.now,
+      });
+      let reportReady!: () => void;
+      let rejectReady!: () => void;
+      const ready = new Promise<void>((resolveReady, rejectReadiness) => {
+        const timeout = setTimeout(() => {
+          rejectReadiness(new Error('reply approval callback readiness timed out'));
+        }, options.callbackReadyTimeoutMs ?? 30_000);
+        const aborted = (): void => {
+          clearTimeout(timeout);
+          rejectReadiness(new Error('reply approval callback startup aborted'));
+        };
+        reportReady = () => {
+          clearTimeout(timeout);
+          local.signal.removeEventListener('abort', aborted);
+          resolveReady();
+        };
+        rejectReady = aborted;
+        local.signal.addEventListener('abort', aborted, { once: true });
+      });
+      loop = (async () => {
+        while (!local.signal.aborted) {
+          try {
+            const lines = transport.stream(
+              buildLarkApprovalEventArgs(runtime.lark.profile),
+              local.signal,
+              reportReady,
+            );
+            for await (const line of lines) {
+              await callback.handleLine(line, local.signal);
+              if (local.signal.aborted) return;
+            }
+          } catch {
+            if (!local.signal.aborted) {
+              appendAudit(
+                context.database,
+                {
+                  kind: 'reply.approval_callback_unavailable',
+                  payload: { mode: 'ask' },
+                },
+                options.now(),
+              );
+            }
+          }
+          await abortableDelay(1_000, local.signal);
+        }
+      })();
+      try {
+        await ready;
+      } catch {
+        local.signal.removeEventListener('abort', rejectReady);
+        local.abort();
+        await loop;
+        detachOuterAbort?.();
+        controller = undefined;
+        loop = undefined;
+        detachOuterAbort = undefined;
+        throw new Error('reply approval callback failed to become ready');
+      }
+    },
+    async stop() {
+      controller?.abort();
+      await loop;
+      detachOuterAbort?.();
+      controller = undefined;
+      loop = undefined;
+      detachOuterAbort = undefined;
+    },
+  };
 }
 
 export function createProductionRuntimeWorker(
   options: ProductionRuntimeWorkerOptions,
 ): RuntimeWorker {
   const transport = options.transport ?? createLarkCliTransport({ env: options.env });
-  const polling = createPollingShadowRuntimeWorker(
+  const polling = createPollingRuntimeWorker(
     (context) => createCycle(context, options, transport),
     options.signal,
     (context) => runtimeConfig(context).lark.poll_interval_seconds * 1_000,
+    (result) => {
+      if (
+        !Number.isSafeInteger(result.remoteWriteCount) ||
+        result.remoteWriteCount < 0
+      ) {
+        throw new Error('runtime cycle write count is invalid');
+      }
+    },
     (context) => {
       appendAudit(
         context.database,
-        { kind: 'runtime.cycle_failed', payload: { mode: 'shadow' } },
+        {
+          kind: 'runtime.cycle_failed',
+          payload: { mode: context.config.mode.global },
+        },
         options.now(),
       );
     },
   );
   return {
     ...polling,
+    components: [
+      createReplyApprovalComponent(options, transport),
+      ...polling.components,
+    ],
     async selftest(context) {
       runtimeConfig(context);
       return await createGate(context, options).verifyFresh(

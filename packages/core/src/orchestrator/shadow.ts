@@ -37,7 +37,8 @@ export interface ShadowRunResult {
   heldOwnerActive: number;
   failed: number;
   recoveredUncertain: number;
-  remoteWriteCount: 0;
+  approvalRequested: number;
+  remoteWriteCount: number;
 }
 
 export interface ShadowSource {
@@ -68,6 +69,17 @@ export interface LocalAlert {
   notify(reason: 'sandbox_selftest_failed'): void;
 }
 
+export interface ReplyApprovalIssuer {
+  issue(input: {
+    approvalId: string;
+    taskId: string;
+    replyId: string;
+    expiresAt: number;
+    requestSummary: string;
+    signal: AbortSignal;
+  }): Promise<void>;
+}
+
 export interface ShadowOrchestratorOptions {
   database: SqliteDatabase;
   source: ShadowSource;
@@ -79,7 +91,10 @@ export interface ShadowOrchestratorOptions {
   alert: LocalAlert;
   now: () => number;
   retentionMs: number;
-  createId: (kind: 'task' | 'agent-run' | 'reply') => string;
+  mode?: 'shadow' | 'ask';
+  approvalTtlMs?: number;
+  replyApproval?: ReplyApprovalIssuer;
+  createId: (kind: 'task' | 'agent-run' | 'reply' | 'approval') => string;
 }
 
 interface TaskRow {
@@ -92,6 +107,13 @@ const riskOrder: readonly RiskLevel[] = ['L0', 'L1', 'L2', 'L3', 'L4'];
 
 function safeTime(value: number, label: string): number {
   if (!Number.isSafeInteger(value) || value < 0) {
+    throw new TypeError(`${label} is invalid`);
+  }
+  return value;
+}
+
+function safeDuration(value: number | undefined, label: string): number {
+  if (value === undefined || !Number.isSafeInteger(value) || value <= 0) {
     throw new TypeError(`${label} is invalid`);
   }
   return value;
@@ -149,6 +171,7 @@ function newRunResult(): ShadowRunResult {
     heldOwnerActive: 0,
     failed: 0,
     recoveredUncertain: 0,
+    approvalRequested: 0,
     remoteWriteCount: 0,
   };
 }
@@ -156,6 +179,12 @@ function newRunResult(): ShadowRunResult {
 export class ShadowOrchestrator {
   constructor(private readonly options: ShadowOrchestratorOptions) {
     safeTime(options.retentionMs, 'retention duration');
+    if (options.mode === 'ask') {
+      safeDuration(options.approvalTtlMs, 'approval TTL');
+      if (options.replyApproval === undefined) {
+        throw new Error('ask mode requires reply approval');
+      }
+    }
   }
 
   activateKillSwitch(): void {
@@ -380,6 +409,60 @@ export class ShadowOrchestrator {
     this.move(taskId, 'PLANNING', 'plan_ready');
     this.move(taskId, 'PLANNED', 'review_risk');
     this.move(taskId, 'RISK_REVIEWED', 'prepare_reply');
+    if (this.options.mode === 'ask') {
+      if (effectiveRisk === 'L4') {
+        this.move(taskId, 'REPLY_DECISION', 'fail');
+        appendAudit(
+          this.options.database,
+          {
+            kind: 'reply.approval_blocked',
+            refId: taskId,
+            payload: { riskLevel: 'L4' },
+          },
+          safeTime(this.options.now(), 'current time'),
+        );
+        result.failed += 1;
+        return;
+      }
+      if (proposal.replyDraft === null) {
+        this.move(taskId, 'REPLY_DECISION', 'shadow_log');
+        this.move(taskId, 'SHADOW_LOGGED', 'complete');
+        result.planned += 1;
+        return;
+      }
+      const replyId = this.options.createId('reply');
+      this.options.database.prepare(
+        `INSERT INTO replies (id, task_id, draft, state, created_at)
+         VALUES (?, ?, ?, 'drafted', ?)`,
+      ).run(replyId, taskId, proposal.replyDraft, this.options.now());
+      const approvalId = this.options.createId('approval');
+      try {
+        await this.options.replyApproval!.issue({
+          approvalId,
+          taskId,
+          replyId,
+          expiresAt: this.options.now() + this.options.approvalTtlMs!,
+          requestSummary: batch.messages
+            .map((message) => message.text ?? '')
+            .join('\n')
+            .slice(0, 4_000),
+          signal,
+        });
+      } catch {
+        const row = this.options.database.prepare<[string], { state: State }>(
+          'SELECT state FROM tasks WHERE id = ?',
+        ).get(taskId);
+        if (row?.state === 'REPLY_DECISION') {
+          this.move(taskId, 'REPLY_DECISION', 'fail');
+        }
+        result.failed += 1;
+        return;
+      }
+      result.approvalRequested += 1;
+      result.remoteWriteCount += 1;
+      result.planned += 1;
+      return;
+    }
     if (proposal.replyDraft !== null) {
       this.options.database.prepare(
         `INSERT INTO replies (id, task_id, draft, state)
@@ -450,11 +533,12 @@ export class ShadowOrchestrator {
         `INSERT INTO tasks
           (id, conv_id, request_ids_json, state, mode, risk_level, created_at,
            idempotency_key)
-         VALUES (?, ?, ?, 'RECEIVED', 'shadow', ?, ?, ?)`,
+         VALUES (?, ?, ?, 'RECEIVED', ?, ?, ?, ?)`,
       ).run(
         taskId,
         batch.messages[0]!.conversationId,
         JSON.stringify(batch.messages.map((message) => message.messageId)),
+        this.options.mode ?? 'shadow',
         decision.riskHint,
         now,
         key,
@@ -536,7 +620,7 @@ export class ShadowOrchestrator {
       allIntentsLevel: null,
       grantPlanHash: null,
       grantValid: false,
-      mode: 'shadow',
+      mode: this.options.mode ?? 'shadow',
       planHash: null,
       uncertainFrom: null,
     });

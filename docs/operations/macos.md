@@ -64,6 +64,26 @@ runtime:
 - `host.profiles.mac-local.read_allow` 只含 OWNER 审核过的只读目录，默认空数组。
 - `watch.groups.allow` 只写审核过的群聊 ID；全部真实 ID 只留在仓库外配置。
 
+上述列表是 shadow / LaunchAgent 的发布基线。OWNER 若要在前台显式启用全审批模式，
+只修改仓库外配置中的以下字段：
+
+```yaml
+mode:
+  global: ask
+  overrides: []
+reply:
+  enabled: true
+  identity: owner
+  mark: Agent Reply
+  approval_ttl_minutes: 30
+```
+
+`ask` 的每一条非空草稿（包括 L0/L1）都会先由 Gentle's Bot 私聊发送 Card 2.0
+审批卡。只有 OWNER open_id 对绑定卡片执行“Send reply”，且 task、草稿哈希、卡片
+message ID、一次性 nonce 和有效期均匹配时，Responder 才会再次检查 owner activity
+与实例租约，然后以 user 身份发送带 `Agent Reply` 标记的回复。“Discard”、过期、
+重复点击、非 OWNER 点击、草稿变化或 L4 都不会发送。`auto` 尚未实现并会被启动门拒绝。
+
 升级 macOS、Codex、认证方式或出口区域后，旧版本绑定失效，必须重跑 P10/P21 和
 Seatbelt 自检。
 
@@ -158,7 +178,22 @@ pnpm im-steward -- launch-agent uninstall
 卸载只对精确的用户级 plist 执行 `bootout`，成功后删除该文件，不删除配置、状态库
 或日志。
 
-## 5. 日常健康、清理与紧急停止
+## 5. 前台全审批 ask 模式
+
+完成第 2 节诊断并按第 1 节显式启用 `ask` 后，前台运行：
+
+```sh
+pnpm im-steward -- run --ask
+```
+
+进程同时保持两条链路：user 身份轮询待处理消息，以及 Gentle's Bot 的
+`card.action.trigger` WebSocket 长连接。无需公网回调 URL；飞书开发者后台必须已开启
+“事件与回调”的长连接回调配置。停止进程后不会处理新的卡片点击，重启后仍可处理
+尚未过期且绑定仍有效的待审批卡片。
+
+当前不生成或安装 ask 模式的 LaunchAgent；需要使用时由 OWNER 在终端前台启动。
+
+## 6. 日常健康、清理与紧急停止
 
 ```sh
 pnpm im-steward -- health

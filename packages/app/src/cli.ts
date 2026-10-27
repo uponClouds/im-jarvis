@@ -117,13 +117,17 @@ function parseCommand(argv: readonly string[]): Command | undefined {
     (normalized.length === 2 || normalized.length === 3) &&
     normalized[0] === 'run' &&
     normalized[1] === '--once' &&
-    (normalized.length === 2 || normalized[2] === '--shadow')
+    (normalized.length === 2 ||
+      normalized[2] === '--shadow' ||
+      normalized[2] === '--ask')
   ) {
     return { name: 'run --once' };
   }
   if (
     normalized[0] === 'run' &&
-    (normalized.length === 1 || (normalized.length === 2 && normalized[1] === '--shadow'))
+    (normalized.length === 1 ||
+      (normalized.length === 2 &&
+        (normalized[1] === '--shadow' || normalized[1] === '--ask')))
   ) {
     return { name: 'run' };
   }

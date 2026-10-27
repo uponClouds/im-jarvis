@@ -71,6 +71,28 @@ function shadowOnly(config: Config): boolean {
   );
 }
 
+function validateRuntimeMode(config: Config): void {
+  if (shadowOnly(config)) return;
+  if (config.mode.global === 'auto') {
+    throw new Error('runtime mode is not implemented');
+  }
+  if (
+    config.mode.global !== 'ask' ||
+    config.reply.enabled !== true ||
+    config.reply.identity !== 'owner'
+  ) {
+    throw new Error('ask runtime requires explicitly enabled owner replies');
+  }
+  const supportedOverrides = config.mode.overrides.every(
+    (override) =>
+      typeof override === 'object' &&
+      override !== null &&
+      'mode' in override &&
+      (override.mode === 'ask' || override.mode === 'shadow'),
+  );
+  if (!supportedOverrides) throw new Error('runtime mode is not implemented');
+}
+
 async function stopComponents(
   components: readonly RuntimeComponent[],
   context: RuntimeContext,
@@ -92,9 +114,7 @@ export async function startRuntime(input: RuntimeInput): Promise<RuntimeHandle> 
   const started: RuntimeComponent[] = [];
   try {
     const loaded = loadConfig(input.configText, input.configOptions);
-    if (!shadowOnly(loaded.config)) {
-      throw new Error('runtime requires shadow-only configuration');
-    }
+    validateRuntimeMode(loaded.config);
     if (loaded.profile !== input.identity.profile) {
       throw new Error('runtime identity profile does not match loaded config');
     }

@@ -43,6 +43,7 @@ describe('loadConfig', () => {
     expect(result.warnings).toEqual([]);
     expect(result.config.mode.global).toBe('shadow');
     expect(result.config.reply.enabled).toBe(false);
+    expect(result.config.reply.approval_ttl_minutes).toBe(30);
     expect(Object.isFrozen(result.config)).toBe(true);
     expect(Object.isFrozen(result.config.host)).toBe(true);
     expect(Object.isFrozen(result.config.host.profiles['mac-local']?.read_allow)).toBe(true);

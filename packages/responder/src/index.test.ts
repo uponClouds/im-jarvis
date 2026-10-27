@@ -14,13 +14,18 @@ import {
 
 const migrations = new URL('../../../db/migrations/', import.meta.url).pathname;
 
-function insertReply(database: SqliteDatabase, index = 1, createdAt = 1_000): void {
+function insertReply(
+  database: SqliteDatabase,
+  index = 1,
+  createdAt = 1_000,
+  taskState = 'REPLY_DECISION',
+): void {
   database.prepare(
     `INSERT INTO tasks
       (id, conv_id, request_ids_json, state, mode, risk_level, created_at,
        idempotency_key)
-     VALUES (?, 'conversation-1', '[]', 'REPLY_DECISION', 'ask', 'L1', ?, ?)`,
-  ).run(`task-${index}`, createdAt, `task-key-${index}`);
+     VALUES (?, 'conversation-1', '[]', ?, 'ask', 'L1', ?, ?)`,
+  ).run(`task-${index}`, taskState, createdAt, `task-key-${index}`);
   database.prepare(
     `INSERT INTO replies (id, task_id, draft, state, created_at)
      VALUES (?, ?, 'Synthetic reply', 'approved', ?)`,
@@ -144,6 +149,25 @@ describe('Responder', () => {
     });
   });
 
+  it('dispatches a reply directly from an approved ask-mode callback', async () => {
+    const state = setup();
+    state.database.prepare(
+      `UPDATE tasks SET state = 'AWAITING_REPLY_APPROVAL' WHERE id = 'task-1'`,
+    ).run();
+
+    await expect(state.responder.send({
+      taskId: 'task-1',
+      replyId: 'reply-1',
+      conversationId: 'conversation-1',
+      requesterIsBot: false,
+      text: 'Approved synthetic answer',
+      signal: new AbortController().signal,
+    })).resolves.toEqual({ status: 'sent', messageId: 'sent-message-1' });
+    expect(state.database.prepare(
+      `SELECT state FROM tasks WHERE id = 'task-1'`,
+    ).get()).toEqual({ state: 'DONE' });
+  });
+
   it('does not send when owner activity exists at the inclusive window boundary', async () => {
     const state = setup({ ownerActive: true, now: 900_000 });
     const result = await state.responder.send({
@@ -163,6 +187,9 @@ describe('Responder', () => {
       expect.any(AbortSignal),
     );
     expect(state.sendCard).not.toHaveBeenCalled();
+    expect(state.database.prepare(
+      `SELECT state FROM tasks WHERE id = 'task-1'`,
+    ).get()).toEqual({ state: 'DONE' });
   });
 
   it('marks an unknown send outcome UNCERTAIN and never automatically replays it', async () => {

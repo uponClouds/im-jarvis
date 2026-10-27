@@ -5,25 +5,11 @@ export interface ShadowCycle {
   runOnce(signal: AbortSignal): Promise<{ remoteWriteCount: number }>;
 }
 
-export function createShadowRuntimeWorker(
-  orchestrator: ShadowCycle,
-  signal: AbortSignal,
-): RuntimeWorker {
-  return {
-    components: [],
-    async runOnce() {
-      const result = await orchestrator.runOnce(signal);
-      if (result.remoteWriteCount !== 0) {
-        throw new Error('shadow cycle attempted a remote write');
-      }
-    },
-  };
-}
-
-export function createPollingShadowRuntimeWorker(
+export function createPollingRuntimeWorker(
   createCycle: (context: RuntimeContext) => ShadowCycle,
   signal: AbortSignal,
   pollInterval: number | ((context: RuntimeContext) => number),
+  validateResult: (result: { remoteWriteCount: number }) => void,
   onFailure: (context: RuntimeContext) => void = () => {},
 ): RuntimeWorker {
   let stopped = true;
@@ -32,9 +18,7 @@ export function createPollingShadowRuntimeWorker(
 
   const execute = async (cycle: ShadowCycle): Promise<void> => {
     const result = await cycle.runOnce(signal);
-    if (result.remoteWriteCount !== 0) {
-      throw new Error('shadow cycle attempted a remote write');
-    }
+    validateResult(result);
   };
   const wait = async (pollIntervalMs: number): Promise<void> => {
     if (stopped || signal.aborted) return;
@@ -51,16 +35,16 @@ export function createPollingShadowRuntimeWorker(
     });
   };
   const component = {
-    name: 'shadow-poll-loop',
+    name: 'runtime-poll-loop',
     async start(context: RuntimeContext) {
-      if (loop !== undefined) throw new Error('shadow poll loop already started');
+      if (loop !== undefined) throw new Error('runtime poll loop already started');
       stopped = false;
       const cycle = createCycle(context);
       const pollIntervalMs = typeof pollInterval === 'function'
         ? pollInterval(context)
         : pollInterval;
       if (!Number.isSafeInteger(pollIntervalMs) || pollIntervalMs <= 0) {
-        throw new TypeError('shadow poll interval is invalid');
+        throw new TypeError('runtime poll interval is invalid');
       }
       loop = (async () => {
         while (!stopped && !signal.aborted) {
@@ -86,4 +70,38 @@ export function createPollingShadowRuntimeWorker(
       await execute(createCycle(context));
     },
   };
+}
+
+export function createShadowRuntimeWorker(
+  orchestrator: ShadowCycle,
+  signal: AbortSignal,
+): RuntimeWorker {
+  return {
+    components: [],
+    async runOnce() {
+      const result = await orchestrator.runOnce(signal);
+      if (result.remoteWriteCount !== 0) {
+        throw new Error('shadow cycle attempted a remote write');
+      }
+    },
+  };
+}
+
+export function createPollingShadowRuntimeWorker(
+  createCycle: (context: RuntimeContext) => ShadowCycle,
+  signal: AbortSignal,
+  pollInterval: number | ((context: RuntimeContext) => number),
+  onFailure: (context: RuntimeContext) => void = () => {},
+): RuntimeWorker {
+  return createPollingRuntimeWorker(
+    createCycle,
+    signal,
+    pollInterval,
+    (result) => {
+    if (result.remoteWriteCount !== 0) {
+      throw new Error('shadow cycle attempted a remote write');
+    }
+    },
+    onFailure,
+  );
 }
