@@ -80,7 +80,11 @@ importers:
 
   packages/sandbox: {}
 
-  packages/triage: {}
+  packages/triage:
+    dependencies:
+      '@im-steward/core':
+        specifier: workspace:*
+        version: link:../core
 
 packages:
 
