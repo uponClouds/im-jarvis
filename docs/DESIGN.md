@@ -97,6 +97,9 @@ plan 阶段：L2/L3 不执行，登记为 `intents` 并返回 `queued_pending_ap
 
 ## 10. 回复相关约定
 
+- Bot 消息默认过滤；`runtime.lark.test_bot_allowlist` 可显式放行指定测试群中的
+  指定 Bot，且消息必须真正 @ OWNER。群监听范围、黑名单、OWNER 消息排除仍生效。
+  放行消息保留 Bot 身份并经过完整分诊、沙箱、审批与防循环链路。
 - 回复必须带「Agent Reply」小字；Agent 输出里的同类字样先剥离，再统一追加。
 - `ask` 模式下，主人活跃窗口不阻断 Agent 生成草稿；草稿仍必须进入回复审批，绝不
   自动发送。

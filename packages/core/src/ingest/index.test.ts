@@ -26,6 +26,77 @@ function message(
 }
 
 describe('BoundedIngestBuffer', () => {
+  function testBotBuffer(blacklistedConversationIds: string[] = []) {
+    return new BoundedIngestBuffer({
+      ownerId: 'ou_synthetic_owner',
+      botIds: ['cli_synthetic_first'],
+      testBotAllowlist: [{
+        conversationId: 'oc_synthetic_test',
+        botIds: ['cli_synthetic_first', 'cli_synthetic_second'],
+      }, {
+        conversationId: 'oc_synthetic_other',
+        botIds: ['cli_synthetic_third'],
+      }],
+      blacklistedConversationIds,
+      debounceMs: 0,
+      maxMessagesPerBatch: 4,
+      maxOpenBatches: 4,
+    });
+  }
+
+  function testBotMessage(overrides: Partial<IngestMessage> = {}) {
+    return message('om_synthetic_test', {
+      conversationId: 'oc_synthetic_test',
+      senderId: 'cli_synthetic_first',
+      senderIsBot: true,
+      mentions: [{ id: 'ou_synthetic_owner', key: '@_user_1' }],
+      ...overrides,
+    });
+  }
+
+  it.each(['cli_synthetic_first', 'cli_synthetic_second'])(
+    'accepts an owner mention from allowed test Bot %s without losing Bot identity',
+    (senderId) => {
+      const result = testBotBuffer().push(testBotMessage({ senderId }), 1_000);
+      expect(result.accepted).toBe(true);
+      expect(result.ready[0]?.messages[0]).toMatchObject({ senderId, senderIsBot: true });
+    },
+  );
+
+  it.each([
+    { senderId: 'cli_synthetic_unlisted' },
+    { conversationId: 'oc_synthetic_other' },
+    { senderId: 'cli_synthetic_third' },
+    { conversationType: 'p2p' as const },
+    { platform: 'synthetic-other-platform' },
+    { mentions: [] },
+    { mentions: [], text: '@ou_synthetic_owner plain text is not a mention' },
+    { mentions: [{ id: 'ou_synthetic_someone_else', key: '@_user_1' }] },
+  ])('keeps a test Bot filtered outside its exact scope: %j', (overrides) => {
+    expect(testBotBuffer().push(testBotMessage(overrides), 1_000)).toEqual({
+      accepted: false, reason: 'bot', ready: [],
+    });
+  });
+
+  it('does not let test Bot permission override a blocked conversation or owner exclusion', () => {
+    expect(testBotBuffer(['oc_synthetic_test']).push(testBotMessage(), 1_000))
+      .toEqual({ accepted: false, reason: 'blacklist', ready: [] });
+    expect(testBotBuffer().push(testBotMessage({ senderId: 'ou_synthetic_owner' }), 1_000))
+      .toEqual({ accepted: false, reason: 'owner', ready: [] });
+  });
+
+  it.each(['cli_synthetic_first', 'cli_synthetic_second'])(
+    'retains configured Bot identity when the upstream type is missing: %s',
+    (senderId) => {
+      const buffer = testBotBuffer();
+      const input = testBotMessage({ senderId, senderIsBot: false });
+      expect(buffer.push(input, 1_000).ready[0]?.messages[0]?.senderIsBot).toBe(true);
+      expect(input.senderIsBot).toBe(false);
+      expect(buffer.push({ ...input, conversationId: 'oc_synthetic_other' }, 1_000))
+        .toEqual({ accepted: false, reason: 'bot', ready: [] });
+    },
+  );
+
   it('excludes owner, bot and blacklisted conversation messages', () => {
     const buffer = new BoundedIngestBuffer({
       ownerId: 'ou_synthetic_owner',

@@ -33,6 +33,7 @@ runtime:
     poll_interval_seconds: 15
     max_chats: 50
     bot_ids: []
+    test_bot_allowlist: []
     blocked_conversation_ids: []
   codex:
     binary: <absolute-normalized-codex-binary>
@@ -93,6 +94,40 @@ OWNER 也可以把 `mode.global` 显式设为 `auto` 并以前台命令
 
 升级 macOS、Codex、认证方式或出口区域后，旧版本绑定失效，必须重跑 P10/P21 和
 Seatbelt 自检。
+
+### 用指定 Bot 测试群测试回复
+
+无需等待同事发消息。将测试群加入现有 `watch.groups.allow`，并在仓库外配置中
+加入该群与测试 Bot 的精确对应关系。下面均为合成 ID；合并到现有段落，不要重复
+声明 `watch` 或 `runtime`，也不要覆盖已有监听配置：
+
+```yaml
+watch:
+  groups:
+    mode: allowlist
+    allow: [oc_synthetic_test]
+runtime:
+  lark:
+    test_bot_allowlist:
+      - conversation_id: oc_synthetic_test
+        bot_ids: [cli_synthetic_first, cli_synthetic_second]
+```
+
+`bot_ids` 使用接收消息中 `sender.id` 对应的精确标识。可以通过群成员列表核对 Bot
+的 `app_id` 与 `member_id`；同一 Bot 的两种 ID 都可登记，但不能按名称或通配符
+放行。默认 `test_bot_allowlist: []`，所有 Bot 继续被过滤。删除这一配置即可恢复
+默认行为；配置变更需要重启前台进程。
+
+让指定 Bot 在测试群发送普通文本并真正 @ 主人，例如“请用三句话解释 HTTP 404”。
+正文中手写 `@名字` 不等同于 mention；当前不提取富文本、卡片、图片的正文。
+`ask` 模式会生成草稿并给主人发送审批卡，批准后以主人身份回复原群。`auto` 模式
+沿用正式风险与活跃窗口规则；主人刚在该群指示 Bot 发言时，会转为审批。
+
+放行仅作用于“该群 + 该 Bot + @ 主人”的组合。其他群、Bot 私聊、其他 Bot，以及
+黑名单会话仍被过滤；主人自己的消息也不会触发任务。Bot 内容仍是不可信输入，
+不能代替主人审批。放行消息保留 Bot 身份，两个 Bot 共享同一会话的防循环额度：
+默认 10 分钟内已发送 4 次后，后续 Bot 回复会被暂停 30 分钟，主人审批也不绕过
+该限制。群测试不替代真人私聊和 P04 接收方展示验收。
 
 ## 2. 发布前诊断
 

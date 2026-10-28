@@ -28,6 +28,10 @@ export interface ProductionRuntimeConfig {
     poll_interval_seconds: number;
     max_chats: number;
     bot_ids: string[];
+    test_bot_allowlist?: Array<{
+      conversation_id: string;
+      bot_ids: string[];
+    }>;
     blocked_conversation_ids: string[];
   };
   codex: {

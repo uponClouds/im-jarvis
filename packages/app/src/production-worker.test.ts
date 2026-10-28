@@ -45,10 +45,13 @@ function configText(mode: 'shadow' | 'ask' | 'auto' = 'shadow'): string {
   ].join('\n');
 }
 
-function context(mode: 'shadow' | 'ask' | 'auto' = 'shadow'): RuntimeContext {
+function context(
+  mode: 'shadow' | 'ask' | 'auto' = 'shadow',
+  configure: (yaml: string) => string = (yaml) => yaml,
+): RuntimeContext {
   const database = openDatabase(':memory:');
   runMigrations(database, migrations);
-  const loaded = loadConfig(configText(mode), {
+  const loaded = loadConfig(configure(configText(mode)), {
     env: { HOME: '/synthetic/home', IM_STEWARD_PLATFORM: 'darwin' },
     hostname: 'synthetic-host',
     realpath: (path) => path,
@@ -65,6 +68,129 @@ function context(mode: 'shadow' | 'ask' | 'auto' = 'shadow'): RuntimeContext {
 }
 
 describe('production shadow worker composition', () => {
+  it.each([
+    { mode: 'ask' as const, senderType: 'app' },
+    { mode: 'ask' as const, senderType: undefined },
+    { mode: 'auto' as const, senderType: 'app' },
+    { mode: 'auto' as const, senderType: undefined },
+  ])('routes allowed test Bots through normal reply and loop protection: %j', async ({ mode, senderType }) => {
+    const runtime = context(mode, (yaml) => yaml
+      .replace('bot_ids: []', 'bot_ids: [], test_bot_allowlist: [{ conversation_id: oc_synthetic_test, bot_ids: [cli_synthetic_first, cli_synthetic_second] }]')
+      .replace('allow: [] }\n', 'allow: [oc_synthetic_test] }\n')
+      .replace('approval_ttl_minutes: 30', 'approval_ttl_minutes: 30, loop_breaker: { max_replies: 1, window_min: 10, pause_min: 30 }'));
+    const now = 1_792_922_500_000;
+    runtime.lease = new InstanceLease(runtime.database, {
+      holder: 'instance-bot-test', host: 'synthetic-host', profile: 'mac-local',
+    }, 30_000);
+    runtime.lease.tryAcquire(now);
+    let turn = 1;
+    let id = 0;
+    const commands: string[][] = [];
+    const transport: LarkCliTransport = {
+      async execute(args) {
+        commands.push([...args]);
+        if (args.includes('+chat-list')) {
+          return JSON.stringify({ ok: true, data: { chats: [{
+            chat_id: 'oc_synthetic_test', chat_mode: 'group', chat_status: 'normal',
+          }] }, meta: { pagination: { complete: true } } });
+        }
+        if (args.includes('/open-apis/im/v1/messages')) {
+          return JSON.stringify({ ok: true, data: { items: [{
+            message_id: `om_synthetic_bot_${turn}`,
+            chat_id: 'oc_synthetic_test', msg_type: 'text', create_time: '1792922400',
+            sender: {
+              id: turn === 1 ? 'cli_synthetic_first' : 'cli_synthetic_second',
+              sender_type: senderType, tenant_key: 'tenant_synthetic',
+            },
+            body: { content: JSON.stringify({ text: '@_user_1 What does HTTP 404 mean?' }) },
+            mentions: [{ id: 'ou_synthetic_owner', key: '@_user_1' }],
+          }], has_more: false } });
+        }
+        if (args.includes('+messages-send')) {
+          return JSON.stringify({ ok: true, data: { message_id: `om_synthetic_sent_${turn}` } });
+        }
+        if (args.includes('/open-apis/interactive/v1/card/update')) {
+          return JSON.stringify({ ok: true });
+        }
+        throw new Error('unexpected synthetic Bot test command');
+      },
+      stream(_args, signal, onReady) {
+        return async function* () {
+          onReady?.();
+          const approval = runtime.database.prepare<[], {
+            id: string; task_id: string; plan_hash: string; nonce: string; card_msg_id: string;
+          }>('SELECT * FROM approvals WHERE state = \'pending\'').get();
+          if (approval === undefined) throw new Error('missing test approval');
+          yield JSON.stringify({
+            event_id: `event-synthetic-${turn}`, operator_id: 'ou_synthetic_owner',
+            message_id: approval.card_msg_id, action_tag: 'button', token: 'synthetic-update-token',
+            action_value: JSON.stringify({
+              action: 'approve', approvalId: approval.id, taskId: approval.task_id,
+              planHash: approval.plan_hash, nonce: approval.nonce, confirmation: 1,
+            }),
+          });
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) resolve();
+            else signal.addEventListener('abort', () => resolve(), { once: true });
+          });
+        }();
+      },
+    };
+    const plan = vi.fn(async () => ({
+      replyDecision: 'yes' as const, replyDraft: 'Synthetic HTTP explanation', replyConfidence: 0.95,
+      planHash: null, maxRisk: 'L1' as const, intentCount: 0,
+      eventTypes: ['turn/completed'], remoteWriteCount: 0 as const,
+    }));
+    const worker = createProductionRuntimeWorker({
+      env: { HOME: '/synthetic/home' }, signal: new AbortController().signal,
+      now: () => now, transport, createId: (kind) => `${kind}-synthetic-${++id}`,
+      createAgentGate(current) {
+        return {
+          async runFresh() {
+            const result = current.database.prepare(
+              `INSERT INTO selftests (ts, provider, profile, results_json, passed)
+               VALUES (?, 'seatbelt', 'synthetic-profile', '{}', 1)`,
+            ).run(now);
+            return { passed: true, selftestId: Number(result.lastInsertRowid) };
+          },
+          plan,
+          async verifyFresh() { return { passed: true, selftestId: 1 }; },
+        };
+      },
+    });
+    const callback = worker.components.find((component) => component.name === 'reply-approval-callback-loop')!;
+    try {
+      for (turn = 1; turn <= 2; turn++) {
+        await worker.runOnce(runtime);
+        expect(plan).toHaveBeenCalledTimes(turn);
+        expect(runtime.database.prepare(
+          'SELECT sender_is_bot FROM messages WHERE msg_id = ?',
+        ).get(`om_synthetic_bot_${turn}`)).toEqual({ sender_is_bot: 1 });
+        if (mode === 'ask') {
+          expect(commands.filter((args) => args.includes('+messages-send') && args.includes('user')))
+            .toHaveLength(turn - 1);
+          expect(runtime.database.prepare('SELECT COUNT(*) AS count FROM approvals WHERE state = \'pending\'').get())
+            .toEqual({ count: 1 });
+          await callback.start(runtime);
+          await vi.waitFor(() => expect(runtime.database.prepare(
+            'SELECT COUNT(*) AS count FROM tasks WHERE state = \'DONE\'',
+          ).get()).toEqual({ count: turn }));
+          await callback.stop(runtime);
+        }
+      }
+      expect(runtime.database.prepare('SELECT state FROM replies ORDER BY rowid').all())
+        .toEqual([{ state: 'sent' }, { state: 'loop_paused' }]);
+      const sends = commands.filter((args) => args.includes('+messages-send') && args.includes('user'));
+      expect(sends).toHaveLength(1);
+      expect(sends[0]).toContain('oc_synthetic_test');
+      expect(runtime.database.prepare('SELECT COUNT(*) AS count FROM reply_pauses').get())
+        .toEqual({ count: 1 });
+    } finally {
+      await callback.stop(runtime);
+      runtime.database.close();
+    }
+  });
+
   it('discovers and polls real connector shapes, then records a zero-write proposal', async () => {
     const runtime = context();
     const commands: string[][] = [];

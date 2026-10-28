@@ -210,6 +210,10 @@ function createCycle(
     ingest: new BoundedIngestBuffer({
       ownerId: runtime.owner.open_id,
       botIds: runtime.lark.bot_ids,
+      testBotAllowlist: (runtime.lark.test_bot_allowlist ?? []).map((entry) => ({
+        conversationId: entry.conversation_id,
+        botIds: entry.bot_ids,
+      })),
       blacklistedConversationIds: runtime.lark.blocked_conversation_ids,
       debounceMs: runtime.ingest.debounce_ms,
       maxMessagesPerBatch: runtime.ingest.max_messages_per_batch,

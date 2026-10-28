@@ -401,6 +401,33 @@
               "items": {
                 "$ref": "#/definitions/boundedIdentity"
               }
+            },
+            "test_bot_allowlist": {
+              "type": "array",
+              "default": [],
+              "maxItems": 32,
+              "uniqueItems": true,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["conversation_id", "bot_ids"],
+                "properties": {
+                  "conversation_id": {
+                    "$ref": "#/definitions/boundedIdentity",
+                    "pattern": "^[A-Za-z0-9_-]+$"
+                  },
+                  "bot_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "uniqueItems": true,
+                    "items": {
+                      "$ref": "#/definitions/boundedIdentity",
+                      "pattern": "^[A-Za-z0-9_-]+$"
+                    }
+                  }
+                }
+              }
             }
           }
         },

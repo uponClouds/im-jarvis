@@ -31,6 +31,54 @@ function configWithReadAllow(path: string, denyPatterns: string[] = []): string 
 }
 
 describe('loadConfig', () => {
+  function configWithTestBots(testBotAllowlist: unknown): string {
+    return [
+      'version: 4',
+      'active_profile: mac-local',
+      'runtime:',
+      '  owner: { open_id: ou_synthetic_owner, tenant_key: tenant_synthetic, aliases: [], responsibility_keywords: [] }',
+      '  lark:',
+      '    profile: synthetic-owner',
+      '    initial_lookback_minutes: 30',
+      '    poll_interval_seconds: 15',
+      '    max_chats: 50',
+      '    bot_ids: []',
+      '    blocked_conversation_ids: []',
+      `    test_bot_allowlist: ${JSON.stringify(testBotAllowlist)}`,
+      '  codex: { binary: /synthetic/bin/codex, auth_file: /synthetic/private/codex/auth.json, timeout_seconds: 120 }',
+      '  sandbox: { outside_read_canary: /synthetic/private/canary, read_canaries: [] }',
+      '  ingest: { debounce_ms: 0, max_messages_per_batch: 20, max_open_batches: 100 }',
+    ].join('\n');
+  }
+
+  it('loads an exact group and Bot allowlist and freezes its nested entries', () => {
+    const allowlist = [{
+      conversation_id: 'oc_synthetic_test',
+      bot_ids: ['cli_synthetic_first', 'cli_synthetic_second'],
+    }];
+    const { config } = loadConfig(configWithTestBots(allowlist), {
+      ...baseOptions, repositoryRoot: '/synthetic/repository',
+    });
+    expect(config.runtime?.lark.test_bot_allowlist).toEqual(allowlist);
+    expect(Object.isFrozen(config.runtime?.lark.test_bot_allowlist?.[0]?.bot_ids)).toBe(true);
+  });
+
+  it.each([
+    null,
+    true,
+    [{ bot_ids: ['cli_synthetic_first'] }],
+    [{ conversation_id: 'oc_synthetic_test' }],
+    [{ conversation_id: '*', bot_ids: ['cli_synthetic_first'] }],
+    [{ conversation_id: 'oc_synthetic_test', bot_ids: ['*'] }],
+    [{ conversation_id: 'oc_synthetic_test', bot_ids: [] }],
+    [{ conversation_id: 'oc_synthetic_test', bot_ids: ['cli_synthetic_first', 'cli_synthetic_first'] }],
+    [{ conversation_id: 'oc_synthetic_test', bot_ids: ['cli_synthetic_first'], bypass_approval: true }],
+  ])('rejects malformed or broad test Bot exceptions: %j', (allowlist) => {
+    expect(() => loadConfig(configWithTestBots(allowlist), {
+      ...baseOptions, repositoryRoot: '/synthetic/repository',
+    })).toThrow(/\/runtime\/lark\/test_bot_allowlist/u);
+  });
+
   it('loads the repository example and deeply freezes it', async () => {
     const yamlText = await readFile(examplePolicyPath, 'utf8');
 
@@ -220,7 +268,7 @@ describe('loadConfig', () => {
     );
 
     expect(result.config.runtime).toMatchObject({
-      lark: { profile: 'synthetic-owner', max_chats: 50 },
+      lark: { profile: 'synthetic-owner', max_chats: 50, test_bot_allowlist: [] },
       codex: {
         auth_file: '/synthetic/private/codex/auth.json',
         allow_fake_ip: false,

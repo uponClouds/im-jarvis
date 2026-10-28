@@ -682,7 +682,8 @@ export class ShadowOrchestrator {
         (platform, msg_id, conv_id, sender_id, sender_is_bot, sender_tenant,
          text, mentions_json, ts, via, ingested_at, retention_until)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'poll', ?, ?)
-       ON CONFLICT(platform, msg_id) DO NOTHING`,
+       ON CONFLICT(platform, msg_id) DO UPDATE SET
+         sender_is_bot = MAX(messages.sender_is_bot, excluded.sender_is_bot)`,
     );
     const now = safeTime(this.options.now(), 'current time');
     for (const message of batch.messages) {

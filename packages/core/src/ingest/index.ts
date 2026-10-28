@@ -28,6 +28,10 @@ export interface IngestBatch {
 export interface IngestBufferOptions {
   ownerId: string;
   botIds: readonly string[];
+  testBotAllowlist?: readonly {
+    conversationId: string;
+    botIds: readonly string[];
+  }[];
   blacklistedConversationIds: readonly string[];
   debounceMs: number;
   maxMessagesPerBatch: number;
@@ -68,6 +72,7 @@ function cloneBatch(batch: IngestBatch): IngestBatch {
 export class BoundedIngestBuffer {
   private readonly botIds: Set<string>;
   private readonly blacklistedConversationIds: Set<string>;
+  private readonly testBotsByConversation = new Map<string, Set<string>>();
   private readonly batches = new Map<string, IngestBatch>();
 
   constructor(private readonly options: IngestBufferOptions) {
@@ -75,6 +80,14 @@ export class BoundedIngestBuffer {
     safeInteger(options.maxMessagesPerBatch, 'message batch bound', false);
     safeInteger(options.maxOpenBatches, 'open batch bound', false);
     this.botIds = new Set(options.botIds);
+    for (const entry of options.testBotAllowlist ?? []) {
+      const allowed = this.testBotsByConversation.get(entry.conversationId) ?? new Set<string>();
+      for (const id of entry.botIds) {
+        allowed.add(id);
+        this.botIds.add(id);
+      }
+      this.testBotsByConversation.set(entry.conversationId, allowed);
+    }
     this.blacklistedConversationIds = new Set(
       options.blacklistedConversationIds,
     );
@@ -89,6 +102,11 @@ export class BoundedIngestBuffer {
     const ready = this.flushDue(now);
     const reason = this.exclusion(message);
     if (reason !== undefined) return { accepted: false, reason, ready };
+    // Known Bots must retain their identity through approval and loop protection,
+    // even when the upstream sender type is absent.
+    if (!message.senderIsBot && this.botIds.has(message.senderId)) {
+      message = { ...message, senderIsBot: true };
+    }
 
     const key = batchKey(message);
     const existing = this.batches.get(key);
@@ -158,9 +176,15 @@ export class BoundedIngestBuffer {
 
   private exclusion(message: IngestMessage): IngestExclusion | undefined {
     if (message.senderId === this.options.ownerId) return 'owner';
-    if (message.senderIsBot || this.botIds.has(message.senderId)) return 'bot';
     if (this.blacklistedConversationIds.has(message.conversationId)) {
       return 'blacklist';
+    }
+    if (message.senderIsBot || this.botIds.has(message.senderId)) {
+      const allowedTestBot = message.platform === 'lark' &&
+        message.conversationType === 'group' &&
+        this.testBotsByConversation.get(message.conversationId)?.has(message.senderId) === true &&
+        message.mentions.some((mention) => mention.id === this.options.ownerId);
+      if (!allowedTestBot) return 'bot';
     }
     return undefined;
   }
