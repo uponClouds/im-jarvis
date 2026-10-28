@@ -5,6 +5,7 @@ import { openDatabase, runMigrations, type SqliteDatabase } from '../store/index
 import { TriageEngine } from '../../../triage/src/engine.js';
 import {
   ShadowOrchestrator,
+  recoverInterruptedOperations,
   type AutoReplyDispatchStatus,
   type ShadowPlanResult,
 } from './shadow.js';
@@ -560,9 +561,9 @@ describe('ShadowOrchestrator end-to-end', () => {
                'record_intent', 'approved', '{}')`,
     ).run('b'.repeat(64));
 
-    const result = await state.orchestrator.runOnce(new AbortController().signal);
-
-    expect(result.recoveredUncertain).toBe(2);
+    expect(recoverInterruptedOperations(state.database, 2_000)).toBe(2);
+    expect(recoverInterruptedOperations(state.database, 2_000)).toBe(0);
+    await state.orchestrator.runOnce(new AbortController().signal);
     expect(
       state.database.prepare(
         `SELECT id, state FROM tasks

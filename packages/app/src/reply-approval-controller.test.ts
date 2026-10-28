@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { ReplyApprovalHub } from '../../approval/src/index.js';
+import { ReplyApprovalHub, type ApprovalTransport } from '../../approval/src/index.js';
 import { InstanceLease } from '../../core/src/lease/index.js';
 import { openDatabase, runMigrations } from '../../core/src/store/index.js';
 import { Responder } from '../../responder/src/index.js';
@@ -11,6 +11,9 @@ const migrations = new URL('../../../db/migrations/', import.meta.url).pathname;
 async function setup(input: {
   ownerActive?: boolean;
   mode?: 'ask' | 'auto';
+  enabled?: boolean;
+  send?: () => Promise<{ messageId: string }>;
+  update?: ApprovalTransport['updateCard'];
 } = {}) {
   const database = openDatabase(':memory:');
   runMigrations(database, migrations);
@@ -36,12 +39,13 @@ async function setup(input: {
     `INSERT INTO replies (id, task_id, draft, state, created_at)
      VALUES ('reply-1', 'task-1', 'Synthetic approved reply', 'drafted', 1000)`,
   ).run();
+  const updateCard = vi.fn<ApprovalTransport['updateCard']>(input.update ?? (async () => undefined));
   const approvalHub = new ReplyApprovalHub({
     database,
     ownerOpenId: 'owner-1',
     transport: {
       sendCard: vi.fn(async () => ({ messageId: 'approval-card-1' })),
-      updateCard: vi.fn(async () => undefined),
+      updateCard,
     },
     now: () => 2_000,
     policyVersion: 'policy-v1',
@@ -60,9 +64,9 @@ async function setup(input: {
     10_000,
   );
   lease.tryAcquire(2_000);
-  const sendCard = vi.fn(async () => ({ messageId: 'sent-reply-1' }));
+  const sendCard = vi.fn(input.send ?? (async () => ({ messageId: 'sent-reply-1' })));
   const responder = new Responder({
-    enabled: true,
+    enabled: input.enabled ?? true,
     database,
     lease,
     ownerActivity: {
@@ -80,7 +84,7 @@ async function setup(input: {
     database,
     responder,
   });
-  return { controller, database, issued, sendCard };
+  return { controller, database, issued, sendCard, updateCard };
 }
 
 function callbackLine(
@@ -98,6 +102,130 @@ function callbackLine(
 }
 
 describe('ReplyApprovalController', () => {
+  function expectCardState(state: Awaited<ReturnType<typeof setup>>, label: string) {
+    const update = state.updateCard.mock.calls.at(-1)?.[0];
+    expect(update?.token).toBe('update-token-1');
+    expect(JSON.stringify(update?.card)).toContain(label);
+    const card = update?.card as {
+      body: { elements: Array<{ columns?: Array<{ elements: Array<{ tag: string; disabled?: boolean }> }> }> };
+    };
+    const buttons = card.body.elements.flatMap((element) => element.columns ?? [])
+      .flatMap((column) => column.elements).filter((element) => element.tag === 'button');
+    expect(buttons).toHaveLength(2);
+    expect(buttons.every((button) => button.disabled === true)).toBe(true);
+  }
+
+  it('updates the card only after a confirmed send and disables both actions', async () => {
+    let finish!: (result: { messageId: string }) => void;
+    const state = await setup({
+      send: () => new Promise((resolve) => { finish = resolve; }),
+    });
+    try {
+      const sending = state.controller.handleLine(callbackLine(state.issued.callbackValue, 'approve'),
+        new AbortController().signal);
+      await vi.waitFor(() => expect(state.sendCard).toHaveBeenCalledOnce());
+      expect(state.updateCard).not.toHaveBeenCalled();
+      finish({ messageId: 'sent-reply-1' });
+      await expect(sending).resolves.toEqual({ status: 'sent', messageId: 'sent-reply-1' });
+      expectCardState(state, '已发送');
+      expect(state.database.prepare('SELECT state FROM replies').get()).toEqual({ state: 'sent' });
+    } finally { state.database.close(); }
+  });
+
+  it('keeps a successful send committed when the card update fails and never resends', async () => {
+    const state = await setup({ update: async () => { throw new Error('private callback token'); } });
+    const line = callbackLine(state.issued.callbackValue, 'approve');
+    try {
+      await expect(state.controller.handleLine(line, new AbortController().signal))
+        .resolves.toEqual({ status: 'sent', messageId: 'sent-reply-1' });
+      expect(state.database.prepare('SELECT state FROM replies').get()).toEqual({ state: 'sent' });
+      const audit = state.database.prepare(
+        `SELECT payload_json FROM audit_log WHERE kind = 'reply.approval_card_update_failed'`,
+      ).all();
+      expect(audit).toHaveLength(1);
+      expect(JSON.stringify(audit)).not.toContain('private callback token');
+      await expect(state.controller.handleLine(line, new AbortController().signal))
+        .resolves.toEqual({ status: 'duplicate' });
+      expect(state.sendCard).toHaveBeenCalledOnce();
+    } finally { state.database.close(); }
+  });
+
+  it('disables actions and shows manual verification when sending is uncertain', async () => {
+    const state = await setup({ send: async () => { throw new Error('synthetic network loss'); } });
+    try {
+      await expect(state.controller.handleLine(callbackLine(state.issued.callbackValue, 'approve'),
+        new AbortController().signal)).resolves.toEqual({ status: 'uncertain' });
+      expectCardState(state, '需人工核实');
+      expect(JSON.stringify(state.updateCard.mock.calls)).not.toContain('已发送');
+    } finally { state.database.close(); }
+  });
+
+  it.each(['discard', 'expired'] as const)('updates terminal cards without sending: %s', async (status) => {
+    const state = await setup();
+    try {
+      if (status === 'expired') state.database.prepare('UPDATE approvals SET expires_at = 2000').run();
+      await state.controller.handleLine(callbackLine(state.issued.callbackValue,
+        status === 'discard' ? 'reject' : 'approve'), new AbortController().signal);
+      expect(state.sendCard).not.toHaveBeenCalled();
+      expectCardState(state, status === 'discard' ? '已放弃' : '已过期');
+    } finally { state.database.close(); }
+  });
+
+  it('ignores forged terminal-card refreshes from a different owner or card', async () => {
+    const state = await setup();
+    try {
+      const line = callbackLine(state.issued.callbackValue, 'approve');
+      await state.controller.handleLine(line, new AbortController().signal);
+      const updateCount = state.updateCard.mock.calls.length;
+      for (const change of [{ operator_id: 'not-owner' }, { message_id: 'wrong-card' },
+        { action_value: JSON.stringify({ ...state.issued.callbackValue, nonce: 'wrong-nonce' }) }]) {
+        await state.controller.handleLine(JSON.stringify({ ...JSON.parse(line) as object, ...change }),
+          new AbortController().signal);
+      }
+      expect(state.updateCard).toHaveBeenCalledTimes(updateCount);
+      expect(state.sendCard).toHaveBeenCalledOnce();
+    } finally { state.database.close(); }
+  });
+
+  it('does not display a changed draft under an already-consumed approval hash', async () => {
+    const state = await setup();
+    try {
+      const line = callbackLine(state.issued.callbackValue, 'approve');
+      await state.controller.handleLine(line, new AbortController().signal);
+      const updates = state.updateCard.mock.calls.length;
+      state.database.prepare(`UPDATE replies SET draft = 'Changed synthetic draft'`).run();
+      await state.controller.handleLine(line, new AbortController().signal);
+      expect(state.updateCard).toHaveBeenCalledTimes(updates);
+      expect(state.sendCard).toHaveBeenCalledOnce();
+    } finally { state.database.close(); }
+  });
+
+  it('preserves a completed send if its callback does not contain an update token', async () => {
+    const state = await setup();
+    try {
+      const event = JSON.parse(callbackLine(state.issued.callbackValue, 'approve')) as Record<string, unknown>;
+      delete event.token;
+      await expect(state.controller.handleLine(JSON.stringify(event), new AbortController().signal))
+        .resolves.toEqual({ status: 'sent', messageId: 'sent-reply-1' });
+      expect(state.updateCard).not.toHaveBeenCalled();
+      expect(state.database.prepare('SELECT state FROM replies').get()).toEqual({ state: 'sent' });
+      expect(state.database.prepare(`SELECT payload_json FROM audit_log
+        WHERE kind = 'reply.approval_card_update_failed'`).get())
+        .toEqual({ payload_json: expect.stringContaining('missing_token') });
+    } finally { state.database.close(); }
+  });
+
+  it('shows an unsent failure when the responder is disabled', async () => {
+    const state = await setup({ enabled: false });
+    try {
+      await expect(state.controller.handleLine(callbackLine(state.issued.callbackValue, 'approve'),
+        new AbortController().signal)).resolves.toEqual({ status: 'disabled' });
+      expect(state.sendCard).not.toHaveBeenCalled();
+      expectCardState(state, '未发送 · 处理失败');
+      expect(state.database.prepare('SELECT state FROM tasks').get()).toEqual({ state: 'FAILED' });
+    } finally { state.database.close(); }
+  });
+
   it('sends exactly once as the owner after a valid Bot card approval', async () => {
     const state = await setup();
 

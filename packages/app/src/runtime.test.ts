@@ -22,6 +22,54 @@ function component(name: string, events: string[]): RuntimeComponent {
 }
 
 describe('runtime composition', () => {
+  it.each([true, false])('recovers crash leftovers before components only when lease-owned: %s', async (active) => {
+    const database = openDatabase(':memory:');
+    const migrationsDirectory = new URL('../../../db/migrations/', import.meta.url);
+    runMigrations(database, migrationsDirectory.pathname);
+    database.prepare(`INSERT INTO conversations (id, platform, type)
+      VALUES ('synthetic-recovery', 'synthetic-im', 'p2p')`).run();
+    for (const [id, state] of [['synthetic-send', 'SENDING'], ['synthetic-execute', 'EXECUTING']]) {
+      database.prepare(`INSERT INTO tasks
+        (id,conv_id,request_ids_json,state,mode,created_at,idempotency_key)
+        VALUES (?,'synthetic-recovery','[]',?,'ask',1,?)`).run(id, state, `key-${id}`);
+    }
+    database.prepare(`INSERT INTO replies (id,task_id,draft,state,send_attempts)
+      VALUES ('synthetic-reply','synthetic-send','Synthetic draft','sending',1)`).run();
+    database.prepare(`INSERT INTO intents
+      (task_id,seq,service,tool,args_json,args_hash,level,decision,status)
+      VALUES ('synthetic-execute',1,'synthetic','write','{}',?,'L2','require_approval','approved')`)
+      .run('a'.repeat(64));
+    if (!active) database.prepare(`INSERT INTO instance_lease
+      (singleton,holder,host,profile,expires_at)
+      VALUES (1,'other-instance','synthetic-host','mac-local',31000)`).run();
+    let started = false;
+    const runtime = await startRuntime({
+      configText, database, migrationsDirectory,
+      configOptions: { env: { IM_STEWARD_PLATFORM: 'darwin' }, hostname: 'synthetic-host', realpath: () => null },
+      identity: { holder: 'recovery-instance', host: 'synthetic-host', profile: 'mac-local' },
+      leaseTtlMs: 30_000, now: () => 1_000,
+      components: [{
+        name: 'synthetic-callback-listener',
+        async start() {
+          started = true;
+          expect(database.prepare('SELECT DISTINCT state FROM tasks').all()).toEqual([{ state: 'UNCERTAIN' }]);
+          expect(database.prepare('SELECT state,send_attempts FROM replies').get())
+            .toEqual({ state: 'uncertain', send_attempts: 1 });
+          expect(database.prepare('SELECT status FROM intents').get()).toEqual({ status: 'uncertain' });
+        },
+        async stop() {},
+      }],
+    });
+    try {
+      expect(runtime.active).toBe(active);
+      expect(started).toBe(active);
+      if (!active) {
+        expect(database.prepare('SELECT state FROM replies').get()).toEqual({ state: 'sending' });
+        expect(database.prepare('SELECT COUNT(*) AS count FROM audit_log').get()).toEqual({ count: 0 });
+      }
+    } finally { await runtime.stop(); }
+  });
+
   it('starts in order, enforces secure defaults and stops in reverse order', async () => {
     const database = openDatabase(':memory:');
     const events: string[] = [];

@@ -107,6 +107,13 @@ describe('production shadow worker composition', () => {
           }], has_more: false } });
         }
         if (args.includes('+messages-send')) {
+          if (args.includes('user')) {
+            // A normal poll can finish while an approved reply is in flight.
+            await worker.runOnce(runtime);
+            expect(runtime.database.prepare(
+              `SELECT state FROM tasks WHERE state = 'SENDING'`,
+            ).get()).toEqual({ state: 'SENDING' });
+          }
           return JSON.stringify({ ok: true, data: { message_id: `om_synthetic_sent_${turn}` } });
         }
         if (args.includes('/open-apis/interactive/v1/card/update')) {
@@ -185,6 +192,12 @@ describe('production shadow worker composition', () => {
       expect(sends[0]).toContain('oc_synthetic_test');
       expect(runtime.database.prepare('SELECT COUNT(*) AS count FROM reply_pauses').get())
         .toEqual({ count: 1 });
+      if (mode === 'ask') {
+        const updates = commands.filter((args) => args.includes('/open-apis/interactive/v1/card/update'))
+          .map((args) => JSON.parse(args[args.indexOf('--data') + 1]!) as { card: { header: { subtitle: { content: string } } } });
+        expect(updates.map((update) => update.card.header.subtitle.content))
+          .toEqual(["Gentle's Bot · 已发送", "Gentle's Bot · 未发送 · 防循环暂停"]);
+      }
     } finally {
       await callback.stop(runtime);
       runtime.database.close();

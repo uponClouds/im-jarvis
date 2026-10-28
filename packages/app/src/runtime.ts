@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
 
 import { appendAudit, verifyChain } from '../../core/src/audit/index.js';
+import { recoverInterruptedOperations } from '../../core/src/orchestrator/shadow.js';
 import {
   loadConfig,
   type Config,
@@ -142,6 +143,7 @@ export async function startRuntime(input: RuntimeInput): Promise<RuntimeHandle> 
     };
 
     if (leaseOwned) {
+      recoverInterruptedOperations(input.database, input.now());
       appendAudit(
         input.database,
         {

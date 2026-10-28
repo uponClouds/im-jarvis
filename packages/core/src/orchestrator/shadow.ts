@@ -38,7 +38,6 @@ export interface ShadowRunResult {
   notified: number;
   heldOwnerActive: number;
   failed: number;
-  recoveredUncertain: number;
   approvalRequested: number;
   remoteWriteCount: number;
 }
@@ -208,10 +207,34 @@ function newRunResult(): ShadowRunResult {
     notified: 0,
     heldOwnerActive: 0,
     failed: 0,
-    recoveredUncertain: 0,
     approvalRequested: 0,
     remoteWriteCount: 0,
   };
+}
+
+// Only the new lease holder may call this, before starting any live workers.
+export function recoverInterruptedOperations(database: SqliteDatabase, now: number): number {
+  safeTime(now, 'recovery time');
+  return database.transaction(() => {
+    const rows = database.prepare<[], TaskRow>(
+      `SELECT id, state FROM tasks WHERE state IN ('EXECUTING', 'SENDING') ORDER BY id`,
+    ).all();
+    for (const row of rows) {
+      database.prepare(`UPDATE tasks SET state = 'UNCERTAIN' WHERE id = ?`).run(row.id);
+      if (row.state === 'SENDING') {
+        database.prepare(`UPDATE replies SET state = 'uncertain'
+          WHERE task_id = ? AND state = 'sending'`).run(row.id);
+      } else {
+        database.prepare(`UPDATE intents SET status = 'uncertain'
+          WHERE task_id = ? AND status NOT IN ('executed', 'skipped')`).run(row.id);
+      }
+      appendAudit(database, {
+        kind: 'task.recovered_uncertain', refId: row.id,
+        payload: { from: row.state, to: 'UNCERTAIN' },
+      }, now);
+    }
+    return rows.length;
+  }).immediate();
 }
 
 export class ShadowOrchestrator {
@@ -293,7 +316,6 @@ export class ShadowOrchestrator {
 
   async runOnce(signal: AbortSignal): Promise<ShadowRunResult> {
     const result = newRunResult();
-    result.recoveredUncertain = this.recoverInterrupted();
     const messages = await this.options.source.poll(signal);
     result.received = messages.length;
     const batches: IngestBatch[] = [];
@@ -307,44 +329,6 @@ export class ShadowOrchestrator {
       await this.processBatch(batch, signal, result);
     }
     return result;
-  }
-
-  private recoverInterrupted(): number {
-    const rows = this.options.database
-      .prepare<[], TaskRow>(
-        `SELECT id, state FROM tasks
-         WHERE state IN ('EXECUTING', 'SENDING')
-         ORDER BY id`,
-      )
-      .all();
-    if (rows.length === 0) return 0;
-    const recover = this.options.database.transaction(() => {
-      const markTask = this.options.database.prepare(
-        `UPDATE tasks SET state = 'UNCERTAIN' WHERE id = ?`,
-      );
-      const markIntents = this.options.database.prepare(
-        `UPDATE intents SET status = 'uncertain'
-         WHERE task_id = ? AND status NOT IN ('executed', 'skipped')`,
-      );
-      for (const row of rows) {
-        markTask.run(row.id);
-        if (row.state === 'EXECUTING') markIntents.run(row.id);
-      }
-    });
-    recover.immediate();
-    const now = safeTime(this.options.now(), 'current time');
-    for (const row of rows) {
-      appendAudit(
-        this.options.database,
-        {
-          kind: 'task.recovered_uncertain',
-          refId: row.id,
-          payload: { from: row.state, to: 'UNCERTAIN' },
-        },
-        now,
-      );
-    }
-    return rows.length;
   }
 
   private async processBatch(

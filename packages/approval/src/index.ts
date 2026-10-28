@@ -277,13 +277,26 @@ export function replyApprovalHash(input: {
     .digest('hex');
 }
 
+export type ReplyCardStatus = 'pending' | 'sent' | 'discarded' | 'expired' | 'uncertain' | 'failed' | 'loop_paused';
+
+const replyCardLabels: Record<ReplyCardStatus, string> = {
+  pending: 'pending', sent: '已发送', discarded: '已放弃', expired: '已过期',
+  uncertain: '需人工核实 · 请勿重发', failed: '未发送 · 处理失败', loop_paused: '未发送 · 防循环暂停',
+};
+
 export function buildReplyApprovalCard(input: {
   requestSummary: string;
   draft: string;
   riskLevel: ReplyApprovalRisk;
   planHash: string;
   callbackValue: ApprovalCardValue;
+  status?: ReplyCardStatus;
 }) {
+  const status = input.status ?? 'pending';
+  const disabled = status === 'pending' ? {} : {
+    disabled: true,
+    disabled_tips: { tag: 'plain_text', content: '此审批已处理' },
+  };
   const approve = { ...input.callbackValue, action: 'approve' as const };
   const reject = { ...input.callbackValue, action: 'reject' as const };
   return {
@@ -303,8 +316,9 @@ export function buildReplyApprovalCard(input: {
     },
     header: {
       title: { tag: 'plain_text', content: 'Reply approval' },
-      subtitle: { tag: 'plain_text', content: 'Gentle\'s Bot · pending' },
-      template: 'blue',
+      subtitle: { tag: 'plain_text', content: `Gentle's Bot · ${replyCardLabels[status]}` },
+      template: status === 'pending' ? 'blue' : status === 'sent' ? 'green' :
+        status === 'discarded' || status === 'expired' ? 'grey' : 'orange',
       icon: { tag: 'standard_icon', token: 'approval_colorful' },
       text_tag_list: [{
         tag: 'text_tag',
@@ -358,8 +372,8 @@ export function buildReplyApprovalCard(input: {
           tag: 'column_set',
           flex_mode: 'bisect',
           columns: [
-            { tag: 'column', elements: [button('Send reply', 'primary_filled', approve)] },
-            { tag: 'column', elements: [button('Discard', 'danger', reject)] },
+            { tag: 'column', elements: [{ ...button('Send reply', 'primary_filled', approve), ...disabled }] },
+            { tag: 'column', elements: [{ ...button('Discard', 'danger', reject), ...disabled }] },
           ],
         },
       ],
@@ -1230,6 +1244,62 @@ export class ReplyApprovalHub {
     approve.immediate();
     this.auditDecision(row, 'approved', now);
     return { status: 'approved', replyId: reply.id };
+  }
+
+  async refreshReplyCard(event: ApprovalCallbackEvent, signal: AbortSignal): Promise<void> {
+    const row = this.approval(event.value.approvalId);
+    if (
+      row === undefined || row.state === 'pending' || row.reply_id === null ||
+      event.operatorId !== this.options.ownerOpenId || event.messageId !== row.card_msg_id ||
+      event.actionTag !== 'button' || event.value.taskId !== row.task_id ||
+      event.value.planHash !== row.plan_hash || event.value.nonce !== row.nonce ||
+      event.value.confirmation !== 1
+    ) return;
+    const reply = this.reply(row.reply_id);
+    const task = this.replyTask(row.task_id);
+    if (reply?.draft === null || reply?.draft === undefined || task === undefined ||
+      row.plan_hash === null || task.risk_level === 'L4') return;
+    if (replyApprovalHash({
+      taskId: row.task_id, replyId: reply.id, taskPlanHash: task.plan_hash, draft: reply.draft,
+    }) !== row.plan_hash) return;
+    const statuses: Record<string, ReplyCardStatus> = {
+      sent: 'sent', rejected: 'discarded', expired: 'expired', uncertain: 'uncertain',
+      failed: 'failed', loop_paused: 'loop_paused',
+    };
+    const status = statuses[reply.state];
+    if (status === undefined) return;
+    const audit = (updated: boolean, reason?: string): void => {
+      appendAudit(this.options.database, {
+        kind: updated ? 'reply.approval_card_updated' : 'reply.approval_card_update_failed',
+        refId: row.task_id,
+        payload: { approvalId: row.id, status, ...(reason === undefined ? {} : { reason }) },
+      }, this.options.now());
+    };
+    if (event.token === undefined) {
+      audit(false, 'missing_token');
+      return;
+    }
+    const summary = this.options.database.prepare<[string], { text: string | null }>(
+      `SELECT m.text FROM tasks t, json_each(t.request_ids_json) j
+       JOIN messages m ON m.msg_id = j.value AND m.conv_id = t.conv_id
+       WHERE t.id = ? ORDER BY j.key LIMIT 100`,
+    ).all(row.task_id).flatMap((message) => message.text === null ? [] : [message.text])
+      .join('\n').slice(0, 4_000);
+    const card = buildReplyApprovalCard({
+      requestSummary: summary || '原始请求请查看原会话。',
+      draft: reply.draft,
+      riskLevel: task.risk_level ?? 'L3',
+      planHash: row.plan_hash,
+      callbackValue: event.value,
+      status,
+    });
+    try {
+      await this.options.transport.updateCard({ token: event.token, card, signal });
+    } catch {
+      audit(false, 'transport_failed');
+      return;
+    }
+    audit(true);
   }
 
   expireDue(): number {

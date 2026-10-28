@@ -50,7 +50,12 @@ export class ReplyApprovalController {
       return { status: 'rejected' };
     }
     const decision = this.options.approvalHub.handleCardCallback(event);
-    if (decision.status !== 'approved') return decision;
+    if (decision.status !== 'approved') {
+      if (decision.status !== 'rejected') {
+        await this.options.approvalHub.refreshReplyCard(event, signal);
+      }
+      return decision;
+    }
     const row = this.options.database.prepare<[string], DispatchRow>(
       `SELECT r.task_id, t.conv_id, r.draft, r.final_text,
               t.request_ids_json
@@ -94,6 +99,7 @@ export class ReplyApprovalController {
     ) {
       this.finishWithoutSend(decision.replyId, row.task_id, 'failed', 'FAILED');
     }
+    await this.options.approvalHub.refreshReplyCard(event, signal);
     return result;
   }
 
