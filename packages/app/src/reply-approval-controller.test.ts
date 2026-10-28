@@ -8,7 +8,10 @@ import { ReplyApprovalController } from './reply-approval-controller.js';
 
 const migrations = new URL('../../../db/migrations/', import.meta.url).pathname;
 
-async function setup(input: { ownerActive?: boolean } = {}) {
+async function setup(input: {
+  ownerActive?: boolean;
+  mode?: 'ask' | 'auto';
+} = {}) {
   const database = openDatabase(':memory:');
   runMigrations(database, migrations);
   database.prepare(
@@ -27,8 +30,8 @@ async function setup(input: { ownerActive?: boolean } = {}) {
       (id, conv_id, request_ids_json, state, mode, risk_level, plan_hash,
        created_at, idempotency_key)
      VALUES ('task-1', 'conversation-1', '["request-message-1"]',
-             'REPLY_DECISION', 'ask', 'L1', ?, 1000, 'task-key-1')`,
-  ).run('a'.repeat(64));
+             'REPLY_DECISION', ?, 'L1', ?, 1000, 'task-key-1')`,
+  ).run(input.mode ?? 'ask', 'a'.repeat(64));
   database.prepare(
     `INSERT INTO replies (id, task_id, draft, state, created_at)
      VALUES ('reply-1', 'task-1', 'Synthetic approved reply', 'drafted', 1000)`,
@@ -130,6 +133,17 @@ describe('ReplyApprovalController', () => {
       `SELECT COUNT(*) AS count FROM audit_log
        WHERE kind = 'reply.owner_active_approved'`,
     ).get()).toEqual({ count: 1 });
+  });
+
+  it('dispatches an active auto-mode downgrade after bound owner approval', async () => {
+    const state = await setup({ ownerActive: true, mode: 'auto' });
+
+    await expect(state.controller.handleLine(
+      callbackLine(state.issued.callbackValue, 'approve'),
+      new AbortController().signal,
+    )).resolves.toEqual({ status: 'sent', messageId: 'sent-reply-1' });
+
+    expect(state.sendCard).toHaveBeenCalledOnce();
   });
 
   it('does not send when the owner discards the draft', async () => {

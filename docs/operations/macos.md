@@ -76,6 +76,7 @@ reply:
   identity: owner
   mark: Agent Reply
   approval_ttl_minutes: 30
+  auto_confidence_threshold: 0.9
 ```
 
 `ask` 的每一条非空草稿（包括 L0/L1）都会先由 Gentle's Bot 私聊发送 Card 2.0
@@ -83,8 +84,12 @@ reply:
 message ID、一次性 nonce 和有效期均匹配时，Responder 才会再次检查 owner activity
 与实例租约，然后以 user 身份发送带 `Agent Reply` 标记的回复。主人处于活跃窗口时
 仍会生成草稿并送审，但只有上述绑定审批可以授权发送；不会自动发送。“Discard”、
-过期、重复点击、非 OWNER 点击、草稿变化或 L4 都不会发送。`auto` 尚未实现并会被
-启动门拒绝。
+过期、重复点击、非 OWNER 点击、草稿变化或 L4 都不会发送。
+
+OWNER 也可以把 `mode.global` 显式设为 `auto` 并以前台命令
+`pnpm im-steward -- run --auto` 启动。此时只有主人不活跃、Agent 决定回复、置信度
+达到 `reply.auto_confidence_threshold` 且最终风险为 L0/L1 的草稿会自动发送；主人
+活跃、`ask_owner`、低置信或 L2/L3 都发送审批卡，L4 直接拒绝。
 
 升级 macOS、Codex、认证方式或出口区域后，旧版本绑定失效，必须重跑 P10/P21 和
 Seatbelt 自检。
@@ -180,7 +185,7 @@ pnpm im-steward -- launch-agent uninstall
 卸载只对精确的用户级 plist 执行 `bootout`，成功后删除该文件，不删除配置、状态库
 或日志。
 
-## 5. 前台全审批 ask 模式
+## 5. 前台 ask / auto 模式
 
 完成第 2 节诊断并按第 1 节显式启用 `ask` 后，前台运行：
 
@@ -194,6 +199,7 @@ pnpm im-steward -- run --ask
 尚未过期且绑定仍有效的待审批卡片。
 
 当前不生成或安装 ask 模式的 LaunchAgent；需要使用时由 OWNER 在终端前台启动。
+`auto` 同样只允许前台显式启动，不生成 LaunchAgent。
 
 ## 6. 日常健康、清理与紧急停止
 

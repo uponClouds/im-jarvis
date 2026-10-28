@@ -20,7 +20,9 @@ import {
 } from './state.js';
 
 export interface ShadowPlanResult {
+  replyDecision: 'yes' | 'no' | 'ask_owner';
   replyDraft: string | null;
+  replyConfidence: number;
   planHash: string | null;
   maxRisk: RiskLevel;
   intentCount: number;
@@ -80,6 +82,32 @@ export interface ReplyApprovalIssuer {
   }): Promise<void>;
 }
 
+export type AutoReplyDispatchStatus =
+  | 'sent'
+  | 'owner_active'
+  | 'owner_activity_unavailable'
+  | 'disabled'
+  | 'lease_inactive'
+  | 'loop_paused'
+  | 'uncertain'
+  | 'uncertain_no_replay'
+  | 'not_sendable'
+  | 'failed';
+
+export interface AutoReplyDispatcher {
+  send(input: {
+    taskId: string;
+    replyId: string;
+    conversationId: string;
+    requesterIsBot: boolean;
+    text: string;
+    signal: AbortSignal;
+  }): Promise<{
+    status: AutoReplyDispatchStatus;
+    remoteWriteCount: 0 | 1;
+  }>;
+}
+
 export interface ShadowOrchestratorOptions {
   database: SqliteDatabase;
   source: ShadowSource;
@@ -91,9 +119,11 @@ export interface ShadowOrchestratorOptions {
   alert: LocalAlert;
   now: () => number;
   retentionMs: number;
-  mode?: 'shadow' | 'ask';
+  mode?: 'shadow' | 'ask' | 'auto';
   approvalTtlMs?: number;
   replyApproval?: ReplyApprovalIssuer;
+  autoConfidenceThreshold?: number;
+  autoReply?: AutoReplyDispatcher;
   createId: (kind: 'task' | 'agent-run' | 'reply' | 'approval') => string;
 }
 
@@ -134,7 +164,15 @@ function assertPlanResult(value: ShadowPlanResult): ShadowPlanResult {
   if (
     value === null ||
     typeof value !== 'object' ||
-    (value.replyDraft !== null && typeof value.replyDraft !== 'string') ||
+    !new Set(['yes', 'no', 'ask_owner']).has(value.replyDecision) ||
+    !Number.isFinite(value.replyConfidence) ||
+    value.replyConfidence < 0 ||
+    value.replyConfidence > 1 ||
+    (value.replyDecision === 'no'
+      ? value.replyDraft !== null
+      : typeof value.replyDraft !== 'string' ||
+        value.replyDraft.length === 0 ||
+        value.replyDraft.length > 4_000) ||
     (value.planHash !== null &&
       (typeof value.planHash !== 'string' ||
         !/^[a-f0-9]{64}$/u.test(value.planHash))) ||
@@ -179,10 +217,23 @@ function newRunResult(): ShadowRunResult {
 export class ShadowOrchestrator {
   constructor(private readonly options: ShadowOrchestratorOptions) {
     safeTime(options.retentionMs, 'retention duration');
-    if (options.mode === 'ask') {
+    if (options.mode === 'ask' || options.mode === 'auto') {
       safeDuration(options.approvalTtlMs, 'approval TTL');
       if (options.replyApproval === undefined) {
-        throw new Error('ask mode requires reply approval');
+        throw new Error(`${options.mode} mode requires reply approval`);
+      }
+    }
+    if (options.mode === 'auto') {
+      if (
+        typeof options.autoConfidenceThreshold !== 'number' ||
+        !Number.isFinite(options.autoConfidenceThreshold) ||
+        options.autoConfidenceThreshold < 0 ||
+        options.autoConfidenceThreshold > 1
+      ) {
+        throw new TypeError('auto confidence threshold is invalid');
+      }
+      if (options.autoReply === undefined) {
+        throw new Error('auto mode requires a reply dispatcher');
       }
     }
   }
@@ -329,10 +380,11 @@ export class ShadowOrchestrator {
       result.blocked += 1;
       return;
     }
-    if (
-      this.options.mode !== 'ask' &&
-      await this.options.ownerActivity.check(batch, signal)
-    ) {
+    const mode = this.options.mode ?? 'shadow';
+    const ownerActive = mode === 'ask'
+      ? false
+      : await this.options.ownerActivity.check(batch, signal);
+    if (mode === 'shadow' && ownerActive) {
       this.move(taskId, 'TRIAGED', 'hold_owner_active');
       result.heldOwnerActive += 1;
       return;
@@ -399,6 +451,7 @@ export class ShadowOrchestrator {
       decision.riskHint,
       proposal.maxRisk,
       ...intentRisks,
+      ...(proposal.replyDraft === null ? [] : ['L1' as const]),
     );
     this.finishAgentRun(agentRunId, 0, {
       eventTypes: proposal.eventTypes,
@@ -412,7 +465,7 @@ export class ShadowOrchestrator {
     this.move(taskId, 'PLANNING', 'plan_ready');
     this.move(taskId, 'PLANNED', 'review_risk');
     this.move(taskId, 'RISK_REVIEWED', 'prepare_reply');
-    if (this.options.mode === 'ask') {
+    if (mode === 'ask' || mode === 'auto') {
       if (effectiveRisk === 'L4') {
         this.move(taskId, 'REPLY_DECISION', 'fail');
         appendAudit(
@@ -427,43 +480,107 @@ export class ShadowOrchestrator {
         result.failed += 1;
         return;
       }
-      if (proposal.replyDraft === null) {
+      if (proposal.replyDecision === 'no') {
         this.move(taskId, 'REPLY_DECISION', 'shadow_log');
         this.move(taskId, 'SHADOW_LOGGED', 'complete');
         result.planned += 1;
         return;
       }
       const replyId = this.options.createId('reply');
-      this.options.database.prepare(
-        `INSERT INTO replies (id, task_id, draft, state, created_at)
-         VALUES (?, ?, ?, 'drafted', ?)`,
-      ).run(replyId, taskId, proposal.replyDraft, this.options.now());
-      const approvalId = this.options.createId('approval');
-      try {
-        await this.options.replyApproval!.issue({
-          approvalId,
+      if (
+        mode === 'ask' ||
+        ownerActive ||
+        proposal.replyDecision === 'ask_owner' ||
+        proposal.replyConfidence < this.options.autoConfidenceThreshold! ||
+        effectiveRisk === 'L2' ||
+        effectiveRisk === 'L3'
+      ) {
+        await this.requestReplyApproval(
           taskId,
           replyId,
-          expiresAt: this.options.now() + this.options.approvalTtlMs!,
-          requestSummary: batch.messages
-            .map((message) => message.text ?? '')
-            .join('\n')
-            .slice(0, 4_000),
+          proposal.replyDraft!,
+          batch,
+          signal,
+          result,
+        );
+        return;
+      }
+      this.options.database.prepare(
+        `INSERT INTO replies (id, task_id, draft, state, created_at)
+         VALUES (?, ?, ?, 'approved', ?)`,
+      ).run(replyId, taskId, proposal.replyDraft, this.options.now());
+      let dispatched: Awaited<ReturnType<AutoReplyDispatcher['send']>>;
+      try {
+        dispatched = await this.options.autoReply!.send({
+          taskId,
+          replyId,
+          conversationId: batch.messages[0]!.conversationId,
+          requesterIsBot: batch.messages.some((message) => message.senderIsBot),
+          text: proposal.replyDraft!,
           signal,
         });
       } catch {
-        const row = this.options.database.prepare<[string], { state: State }>(
-          'SELECT state FROM tasks WHERE id = ?',
-        ).get(taskId);
-        if (row?.state === 'REPLY_DECISION') {
-          this.move(taskId, 'REPLY_DECISION', 'fail');
-        }
+        this.failReply(taskId, replyId);
         result.failed += 1;
         return;
       }
-      result.approvalRequested += 1;
-      result.remoteWriteCount += 1;
-      result.planned += 1;
+      if (
+        !Number.isSafeInteger(dispatched.remoteWriteCount) ||
+        dispatched.remoteWriteCount < 0 ||
+        dispatched.remoteWriteCount > 1
+      ) {
+        this.failReply(taskId, replyId);
+        result.failed += 1;
+        return;
+      }
+      result.remoteWriteCount += dispatched.remoteWriteCount;
+      if (dispatched.status === 'owner_active') {
+        const changed = this.options.database.prepare(
+          `UPDATE replies SET state = 'drafted'
+           WHERE id = ? AND task_id = ? AND state = 'approved'`,
+        ).run(replyId, taskId);
+        if (changed.changes !== 1) throw new Error('auto reply downgrade failed');
+        await this.requestReplyApproval(
+          taskId,
+          replyId,
+          proposal.replyDraft!,
+          batch,
+          signal,
+          result,
+        );
+        return;
+      }
+      if (dispatched.status === 'sent') {
+        result.planned += 1;
+        return;
+      }
+      if (dispatched.status === 'loop_paused') {
+        const paused = this.options.database.transaction(() => {
+          const reply = this.options.database.prepare(
+            `UPDATE replies SET state = 'loop_paused'
+             WHERE id = ? AND task_id = ? AND state = 'approved'`,
+          ).run(replyId, taskId);
+          const task = this.options.database.prepare(
+            `UPDATE tasks SET state = 'DONE'
+             WHERE id = ? AND state = 'REPLY_DECISION'`,
+          ).run(taskId);
+          if (reply.changes !== 1 || task.changes !== 1) {
+            throw new Error('auto reply pause persistence failed');
+          }
+        });
+        paused.immediate();
+        result.planned += 1;
+        return;
+      }
+      if (
+        dispatched.status === 'uncertain' ||
+        dispatched.status === 'uncertain_no_replay'
+      ) {
+        result.failed += 1;
+        return;
+      }
+      this.failReply(taskId, replyId);
+      result.failed += 1;
       return;
     }
     if (proposal.replyDraft !== null) {
@@ -490,6 +607,67 @@ export class ShadowOrchestrator {
       safeTime(this.options.now(), 'current time'),
     );
     result.planned += 1;
+  }
+
+  private async requestReplyApproval(
+    taskId: string,
+    replyId: string,
+    draft: string,
+    batch: IngestBatch,
+    signal: AbortSignal,
+    result: ShadowRunResult,
+  ): Promise<void> {
+    const existing = this.options.database.prepare<
+      [string],
+      { state: string }
+    >('SELECT state FROM replies WHERE id = ?').get(replyId);
+    if (existing === undefined) {
+      this.options.database.prepare(
+        `INSERT INTO replies (id, task_id, draft, state, created_at)
+         VALUES (?, ?, ?, 'drafted', ?)`,
+      ).run(replyId, taskId, draft, this.options.now());
+    } else if (existing.state !== 'drafted') {
+      throw new Error('reply is not ready for approval');
+    }
+    const approvalId = this.options.createId('approval');
+    try {
+      await this.options.replyApproval!.issue({
+        approvalId,
+        taskId,
+        replyId,
+        expiresAt: this.options.now() + this.options.approvalTtlMs!,
+        requestSummary: batch.messages
+          .map((message) => message.text ?? '')
+          .join('\n')
+          .slice(0, 4_000),
+        signal,
+      });
+    } catch {
+      const row = this.options.database.prepare<[string], { state: State }>(
+        'SELECT state FROM tasks WHERE id = ?',
+      ).get(taskId);
+      if (row?.state === 'REPLY_DECISION') {
+        this.move(taskId, 'REPLY_DECISION', 'fail');
+      }
+      result.failed += 1;
+      return;
+    }
+    result.approvalRequested += 1;
+    result.remoteWriteCount += 1;
+    result.planned += 1;
+  }
+
+  private failReply(taskId: string, replyId: string): void {
+    this.options.database.prepare(
+      `UPDATE replies SET state = 'failed'
+       WHERE id = ? AND state IN ('approved', 'drafted')`,
+    ).run(replyId);
+    const row = this.options.database.prepare<[string], { state: State }>(
+      'SELECT state FROM tasks WHERE id = ?',
+    ).get(taskId);
+    if (row?.state === 'REPLY_DECISION') {
+      this.move(taskId, 'REPLY_DECISION', 'fail');
+    }
   }
 
   private persistMessages(batch: IngestBatch): void {

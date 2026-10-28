@@ -1040,7 +1040,7 @@ export class ReplyApprovalHub {
     const reply = this.reply(input.replyId);
     if (
       task?.state !== 'REPLY_DECISION' ||
-      task.mode !== 'ask' ||
+      (task.mode !== 'ask' && task.mode !== 'auto') ||
       reply?.task_id !== input.taskId ||
       reply.state !== 'drafted' ||
       reply.draft === null
@@ -1092,7 +1092,8 @@ export class ReplyApprovalHub {
       ).run(input.replyId, input.taskId);
       const taskChanged = this.options.database.prepare(
         `UPDATE tasks SET state = 'AWAITING_REPLY_APPROVAL'
-         WHERE id = ? AND state = 'REPLY_DECISION' AND mode = 'ask'`,
+         WHERE id = ? AND state = 'REPLY_DECISION'
+           AND mode IN ('ask', 'auto')`,
       ).run(input.taskId);
       if (replyChanged.changes !== 1 || taskChanged.changes !== 1) {
         throw new Error('reply approval changed concurrently');
@@ -1178,7 +1179,7 @@ export class ReplyApprovalHub {
       event.value.confirmation !== 1 ||
       currentHash !== row.plan_hash ||
       task?.state !== 'AWAITING_REPLY_APPROVAL' ||
-      task.mode !== 'ask' ||
+      (task.mode !== 'ask' && task.mode !== 'auto') ||
       task.risk_level === 'L4' ||
       reply?.state !== 'awaiting_approval'
     ) {

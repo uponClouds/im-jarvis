@@ -165,6 +165,12 @@
           "maximum": 1440,
           "default": 30
         },
+        "auto_confidence_threshold": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.9
+        },
         "loop_breaker": {
           "type": "object",
           "additionalProperties": false,

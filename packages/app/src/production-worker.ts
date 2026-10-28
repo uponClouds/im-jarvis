@@ -70,6 +70,43 @@ function createGate(
   return gate;
 }
 
+function createResponder(
+  context: RuntimeContext,
+  options: ProductionRuntimeWorkerOptions,
+  transport: LarkCliTransport,
+  connector: LarkConnector,
+): Responder {
+  const runtime = runtimeConfig(context);
+  const loopBreaker = context.config.reply.loop_breaker;
+  return new Responder({
+    enabled: context.config.reply.enabled,
+    database: context.database,
+    lease: context.lease,
+    ownerActivity: {
+      async check(conversationId, sinceMs, untilMs, signal) {
+        return (await connector.ownerActivity({
+          conversationId,
+          ownerId: runtime.owner.open_id,
+          sinceMs,
+          untilMs,
+          signal,
+        })).active;
+      },
+    },
+    transport: createLarkResponderTransport(transport, runtime.lark.profile),
+    now: options.now,
+    ownerActivityWindowMs:
+      (context.config.reply.owner_active_window_min ?? 15) * 60_000,
+    loopBreaker: {
+      maxReplies: loopBreaker?.max_replies ?? 4,
+      windowMs: (loopBreaker?.window_min ?? 10) * 60_000,
+      pauseMs: (loopBreaker?.pause_min ?? 30) * 60_000,
+    },
+    mark: context.config.reply.mark ?? 'Agent Reply',
+    createIdempotencyKey: () => randomUUID(),
+  });
+}
+
 function toIngest(
   message: NormalizedLarkMessage,
   conversationType: 'p2p' | 'group',
@@ -119,8 +156,7 @@ function createCycle(
   const gate = createGate(context, options);
   const createId = options.createId ?? (() => randomUUID());
   const mode = context.config.mode.global;
-  if (mode === 'auto') throw new Error('auto runtime is not implemented');
-  const approvalHub = mode === 'ask'
+  const approvalHub = mode === 'ask' || mode === 'auto'
     ? new ReplyApprovalHub({
       database: context.database,
       ownerOpenId: runtime.owner.open_id,
@@ -129,6 +165,9 @@ function createCycle(
       policyVersion: `policy-v${context.config.version}`,
       createNonce: () => randomUUID(),
     })
+    : undefined;
+  const responder = mode === 'auto'
+    ? createResponder(context, options, transport, connector)
     : undefined;
   const ownerActiveWindowMs =
     (context.config.reply.owner_active_window_min ?? 15) * 60_000;
@@ -181,11 +220,13 @@ function createCycle(
       classifier: {
         async classify(input) {
           const direct = input.conversationType === 'p2p' || input.mentionedOwner;
+          const intent = deterministicIntent(input.text);
           return {
             relevance: direct ? 0.95 : input.text.length === 0 ? 0.1 : 0.5,
             reason: 'deterministic_conservative_shadow_classifier',
-            intent: deterministicIntent(input.text),
-            risk_hint: 'L2',
+            intent,
+            risk_hint:
+              intent === 'permission' || intent === 'ops' ? 'L2' : 'L1',
             injection_suspect: false,
             need_info: [],
           };
@@ -234,13 +275,31 @@ function createCycle(
     now: options.now,
     retentionMs,
     mode,
-    ...(mode === 'ask'
+    ...((mode === 'ask' || mode === 'auto')
       ? {
         approvalTtlMs:
           (context.config.reply.approval_ttl_minutes ?? 30) * 60_000,
         replyApproval: {
           async issue(input) {
             await approvalHub!.issueReply(input);
+          },
+        },
+      }
+      : {}),
+    ...(mode === 'auto'
+      ? {
+        autoConfidenceThreshold:
+          context.config.reply.auto_confidence_threshold ?? 0.9,
+        autoReply: {
+          async send(input) {
+            const outcome = await responder!.send(input);
+            return {
+              status: outcome.status,
+              remoteWriteCount:
+                outcome.status === 'sent' || outcome.status === 'uncertain'
+                  ? 1 as const
+                  : 0 as const,
+            };
           },
         },
       }
@@ -282,7 +341,10 @@ function createReplyApprovalComponent(
   return {
     name: 'reply-approval-callback-loop',
     async start(context: RuntimeContext) {
-      if (context.config.mode.global !== 'ask') return;
+      if (
+        context.config.mode.global !== 'ask' &&
+        context.config.mode.global !== 'auto'
+      ) return;
       if (loop !== undefined) throw new Error('reply approval loop already started');
       const runtime = runtimeConfig(context);
       const local = new AbortController();
@@ -308,34 +370,7 @@ function createReplyApprovalComponent(
         policyVersion: `policy-v${context.config.version}`,
         createNonce: () => randomUUID(),
       });
-      const loopBreaker = context.config.reply.loop_breaker;
-      const responder = new Responder({
-        enabled: context.config.reply.enabled,
-        database: context.database,
-        lease: context.lease,
-        ownerActivity: {
-          async check(conversationId, sinceMs, untilMs, signal) {
-            return (await connector.ownerActivity({
-              conversationId,
-              ownerId: runtime.owner.open_id,
-              sinceMs,
-              untilMs,
-              signal,
-            })).active;
-          },
-        },
-        transport: createLarkResponderTransport(transport, runtime.lark.profile),
-        now: options.now,
-        ownerActivityWindowMs:
-          (context.config.reply.owner_active_window_min ?? 15) * 60_000,
-        loopBreaker: {
-          maxReplies: loopBreaker?.max_replies ?? 4,
-          windowMs: (loopBreaker?.window_min ?? 10) * 60_000,
-          pauseMs: (loopBreaker?.pause_min ?? 30) * 60_000,
-        },
-        mark: context.config.reply.mark ?? 'Agent Reply',
-        createIdempotencyKey: () => randomUUID(),
-      });
+      const responder = createResponder(context, options, transport, connector);
       const callback = new ReplyApprovalController({
         approvalHub,
         database: context.database,
@@ -378,7 +413,7 @@ function createReplyApprovalComponent(
                 context.database,
                 {
                   kind: 'reply.approval_callback_unavailable',
-                  payload: { mode: 'ask' },
+                  payload: { mode: context.config.mode.global },
                 },
                 options.now(),
               );

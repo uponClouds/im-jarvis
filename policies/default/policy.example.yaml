@@ -9,6 +9,7 @@ reply:
   enabled: false
   identity: owner
   mark: 'Agent Reply'
+  auto_confidence_threshold: 0.9
   owner_active_window_min: 15
   loop_breaker: { max_replies: 4, window_min: 10, pause_min: 30 }
 

@@ -54,7 +54,7 @@
 RECEIVED → TRIAGED ─┬→ DROPPED
                     ├→ NOTIFY_ONLY
                     ├→ BLOCKED
-                    ├→ HELD_OWNER_ACTIVE（非 ask）
+                    ├→ HELD_OWNER_ACTIVE（shadow）
                     └→ PLANNING ─┬→ NEEDS_INFO → PLANNING
                                  └→ PLANNED → RISK_REVIEWED
                                        ├→ REPLY_DECISION（无写意图）
@@ -100,6 +100,8 @@ plan 阶段：L2/L3 不执行，登记为 `intents` 并返回 `queued_pending_ap
 - 回复必须带「Agent Reply」小字；Agent 输出里的同类字样先剥离，再统一追加。
 - `ask` 模式下，主人活跃窗口不阻断 Agent 生成草稿；草稿仍必须进入回复审批，绝不
   自动发送。
+- `auto` 仅在主人不活跃、Agent 决定回复、置信度达到配置阈值且最终风险为 L0/L1 时
+  自动发送；主人活跃、`ask_owner`、低置信或 L2/L3 一律降级为绑定草稿的回复审批。
 - 发送前最后一步调用 `ownerActivity`。主人已在该会话发言时，只有与 task、草稿、
   审批卡和 OWNER 身份完整绑定的有效回复审批才可授权发送；没有该审批仍不发送。
 - 防循环：对方为机器人时，同会话 10 分钟内回复超过 4 次则暂停 30 分钟。

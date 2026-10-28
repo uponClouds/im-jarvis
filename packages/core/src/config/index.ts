@@ -59,6 +59,7 @@ export interface Config {
     identity?: 'owner' | 'bot' | 'auto_by_scope';
     mark?: string;
     approval_ttl_minutes?: number;
+    auto_confidence_threshold?: number;
     owner_active_window_min?: number;
     loop_breaker?: {
       max_replies?: number;

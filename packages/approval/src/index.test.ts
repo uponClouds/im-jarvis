@@ -404,7 +404,10 @@ describe('Lark approval transport', () => {
   });
 });
 
-function setupReplyApproval(riskLevel: 'L0' | 'L1' | 'L2' | 'L3' | 'L4' = 'L0') {
+function setupReplyApproval(
+  riskLevel: 'L0' | 'L1' | 'L2' | 'L3' | 'L4' = 'L0',
+  mode: 'ask' | 'auto' = 'ask',
+) {
   const database = openDatabase(':memory:');
   runMigrations(database, migrations);
   database.prepare(
@@ -415,9 +418,9 @@ function setupReplyApproval(riskLevel: 'L0' | 'L1' | 'L2' | 'L3' | 'L4' = 'L0') 
     `INSERT INTO tasks
       (id, conv_id, request_ids_json, state, mode, risk_level, plan_hash,
        created_at, idempotency_key)
-     VALUES ('task-reply', 'conversation-reply', '[]', 'REPLY_DECISION', 'ask',
+     VALUES ('task-reply', 'conversation-reply', '[]', 'REPLY_DECISION', ?,
              ?, ?, 1000, 'task-reply-key')`,
-  ).run(riskLevel, planHash);
+  ).run(mode, riskLevel, planHash);
   database.prepare(
     `INSERT INTO replies (id, task_id, draft, state, created_at)
      VALUES ('reply-1', 'task-reply', 'Synthetic proposed reply', 'drafted', 1000)`,
@@ -454,6 +457,19 @@ async function issueReply(hub: ReplyApprovalHub) {
 }
 
 describe('ReplyApprovalHub', () => {
+  it('binds and consumes reply approval for an auto-mode downgrade', async () => {
+    const state = setupReplyApproval('L1', 'auto');
+    const issued = await issueReply(state.hub);
+
+    expect(state.hub.handleCardCallback({
+      eventId: 'auto-approve-event',
+      operatorId: 'owner-1',
+      messageId: 'reply-card-message',
+      actionTag: 'button',
+      value: { ...issued.callbackValue, action: 'approve' },
+    })).toEqual({ status: 'approved', replyId: 'reply-1' });
+  });
+
   it('binds every reply approval to owner, card, task, draft hash and nonce', async () => {
     const state = setupReplyApproval('L0');
     const issued = await issueReply(state.hub);

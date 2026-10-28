@@ -311,6 +311,18 @@ export class Responder {
       return { status: 'owner_activity_unavailable' };
     }
     if (ownerActive && !ownerApproved) {
+      if (row.task_mode === 'auto' && row.task_state === 'REPLY_DECISION') {
+        appendAudit(
+          this.options.database,
+          {
+            kind: 'reply.owner_active',
+            refId: input.taskId,
+            payload: { action: 'require_approval' },
+          },
+          now,
+        );
+        return { status: 'owner_active' };
+      }
       const hold = this.options.database.transaction(() => {
         this.options.database.prepare(
           `UPDATE replies SET state = 'held_owner_active'
@@ -460,7 +472,7 @@ export class Responder {
 
   private hasBoundOwnerApproval(row: ReplyRow): boolean {
     if (
-      row.task_mode !== 'ask' ||
+      (row.task_mode !== 'ask' && row.task_mode !== 'auto') ||
       row.task_state !== 'AWAITING_REPLY_APPROVAL'
     ) {
       return false;

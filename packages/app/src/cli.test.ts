@@ -129,8 +129,10 @@ describe('executeCli', () => {
     for (const command of [
       ['run', '--shadow'],
       ['run', '--ask'],
+      ['run', '--auto'],
       ['run', '--once', '--shadow'],
       ['run', '--once', '--ask'],
+      ['run', '--once', '--auto'],
       ['health'],
       ['cleanup'],
       ['kill-switch'],
@@ -154,6 +156,8 @@ describe('executeCli', () => {
     expect(calls).toEqual([
       'run',
       'run',
+      'run',
+      'run-once',
       'run-once',
       'run-once',
       'health',

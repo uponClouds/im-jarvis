@@ -119,7 +119,8 @@ function parseCommand(argv: readonly string[]): Command | undefined {
     normalized[1] === '--once' &&
     (normalized.length === 2 ||
       normalized[2] === '--shadow' ||
-      normalized[2] === '--ask')
+      normalized[2] === '--ask' ||
+      normalized[2] === '--auto')
   ) {
     return { name: 'run --once' };
   }
@@ -127,7 +128,9 @@ function parseCommand(argv: readonly string[]): Command | undefined {
     normalized[0] === 'run' &&
     (normalized.length === 1 ||
       (normalized.length === 2 &&
-        (normalized[1] === '--shadow' || normalized[1] === '--ask')))
+        (normalized[1] === '--shadow' ||
+          normalized[1] === '--ask' ||
+          normalized[1] === '--auto')))
   ) {
     return { name: 'run' };
   }

@@ -44,9 +44,22 @@ describe('loadConfig', () => {
     expect(result.config.mode.global).toBe('shadow');
     expect(result.config.reply.enabled).toBe(false);
     expect(result.config.reply.approval_ttl_minutes).toBe(30);
+    expect(result.config.reply.auto_confidence_threshold).toBe(0.9);
     expect(Object.isFrozen(result.config)).toBe(true);
     expect(Object.isFrozen(result.config.host)).toBe(true);
     expect(Object.isFrozen(result.config.host.profiles['mac-local']?.read_allow)).toBe(true);
+  });
+
+  it('accepts only normalized auto reply confidence thresholds', () => {
+    const valid = loadConfig(
+      'version: 4\nreply: { auto_confidence_threshold: 0.95 }\n',
+      baseOptions,
+    );
+    expect(valid.config.reply.auto_confidence_threshold).toBe(0.95);
+    expect(() => loadConfig(
+      'version: 4\nreply: { auto_confidence_threshold: 1.1 }\n',
+      baseOptions,
+    )).toThrow(ConfigError);
   });
 
   it('reports a missing version at its config path', () => {

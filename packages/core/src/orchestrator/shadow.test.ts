@@ -5,6 +5,7 @@ import { openDatabase, runMigrations, type SqliteDatabase } from '../store/index
 import { TriageEngine } from '../../../triage/src/engine.js';
 import {
   ShadowOrchestrator,
+  type AutoReplyDispatchStatus,
   type ShadowPlanResult,
 } from './shadow.js';
 
@@ -68,7 +69,9 @@ function plannerResult(
   overrides: Partial<ShadowPlanResult> = {},
 ): ShadowPlanResult {
   return {
+    replyDecision: 'yes',
     replyDraft: 'Synthetic local-only draft',
+    replyConfidence: 0.95,
     planHash: 'a'.repeat(64),
     maxRisk: 'L1',
     intentCount: 1,
@@ -84,7 +87,7 @@ function harness(input: {
   selftestPassed?: boolean;
   selftestError?: boolean;
   plan?: () => Promise<ShadowPlanResult>;
-  mode?: 'shadow' | 'ask';
+  mode?: 'shadow' | 'ask' | 'auto';
   issueReplyApproval?: (input: {
     approvalId: string;
     taskId: string;
@@ -93,12 +96,24 @@ function harness(input: {
     requestSummary: string;
     signal: AbortSignal;
   }) => Promise<void>;
+  dispatchAutoReply?: (input: {
+    taskId: string;
+    replyId: string;
+    conversationId: string;
+    requesterIsBot: boolean;
+    text: string;
+    signal: AbortSignal;
+  }) => Promise<{
+    status: AutoReplyDispatchStatus;
+    remoteWriteCount: 0 | 1;
+  }>;
 } = {}): {
   database: SqliteDatabase;
   orchestrator: ShadowOrchestrator;
   plan: ReturnType<typeof vi.fn<() => Promise<ShadowPlanResult>>>;
   alert: ReturnType<typeof vi.fn<(reason: string) => void>>;
   poll: ReturnType<typeof vi.fn<() => Promise<IngestMessage[]>>>;
+  dispatch: ReturnType<typeof vi.fn>;
 } {
   const database = openDatabase(':memory:');
   runMigrations(database, migrations);
@@ -109,6 +124,12 @@ function harness(input: {
     input.plan ?? (async () => plannerResult()),
   );
   const alert = vi.fn<(reason: string) => void>();
+  const dispatch = vi.fn(
+    input.dispatchAutoReply ?? (async () => ({
+      status: 'sent' as const,
+      remoteWriteCount: 1 as const,
+    })),
+  );
   let id = 0;
   const orchestrator = new ShadowOrchestrator({
     database,
@@ -166,12 +187,20 @@ function harness(input: {
     retentionMs: 10_000,
     mode: input.mode,
     approvalTtlMs: 30_000,
-    ...(input.issueReplyApproval === undefined
+    autoConfidenceThreshold: 0.9,
+    ...((input.mode === 'ask' || input.mode === 'auto')
+      ? {
+        replyApproval: {
+          issue: input.issueReplyApproval ?? (async () => undefined),
+        },
+      }
+      : {}),
+    ...(input.dispatchAutoReply === undefined && input.mode !== 'auto'
       ? {}
-      : { replyApproval: { issue: input.issueReplyApproval } }),
+      : { autoReply: { send: dispatch } }),
     createId: (kind) => `${kind}-${++id}`,
   });
-  return { database, orchestrator, plan, alert, poll };
+  return { database, orchestrator, plan, alert, poll, dispatch };
 }
 
 function taskState(database: SqliteDatabase): string {
@@ -263,6 +292,127 @@ describe('ShadowOrchestrator end-to-end', () => {
     expect(result).toMatchObject({ failed: 1, approvalRequested: 0 });
     expect(taskState(state.database)).toBe('FAILED');
     expect(issue).not.toHaveBeenCalled();
+  });
+
+  it('automatically dispatches a high-confidence L1 auto reply when the owner is inactive', async () => {
+    const state = harness({ mode: 'auto' });
+
+    const result = await state.orchestrator.runOnce(new AbortController().signal);
+
+    expect(result).toMatchObject({ planned: 1, approvalRequested: 0 });
+    expect(result.remoteWriteCount).toBe(1);
+    expect(state.dispatch).toHaveBeenCalledOnce();
+    expect(state.database.prepare(
+      'SELECT state FROM replies',
+    ).get()).toEqual({ state: 'approved' });
+  });
+
+  it('downgrades an active auto reply to bound owner approval', async () => {
+    const issue = vi.fn(async () => undefined);
+    const state = harness({
+      mode: 'auto',
+      ownerActive: true,
+      issueReplyApproval: issue,
+    });
+
+    const result = await state.orchestrator.runOnce(new AbortController().signal);
+
+    expect(result).toMatchObject({ approvalRequested: 1, planned: 1 });
+    expect(issue).toHaveBeenCalledOnce();
+    expect(state.dispatch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['low confidence', { replyConfidence: 0.89 }],
+    ['ask-owner decision', { replyDecision: 'ask_owner' as const }],
+    ['L2 risk', { maxRisk: 'L2' as const }],
+    ['L3 risk', { maxRisk: 'L3' as const }],
+  ])('downgrades auto replies for %s', async (_label, overrides) => {
+    const issue = vi.fn(async () => undefined);
+    const state = harness({
+      mode: 'auto',
+      plan: async () => plannerResult(overrides),
+      issueReplyApproval: issue,
+    });
+
+    const result = await state.orchestrator.runOnce(new AbortController().signal);
+
+    expect(result.approvalRequested).toBe(1);
+    expect(issue).toHaveBeenCalledOnce();
+    expect(state.dispatch).not.toHaveBeenCalled();
+  });
+
+  it('honors an auto no-reply decision without sending or approval', async () => {
+    const issue = vi.fn(async () => undefined);
+    const state = harness({
+      mode: 'auto',
+      plan: async () => plannerResult({
+        replyDecision: 'no',
+        replyDraft: null,
+        replyConfidence: 0.99,
+      }),
+      issueReplyApproval: issue,
+    });
+
+    const result = await state.orchestrator.runOnce(new AbortController().signal);
+
+    expect(result).toMatchObject({ planned: 1, approvalRequested: 0 });
+    expect(result.remoteWriteCount).toBe(0);
+    expect(issue).not.toHaveBeenCalled();
+    expect(state.dispatch).not.toHaveBeenCalled();
+  });
+
+  it('downgrades to approval when owner activity appears at final dispatch', async () => {
+    const issue = vi.fn(async () => undefined);
+    const state = harness({
+      mode: 'auto',
+      issueReplyApproval: issue,
+      dispatchAutoReply: async () => ({
+        status: 'owner_active',
+        remoteWriteCount: 0,
+      }),
+    });
+
+    const result = await state.orchestrator.runOnce(new AbortController().signal);
+
+    expect(result.approvalRequested).toBe(1);
+    expect(issue).toHaveBeenCalledOnce();
+    expect(state.database.prepare(
+      'SELECT state FROM replies',
+    ).get()).toEqual({ state: 'drafted' });
+  });
+
+  it('finishes safely without approval when the auto reply loop breaker pauses', async () => {
+    const state = harness({
+      mode: 'auto',
+      dispatchAutoReply: async () => ({
+        status: 'loop_paused',
+        remoteWriteCount: 0,
+      }),
+    });
+
+    const result = await state.orchestrator.runOnce(new AbortController().signal);
+
+    expect(result).toMatchObject({ planned: 1, failed: 0 });
+    expect(taskState(state.database)).toBe('DONE');
+    expect(state.database.prepare(
+      'SELECT state FROM replies',
+    ).get()).toEqual({ state: 'loop_paused' });
+  });
+
+  it('never auto-sends or offers approval for L4', async () => {
+    const issue = vi.fn(async () => undefined);
+    const state = harness({
+      mode: 'auto',
+      plan: async () => plannerResult({ maxRisk: 'L4' }),
+      issueReplyApproval: issue,
+    });
+
+    const result = await state.orchestrator.runOnce(new AbortController().signal);
+
+    expect(result).toMatchObject({ failed: 1, approvalRequested: 0 });
+    expect(issue).not.toHaveBeenCalled();
+    expect(state.dispatch).not.toHaveBeenCalled();
   });
 
   it('drops irrelevant group messages without selftest or Agent startup', async () => {

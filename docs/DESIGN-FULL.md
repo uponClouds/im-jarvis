@@ -211,7 +211,7 @@
 | `auto` | 是否回复、回复什么交给 Agent 判断 | L0/L1 自动；**L2/L3 仍须审批**；L4 拒绝 |
 
 - 作用域优先级：会话 > 请求者 > 群 > 全局。例如全局 `ask`，某个固定同事的私聊 `auto`。
-- `auto` 下 Agent 输出 `{reply: yes | no | ask_owner, reason, confidence}`，置信度低于阈值自动降级为 `ask`；主人已在该会话发言时一律不发。
+- `auto` 下 Agent 输出 `{reply: yes | no | ask_owner, reason, confidence}`；置信度低于阈值、`ask_owner`、L2/L3 或主人处于活跃窗口时自动降级为绑定草稿的回复审批，L4 拒绝。仅主人不活跃、决策为 `yes`、达到阈值且最终风险为 L0/L1 时自动发送。
 - 「回复审批」与「操作审批」是两个独立闸门，`auto` 只放开前者的决策权。Agent **没有发送 IM 消息的工具**，只能提交草稿。
 - 本机默认更保守：先 `ask`，白名单为空，等自检与评测稳定后再放开。
 
@@ -481,8 +481,8 @@ interface IMConnector {
 - 一个 `Task` 对应一个或多个合并后的请求，驱动第 5 节状态机。
 - 并发：全局上限；同一请求者、同一会话串行。
 - 幂等键：`task_id + step_index`；网关要求每次副作用调用带幂等键，重复请求返回缓存结果。
-- 主人忙碌窗口内，`ask` 任务继续生成草稿，但必须取得绑定该草稿的 OWNER 回复审批
-  才能发送；非 `ask` 任务保持 `HELD_OWNER_ACTIVE`，窗口结束后重新评估。
+- 主人忙碌窗口内，`ask` 与 `auto` 任务继续生成草稿，但必须取得绑定该草稿的 OWNER
+  回复审批才能发送；`shadow` 任务保持 `HELD_OWNER_ACTIVE`。
 
 ### 3.5 Agent Adapter
 
@@ -588,7 +588,7 @@ Agent 输出：
 RECEIVED → TRIAGED ─┬→ DROPPED
                     ├→ NOTIFY_ONLY
                     ├→ BLOCKED（L4 或 hold，告警）
-                    ├→ HELD_OWNER_ACTIVE（非 ask；主人刚发言，窗口后重评）
+                    ├→ HELD_OWNER_ACTIVE（shadow；主人刚发言）
                     └→ PLANNING ─┬→ NEEDS_INFO → (请求者答复 → PLANNING)
                                  └→ PLANNED → RISK_REVIEWED
                                        ├→ (无写意图) → REPLY_DECISION
@@ -838,6 +838,7 @@ mode:
 reply:
   identity: owner               # owner | bot | auto_by_scope
   mark: 'Agent Reply'
+  auto_confidence_threshold: 0.9
   owner_active_window_min: 15
   loop_breaker: { max_replies: 4, window_min: 10, pause_min: 30 }
 

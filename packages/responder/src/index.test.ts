@@ -19,13 +19,14 @@ function insertReply(
   index = 1,
   createdAt = 1_000,
   taskState = 'REPLY_DECISION',
+  mode: 'ask' | 'auto' = 'ask',
 ): void {
   database.prepare(
     `INSERT INTO tasks
       (id, conv_id, request_ids_json, state, mode, risk_level, created_at,
        idempotency_key)
-     VALUES (?, 'conversation-1', '[]', ?, 'ask', 'L1', ?, ?)`,
-  ).run(`task-${index}`, taskState, createdAt, `task-key-${index}`);
+     VALUES (?, 'conversation-1', '[]', ?, ?, 'L1', ?, ?)`,
+  ).run(`task-${index}`, taskState, mode, createdAt, `task-key-${index}`);
   database.prepare(
     `INSERT INTO replies (id, task_id, draft, state, created_at)
      VALUES (?, ?, 'Synthetic reply', 'approved', ?)`,
@@ -38,6 +39,7 @@ function setup(input: {
   transportError?: boolean;
   acquireLease?: boolean;
   now?: number;
+  mode?: 'ask' | 'auto';
 } = {}) {
   const database = openDatabase(':memory:');
   runMigrations(database, migrations);
@@ -45,7 +47,7 @@ function setup(input: {
     `INSERT INTO conversations (id, platform, type, paused_by_owner)
      VALUES ('conversation-1', 'synthetic-im', 'p2p', 0)`,
   ).run();
-  insertReply(database);
+  insertReply(database, 1, 1_000, 'REPLY_DECISION', input.mode ?? 'ask');
   const now = input.now ?? 2_000;
   const lease = new InstanceLease(
     database,
@@ -207,6 +209,27 @@ describe('Responder', () => {
       signal: new AbortController().signal,
     })).resolves.toEqual({ status: 'owner_active' });
 
+    expect(state.sendCard).not.toHaveBeenCalled();
+  });
+
+  it('leaves an active auto reply ready for approval downgrade', async () => {
+    const state = setup({ ownerActive: true, mode: 'auto' });
+
+    await expect(state.responder.send({
+      taskId: 'task-1',
+      replyId: 'reply-1',
+      conversationId: 'conversation-1',
+      requesterIsBot: false,
+      text: 'Synthetic answer',
+      signal: new AbortController().signal,
+    })).resolves.toEqual({ status: 'owner_active' });
+
+    expect(state.database.prepare(
+      `SELECT state FROM tasks WHERE id = 'task-1'`,
+    ).get()).toEqual({ state: 'REPLY_DECISION' });
+    expect(state.database.prepare(
+      `SELECT state FROM replies WHERE id = 'reply-1'`,
+    ).get()).toEqual({ state: 'approved' });
     expect(state.sendCard).not.toHaveBeenCalled();
   });
 

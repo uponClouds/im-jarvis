@@ -190,7 +190,7 @@ describe('runtime composition', () => {
     expect(database.open).toBe(false);
   });
 
-  it('starts explicit full-approval ask mode but continues to refuse auto', async () => {
+  it('starts explicit ask and auto modes with enabled owner replies', async () => {
     const askDatabase = openDatabase(':memory:');
     const runtime = await startRuntime({
       configText: [
@@ -219,7 +219,7 @@ describe('runtime composition', () => {
     await runtime.stop();
 
     const autoDatabase = openDatabase(':memory:');
-    await expect(startRuntime({
+    const autoRuntime = await startRuntime({
       configText: [
         'version: 4',
         'active_profile: mac-local',
@@ -241,7 +241,9 @@ describe('runtime composition', () => {
       leaseTtlMs: 30_000,
       now: () => 1_000,
       components: [],
-    })).rejects.toThrow('runtime mode is not implemented');
+    });
+    expect(autoRuntime.context.config.mode.global).toBe('auto');
+    await autoRuntime.stop();
   });
 
   it('heartbeats only while running and reports component cleanup failure safely', async () => {

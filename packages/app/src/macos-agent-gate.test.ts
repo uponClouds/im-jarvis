@@ -64,13 +64,23 @@ describe('macOS sandboxed Codex gate contracts', () => {
 
   it('lets the host construct the zero-intent plan and only accepts bounded fields', () => {
     expect(normalizeCodexProposal(
-      { replyDraft: 'Synthetic draft', maxRisk: 'L2' },
+      {
+        reply: {
+          decision: 'yes',
+          draft: 'Synthetic draft',
+          confidence: 0.95,
+          reason: 'Synthetic reason',
+        },
+        maxRisk: 'L2',
+      },
       [
         { method: 'item/completed', itemType: 'agentMessage' },
         { method: 'turn/completed', status: 'completed' },
       ],
     )).toEqual({
+      replyDecision: 'yes',
       replyDraft: 'Synthetic draft',
+      replyConfidence: 0.95,
       planHash: null,
       maxRisk: 'L2',
       intentCount: 0,
@@ -126,7 +136,15 @@ describe('macOS sandboxed Codex gate contracts', () => {
       return {
         threadId: 'thread-synthetic',
         turnId: 'turn-synthetic',
-        proposal: { replyDraft: 'Synthetic draft', maxRisk: 'L2' },
+        proposal: {
+          reply: {
+            decision: 'yes',
+            draft: 'Synthetic draft',
+            confidence: 0.95,
+            reason: 'Synthetic reason',
+          },
+          maxRisk: 'L2',
+        },
         events: [{ method: 'turn/completed', status: 'completed' }],
       };
     });
@@ -207,7 +225,9 @@ describe('macOS sandboxed Codex gate contracts', () => {
       batch: batch(),
       signal: new AbortController().signal,
     })).resolves.toMatchObject({
+      replyDecision: 'yes',
       replyDraft: 'Synthetic draft',
+      replyConfidence: 0.95,
       intentCount: 0,
       remoteWriteCount: 0,
     });

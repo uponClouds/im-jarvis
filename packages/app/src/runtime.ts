@@ -73,22 +73,23 @@ function shadowOnly(config: Config): boolean {
 
 function validateRuntimeMode(config: Config): void {
   if (shadowOnly(config)) return;
-  if (config.mode.global === 'auto') {
-    throw new Error('runtime mode is not implemented');
-  }
   if (
-    config.mode.global !== 'ask' ||
+    (config.mode.global !== 'ask' && config.mode.global !== 'auto') ||
     config.reply.enabled !== true ||
     config.reply.identity !== 'owner'
   ) {
-    throw new Error('ask runtime requires explicitly enabled owner replies');
+    throw new Error(
+      `${config.mode.global} runtime requires explicitly enabled owner replies`,
+    );
   }
   const supportedOverrides = config.mode.overrides.every(
     (override) =>
       typeof override === 'object' &&
       override !== null &&
       'mode' in override &&
-      (override.mode === 'ask' || override.mode === 'shadow'),
+      (override.mode === 'ask' ||
+        override.mode === 'auto' ||
+        override.mode === 'shadow'),
   );
   if (!supportedOverrides) throw new Error('runtime mode is not implemented');
 }

@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { LarkCliTransport } from '../../connectors/lark/src/cli.js';
 import { loadConfig } from '../../core/src/config/index.js';
+import { InstanceLease } from '../../core/src/lease/index.js';
 import {
   createStore,
   openDatabase,
@@ -16,12 +17,12 @@ const migrations = fileURLToPath(
   new URL('../../../db/migrations/', import.meta.url),
 );
 
-function configText(mode: 'shadow' | 'ask' = 'shadow'): string {
+function configText(mode: 'shadow' | 'ask' | 'auto' = 'shadow'): string {
   return [
     'version: 4',
     'active_profile: mac-local',
     `mode: { global: ${mode}, overrides: [] }`,
-    ...(mode === 'ask'
+    ...(mode === 'ask' || mode === 'auto'
       ? ['reply: { enabled: true, identity: owner, approval_ttl_minutes: 30 }']
       : []),
     'agent:',
@@ -44,7 +45,7 @@ function configText(mode: 'shadow' | 'ask' = 'shadow'): string {
   ].join('\n');
 }
 
-function context(mode: 'shadow' | 'ask' = 'shadow'): RuntimeContext {
+function context(mode: 'shadow' | 'ask' | 'auto' = 'shadow'): RuntimeContext {
   const database = openDatabase(':memory:');
   runMigrations(database, migrations);
   const loaded = loadConfig(configText(mode), {
@@ -109,7 +110,9 @@ describe('production shadow worker composition', () => {
       stream: () => async function* () {}(),
     };
     const plan = vi.fn(async () => ({
+      replyDecision: 'yes' as const,
       replyDraft: 'Synthetic local-only draft',
+      replyConfidence: 0.95,
       planHash: null,
       maxRisk: 'L2' as const,
       intentCount: 0,
@@ -227,7 +230,9 @@ describe('production shadow worker composition', () => {
           },
           async plan() {
             return {
+              replyDecision: 'yes' as const,
               replyDraft: 'Synthetic approval-only draft',
+              replyConfidence: 0.95,
               planHash: null,
               maxRisk: 'L0',
               intentCount: 0,
@@ -260,6 +265,153 @@ describe('production shadow worker composition', () => {
     expect(approvalArgs).toContain('ou_synthetic_owner');
     expect(commands.some((args) => args.includes('user') && args.includes('+messages-send')))
       .toBe(false);
+    runtime.database.close();
+  });
+
+  it('automatically sends a high-confidence L1 reply as the owner in auto mode', async () => {
+    const runtime = context('auto');
+    const now = 1_792_922_500_000;
+    runtime.lease = new InstanceLease(
+      runtime.database,
+      { holder: 'instance-auto', host: 'synthetic-host', profile: 'mac-local' },
+      30_000,
+    );
+    runtime.lease.tryAcquire(now);
+    const commands: string[][] = [];
+    const transport: LarkCliTransport = {
+      async execute(args) {
+        commands.push([...args]);
+        if (args.includes('+chat-list')) {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              chats: [{
+                chat_id: 'oc_synthetic_dm',
+                chat_mode: 'p2p',
+                chat_status: 'normal',
+              }],
+            },
+            meta: { pagination: { complete: true } },
+          });
+        }
+        if (args.includes('/open-apis/im/v1/messages')) {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              items: [{
+                message_id: 'om_synthetic_question',
+                chat_id: 'oc_synthetic_dm',
+                msg_type: 'text',
+                create_time: '1792922400',
+                sender: {
+                  id: 'ou_synthetic_requester',
+                  sender_type: 'user',
+                  tenant_key: 'tenant_synthetic',
+                },
+                body: { content: '{"text":"Can you answer this question?"}' },
+              }],
+              has_more: false,
+            },
+          });
+        }
+        if (args.includes('+messages-send') && args.includes('user')) {
+          return JSON.stringify({
+            ok: true,
+            data: { message_id: 'om_synthetic_auto_reply' },
+          });
+        }
+        throw new Error('unexpected synthetic Lark command');
+      },
+      stream: () => async function* () {}(),
+    };
+    const worker = createProductionRuntimeWorker({
+      env: { HOME: '/synthetic/home' },
+      signal: new AbortController().signal,
+      now: () => now,
+      transport,
+      createAgentGate(current) {
+        return {
+          async runFresh() {
+            const result = current.database.prepare(
+              `INSERT INTO selftests
+                (ts, provider, profile, results_json, passed)
+               VALUES (?, 'seatbelt', 'synthetic-profile', '{}', 1)`,
+            ).run(now);
+            return { passed: true, selftestId: Number(result.lastInsertRowid) };
+          },
+          async plan() {
+            return {
+              replyDecision: 'yes',
+              replyDraft: 'Synthetic automatic reply',
+              replyConfidence: 0.95,
+              planHash: null,
+              maxRisk: 'L1',
+              intentCount: 0,
+              eventTypes: ['turn/completed'],
+              remoteWriteCount: 0,
+            };
+          },
+          async verifyFresh() {
+            return { passed: true, selftestId: 9 };
+          },
+        };
+      },
+      createId: (kind) => `${kind}-auto-synthetic`,
+    });
+
+    await worker.runOnce(runtime);
+
+    expect(runtime.database.prepare(
+      'SELECT state, mode, risk_level FROM tasks',
+    ).get()).toEqual({ state: 'DONE', mode: 'auto', risk_level: 'L1' });
+    expect(runtime.database.prepare(
+      'SELECT state, sent_as FROM replies',
+    ).get()).toEqual({ state: 'sent', sent_as: 'owner' });
+    expect(commands.some((args) => args.includes('bot') && args.includes('+messages-send')))
+      .toBe(false);
+    expect(commands.some((args) => args.includes('user') && args.includes('+messages-send')))
+      .toBe(true);
+    runtime.database.close();
+  });
+
+  it('keeps the approval callback listener online for auto downgrades', async () => {
+    const runtime = context('auto');
+    const streamed: string[][] = [];
+    const transport: LarkCliTransport = {
+      async execute() {
+        throw new Error('auto callback test does not execute commands');
+      },
+      stream(args, signal, onReady) {
+        streamed.push([...args]);
+        return async function* () {
+          onReady?.();
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) {
+              resolve();
+              return;
+            }
+            signal.addEventListener('abort', () => resolve(), { once: true });
+          });
+          const noLines: string[] = [];
+          yield* noLines;
+        }();
+      },
+    };
+    const worker = createProductionRuntimeWorker({
+      env: { HOME: '/synthetic/home' },
+      signal: new AbortController().signal,
+      now: () => 1_000,
+      transport,
+      createAgentGate: () => ({} as never),
+    });
+    const callback = worker.components.find(
+      (component) => component.name === 'reply-approval-callback-loop',
+    );
+
+    await callback!.start(runtime);
+    expect(streamed).toHaveLength(1);
+    expect(streamed[0]).toContain('card.action.trigger');
+    await callback!.stop(runtime);
     runtime.database.close();
   });
 
