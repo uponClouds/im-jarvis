@@ -1114,7 +1114,10 @@ export class ReplyApprovalHub {
       ({ messageId } = await this.options.transport.sendCard({
         userId: this.options.ownerOpenId,
         card,
-        idempotencyKey: `reply-approval-${input.approvalId}`,
+        // Lark limits send keys to 50 characters; a prefixed UUID is 51.
+        // Hash the full approval ID so long IDs remain distinct and stable.
+        idempotencyKey: `reply-approval-${createHash('sha256')
+          .update(input.approvalId, 'utf8').digest('hex').slice(0, 32)}`,
         signal: input.signal ?? new AbortController().signal,
       }));
     } catch {

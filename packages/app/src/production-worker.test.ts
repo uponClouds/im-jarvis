@@ -371,7 +371,9 @@ describe('production shadow worker composition', () => {
           },
         };
       },
-      createId: (kind) => `${kind}-ask-synthetic`,
+      createId: (kind) => kind === 'approval'
+        ? '00000000-0000-4000-8000-000000000001'
+        : `${kind}-ask-synthetic`,
     });
 
     await worker.runOnce(runtime);
@@ -389,6 +391,8 @@ describe('production shadow worker composition', () => {
     expect(approvalArgs).toContain('bot');
     expect(approvalArgs).toContain('--user-id');
     expect(approvalArgs).toContain('ou_synthetic_owner');
+    expect(approvalArgs[approvalArgs.indexOf('--idempotency-key') + 1]?.length)
+      .toBeLessThanOrEqual(50);
     expect(commands.some((args) => args.includes('user') && args.includes('+messages-send')))
       .toBe(false);
     runtime.database.close();

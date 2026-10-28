@@ -14,6 +14,7 @@ import {
   parseLarkApprovalCallback,
   replyApprovalHash,
   type ApprovalCardValue,
+  type ApprovalTransport,
 } from './index.js';
 
 const migrations = new URL('../../../db/migrations/', import.meta.url).pathname;
@@ -407,6 +408,7 @@ describe('Lark approval transport', () => {
 function setupReplyApproval(
   riskLevel: 'L0' | 'L1' | 'L2' | 'L3' | 'L4' = 'L0',
   mode: 'ask' | 'auto' = 'ask',
+  transport?: ApprovalTransport,
 ) {
   const database = openDatabase(':memory:');
   runMigrations(database, migrations);
@@ -431,7 +433,7 @@ function setupReplyApproval(
   const hub = new ReplyApprovalHub({
     database,
     ownerOpenId: 'owner-1',
-    transport: { sendCard, updateCard: vi.fn(async () => undefined) },
+    transport: transport ?? { sendCard, updateCard: vi.fn(async () => undefined) },
     now: () => currentTime,
     policyVersion: 'policy-v1',
     createNonce: () => `reply-nonce-${++nonce}`,
@@ -457,6 +459,43 @@ async function issueReply(hub: ReplyApprovalHub) {
 }
 
 describe('ReplyApprovalHub', () => {
+  it('delivers approvals with production-length IDs using bounded, stable, distinct CLI keys', async () => {
+    const keys: string[] = [];
+    const execute = vi.fn(async (args: readonly string[]) => {
+      const key = args[args.indexOf('--idempotency-key') + 1];
+      if (key === undefined || key.length === 0 || key.length > 50) {
+        throw new Error('Lark idempotency key must be 1–50 characters');
+      }
+      keys.push(key);
+      return JSON.stringify({ ok: true, data: { message_id: 'om_synthetic_approval' } });
+    });
+    const transport = createLarkApprovalTransport({ execute }, 'synthetic-profile');
+    const uuid = '00000000-0000-4000-8000-000000000001';
+    const approvalIds = [uuid, uuid, '00000000-0000-4000-8000-000000000002',
+      `${'synthetic-'.repeat(30)}first`, `${'synthetic-'.repeat(30)}second`];
+    for (const approvalId of approvalIds) {
+      const state = setupReplyApproval('L1', 'ask', transport);
+      try {
+        const issued = await state.hub.issueReply({
+          approvalId, taskId: 'task-reply', replyId: 'reply-1',
+          expiresAt: 5_000, requestSummary: 'Synthetic request',
+        });
+        expect(issued.cardMessageId).toBe('om_synthetic_approval');
+        expect(issued.callbackValue.approvalId).toBe(approvalId);
+        expect(state.hub.handleCardCallback({
+          eventId: 'synthetic-approve-event', operatorId: 'owner-1',
+          messageId: issued.cardMessageId, actionTag: 'button',
+          value: issued.callbackValue,
+        })).toEqual({ status: 'approved', replyId: 'reply-1' });
+      } finally {
+        state.database.close();
+      }
+    }
+    expect(keys).toHaveLength(approvalIds.length);
+    expect(keys[0]).toBe(keys[1]);
+    expect(new Set(keys).size).toBe(4);
+  });
+
   it('binds and consumes reply approval for an auto-mode downgrade', async () => {
     const state = setupReplyApproval('L1', 'auto');
     const issued = await issueReply(state.hub);
