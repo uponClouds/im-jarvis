@@ -627,7 +627,14 @@ describe('ReplyApprovalHub', () => {
     expect(card.schema).toBe('2.0');
     expect(serialized).not.toContain('<at');
     expect(serialized).not.toContain('<script>');
-    expect(serialized).toContain('Send reply');
-    expect(serialized).toContain('Discard');
+    expect(serialized).toContain('回复审批');
+    expect(serialized).toContain('待审批');
+    expect(serialized).toContain('原消息摘要');
+    expect(serialized).toContain('拟发送的回复');
+    expect(serialized).toContain('审批校验码');
+    expect(serialized).toContain('同意并发送');
+    expect(serialized).toContain('不发送');
+    for (const label of ['Reply approval', 'pending', 'Untrusted request summary', 'Proposed reply',
+      'Approval hash', 'Send reply', 'Discard']) expect(serialized).not.toContain(label);
   });
 });

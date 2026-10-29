@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 
 import { appendAudit } from '../audit/index.js';
+import { formatMentionText } from '../ingest/display.js';
 import type {
   BoundedIngestBuffer,
   IngestBatch,
@@ -621,7 +622,7 @@ export class ShadowOrchestrator {
         replyId,
         expiresAt: this.options.now() + this.options.approvalTtlMs!,
         requestSummary: batch.messages
-          .map((message) => message.text ?? '')
+          .map((message) => formatMentionText(message.text, message.mentions))
           .join('\n')
           .slice(0, 4_000),
         signal,

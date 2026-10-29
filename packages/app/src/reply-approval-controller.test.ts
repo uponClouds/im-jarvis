@@ -226,6 +226,23 @@ describe('ReplyApprovalController', () => {
     } finally { state.database.close(); }
   });
 
+  it('keeps resolved names and Chinese controls when refreshing the result card', async () => {
+    const state = await setup();
+    try {
+      state.database.prepare('UPDATE messages SET text = ?, mentions_json = ?').run(
+        '请查看 @_user_1', JSON.stringify([{ key: '@_user_1', id: 'owner-1', name: '合成主人' }]),
+      );
+      await state.controller.handleLine(callbackLine(state.issued.callbackValue, 'approve'),
+        new AbortController().signal);
+      const card = JSON.stringify(state.updateCard.mock.calls.at(-1)?.[0]?.card);
+      expect(card).toContain('请查看 @合成主人');
+      expect(card).not.toContain('@_user_1');
+      expect(card).toContain('同意并发送');
+      expect(card).toContain('不发送');
+      expectCardState(state, '已发送');
+    } finally { state.database.close(); }
+  });
+
   it('sends exactly once as the owner after a valid Bot card approval', async () => {
     const state = await setup();
 

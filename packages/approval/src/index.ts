@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 
 import { appendAudit } from '../../core/src/audit/index.js';
 import { canonical } from '../../core/src/canonical.js';
+import { formatMentionText } from '../../core/src/ingest/display.js';
 import type { SqliteDatabase } from '../../core/src/store/index.js';
 
 export type ApprovalRisk = 'L2' | 'L3';
@@ -209,7 +210,7 @@ export function buildApprovalCard(input: ApprovalCardInput) {
               padding: '12px 12px 12px 12px',
               vertical_spacing: '4px',
               elements: [
-                { tag: 'markdown', content: '**Untrusted request data**' },
+                { tag: 'markdown', content: '**原消息摘要**' },
                 {
                   tag: 'markdown',
                   content: sanitizeDisplay(input.requestSummary),
@@ -230,18 +231,18 @@ export function buildApprovalCard(input: ApprovalCardInput) {
               padding: '12px 12px 12px 12px',
               vertical_spacing: '4px',
               elements: [
-                { tag: 'markdown', content: `**Operations**\n${operationText}` },
+                { tag: 'markdown', content: `**待执行操作**\n${operationText}` },
                 {
                   tag: 'markdown',
-                  content: `**Impact**\n${sanitizeDisplay(input.impact)}`,
+                  content: `**影响范围**\n${sanitizeDisplay(input.impact)}`,
                 },
                 {
                   tag: 'markdown',
-                  content: `**Rollback**\n${sanitizeDisplay(input.rollback)}`,
+                  content: `**回滚方案**\n${sanitizeDisplay(input.rollback)}`,
                 },
                 {
                   tag: 'markdown',
-                  content: `<font color='grey'>Plan hash ${sanitizeDisplay(input.planHash)}</font>`,
+                  content: `<font color='grey'>计划校验码 ${sanitizeDisplay(input.planHash)}</font>`,
                   text_size: 'caption',
                 },
               ],
@@ -252,8 +253,8 @@ export function buildApprovalCard(input: ApprovalCardInput) {
           tag: 'column_set',
           flex_mode: 'bisect',
           columns: [
-            { tag: 'column', elements: [button('Approve', 'primary_filled', approve)] },
-            { tag: 'column', elements: [button('Reject', 'danger', reject)] },
+            { tag: 'column', elements: [button('同意执行', 'primary_filled', approve)] },
+            { tag: 'column', elements: [button('拒绝执行', 'danger', reject)] },
           ],
         },
       ],
@@ -280,7 +281,7 @@ export function replyApprovalHash(input: {
 export type ReplyCardStatus = 'pending' | 'sent' | 'discarded' | 'expired' | 'uncertain' | 'failed' | 'loop_paused';
 
 const replyCardLabels: Record<ReplyCardStatus, string> = {
-  pending: 'pending', sent: '已发送', discarded: '已放弃', expired: '已过期',
+  pending: '待审批', sent: '已发送', discarded: '已放弃', expired: '已过期',
   uncertain: '需人工核实 · 请勿重发', failed: '未发送 · 处理失败', loop_paused: '未发送 · 防循环暂停',
 };
 
@@ -315,7 +316,7 @@ export function buildReplyApprovalCard(input: {
       },
     },
     header: {
-      title: { tag: 'plain_text', content: 'Reply approval' },
+      title: { tag: 'plain_text', content: '回复审批' },
       subtitle: { tag: 'plain_text', content: `Gentle's Bot · ${replyCardLabels[status]}` },
       template: status === 'pending' ? 'blue' : status === 'sent' ? 'green' :
         status === 'discarded' || status === 'expired' ? 'grey' : 'orange',
@@ -342,7 +343,7 @@ export function buildReplyApprovalCard(input: {
             padding: '12px 12px 12px 12px',
             vertical_spacing: '4px',
             elements: [
-              { tag: 'markdown', content: '**Untrusted request summary**' },
+              { tag: 'markdown', content: '**原消息摘要**' },
               { tag: 'markdown', content: sanitizeDisplay(input.requestSummary) },
             ],
           }],
@@ -358,11 +359,11 @@ export function buildReplyApprovalCard(input: {
             padding: '12px 12px 12px 12px',
             vertical_spacing: '4px',
             elements: [
-              { tag: 'markdown', content: '**Proposed reply**' },
+              { tag: 'markdown', content: '**拟发送的回复**' },
               { tag: 'markdown', content: sanitizeDisplay(input.draft) },
               {
                 tag: 'markdown',
-                content: `<font color='grey'>Approval hash ${sanitizeDisplay(input.planHash)}</font>`,
+                content: `<font color='grey'>审批校验码 ${sanitizeDisplay(input.planHash)}</font>`,
                 text_size: 'caption',
               },
             ],
@@ -372,8 +373,8 @@ export function buildReplyApprovalCard(input: {
           tag: 'column_set',
           flex_mode: 'bisect',
           columns: [
-            { tag: 'column', elements: [{ ...button('Send reply', 'primary_filled', approve), ...disabled }] },
-            { tag: 'column', elements: [{ ...button('Discard', 'danger', reject), ...disabled }] },
+            { tag: 'column', elements: [{ ...button('同意并发送', 'primary_filled', approve), ...disabled }] },
+            { tag: 'column', elements: [{ ...button('不发送', 'danger', reject), ...disabled }] },
           ],
         },
       ],
@@ -386,7 +387,7 @@ function confirmationCard(value: ApprovalCardValue) {
     schema: '2.0',
     config: { update_multi: true, width_mode: 'default' },
     header: {
-      title: { tag: 'plain_text', content: 'Confirm L3 approval' },
+      title: { tag: 'plain_text', content: 'L3 高风险操作二次确认' },
       template: 'red',
       icon: { tag: 'standard_icon', token: 'approval_colorful' },
     },
@@ -395,9 +396,9 @@ function confirmationCard(value: ApprovalCardValue) {
       elements: [
         {
           tag: 'markdown',
-          content: '**A second explicit confirmation is required.**',
+          content: '**此操作需要再次明确确认。**',
         },
-        button('Confirm approval', 'primary_filled', value),
+        button('再次确认执行', 'primary_filled', value),
       ],
     },
   } as const;
@@ -636,7 +637,7 @@ export class ApprovalHub {
       confirmation: 1,
     };
     const card = buildApprovalCard({
-      title: 'Action approval',
+      title: '操作审批',
       requestSummary: input.requestSummary,
       operations: input.operations,
       impact: input.impact,
@@ -1279,11 +1280,11 @@ export class ReplyApprovalHub {
       audit(false, 'missing_token');
       return;
     }
-    const summary = this.options.database.prepare<[string], { text: string | null }>(
-      `SELECT m.text FROM tasks t, json_each(t.request_ids_json) j
+    const summary = this.options.database.prepare<[string], { text: string | null; mentions_json: string }>(
+      `SELECT m.text, m.mentions_json FROM tasks t, json_each(t.request_ids_json) j
        JOIN messages m ON m.msg_id = j.value AND m.conv_id = t.conv_id
        WHERE t.id = ? ORDER BY j.key LIMIT 100`,
-    ).all(row.task_id).flatMap((message) => message.text === null ? [] : [message.text])
+    ).all(row.task_id).map((message) => formatMentionText(message.text, message.mentions_json))
       .join('\n').slice(0, 4_000);
     const card = buildReplyApprovalCard({
       requestSummary: summary || '原始请求请查看原会话。',

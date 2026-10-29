@@ -261,6 +261,25 @@ describe('ShadowOrchestrator end-to-end', () => {
     });
   });
 
+  it('resolves names only in approval display while preserving original message identity and data', async () => {
+    const input = message({
+      text: '请查看 @_user_1 与 @_user_10',
+      mentions: [
+        { id: 'owner-1', key: '@_user_1', name: '合成主人' },
+        { id: 'synthetic-other', key: '@_user_10', name: '合成同事' },
+      ],
+    });
+    const issue = vi.fn(async () => undefined);
+    const state = harness({ mode: 'ask', messages: [input], issueReplyApproval: issue });
+    await state.orchestrator.runOnce(new AbortController().signal);
+    expect(issue).toHaveBeenCalledWith(expect.objectContaining({ requestSummary: '请查看 @合成主人 与 @合成同事' }));
+    expect(input.text).toBe('请查看 @_user_1 与 @_user_10');
+    expect(input.mentions[0]?.id).toBe('owner-1');
+    expect(state.database.prepare('SELECT text FROM messages').get())
+      .toEqual({ text: '请查看 @_user_1 与 @_user_10' });
+    state.database.close();
+  });
+
   it('requires approval instead of holding an ask-mode draft when the owner is active', async () => {
     const issue = vi.fn(async () => undefined);
     const state = harness({
