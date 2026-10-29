@@ -51,6 +51,20 @@ function batch(): IngestBatch {
 }
 
 describe('macOS sandboxed Codex gate contracts', () => {
+  it('separates private questions from outward drafts and includes supplements as data', () => {
+    const input = batch();
+    input.ownerClarifications = [{ question: '进展如何？', answer: '合成项目已完成联调。' }];
+    const prompt = buildShadowPrompt(input, 'ou_synthetic_owner');
+    expect(prompt).toContain('ownerQuestion');
+    expect(prompt).toContain('never put a question to the owner in draft');
+    expect(prompt).toContain('合成项目已完成联调');
+    expect(normalizeCodexProposal({ reply: { decision: 'ask_owner', draft: null,
+      ownerQuestion: '进展如何？', confidence: 0.4, reason: 'missing progress' }, maxRisk: 'L1' }, []))
+      .toMatchObject({ replyDecision: 'ask_owner', replyDraft: null, ownerQuestion: '进展如何？' });
+    expect(() => normalizeCodexProposal({ reply: { decision: 'ask_owner', draft: '对方在问进展如何？',
+      ownerQuestion: null, confidence: 0.4, reason: 'missing progress' }, maxRisk: 'L1' }, []))
+      .toThrow();
+  });
   it('provides ordered group context, distinct speakers and quote relationships without platform IDs', () => {
     const input = batch();
     input.messages[0] = { ...input.messages[0]!, conversationType: 'group', parentId: 'om_synthetic_prior' };
@@ -103,6 +117,7 @@ describe('macOS sandboxed Codex gate contracts', () => {
         reply: {
           decision: 'yes',
           draft: 'Synthetic draft',
+          ownerQuestion: null,
           confidence: 0.95,
           reason: 'Synthetic reason',
         },
@@ -115,6 +130,7 @@ describe('macOS sandboxed Codex gate contracts', () => {
     )).toEqual({
       replyDecision: 'yes',
       replyDraft: 'Synthetic draft',
+      ownerQuestion: null,
       replyConfidence: 0.95,
       planHash: null,
       maxRisk: 'L2',
@@ -175,6 +191,7 @@ describe('macOS sandboxed Codex gate contracts', () => {
           reply: {
             decision: 'yes',
             draft: 'Synthetic draft',
+            ownerQuestion: null,
             confidence: 0.95,
             reason: 'Synthetic reason',
           },
@@ -262,6 +279,7 @@ describe('macOS sandboxed Codex gate contracts', () => {
     })).resolves.toMatchObject({
       replyDecision: 'yes',
       replyDraft: 'Synthetic draft',
+      ownerQuestion: null,
       replyConfidence: 0.95,
       intentCount: 0,
       remoteWriteCount: 0,

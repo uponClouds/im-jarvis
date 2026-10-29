@@ -71,5 +71,8 @@ export function conversationPromptData(batch: IngestBatch, ownerId: string) {
   });
   return { currentRequest: selectedCurrent.map(serialize),
     conversationHistory: selectedHistory.sort((a, b) => a.timestamp - b.timestamp || a.messageId.localeCompare(b.messageId)).map(serialize),
-    incomplete };
+    incomplete,
+    ownerClarifications: (batch.ownerClarifications ?? []).slice(-3).map((item) => ({
+      question: item.question.slice(0, 1_000), answer: item.answer.slice(0, 1_000),
+    })) };
 }

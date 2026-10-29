@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { BoundedIngestBuffer, type IngestMessage, type IngestBatch, type ConversationContext } from '../ingest/index.js';
 import { openDatabase, runMigrations, type SqliteDatabase } from '../store/index.js';
 import { TriageEngine } from '../../../triage/src/engine.js';
+import { OwnerClarificationHub } from '../../../approval/src/clarification.js';
+import type { OwnerClarificationIssuer } from './clarification.js';
 import {
   ShadowOrchestrator,
   recoverInterruptedOperations,
@@ -109,6 +111,7 @@ function harness(input: {
     remoteWriteCount: 0 | 1;
   }>;
   context?: { load: (batch: IngestBatch, signal: AbortSignal) => Promise<ConversationContext> };
+  ownerClarification?: OwnerClarificationIssuer;
 } = {}): {
   database: SqliteDatabase;
   orchestrator: ShadowOrchestrator;
@@ -136,6 +139,7 @@ function harness(input: {
   const orchestrator = new ShadowOrchestrator({
     database,
     context: input.context,
+    ownerClarification: input.ownerClarification,
     source: { poll },
     ingest: new BoundedIngestBuffer({
       ownerId: 'owner-1',
@@ -211,6 +215,102 @@ function taskState(database: SqliteDatabase): string {
 }
 
 describe('ShadowOrchestrator end-to-end', () => {
+  it.each(['ask', 'auto'] as const)('waits privately for facts, resumes the same task and requires fresh approval in %s', async (mode) => {
+    const issue = vi.fn(async () => undefined);
+    const state = harness({ mode, ownerClarification: { issue: (input) => hub.issue(input) }, issueReplyApproval: issue });
+    const hub = new OwnerClarificationHub({ database: state.database, ownerOpenId: 'owner-1', now: () => 2000,
+      createNonce: () => 'synthetic-nonce', transport: {
+        sendCard: async () => ({ messageId: 'private-card-1' }), updateCard: async () => {},
+      } });
+    state.plan.mockResolvedValueOnce(plannerResult({ replyDecision: 'ask_owner', replyDraft: null,
+      ownerQuestion: '合成项目进展如何？', maxRisk: 'L2' }));
+    const signal = new AbortController().signal;
+    await state.orchestrator.runOnce(signal);
+    expect(state.database.prepare('SELECT state FROM tasks').get()).toEqual({ state: 'NEEDS_INFO' });
+    expect(state.database.prepare('SELECT COUNT(*) AS count FROM replies').get()).toEqual({ count: 0 });
+    expect(issue).not.toHaveBeenCalled(); expect(state.dispatch).not.toHaveBeenCalled();
+    await state.orchestrator.runOnce(signal);
+    expect(state.plan).toHaveBeenCalledOnce();
+    await hub.handleLine(JSON.stringify({ event_id: 'synthetic-event', operator_id: 'owner-1', message_id: 'private-card-1',
+      action_tag: 'button', action_name: 'owner_info_submit_synthetic-nonce',
+      form_value: JSON.stringify({ owner_answer: '已完成联调，可以告诉对方明天验收。' }) }), signal);
+    state.plan.mockResolvedValueOnce(plannerResult({ replyDraft: '已完成联调，明天验收。', maxRisk: 'L0' }));
+    await state.orchestrator.runOnce(signal);
+    expect(state.plan).toHaveBeenCalledTimes(2);
+    expect(state.plan.mock.calls[1]).toEqual([expect.objectContaining({
+      batch: expect.objectContaining({ ownerClarifications: [{ question: '合成项目进展如何？', answer: '已完成联调，可以告诉对方明天验收。' }] }),
+    })]);
+    expect(state.database.prepare('SELECT COUNT(*) AS count FROM tasks').get()).toEqual({ count: 1 });
+    expect(state.database.prepare('SELECT risk_level FROM tasks').get()).toEqual({ risk_level: 'L2' });
+    expect(issue).toHaveBeenCalledOnce(); expect(state.dispatch).not.toHaveBeenCalled();
+    expect(state.database.prepare('SELECT draft FROM replies').get()).toEqual({ draft: '已完成联调，明天验收。' });
+    expect(state.database.prepare('SELECT COUNT(*) AS count FROM selftests').get()).toEqual({ count: 2 });
+    await state.orchestrator.runOnce(signal); expect(state.plan).toHaveBeenCalledTimes(2);
+    const audit = JSON.stringify(state.database.prepare('SELECT payload_json FROM audit_log').all());
+    expect(audit).not.toContain('联调'); expect(audit).not.toContain('合成项目进展');
+    state.database.close();
+  });
+
+  it('fails closed for ask_owner without a private question or with an outward draft', async () => {
+    const state = harness({ mode: 'ask', plan: async () => plannerResult({ replyDecision: 'ask_owner' }) });
+    await state.orchestrator.runOnce(new AbortController().signal);
+    expect(state.database.prepare('SELECT state FROM tasks').get()).toEqual({ state: 'FAILED' });
+    expect(state.database.prepare('SELECT COUNT(*) AS count FROM replies').get()).toEqual({ count: 0 });
+    state.database.close();
+  });
+
+  it('recovers an interrupted private question delivery without reissuing it', async () => {
+    const send = vi.fn(async () => ({ messageId: 'private-card-1' }));
+    const state = harness({ mode: 'ask', ownerClarification: { issue: (input) => hub.issue(input) },
+      plan: async () => plannerResult({ replyDecision: 'ask_owner', replyDraft: null, ownerQuestion: '进展如何？' }) });
+    const hub = new OwnerClarificationHub({ database: state.database, ownerOpenId: 'owner-1', now: () => 2000,
+      createNonce: () => 'synthetic-recovery', transport: { sendCard: send, updateCard: async () => {} } });
+    await state.orchestrator.runOnce(new AbortController().signal);
+    state.database.exec("UPDATE owner_clarifications SET state = 'sending',card_msg_id = NULL");
+    recoverInterruptedOperations(state.database, 2001);
+    expect(state.database.prepare('SELECT state FROM owner_clarifications').get()).toEqual({ state: 'uncertain' });
+    expect(state.database.prepare('SELECT state FROM tasks').get()).toEqual({ state: 'FAILED' });
+    await state.orchestrator.runOnce(new AbortController().signal);
+    expect(send).toHaveBeenCalledOnce(); state.database.close();
+  });
+
+  it('keeps multiple clarification rounds on the original task and stops after three questions', async () => {
+    const issue = vi.fn(async () => undefined);
+    const state = harness({ mode: 'auto', issueReplyApproval: issue,
+      ownerClarification: { issue: (input) => hub.issue(input) },
+      plan: async () => plannerResult({ replyDecision: 'ask_owner', replyDraft: null, ownerQuestion: '还缺哪项事实？' }),
+    });
+    let nonce = 0;
+    const send = vi.fn(async () => ({ messageId: `private-card-${nonce}` }));
+    const hub = new OwnerClarificationHub({ database: state.database, ownerOpenId: 'owner-1', now: () => 2000,
+      createNonce: () => `synthetic-${++nonce}`, transport: { sendCard: send, updateCard: async () => {} } });
+    const signal = new AbortController().signal;
+    for (let round = 1; round <= 3; round++) {
+      await state.orchestrator.runOnce(signal);
+      expect(state.database.prepare('SELECT COUNT(*) AS count FROM tasks').get()).toEqual({ count: 1 });
+      await hub.handleLine(JSON.stringify({ action_tag: 'button', operator_id: 'owner-1',
+        message_id: `private-card-${round}`, action_name: `owner_info_submit_synthetic-${round}`,
+        form_value: JSON.stringify({ owner_answer: `合成补充${round}` }) }), signal);
+    }
+    await state.orchestrator.runOnce(signal);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(state.plan).toHaveBeenCalledTimes(4);
+    expect(state.database.prepare('SELECT state FROM tasks').get()).toEqual({ state: 'FAILED' });
+    expect(state.database.prepare('SELECT COUNT(*) AS count FROM replies').get()).toEqual({ count: 0 });
+    expect(issue).not.toHaveBeenCalled(); expect(state.dispatch).not.toHaveBeenCalled();
+    state.database.close();
+  });
+
+  it('records shadow ask_owner decisions without creating any outward draft or private card', async () => {
+    const issue = vi.fn(async () => undefined);
+    const state = harness({ mode: 'shadow', ownerClarification: { issue },
+      plan: async () => plannerResult({ replyDecision: 'ask_owner', replyDraft: null, ownerQuestion: '进展如何？' }) });
+    const result = await state.orchestrator.runOnce(new AbortController().signal);
+    expect(result.remoteWriteCount).toBe(0); expect(issue).not.toHaveBeenCalled();
+    expect(state.database.prepare('SELECT COUNT(*) AS count FROM replies').get()).toEqual({ count: 0 });
+    expect(state.database.prepare('SELECT state FROM tasks').get()).toEqual({ state: 'DONE' });
+    state.database.close();
+  });
   it('passes group background only to planning, without creating requests or logging its body', async () => {
     const prior = message({ messageId: 'synthetic-prior', text: 'PRIVATE_SYNTHETIC_HISTORY',
       conversationType: 'group', senderId: 'owner-1', timestamp: 500 });
@@ -375,7 +475,6 @@ describe('ShadowOrchestrator end-to-end', () => {
 
   it.each([
     ['low confidence', { replyConfidence: 0.89 }],
-    ['ask-owner decision', { replyDecision: 'ask_owner' as const }],
     ['L2 risk', { maxRisk: 'L2' as const }],
     ['L3 risk', { maxRisk: 'L3' as const }],
   ])('downgrades auto replies for %s', async (_label, overrides) => {

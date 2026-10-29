@@ -32,6 +32,7 @@ export interface IngestBatch {
   dueAt: number;
   messages: IngestMessage[];
   context?: ConversationContext;
+  ownerClarifications?: readonly { question: string; answer: string }[];
 }
 
 export interface IngestBufferOptions {

@@ -295,6 +295,11 @@ describe('operational health and retention', () => {
               ('synthetic-im', 'message-2', 'conversation-1', 'sender-2',
                'retained body', 200, 'poll', 200, 3000)`,
     ).run();
+    database.exec(`INSERT INTO conversations (id,platform,type) VALUES ('conversation-1','lark','group');
+      INSERT INTO tasks (id,conv_id,request_ids_json,state,mode,created_at,idempotency_key)
+      VALUES ('task-info','conversation-1','[]','NEEDS_INFO','ask',100,'info-key');
+      INSERT INTO owner_clarifications (id,task_id,nonce,request_json,question,request_hash,answer,state,created_at,expires_at,retention_until)
+      VALUES ('info-1','task-info','nonce-info','{"messages":[]}','private-question','hash','private-answer','answered',100,800,900)`);
     appendAudit(database, { kind: 'synthetic.event', payload: { count: 2 } }, 500);
 
     expect(cleanupExpiredState(database, 1_000)).toEqual({ deletedMessages: 1 });
@@ -302,6 +307,8 @@ describe('operational health and retention', () => {
       count: 1,
     });
     expect(verifyChain(database).ok).toBe(true);
+    expect(database.prepare('SELECT request_json,question,answer,state FROM owner_clarifications').get())
+      .toEqual({ request_json: '{}', question: '', answer: null, state: 'expired' });
   });
 
   it('rotates structured logs and removes only expired rotated files', () => {
@@ -333,6 +340,7 @@ describe('operational health and retention', () => {
     ).run();
     for (const [id, state] of [
       ['task-awaiting', 'AWAITING_ACTION_APPROVAL'],
+      ['task-info', 'NEEDS_INFO'],
       ['task-uncertain', 'UNCERTAIN'],
     ] as const) {
       database.prepare(
@@ -347,11 +355,12 @@ describe('operational health and retention', () => {
     ).run('a'.repeat(64));
 
     expect(applyKillSwitch(database, 2_000)).toEqual({
-      cancelledTasks: 1,
+      cancelledTasks: 2,
       revokedGrants: 1,
     });
     expect(database.prepare('SELECT id, state FROM tasks ORDER BY id').all()).toEqual([
       { id: 'task-awaiting', state: 'CANCELLED' },
+      { id: 'task-info', state: 'CANCELLED' },
       { id: 'task-uncertain', state: 'UNCERTAIN' },
     ]);
     expect(database.prepare(

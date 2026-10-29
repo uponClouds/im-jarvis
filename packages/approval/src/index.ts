@@ -137,7 +137,7 @@ const cardEscapes: Readonly<Record<string, string>> = Object.freeze({
   _: '&#95;',
 });
 
-function sanitizeDisplay(value: string): string {
+export function sanitizeDisplay(value: string): string {
   return [...stripControls(value)]
     .filter((character) => character.codePointAt(0) !== 127)
     .map((character) => cardEscapes[character] ?? character)
@@ -505,7 +505,7 @@ export function buildLarkApprovalEventArgs(profile?: string): string[] {
     '--as',
     'bot',
     '--jq',
-    '{event_id,operator_id,message_id,action_tag,action_value,token}',
+    '{event_id,operator_id,message_id,action_tag,action_value,action_name,form_value,token}',
   ];
   if (profile !== undefined) args.push('--profile', profile);
   return args;

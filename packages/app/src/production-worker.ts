@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { OwnerClarificationHub } from '../../approval/src/clarification.js';
 
 import {
   ReplyApprovalHub,
@@ -173,6 +174,11 @@ function createCycle(
   const responder = mode === 'auto'
     ? createResponder(context, options, transport, connector)
     : undefined;
+  const ownerClarification = new OwnerClarificationHub({
+    database: context.database, ownerOpenId: runtime.owner.open_id,
+    transport: createLarkApprovalTransport(transport, runtime.lark.profile), now: options.now,
+    createNonce: () => randomUUID(),
+  });
   const ownerActiveWindowMs =
     (context.config.reply.owner_active_window_min ?? 15) * 60_000;
   const orchestrator = new ShadowOrchestrator({
@@ -289,6 +295,7 @@ function createCycle(
     now: options.now,
     retentionMs,
     mode,
+    ...((mode === 'ask' || mode === 'auto') ? { ownerClarification } : {}),
     ...((mode === 'ask' || mode === 'auto')
       ? {
         approvalTtlMs:
@@ -323,6 +330,7 @@ function createCycle(
   return {
     async runOnce(signal: AbortSignal) {
       approvalHub?.expireDue();
+      ownerClarification.expireDue();
       const result = await orchestrator.runOnce(signal);
       if (mode === 'shadow' && result.remoteWriteCount !== 0) {
         throw new Error('shadow cycle attempted a remote write');
@@ -391,6 +399,11 @@ function createReplyApprovalComponent(
         responder,
         now: options.now,
       });
+      const clarification = new OwnerClarificationHub({ database: context.database,
+        ownerOpenId: runtime.owner.open_id,
+        transport: createLarkApprovalTransport(transport, runtime.lark.profile),
+        now: options.now, createNonce: () => randomUUID(),
+      });
       let reportReady!: () => void;
       let rejectReady!: () => void;
       const ready = new Promise<void>((resolveReady, rejectReadiness) => {
@@ -418,7 +431,9 @@ function createReplyApprovalComponent(
               reportReady,
             );
             for await (const line of lines) {
-              await callback.handleLine(line, local.signal);
+              if (!(await clarification.handleLine(line, local.signal))) {
+                await callback.handleLine(line, local.signal);
+              }
               if (local.signal.aborted) return;
             }
           } catch {

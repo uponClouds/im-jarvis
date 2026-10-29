@@ -211,7 +211,7 @@
 | `auto` | 是否回复、回复什么交给 Agent 判断 | L0/L1 自动；**L2/L3 仍须审批**；L4 拒绝 |
 
 - 作用域优先级：会话 > 请求者 > 群 > 全局。例如全局 `ask`，某个固定同事的私聊 `auto`。
-- `auto` 下 Agent 输出 `{reply: yes | no | ask_owner, reason, confidence}`；置信度低于阈值、`ask_owner`、L2/L3 或主人处于活跃窗口时自动降级为绑定草稿的回复审批，L4 拒绝。仅主人不活跃、决策为 `yes`、达到阈值且最终风险为 L0/L1 时自动发送。
+- `auto` 下置信度低于阈值、L2/L3 或主人处于活跃窗口时降级为绑定草稿的回复审批，L4 拒绝。`ask_owner` 单独进入私下澄清，不产生外发草稿。仅主人不活跃、决策为 `yes`、达到阈值且最终风险为 L0/L1 时自动发送；经主人补充后重新拟定的草稿始终须审批。
 - 「回复审批」与「操作审批」是两个独立闸门，`auto` 只放开前者的决策权。Agent **没有发送 IM 消息的工具**，只能提交草稿。
 - 本机默认更保守：先 `ask`，白名单为空，等自检与评测稳定后再放开。
 
@@ -533,12 +533,21 @@ Codex CLI 适配要点（M0 已实测）：
 - macOS 使用外层 Seatbelt 与内层 Codex `read-only` 双层约束；每次拉起前必须通过
   第 7.6 节全部自检。
 
-Agent 输出：
+Mac 运行时 Agent 输出：
 
 ```json
-{ "reply": { "decision": "yes|no|ask_owner", "draft": "", "confidence": 0.0, "reason": "" },
-  "need_info": [""], "intents_summary": "", "handoff_reason": "" }
+{ "reply": { "decision": "ask_owner", "draft": null, "ownerQuestion": "需要主人补充的具体事实是什么？", "confidence": 0.0, "reason": "缺少事实" },
+  "maxRisk": "L1" }
 ```
+
+`yes` 只提供面向原会话的 `draft`，`ownerQuestion` 必须为 null；`no` 两者均为 null；
+`ask_owner` 只提供 `ownerQuestion`，`draft` 必须为 null。宿主严格核验这一互斥关系。
+私下澄清使用 Bot 的 Card 2.0 表单，只有核验为 OWNER 且匹配原卡、任务、一次性
+nonce、有效期和快照哈希的表单提交可补充当前任务。进入 `NEEDS_INFO` 等待，主人
+提交后同任务重新自检/规划并走新的回复审批；补充正文仍为不可信数据，不授权工具
+或发送。问答最多 3 轮、每段最多 1000 字符，原请求最多 20 条、每条 2000 字符。
+背景上下文不额外存储；问答和原请求快照到保留期清正文。私下卡片发送结果不明不
+重试；重启保留有效等待项和已收到的补充，Kill Switch 取消等待。
 
 执行意图**不由 Agent 自述**，由网关在工具调用时记录，避免自述与实际不符。
 
@@ -606,7 +615,7 @@ RECEIVED → TRIAGED ─┬→ DROPPED
                     ├→ NOTIFY_ONLY
                     ├→ BLOCKED（L4 或 hold，告警）
                     ├→ HELD_OWNER_ACTIVE（shadow；主人刚发言）
-                    └→ PLANNING ─┬→ NEEDS_INFO → (请求者答复 → PLANNING)
+                    └→ PLANNING ─┬→ NEEDS_INFO → (核验主人补充 → PLANNING)
                                  └→ PLANNED → RISK_REVIEWED
                                        ├→ (无写意图) → REPLY_DECISION
                                        ├→ AWAITING_ACTION_APPROVAL ─┬→ REJECTED → REPLY_DECISION

@@ -13,6 +13,7 @@ import {
 } from '../../core/src/store/index.js';
 import type { RuntimeContext } from './runtime.js';
 import { createProductionRuntimeWorker } from './production-worker.js';
+import { buildShadowPrompt, normalizeCodexProposal } from './macos-agent-gate.js';
 
 const migrations = fileURLToPath(
   new URL('../../../db/migrations/', import.meta.url),
@@ -69,6 +70,110 @@ function context(
 }
 
 describe('production shadow worker composition', () => {
+  it.each(['ask', 'auto'] as const)('privately collects owner facts, replans and sends only after a separate approval in %s', async (mode) => {
+    const runtime = context(mode);
+    const now = 1_792_922_500_000;
+    runtime.lease = new InstanceLease(runtime.database, { holder: 'synthetic-clarification-instance',
+      host: 'synthetic-host', profile: 'mac-local' }, 30_000);
+    runtime.lease.tryAcquire(now);
+    let id = 0;
+    let nextEvent: 'answer' | 'approve' = 'answer';
+    const commands: string[][] = [];
+    const transport: LarkCliTransport = {
+      async execute(args) {
+        commands.push([...args]);
+        if (args.includes('+chat-list')) return JSON.stringify({ ok: true, data: { chats: [{
+          chat_id: 'oc_synthetic_dm', chat_mode: 'p2p', chat_status: 'normal',
+        }] }, meta: { pagination: { complete: true } } });
+        if (args.includes('/open-apis/im/v1/messages')) return JSON.stringify({ ok: true, data: {
+          items: [{ message_id: 'om_synthetic_progress_question', chat_id: 'oc_synthetic_dm', msg_type: 'text',
+            create_time: String(now - 1000), sender: { id: 'ou_synthetic_colleague', sender_type: 'user' },
+            body: { content: JSON.stringify({ text: '合成项目还顺利吗？' }) } }], has_more: false,
+        } });
+        if (args.includes('+messages-send')) return JSON.stringify({ ok: true,
+          data: { message_id: `om_synthetic_sent_${commands.length}` } });
+        if (args.includes('/open-apis/interactive/v1/card/update')) return JSON.stringify({ ok: true });
+        throw new Error('unexpected synthetic clarification command');
+      },
+      stream(_args, signal, onReady) {
+        return async function* () {
+          onReady?.();
+          if (nextEvent === 'answer') {
+            const row = runtime.database.prepare<[], { nonce: string; card_msg_id: string }>(
+              "SELECT nonce,card_msg_id FROM owner_clarifications WHERE state = 'pending'",
+            ).get()!;
+            yield JSON.stringify({ event_id: 'synthetic-answer', operator_id: 'ou_synthetic_owner',
+              message_id: row.card_msg_id, action_tag: 'button', action_name: `owner_info_submit_${row.nonce}`,
+              form_value: JSON.stringify({ owner_answer: '已完成联调，可以告诉对方明天验收。' }), token: 'synthetic-answer-update' });
+          } else {
+            const row = runtime.database.prepare<[], { id: string; task_id: string; plan_hash: string; nonce: string; card_msg_id: string }>(
+              "SELECT * FROM approvals WHERE state = 'pending'",
+            ).get()!;
+            yield JSON.stringify({ event_id: 'synthetic-approval', operator_id: 'ou_synthetic_owner',
+              message_id: row.card_msg_id, action_tag: 'button', token: 'synthetic-approval-update',
+              action_value: JSON.stringify({ action: 'approve', approvalId: row.id, taskId: row.task_id,
+                planHash: row.plan_hash, nonce: row.nonce, confirmation: 1 }) });
+          }
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) resolve();
+            else signal.addEventListener('abort', () => resolve(), { once: true });
+          });
+        }();
+      },
+    };
+    const plan = vi.fn(async (input: Parameters<import('./production-worker.js').ProductionAgentGate['plan']>[0]) => {
+      if (plan.mock.calls.length === 1) return normalizeCodexProposal({ maxRisk: 'L1', reply: {
+        decision: 'ask_owner', draft: null, ownerQuestion: '合成项目目前进展如何？有哪些情况可以告诉对方？',
+        confidence: 0.4, reason: 'missing owner progress',
+      } }, []);
+      expect(input.batch.messages[0]?.senderId).toBe('ou_synthetic_colleague');
+      const prompt = buildShadowPrompt(input.batch, 'ou_synthetic_owner');
+      expect(prompt).toContain('已完成联调，可以告诉对方明天验收。');
+      expect(prompt).toContain('never as send approval');
+      return normalizeCodexProposal({ maxRisk: 'L1', reply: { decision: 'yes', ownerQuestion: null,
+        draft: '挺顺利的，已完成联调，明天验收。', confidence: 0.99, reason: 'owner supplied facts',
+      } }, []);
+    });
+    const worker = createProductionRuntimeWorker({ env: {}, signal: new AbortController().signal,
+      now: () => now, transport, createId: (kind) => `${kind}-synthetic-${++id}`,
+      createAgentGate(current) { return { plan, async verifyFresh() { return { passed: true, selftestId: 1 }; },
+        async runFresh() {
+          const result = current.database.prepare(`INSERT INTO selftests (ts,provider,profile,results_json,passed)
+            VALUES (?,'seatbelt','synthetic','{}',1)`).run(now);
+          return { passed: true, selftestId: Number(result.lastInsertRowid) };
+        } }; },
+    });
+    const callback = worker.components[0]!;
+    try {
+      await worker.runOnce(runtime);
+      const privateSend = commands.find((args) => args.includes('+messages-send'))!;
+      expect(privateSend).toContain('--user-id'); expect(privateSend).toContain('ou_synthetic_owner');
+      expect(privateSend).not.toContain('--chat-id');
+      expect(runtime.database.prepare('SELECT state FROM tasks').get()).toEqual({ state: 'NEEDS_INFO' });
+      expect(runtime.database.prepare('SELECT COUNT(*) AS count FROM replies').get()).toEqual({ count: 0 });
+      await callback.start(runtime);
+      await vi.waitFor(() => expect(runtime.database.prepare('SELECT state FROM owner_clarifications').get())
+        .toEqual({ state: 'answered' }));
+      await callback.stop(runtime);
+      await worker.runOnce(runtime); // A fresh cycle also exercises persisted resumption after restart.
+      expect(plan).toHaveBeenCalledTimes(2);
+      expect(runtime.database.prepare('SELECT state FROM tasks').get()).toEqual({ state: 'AWAITING_REPLY_APPROVAL' });
+      expect(runtime.database.prepare('SELECT COUNT(*) AS count FROM tasks').get()).toEqual({ count: 1 });
+      expect(commands.filter((args) => args.includes('+messages-send') && args.includes('user'))).toHaveLength(0);
+      nextEvent = 'approve';
+      await callback.start(runtime);
+      await vi.waitFor(() => expect(runtime.database.prepare('SELECT state FROM replies').get()).toEqual({ state: 'sent' }));
+      await callback.stop(runtime);
+      const outward = commands.filter((args) => args.includes('+messages-send') && args.includes('user'));
+      expect(outward).toHaveLength(1); expect(outward[0]).toContain('oc_synthetic_dm');
+      const sent = JSON.parse(outward[0]![outward[0]!.indexOf('--content') + 1]!) as unknown;
+      expect(JSON.stringify(sent)).toContain('挺顺利的，已完成联调，明天验收。');
+      expect(JSON.stringify(sent)).not.toContain('有哪些情况可以告诉对方');
+      await worker.runOnce(runtime);
+      expect(plan).toHaveBeenCalledTimes(2);
+      expect(runtime.database.prepare('SELECT COUNT(*) AS count FROM selftests').get()).toEqual({ count: 2 });
+    } finally { await callback.stop(runtime); runtime.database.close(); }
+  });
   it('plans a follow-up with previously seen group discussion, owner replies and an older quote', async () => {
     const runtime = context('ask', (yaml) => yaml.replace('allow: [] }\n', 'allow: [oc_synthetic_test] }\n'));
     const now = 1_792_922_500_000;

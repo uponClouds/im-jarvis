@@ -145,11 +145,12 @@ describe('runMigrations', () => {
       '0001_init.sql',
       '0002_approval_responder.sql',
       '0003_reply_approval.sql',
+      '0004_owner_clarification.sql',
     ]);
     expect(runMigrations(database, projectMigrations)).toEqual([]);
     expect(
       database.prepare('SELECT COUNT(*) AS count FROM schema_migrations').get(),
-    ).toEqual({ count: 3 });
+    ).toEqual({ count: 4 });
   });
 });
 
@@ -173,7 +174,7 @@ describe('openDatabase', () => {
     openDatabases.push(readonly);
     expect(
       readonly.prepare('SELECT COUNT(*) AS count FROM schema_migrations').get(),
-    ).toEqual({ count: 3 });
+    ).toEqual({ count: 4 });
     expect(() => readonly.exec('CREATE TABLE forbidden (id INTEGER)')).toThrow();
     expect(() => openReadOnlyDatabase(join(directory, 'missing.sqlite'))).toThrow();
   });

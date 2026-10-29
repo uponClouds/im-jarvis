@@ -14,6 +14,7 @@ import { dirname, join } from 'node:path';
 
 import { appendAudit, verifyChain } from '../../core/src/audit/index.js';
 import type { SqliteDatabase } from '../../core/src/store/index.js';
+import { expireOwnerClarifications } from '../../core/src/orchestrator/clarification.js';
 
 const sha256Pattern = /^[a-f0-9]{64}$/u;
 const safeLabelPattern = /^[A-Za-z0-9.-]{1,128}$/u;
@@ -272,6 +273,7 @@ export function cleanupExpiredState(
   database: SqliteDatabase,
   now: number,
 ): { deletedMessages: number } {
+  expireOwnerClarifications(database, now);
   const deleted = database.prepare(
     'DELETE FROM messages WHERE retention_until <= ?',
   ).run(now).changes;
@@ -321,7 +323,7 @@ export function applyKillSwitch(
   const apply = database.transaction(() => {
     const cancelledTasks = database.prepare(
       `UPDATE tasks SET state = 'CANCELLED'
-       WHERE state LIKE 'AWAITING_%'`,
+       WHERE state LIKE 'AWAITING_%' OR state = 'NEEDS_INFO'`,
     ).run().changes;
     const revokedGrants = database.prepare(
       'UPDATE grants SET revoked = 1 WHERE revoked = 0',
@@ -332,6 +334,7 @@ export function applyKillSwitch(
        ON CONFLICT(key) DO UPDATE SET
          value = 'enabled', version = settings.version + 1`,
     ).run();
+    expireOwnerClarifications(database, now);
     return { cancelledTasks, revokedGrants };
   });
   const result = apply.immediate();

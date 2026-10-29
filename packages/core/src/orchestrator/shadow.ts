@@ -20,10 +20,12 @@ import {
   type RiskLevel,
   type State,
 } from './state.js';
+import { clarificationHash, type OwnerClarificationIssuer } from './clarification.js';
 
 export interface ShadowPlanResult {
   replyDecision: 'yes' | 'no' | 'ask_owner';
   replyDraft: string | null;
+  ownerQuestion?: string | null;
   replyConfidence: number;
   planHash: string | null;
   maxRisk: RiskLevel;
@@ -126,6 +128,7 @@ export interface ShadowOrchestratorOptions {
   autoConfidenceThreshold?: number;
   autoReply?: AutoReplyDispatcher;
   context?: { load(batch: IngestBatch, signal: AbortSignal): Promise<ConversationContext> };
+  ownerClarification?: OwnerClarificationIssuer;
   createId: (kind: 'task' | 'agent-run' | 'reply' | 'approval') => string;
 }
 
@@ -170,11 +173,14 @@ function assertPlanResult(value: ShadowPlanResult): ShadowPlanResult {
     !Number.isFinite(value.replyConfidence) ||
     value.replyConfidence < 0 ||
     value.replyConfidence > 1 ||
-    (value.replyDecision === 'no'
+    (value.replyDecision !== 'yes'
       ? value.replyDraft !== null
       : typeof value.replyDraft !== 'string' ||
         value.replyDraft.length === 0 ||
         value.replyDraft.length > 4_000) ||
+    (value.replyDecision === 'ask_owner'
+      ? typeof value.ownerQuestion !== 'string' || !value.ownerQuestion.trim() || value.ownerQuestion.length > 1_000
+      : value.ownerQuestion != null) ||
     (value.planHash !== null &&
       (typeof value.planHash !== 'string' ||
         !/^[a-f0-9]{64}$/u.test(value.planHash))) ||
@@ -236,7 +242,16 @@ export function recoverInterruptedOperations(database: SqliteDatabase, now: numb
         payload: { from: row.state, to: 'UNCERTAIN' },
       }, now);
     }
-    return rows.length;
+    const questions = database.prepare<[], { id: string; task_id: string }>(
+      "SELECT id,task_id FROM owner_clarifications WHERE state = 'sending'",
+    ).all();
+    for (const question of questions) {
+      database.prepare("UPDATE owner_clarifications SET state = 'uncertain' WHERE id = ?").run(question.id);
+      database.prepare("UPDATE tasks SET state = 'FAILED' WHERE id = ? AND state = 'NEEDS_INFO'").run(question.task_id);
+      appendAudit(database, { kind: 'owner_info.delivery_uncertain', refId: question.task_id,
+        payload: { outcome: 'interrupted_no_replay' } }, now);
+    }
+    return rows.length + questions.length;
   }).immediate();
 }
 
@@ -319,6 +334,7 @@ export class ShadowOrchestrator {
 
   async runOnce(signal: AbortSignal): Promise<ShadowRunResult> {
     const result = newRunResult();
+    await this.resumeClarifications(signal, result);
     const messages = await this.options.source.poll(signal);
     result.received = messages.length;
     const batches: IngestBatch[] = [];
@@ -382,6 +398,14 @@ export class ShadowOrchestrator {
     }
 
     this.move(taskId, 'TRIAGED', 'start_planning');
+    await this.planTask(taskId, batch, decision.riskHint, ownerActive, signal, result);
+  }
+
+  private async planTask(
+    taskId: string, batch: IngestBatch, baseRisk: RiskLevel, ownerActive: boolean,
+    signal: AbortSignal, result: ShadowRunResult,
+  ): Promise<void> {
+    const mode = this.options.mode ?? 'shadow';
     let planningBatch = batch;
     if (batch.messages[0]?.conversationType === 'group' && this.options.context !== undefined) {
       let context: ConversationContext;
@@ -446,7 +470,7 @@ export class ShadowOrchestrator {
       .all(taskId)
       .map((row) => row.level);
     const effectiveRisk = highestRisk(
-      decision.riskHint,
+      baseRisk,
       proposal.maxRisk,
       ...intentRisks,
       ...(proposal.replyDraft === null ? [] : ['L1' as const]),
@@ -460,6 +484,26 @@ export class ShadowOrchestrator {
     this.options.database.prepare(
       'UPDATE tasks SET risk_level = ?, plan_hash = ? WHERE id = ?',
     ).run(effectiveRisk, proposal.planHash, taskId);
+    if (proposal.replyDecision === 'ask_owner' && mode !== 'shadow') {
+      if (effectiveRisk === 'L4' || this.killSwitchActive() || this.options.ownerClarification === undefined ||
+        (batch.ownerClarifications?.length ?? 0) >= 3) {
+        this.move(taskId, 'PLANNING', 'fail'); result.failed += 1; return;
+      }
+      this.move(taskId, 'PLANNING', 'request_info');
+      const task = this.options.database.prepare<[string], { created_at: number }>('SELECT created_at FROM tasks WHERE id = ?').get(taskId)!;
+      const retentionUntil = task.created_at + this.options.retentionMs;
+      try {
+        await this.options.ownerClarification.issue({ clarificationId: this.options.createId('approval'), taskId,
+          batch, question: proposal.ownerQuestion!, retentionUntil,
+          expiresAt: Math.min(this.options.now() + this.options.approvalTtlMs!, retentionUntil), signal });
+        result.remoteWriteCount += 1; result.planned += 1;
+      } catch {
+        const current = this.options.database.prepare<[string], { state: string }>('SELECT state FROM tasks WHERE id = ?').get(taskId);
+        if (current?.state === 'NEEDS_INFO') this.move(taskId, 'NEEDS_INFO', 'fail');
+        result.failed += 1;
+      }
+      return;
+    }
     this.move(taskId, 'PLANNING', 'plan_ready');
     this.move(taskId, 'PLANNED', 'review_risk');
     this.move(taskId, 'RISK_REVIEWED', 'prepare_reply');
@@ -487,8 +531,8 @@ export class ShadowOrchestrator {
       const replyId = this.options.createId('reply');
       if (
         mode === 'ask' ||
+        (batch.ownerClarifications?.length ?? 0) > 0 ||
         ownerActive ||
-        proposal.replyDecision === 'ask_owner' ||
         proposal.replyConfidence < this.options.autoConfidenceThreshold! ||
         effectiveRisk === 'L2' ||
         effectiveRisk === 'L3'
@@ -605,6 +649,39 @@ export class ShadowOrchestrator {
       safeTime(this.options.now(), 'current time'),
     );
     result.planned += 1;
+  }
+
+  private async resumeClarifications(signal: AbortSignal, result: ShadowRunResult): Promise<void> {
+    if (this.options.mode !== 'ask' && this.options.mode !== 'auto') return;
+    if (this.killSwitchActive()) return;
+    const rows = this.options.database.prepare<[], {
+      id: string; task_id: string; request_json: string; question: string; request_hash: string;
+      risk_level: RiskLevel; conv_id: string;
+    }>(`SELECT c.*,t.risk_level,t.conv_id FROM owner_clarifications c JOIN tasks t ON t.id = c.task_id
+      WHERE c.state = 'answered' AND t.state = 'NEEDS_INFO' AND t.mode IN ('ask','auto')
+      ORDER BY c.created_at,c.id LIMIT 20`).all();
+    for (const row of rows) {
+      if (signal.aborted || this.killSwitchActive()) return;
+      let batch: IngestBatch;
+      try {
+        batch = JSON.parse(row.request_json) as IngestBatch;
+        if (clarificationHash(row.task_id, batch, row.question) !== row.request_hash || !riskLevels.has(row.risk_level) || !batch.messages.length ||
+          batch.messages.some((message) => message.conversationId !== row.conv_id)) throw new Error('invalid request');
+      } catch { this.move(row.task_id, 'NEEDS_INFO', 'fail'); result.failed += 1; continue; }
+      const supplements = this.options.database.prepare<[string, number], { question: string; answer: string }>(
+        `SELECT question,answer FROM owner_clarifications WHERE task_id = ? AND state IN ('answered','consumed')
+          AND answer IS NOT NULL AND retention_until > ? ORDER BY created_at,rowid LIMIT 3`,
+      ).all(row.task_id, this.options.now());
+      if (!supplements.length) { this.move(row.task_id, 'NEEDS_INFO', 'cancel'); continue; }
+      const claimed = this.options.database.transaction(() => {
+        const changed = this.options.database.prepare("UPDATE owner_clarifications SET state = 'consumed' WHERE id = ? AND state = 'answered'").run(row.id);
+        if (changed.changes !== 1) return false;
+        this.move(row.task_id, 'NEEDS_INFO', 'resume_planning');
+        return true;
+      }).immediate();
+      if (!claimed) continue;
+      await this.planTask(row.task_id, { ...batch, ownerClarifications: supplements }, row.risk_level, false, signal, result);
+    }
   }
 
   private async requestReplyApproval(
