@@ -42,8 +42,30 @@ function normalizedText(
   messageType: string,
   raw: Record<string, unknown>,
 ): string | null {
-  if (messageType !== 'text') return null;
   const content = decodedContent(raw);
+  if (messageType === 'post' && isRecord(content)) {
+    const locale = Array.isArray(content.content) ? content :
+      [content.zh_cn, content.en_us, ...Object.values(content)].find((value) =>
+        isRecord(value) && Array.isArray(value.content));
+    if (!isRecord(locale) || !Array.isArray(locale.content)) return null;
+    const lines: string[] = typeof locale.title === 'string' ? [locale.title.slice(0, 4_000)] : [];
+    let remaining = 16_000;
+    for (const row of locale.content.slice(0, 100)) {
+      if (!Array.isArray(row) || remaining <= 0) continue;
+      const line = row.slice(0, 100).map((element: unknown) => {
+        if (!isRecord(element)) return '';
+        if (element.tag === 'at') {
+          return `@${typeof element.user_name === 'string' ? element.user_name.slice(0, 128) : '某位成员'}`;
+        }
+        return ['text', 'md', 'a', 'code_block'].includes(String(element.tag)) && typeof element.text === 'string'
+          ? element.text.slice(0, 4_000) : '';
+      }).join('').slice(0, remaining);
+      remaining -= line.length;
+      if (line.length > 0) lines.push(line);
+    }
+    return lines.join('\n').slice(0, 16_000) || null;
+  }
+  if (messageType !== 'text') return null;
   if (isRecord(content) && typeof content.text === 'string') {
     return content.text;
   }
@@ -102,7 +124,7 @@ function normalizeMessage(
   const recalledAt =
     parseTimestampMs(raw.recalled_at) ??
     parseTimestampMs(raw.delete_time) ??
-    null;
+    (raw.deleted === true ? editedAt ?? timestamp : null);
   const normalized: NormalizedLarkMessage = {
     platform: 'lark',
     messageId,
@@ -111,7 +133,7 @@ function normalizeMessage(
     senderId,
     senderIsBot: senderType === 'app' || senderType === 'bot',
     senderTenant,
-    text: normalizedText(messageType, raw),
+    text: recalledAt === null ? normalizedText(messageType, raw) : null,
     mentions: normalizedMentions(raw.mentions),
     parentId: reference(raw, 'parent_id', 'reply_to'),
     rootId: reference(raw, 'root_id'),

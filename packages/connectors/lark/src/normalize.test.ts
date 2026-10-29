@@ -3,6 +3,21 @@ import { describe, expect, it } from 'vitest';
 import { parseHistoryPage } from './normalize.js';
 
 describe('Lark message normalization', () => {
+  it('extracts static post discussion and suppresses recalled message bodies', () => {
+    const base = { message_id: 'om_synthetic_post', chat_id: 'oc_synthetic_chat', msg_type: 'post',
+      create_time: '1792922400', sender: { id: 'ou_synthetic_owner', sender_type: 'user' },
+      body: { content: JSON.stringify({ zh_cn: { title: 'Synthetic title', content: [[
+        { tag: 'text', text: 'Fix this first. ' }, { tag: 'at', user_id: 'ou_synthetic_colleague', user_name: '合成同事' },
+        { tag: 'a', text: 'Relevant discussion', href: 'https://synthetic.invalid' },
+      ]] } }) } };
+    const page = parseHistoryPage(JSON.stringify({ ok: true, data: { items: [base, {
+      ...base, message_id: 'om_synthetic_recalled', deleted: true,
+    }] } }), 'poll');
+    expect(page.messages[0]?.text).toBe('Synthetic title\nFix this first. @合成同事Relevant discussion');
+    expect(page.messages[1]?.text).toBeNull();
+    expect(page.messages[1]?.recalledAt).not.toBeNull();
+  });
+
   it('normalizes text, mentions, reply/thread references and image metadata', () => {
     const page = parseHistoryPage(
       JSON.stringify({

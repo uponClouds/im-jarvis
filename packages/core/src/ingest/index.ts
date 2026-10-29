@@ -16,6 +16,14 @@ export interface IngestMessage {
   text: string | null;
   mentions: readonly IngestMention[];
   timestamp: number;
+  parentId?: string | null;
+  rootId?: string | null;
+  threadId?: string | null;
+}
+
+export interface ConversationContext {
+  messages: IngestMessage[];
+  incomplete: boolean;
 }
 
 export interface IngestBatch {
@@ -23,6 +31,7 @@ export interface IngestBatch {
   openedAt: number;
   dueAt: number;
   messages: IngestMessage[];
+  context?: ConversationContext;
 }
 
 export interface IngestBufferOptions {

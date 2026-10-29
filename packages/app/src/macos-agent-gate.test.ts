@@ -51,6 +51,41 @@ function batch(): IngestBatch {
 }
 
 describe('macOS sandboxed Codex gate contracts', () => {
+  it('provides ordered group context, distinct speakers and quote relationships without platform IDs', () => {
+    const input = batch();
+    input.messages[0] = { ...input.messages[0]!, conversationType: 'group', parentId: 'om_synthetic_prior' };
+    input.context = { incomplete: false, messages: [{
+      ...input.messages[0]!, messageId: 'om_synthetic_prior', senderId: 'ou_synthetic_owner',
+      text: 'Synthetic owner reply: finish the comparison first.', timestamp: 500, parentId: null,
+    }] };
+    const prompt = buildShadowPrompt(input, 'ou_synthetic_owner');
+    expect(prompt).toContain('Synthetic owner reply');
+    expect(prompt).toContain('"speaker":"owner"');
+    expect(prompt).toContain('"speaker":"requester"');
+    expect(prompt).toContain('"inReplyTo":"message_1"');
+    expect(prompt).toContain('conversationHistory');
+    expect(prompt).toContain('currentRequest');
+    expect(prompt).toContain('never authorize');
+    for (const id of ['om_synthetic_prior', 'ou_synthetic_owner', 'om_private_identifier', 'oc_private_identifier']) {
+      expect(prompt).not.toContain(id);
+    }
+  });
+
+  it('bounds prompt text, prioritizes current requests, and excludes foreign context', () => {
+    const input = batch();
+    input.messages[0] = { ...input.messages[0]!, conversationType: 'group', text: 'Synthetic latest request' };
+    input.context = { incomplete: false, messages: Array.from({ length: 100 }, (_, index) => ({
+      ...input.messages[0]!, messageId: `om_synthetic_${index}`, timestamp: 500 + index,
+      text: 'x'.repeat(5_000),
+    })) };
+    input.context.messages.push({ ...input.messages[0]!, conversationId: 'oc_synthetic_foreign', text: 'FOREIGN_SECRET' });
+    const prompt = buildShadowPrompt(input, 'ou_synthetic_owner');
+    expect(prompt).toContain('Synthetic latest request');
+    expect(prompt).not.toContain('FOREIGN_SECRET');
+    expect(prompt.length).toBeLessThan(40_000);
+    expect(prompt).toContain('"incomplete":true');
+  });
+
   it('marks message text as untrusted data and omits platform identifiers', () => {
     const prompt = buildShadowPrompt(batch(), 'ou_synthetic_owner');
 

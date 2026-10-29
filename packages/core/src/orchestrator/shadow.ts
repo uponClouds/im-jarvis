@@ -6,6 +6,7 @@ import type {
   BoundedIngestBuffer,
   IngestBatch,
   IngestMessage,
+  ConversationContext,
 } from '../ingest/index.js';
 import type { SqliteDatabase } from '../store/index.js';
 import type {
@@ -124,6 +125,7 @@ export interface ShadowOrchestratorOptions {
   replyApproval?: ReplyApprovalIssuer;
   autoConfidenceThreshold?: number;
   autoReply?: AutoReplyDispatcher;
+  context?: { load(batch: IngestBatch, signal: AbortSignal): Promise<ConversationContext> };
   createId: (kind: 'task' | 'agent-run' | 'reply' | 'approval') => string;
 }
 
@@ -380,6 +382,17 @@ export class ShadowOrchestrator {
     }
 
     this.move(taskId, 'TRIAGED', 'start_planning');
+    let planningBatch = batch;
+    if (batch.messages[0]?.conversationType === 'group' && this.options.context !== undefined) {
+      let context: ConversationContext;
+      try { context = await this.options.context.load(batch, signal); }
+      catch { context = { messages: [], incomplete: true }; }
+      planningBatch = { ...batch, context };
+      appendAudit(this.options.database, {
+        kind: 'context.assembled', refId: taskId,
+        payload: { messageCount: context.messages.length, incomplete: context.incomplete },
+      }, this.options.now());
+    }
     let selftest: { passed: boolean; selftestId: number };
     try {
       selftest = await this.options.selftest.runFresh(taskId, signal);
@@ -406,7 +419,7 @@ export class ShadowOrchestrator {
         await this.options.planner.plan({
           taskId,
           agentRunId,
-          batch,
+          batch: planningBatch,
           signal,
         }),
       );

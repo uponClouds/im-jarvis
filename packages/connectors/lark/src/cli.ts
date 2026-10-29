@@ -51,6 +51,7 @@ export interface HistoryArgsInput {
   endMs: number;
   pageToken?: string;
   profile: string;
+  descending?: boolean;
 }
 
 const environmentKeys = Object.freeze([
@@ -85,7 +86,7 @@ export function buildHistoryArgs(input: HistoryArgsInput): string[] {
     container_id: boundedString(input.conversationId, 'conversation ID'),
     start_time: `${Math.floor(startMs / 1_000)}`,
     end_time: `${Math.floor(endMs / 1_000)}`,
-    sort_type: 'ByCreateTimeAsc',
+    sort_type: input.descending === true ? 'ByCreateTimeDesc' : 'ByCreateTimeAsc',
     page_size: 50,
   };
   if (input.pageToken !== undefined) {

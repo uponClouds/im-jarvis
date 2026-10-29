@@ -30,6 +30,7 @@ import type { RuntimeWorker } from './node-actions.js';
 import { ReplyApprovalController } from './reply-approval-controller.js';
 import type { RuntimeContext } from './runtime.js';
 import { createPollingRuntimeWorker } from './shadow-worker.js';
+import { loadGroupContext } from './group-context.js';
 
 export interface ProductionAgentGate extends FreshSelftest, ShadowPlanner {
   verifyFresh(
@@ -123,6 +124,9 @@ function toIngest(
     text: message.text,
     mentions: message.mentions,
     timestamp: message.timestamp,
+    parentId: message.parentId,
+    rootId: message.rootId,
+    threadId: message.threadId,
   };
 }
 
@@ -206,6 +210,12 @@ function createCycle(
         }
         return messages;
       },
+    },
+    context: {
+      load: (batch, signal) => loadGroupContext({
+        batch, signal, database: context.database, ownerId: runtime.owner.open_id,
+        profile: runtime.lark.profile, transport, retentionMs,
+      }),
     },
     ingest: new BoundedIngestBuffer({
       ownerId: runtime.owner.open_id,

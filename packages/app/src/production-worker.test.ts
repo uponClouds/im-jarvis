@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { LarkCliTransport } from '../../connectors/lark/src/cli.js';
+import { parseHistoryPage, SqliteLarkPollStore } from '../../connectors/lark/src/index.js';
 import { loadConfig } from '../../core/src/config/index.js';
 import { InstanceLease } from '../../core/src/lease/index.js';
 import {
@@ -68,6 +69,74 @@ function context(
 }
 
 describe('production shadow worker composition', () => {
+  it('plans a follow-up with previously seen group discussion, owner replies and an older quote', async () => {
+    const runtime = context('ask', (yaml) => yaml.replace('allow: [] }\n', 'allow: [oc_synthetic_test] }\n'));
+    const now = 1_792_922_500_000;
+    const older = [{ message_id: 'om_synthetic_discussion', chat_id: 'oc_synthetic_test', msg_type: 'text',
+      create_time: String(now - 5_000), sender: { id: 'ou_synthetic_colleague', sender_type: 'user' },
+      body: { content: JSON.stringify({ text: 'Synthetic earlier plan: compare two HTTP errors.' }) } },
+    { message_id: 'om_synthetic_owner_reply', chat_id: 'oc_synthetic_test', msg_type: 'post',
+      create_time: String(now - 3_000), sender: { id: 'ou_synthetic_owner', sender_type: 'user' },
+      body: { content: JSON.stringify({ content: [[{ tag: 'text', text: 'Synthetic owner reply: finish that comparison first.' }]] }) } }];
+    new SqliteLarkPollStore(runtime.database, { now: () => now, retentionMs: 604_800_000, retainText: false })
+      .commitPoll({ conversationId: 'oc_synthetic_test', conversationType: 'group', cursorMs: now - 1_000,
+        messages: parseHistoryPage(JSON.stringify({ ok: true, data: { items: older } }), 'poll').messages });
+    const current = { message_id: 'om_synthetic_followup', chat_id: 'oc_synthetic_test', msg_type: 'text',
+      create_time: String(now - 500), sender: { id: 'ou_synthetic_colleague', sender_type: 'user' },
+      mentions: [{ id: 'ou_synthetic_owner', key: '@_user_1' }], parent_id: 'om_synthetic_older_quote',
+      body: { content: JSON.stringify({ text: '弄完帮忙执行一下 @_user_1' }) } };
+    let planned = false;
+    const worker = createProductionRuntimeWorker({
+      env: { HOME: '/synthetic/home' }, signal: new AbortController().signal, now: () => now,
+      createId: (kind) => `${kind}-synthetic-context`,
+      transport: {
+        async execute(args) {
+          if (args.includes('+chat-list')) return JSON.stringify({ ok: true, data: { chats: [{
+            chat_id: 'oc_synthetic_test', chat_mode: 'group', chat_status: 'normal',
+          }] }, meta: { pagination: { complete: true } } });
+          if (args.includes('/open-apis/im/v1/messages')) return JSON.stringify({ ok: true,
+            data: { items: [...older, current], has_more: false } });
+          if (args.includes('/open-apis/im/v1/messages/om_synthetic_older_quote')) return JSON.stringify({ ok: true,
+            data: { items: [{ ...older[0], message_id: 'om_synthetic_older_quote', create_time: String(now - 172_800_000),
+              body: { content: JSON.stringify({ text: 'Synthetic older quoted requirement' }) } }] } });
+          if (args.includes('+messages-send')) return JSON.stringify({ ok: true, data: { message_id: 'om_synthetic_approval' } });
+          throw new Error('unexpected synthetic command');
+        },
+        stream: () => async function* () {}(),
+      },
+      createAgentGate(currentRuntime) {
+        return {
+          async runFresh() {
+            const result = currentRuntime.database.prepare(`INSERT INTO selftests
+              (ts,provider,profile,results_json,passed) VALUES (?,'seatbelt','synthetic','{}',1)`).run(now);
+            return { passed: true, selftestId: Number(result.lastInsertRowid) };
+          },
+          async plan(input) {
+            planned = true;
+            expect(input.batch.messages).toHaveLength(1);
+            expect(input.batch.messages[0]?.parentId).toBe('om_synthetic_older_quote');
+            expect(input.batch.context?.messages.map((message) => message.text)).toEqual([
+              'Synthetic older quoted requirement', 'Synthetic earlier plan: compare two HTTP errors.',
+              'Synthetic owner reply: finish that comparison first.',
+            ]);
+            return { replyDecision: 'yes', replyDraft: 'Synthetic context-informed reply', replyConfidence: 0.95,
+              planHash: null, maxRisk: 'L1', intentCount: 0, eventTypes: [], remoteWriteCount: 0 };
+          },
+          async verifyFresh() { return { passed: true, selftestId: 1 }; },
+        };
+      },
+    });
+    try {
+      await worker.runOnce(runtime);
+      expect(planned).toBe(true);
+      expect(runtime.database.prepare('SELECT request_ids_json,state FROM tasks').get())
+        .toEqual({ request_ids_json: '["om_synthetic_followup"]', state: 'AWAITING_REPLY_APPROVAL' });
+      expect(runtime.database.prepare(`SELECT COUNT(*) AS count FROM messages
+        WHERE msg_id != 'om_synthetic_followup' AND text IS NOT NULL`).get())
+        .toEqual({ count: 0 });
+    } finally { runtime.database.close(); }
+  });
+
   it.each([
     { mode: 'ask' as const, senderType: 'app' },
     { mode: 'ask' as const, senderType: undefined },

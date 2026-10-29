@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { BoundedIngestBuffer, type IngestMessage } from '../ingest/index.js';
+import { BoundedIngestBuffer, type IngestMessage, type IngestBatch, type ConversationContext } from '../ingest/index.js';
 import { openDatabase, runMigrations, type SqliteDatabase } from '../store/index.js';
 import { TriageEngine } from '../../../triage/src/engine.js';
 import {
@@ -108,6 +108,7 @@ function harness(input: {
     status: AutoReplyDispatchStatus;
     remoteWriteCount: 0 | 1;
   }>;
+  context?: { load: (batch: IngestBatch, signal: AbortSignal) => Promise<ConversationContext> };
 } = {}): {
   database: SqliteDatabase;
   orchestrator: ShadowOrchestrator;
@@ -134,6 +135,7 @@ function harness(input: {
   let id = 0;
   const orchestrator = new ShadowOrchestrator({
     database,
+    context: input.context,
     source: { poll },
     ingest: new BoundedIngestBuffer({
       ownerId: 'owner-1',
@@ -209,6 +211,35 @@ function taskState(database: SqliteDatabase): string {
 }
 
 describe('ShadowOrchestrator end-to-end', () => {
+  it('passes group background only to planning, without creating requests or logging its body', async () => {
+    const prior = message({ messageId: 'synthetic-prior', text: 'PRIVATE_SYNTHETIC_HISTORY',
+      conversationType: 'group', senderId: 'owner-1', timestamp: 500 });
+    const load = vi.fn(async () => ({ messages: [prior], incomplete: false }));
+    const state = harness({ messages: [message({ conversationType: 'group' })], context: { load } });
+    await state.orchestrator.runOnce(new AbortController().signal);
+    expect(load).toHaveBeenCalledOnce();
+    expect(state.plan).toHaveBeenCalledWith(expect.objectContaining({
+      batch: expect.objectContaining({ context: { messages: [prior], incomplete: false } }),
+    }));
+    expect(state.database.prepare('SELECT request_ids_json FROM tasks').get())
+      .toEqual({ request_ids_json: '["message-1"]' });
+    expect(state.database.prepare('SELECT COUNT(*) AS count FROM messages').get()).toEqual({ count: 1 });
+    expect(JSON.stringify(state.database.prepare('SELECT payload_json FROM audit_log').all()))
+      .not.toContain('PRIVATE_SYNTHETIC_HISTORY');
+    state.database.close();
+  });
+
+  it('marks unavailable context as incomplete without logging upstream contents', async () => {
+    const state = harness({ messages: [message({ conversationType: 'group' })],
+      context: { async load() { throw new Error('PRIVATE_SYNTHETIC_UPSTREAM'); } } });
+    await state.orchestrator.runOnce(new AbortController().signal);
+    expect(state.plan).toHaveBeenCalledWith(expect.objectContaining({
+      batch: expect.objectContaining({ context: { messages: [], incomplete: true } }),
+    }));
+    expect(JSON.stringify(state.database.prepare('SELECT payload_json FROM audit_log').all()))
+      .not.toContain('PRIVATE_SYNTHETIC_UPSTREAM');
+    state.database.close();
+  });
   it('turns a normal question into a local-only audited proposal with zero sends', async () => {
     const state = harness();
     const result = await state.orchestrator.runOnce(new AbortController().signal);
