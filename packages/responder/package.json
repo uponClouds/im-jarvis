@@ -1,7 +1,0 @@
-{
-  "name": "@im-steward/responder",
-  "version": "0.0.0",
-  "private": true,
-  "type": "module",
-  "engines": { "node": ">=20" }
-}

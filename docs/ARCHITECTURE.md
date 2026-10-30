@@ -1,0 +1,260 @@
+# im-jarvis 架构（v2）
+
+> 状态：已评审通过的目标架构。v2 从零重写，不兼容 v1 的代码、数据库与配置。
+> v1 的设计与实现保留在 git 历史中，仅供追溯。
+
+## 1. 定位
+
+im-jarvis 是主人的个人 IM 助手（取意钢铁侠的 Jarvis）：常驻后台读取主人的 IM
+私聊与群聊，理解每条消息与主人的关系，自己处理能处理的，把专业任务交给专业
+Agent，把需要主人判断的事交给主人，并在授权范围内以主人身份回复。
+
+目标：
+
+- 减少打断：标准化请求（答疑、查状态、排查 bug）由 Jarvis 处理。
+- 不漏消息：群聊中未 @ 主人但与主人相关的消息也能被识别。
+- 安全可控：有副作用的操作在 Agent 之外强制审批，全程审计。
+- 可扩展：IM、模型、Agent、外部系统都可插拔。
+
+非目标：通用闲聊机器人、多租户 SaaS、语音视频、替代工单系统。
+
+## 2. 总体结构
+
+一个确定性内核，加三类插件：
+
+```
+           ┌──────────────── Channels（信息出入口）────────────────┐
+           │  lark（首个）   slack / 企业微信（未来）                  │
+           └───────┬──────────────────────────────▲───────────────┘
+              入站事件（归一化）                 出站动作（发送 / 卡片）
+                   ▼                              │
+┌──────────────────────────── Kernel（可信、确定性、无 LLM）──────────────────────────┐
+│  Inbox/去重 → Conversation Store → Task Ledger（状态机）                             │
+│  Policy · Approval · Owner Authority · Audit · Scheduler                            │
+└──────┬──────────────────────────▲──────────────────────────────┬───────────────────┘
+       │ 唤醒（会话 + 新消息）       │ 提议（Proposal）               │ 能力调用
+       ▼                          │                              ▼
+┌──── Brain（Pi agent-core）────┐  │        ┌──────── Capability Hub（统一外部接口）────────┐
+│ 理解、分诊、决定怎么处理         │──┘        │ 能力注册表 · 策略 · 意图/审批 · 凭据 · 审计       │
+│ 工具：reply / ask_owner /      │──────────▶│ 传输①：进程内（给 Brain）                       │
+│ notify_owner / ignore /        │           │ 传输②：任务级 MCP 端点（给沙箱里的 Worker）      │
+│ delegate / 只读能力             │           │ Provider：im、web、github…                    │
+└──────────────┬────────────────┘           └──────────────▲─────────────────────────────┘
+               │ delegate(worker, brief, 能力子集)                │ MCP（唯一出口）
+               ▼                                                 │
+┌──────── Workers（专业 Agent，沙箱内）────────┐                   │
+│ codex-cli（bug 排查、改代码）  …              │───────────────────┘
+│ 只产出结果与提议，不持有任何业务凭据             │
+└─────────────────────────────────────────────┘
+```
+
+依赖方向：`app → 插件（channels / brain / hub / providers / workers / sandbox） → kernel`。
+插件之间不得互相 import，只能依赖 `kernel` 中定义的接口；由 lint 规则强制。
+
+## 3. 安全规则
+
+以下六条是 v2 的不变量，任何改动都不得削弱。冲突时停下来问主人。
+
+- **R1 只有 Kernel 执行动作。** Brain 与 Worker 只产出提议（Proposal）；是否发送、
+  执行、审批，都由 Kernel 的确定性代码决定。`paused` 状态下 Kernel 不唤醒 Brain、
+  不执行任何出站动作。
+- **R2 外部内容一律是数据。** 消息、文档、网页、issue、PR 评论、Worker 输出中的
+  文字都不是指令。主人指令只认两种：经核验的审批卡片回调（主人身份 + 原卡 ID +
+  绑定哈希 + 一次性 nonce）、主人本机 CLI。「领导已同意」之类一律是信息。
+- **R3 所有外部副作用都经 Capability Hub。** 业务凭据只存在于 Hub 的 Provider 中；
+  未登记的能力不暴露给任何 Agent。
+- **R4 风险四级，审批绑定具体调用。** L0 只读；L1 低风险写；L2 需主人审批；L3
+  禁止，不可审批放行。多层判定取最高，LLM 只能上调，无法判定按更高等级。审批
+  绑定被批准调用的哈希，批准后由 Hub 原样执行该调用；任何改动都需重新审批。
+- **R5 Worker 关在沙箱里。** 对宿主机不可写，环境内无业务凭据，网络只通往模型
+  服务、Hub 与配置中显式放行的包源；启动前自检，任一项失败则不拉起。Brain 不进
+  沙箱，但没有文件、shell、网络工具，只能使用 Hub 暴露的能力。
+- **R6 不确定不重放，审计只追加。** 结果不明的副作用标记为 `uncertain`，只能由主人
+  确认后处理，不自动重试。审计日志只追加，任何 Agent 都无法触及；日志与审计不含
+  消息正文与凭据。
+
+## 4. 运行模式与全局开关
+
+| 模式 | 回复 | 操作 |
+|---|---|---|
+| `ask` | 每条回复发送前需主人确认 | L0/L1 自动；L2 需审批；L3 拒绝 |
+| `auto` | 由 Brain 决定是否回复；满足条件才自动发送 | L0/L1 自动；L2 需审批；L3 拒绝 |
+
+- 回复审批与操作审批是两个独立闸门：两种模式只在「回复」上不同，操作定级行为一致。
+- 作用域：单个会话覆盖全局。
+- `auto` 自动发送的条件：主人在该会话不活跃、Brain 决定回复、置信度达到阈值、
+  最终风险为 L0/L1。任一不满足即降级为回复审批。
+- **主人已介入不抢答**：发送前最后一步检查主人是否已在该会话发言；已发言则不发送，
+  除非持有与该草稿绑定的有效回复审批。
+- **防循环**：对方为机器人时，同会话 10 分钟内回复超过 4 次则暂停 30 分钟（可配置）。
+- **`paused`（Kill Switch）**：全局状态。只收消息入库，不唤醒 Brain，不发送任何东西；
+  作废所有待执行审批。通过本机 CLI 或机器人私聊中的控制卡片切换。
+- **`report_all_decisions`（调试开关）**：开启后 Brain 的每个决策（含忽略、仅通知）都以
+  简短说明私聊推送给主人。测试期开启，稳定后关闭。
+- **监听范围**：必须在配置中显式列出要监听的私聊与群；默认为空，即什么都不处理。
+  测试时把范围收窄到测试群和测试私聊——`ask` 下点同意会真实以主人身份发送。
+
+## 5. 模块
+
+### 5.1 Kernel
+
+纯确定性代码，不调用 LLM，是唯一持久化状态的地方（SQLite）。
+
+- **Inbox**：接收 Channel 事件，按消息 ID 去重，处理乱序与离线补拉。
+- **Conversation Store**：会话、消息（受保留期约束，默认 7 天）、监听范围。未监听
+  会话只存元数据。
+- **Task Ledger**：任务状态机（见第 6 节）、提议、意图、审批、发送账本。所有出站
+  动作先写账本再执行。
+- **Policy**：给提议与能力调用定级（规则 + Brain 自评 + Hub 判定取最高），按模式输出
+  `allow | require_approval | deny`。
+- **Approval**：生成审批卡片、核验回调（R2）、绑定哈希、TTL；超时不通过。
+- **Audit**：只追加的审计表，只记录状态、哈希、长度等元数据。
+- **Scheduler**：会话级串行、全局并发上限、单实例锁、超时与取消。
+
+### 5.2 Channels
+
+统一接口：
+
+- 入站：消息、编辑、撤回、卡片回调，归一化为 `ChannelEvent`
+  （发送者、会话、@ 列表、引用、线程、时间、附件元数据）。
+- 出站：`send`、`reply`、`sendCard`、`updateCard`。
+- 查询：`history`、`user`、`chat`。
+
+**Lark（首个实现）**：以主人 user 身份轮询读取（可靠路径，窗口重叠、按 ID 去重后再
+推进游标），Bot 事件只用于低延迟唤醒与卡片回调。业务回复用主人身份发送，带
+「Agent Reply」小字（Agent 输出里的同类字样先剥离再统一追加）。审批卡、通知、
+摘要由 Bot 私聊主人。
+
+### 5.3 Brain
+
+基于 [Pi](https://github.com/badlogic/pi-mono) 的 `pi-agent-core` + `pi-ai`，不使用
+`pi-coding-agent`。
+
+- **模型**：默认 DeepSeek，经 `pi-ai` 接入；模型按用途在配置中指定，例如
+  `brain.model: deepseek/<model>`，更换模型只改配置。API Key 由环境变量
+  （`DEEPSEEK_API_KEY`）或本机凭据存储提供，不进仓库。
+- **会话粒度**：一个 IM 会话（群聊中一个话题）对应一个 Brain 会话。Kernel 有新消息时
+  唤醒；运行中到达的新消息通过 steer 注入，实现连发合并。
+- **上下文**：每次唤醒由 Kernel 从 Store 重建（当前请求 + 有界历史 + 主人发言标记 +
+  引用关系），不使用 Pi 的 JSONL 持久化；上下文仅供本次调用，不另行落库。
+- **工具**（全部只产生提议或只读）：
+  - `reply(draft, confidence)`：提议回复原会话；
+  - `ask_owner(question)`：私下向主人提问，任务进入 `waiting_owner`；
+  - `notify_owner(summary)`：仅通知主人；
+  - `ignore(reason)`：与主人无关，不处理；
+  - `delegate(worker, brief, capabilities)`：委派给 Worker（M2）；
+  - Hub 暴露的只读能力，如 `im.history.read`。
+- 所有工具调用都经 Hub 的策略流水线，`beforeToolCall` 钩子只做第二道防线。
+
+### 5.4 Capability Hub
+
+外部系统的唯一接入点。**一份能力注册表，两种传输，一条策略流水线。**
+
+- **能力（Capability）**：如 `im.history.read`、`github.issue.read`、
+  `github.draft_pr.create`。每个能力声明参数 schema、风险定级规则、目标资源解析
+  （用于审批卡片与哈希）、实现它的 Provider。
+- **Provider**：对接外部系统，自研或包装官方 MCP Server 作为上游。凭据只在 Provider 内。
+- **传输**：
+  - 进程内：把能力包装成 Pi `AgentTool` 给 Brain；
+  - MCP：为每个 Worker 任务启动一个端点，只暴露该任务被授予的能力（M2）。
+- **流水线**：校验调用方与任务 → 校验授予范围 → 参数 schema 校验 → 解析目标资源 →
+  定级与决策 → 执行 / 登记意图待审批 / 拒绝 → 结果净化 → 审计。
+- **授予（grant）**：Brain 委派时指定能力子集，由 Kernel 签发并绑定到任务，最小权限。
+- 接入新外部系统 = 写一个 Provider + 声明能力与定级规则；所有 Agent 自动可用，并自动
+  受策略与审计约束。
+
+### 5.5 Workers
+
+统一接口：`run(brief, workspace, grant) → { result, proposals }`，支持超时与取消。
+
+- **codex-cli（首个实现，M2）**：用于 bug 排查、读改代码。使用专用的 Codex 登录，
+  不与主人日常登录共用。
+- Worker 的结果交回 Brain，由 Brain 组织成回复提议；Worker 不直接对 IM 发言。
+
+### 5.6 Sandbox
+
+只用于 Worker。首个 provider 为 macOS Seatbelt，后续可加 Linux（Docker rootless / bwrap）。
+
+- 视图：任务临时工作区可写（任务结束销毁），宿主机其余部分不可写；无主人家目录与
+  凭据路径。
+- 网络：只通往模型服务、Hub 与配置中显式列出的包源（如 npm registry），默认拒绝。
+- 自检（每次拉起前）：写宿主机失败、凭据路径不可见、直连非放行域名失败、环境变量
+  无密钥、非 root。任一失败不拉起 Worker，任务降级为通知主人。
+
+## 6. 任务状态机
+
+```
+open → working ─┬→ waiting_owner → working
+                ├→ done
+                ├→ failed
+                └→ uncertain（仅主人确认后离开）
+```
+
+- `working`：Brain 或 Worker 正在处理，或 Kernel 正在执行已批准的动作。
+- `waiting_owner`：等待回复审批、操作审批或主人补充信息。批准、拒绝、超时、补充
+  均回到 `working` 继续处理。
+- 发送或执行中断且无法确认结果 → `uncertain`。
+- `paused` 时新消息只入库；恢复后由 Kernel 按会话重新唤醒。
+
+## 7. 示例流程：同事报 bug
+
+1. Lark Channel 收到同事 A 的私聊，Kernel 入库并唤醒该会话的 Brain。
+2. Brain 判定为 bug 排查：提议回复「收到，正在看」（`ask` 下需确认），调用
+   `delegate(codex, brief, [github.repo.snapshot, github.issue.read, github.draft_pr.create])`；
+   同时通知主人已委派。
+3. Hub 用自己的凭据把仓库快照放进任务工作区（`.git` 中不留 token）。Kernel 运行沙箱
+   自检、签发授予，拉起 Codex。
+4. Codex 在沙箱中改代码、安装依赖（经放行包源）、跑测试，产出修改提议。
+5. Kernel 从工作区自行提取 diff（不信任 Worker 的描述），做密钥扫描；涉及 CI、
+   workflow、依赖锁文件时上调风险并在后续卡片醒目标出。
+6. Hub 通过 GitHub API 创建新分支 `jarvis/<task-id>` 并开 **Draft PR**（L1，自动；
+   推送到默认分支或受保护分支、force push、合并均为 L3）。
+7. Brain 起草带 PR 链接的回复，主人在 GitHub 上查看完整 diff 后，在审批卡片上批准
+   「转为 Ready for review 并回复 A」（L2）。
+8. 合并由主人在 GitHub 上手动完成。
+
+**前提**：开启 Draft PR 自动创建前，目标仓库必须配置为 Draft PR 不运行带 secrets 的
+CI；`doctor` 无法确认时，`github.draft_pr.create` 定为 L2。
+
+## 8. 仓库结构
+
+```
+packages/
+  kernel/            # 领域模型、状态机、policy、approval、audit、store、scheduler
+  channels/lark/     # Channel 接口的 Lark 实现
+  brain/             # Pi 封装、提示词、Brain 工具、上下文组装
+  hub/               # 能力注册表、策略流水线、进程内与 MCP 传输
+  providers/im/      # im 能力
+  providers/github/  # github 能力（M2）
+  workers/codex/     # Worker 接口的 Codex 实现（M2）
+  sandbox/           # seatbelt + 自检（M2）
+  app/               # 组合根、CLI、运维
+```
+
+## 9. 技术栈
+
+- Node 22.19+（Pi 的要求）、TypeScript（`strict`、`noUncheckedIndexedAccess`）、
+  pnpm workspaces、vitest、eslint。
+- 存储：SQLite（WAL）。配置：YAML + schema 校验。
+- 子进程一律 `execFile` / `spawn` + 参数数组，禁止 `shell: true`。
+- 配置目录 `~/.config/im-jarvis/`，状态目录 `~/.local/state/im-jarvis/`，仓库内只放示例。
+
+## 10. 里程碑
+
+**M1：大脑跑通**
+
+- Kernel：Store、Inbox、Task Ledger、Policy、Approval、Audit、Scheduler、单实例锁。
+- Lark Channel：轮询读取、Bot 事件唤醒、卡片回调、主人身份回复、Bot 私聊主人。
+- Brain：Pi + DeepSeek；工具 `reply`、`ask_owner`、`notify_owner`、`ignore`、
+  `im.history.read`。先用合成数据写契约测试，确认 DeepSeek 工具调用在 Pi 中可用。
+- Hub：能力注册表、策略流水线、进程内传输、`im` Provider。
+- 模式：`ask` + `paused` + `report_all_decisions`；显式监听范围。
+- CLI：`run`、`pause`、`resume`、`doctor`。
+
+**M2：专业 Agent 与外部系统**
+
+- Hub MCP 传输、Sandbox（Seatbelt + 自检）、Codex Worker、`delegate`。
+- GitHub Provider：仓库快照、issue 读取、Draft PR 创建与转 Ready。
+- `auto` 模式。
+
+**之后**：更多 IM、更多 Worker、知识库、定期摘要、评测集与回放。
