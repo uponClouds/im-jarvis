@@ -1,0 +1,207 @@
+import { DeliveryRejectedError } from '@im-jarvis/kernel';
+import type { OwnerCard } from '@im-jarvis/kernel';
+import { describe, expect, it } from 'vitest';
+import { buttonName, escapeMarkdown, renderOwnerCard } from './cards.ts';
+import { LarkChannel, parseCardAction } from './channel.ts';
+import { LarkApiError, LarkCli, LarkTransportError } from './cli.ts';
+import type { Exec, Spawn } from './cli.ts';
+import { nodeSpawn } from './cli.ts';
+import { normalizeMessage, parseHistoryPage } from './normalize.ts';
+
+const owner = 'ou_test_owner';
+
+function fakeCli(respond: (args: readonly string[]) => { stdout: string; failed?: boolean }) {
+  const calls: string[][] = [];
+  const exec: Exec = async (_file, args) => {
+    calls.push([...args]);
+    const result = respond(args);
+    return { stdout: result.stdout, failed: result.failed ?? false, reason: result.failed === true ? 'exit 1' : '' };
+  };
+  const spawn: Spawn = async function* (_file, _args, options) {
+    await new Promise((resolve) => options.signal.addEventListener('abort', resolve, { once: true }));
+    yield* [];
+  };
+  return { calls, cli: new LarkCli({ path: 'lark-cli', exec, spawn, env: { PATH: '/usr/bin', SECRET_TOKEN: 'x' } }) };
+}
+
+const ok = (data: unknown) => ({ stdout: JSON.stringify({ ok: true, data }) });
+
+describe('LarkCli', () => {
+  it('distinguishes API refusals from transport failures', async () => {
+    const signal = new AbortController().signal;
+    await expect(fakeCli(() => ({ stdout: '{"ok":false,"error":{"code":230002}}', failed: true })).cli.call([], signal))
+      .rejects.toBeInstanceOf(LarkApiError);
+    await expect(fakeCli(() => ({ stdout: '', failed: true })).cli.call([], signal)).rejects.toBeInstanceOf(LarkTransportError);
+    await expect(fakeCli(() => ok({ a: 1 })).cli.call([], signal)).resolves.toEqual({ a: 1 });
+  });
+
+  it('passes only an allowlisted environment and appends the profile', async () => {
+    let seenEnv: NodeJS.ProcessEnv = {};
+    let seenArgs: readonly string[] = [];
+    const cli = new LarkCli({
+      path: 'lark-cli',
+      profile: 'jarvis',
+      env: { PATH: '/usr/bin', DEEPSEEK_API_KEY: 'k' },
+      exec: async (_f, args, options) => { seenEnv = options.env; seenArgs = args; return { stdout: '{"ok":true,"data":{}}', failed: false, reason: '' }; },
+    });
+    await cli.call(['im', '+chat-list'], new AbortController().signal);
+    expect(seenEnv).toEqual({ PATH: '/usr/bin' });
+    expect(seenArgs).toEqual(['im', '+chat-list', '--profile', 'jarvis']);
+  });
+});
+
+describe('normalize', () => {
+  const raw = {
+    message_id: 'om_1',
+    chat_id: 'oc_test_group',
+    msg_type: 'text',
+    create_time: '1700000000000',
+    sender: { id: 'ou_test_colleague', sender_type: 'user' },
+    body: { content: JSON.stringify({ text: '@_user_1 今天发版吗？' }) },
+    mentions: [{ key: '@_user_1', id: owner, name: '主人' }],
+    parent_id: 'om_0',
+  };
+
+  it('maps text, mentions and references', () => {
+    expect(normalizeMessage(raw)).toEqual({
+      id: 'om_1',
+      conversationId: 'oc_test_group',
+      senderId: 'ou_test_colleague',
+      senderIsBot: false,
+      text: '@主人 今天发版吗？',
+      mentions: [{ id: owner, name: '主人' }],
+      parentId: 'om_0',
+      rootId: null,
+      threadId: null,
+      createdAt: 1_700_000_000_000,
+      recalled: false,
+    });
+  });
+
+  it('flattens rich text posts and drops recalled bodies', () => {
+    const post = { ...raw, msg_type: 'post', body: { content: JSON.stringify({ zh_cn: { title: '标题', content: [[{ tag: 'text', text: '第一行' }, { tag: 'at', user_name: '主人' }]] } }) } };
+    expect(normalizeMessage(post)?.text).toBe('标题\n第一行@主人');
+    expect(normalizeMessage({ ...raw, deleted: true })?.text).toBeNull();
+  });
+
+  it('counts malformed items and validates pagination', () => {
+    expect(parseHistoryPage({ items: [raw, { message_id: 'x' }], has_more: false })).toMatchObject({ rejected: 1, nextPageToken: null });
+    expect(() => parseHistoryPage({ items: [], has_more: true })).toThrow(/pagination/);
+  });
+});
+
+describe('cards', () => {
+  it('escapes markdown so request text cannot inject links or formatting', () => {
+    expect(escapeMarkdown('[点我](https://x) **粗**')).toBe('&#91;点我&#93;&#40;https://x&#41; &#42;&#42;粗&#42;&#42;');
+  });
+
+  it('renders inputs as a form whose submit button carries verb and nonce in its name', () => {
+    const card: OwnerCard = {
+      title: '需要你补充信息',
+      tone: 'info',
+      sections: [{ label: '问题', text: '几点？' }],
+      input: { name: 'owner_answer', placeholder: '补充' },
+      buttons: [
+        { label: '补充并继续', style: 'primary', value: { verb: 'answer', nonce: 'n-1' } },
+        { label: '不处理', style: 'default', value: { verb: 'cancel', nonce: 'n-1' } },
+      ],
+    };
+    const json = JSON.stringify(renderOwnerCard(card));
+    expect(json).toContain('"tag":"form"');
+    expect(json).toContain('"form_action_type":"submit"');
+    expect(json).toContain(`"name":"${buttonName({ verb: 'answer', nonce: 'n-1' })}"`);
+  });
+});
+
+describe('parseCardAction', () => {
+  it('reads the callback value', () => {
+    expect(parseCardAction(JSON.stringify({
+      event_id: 'e1', operator_id: owner, message_id: 'om_card', action_value: JSON.stringify({ verb: 'approve', nonce: 'n1' }),
+    }))).toEqual({ eventId: 'e1', operatorId: owner, cardMessageId: 'om_card', value: { verb: 'approve', nonce: 'n1' }, formValue: {} });
+  });
+
+  it('falls back to the button name for form submissions', () => {
+    expect(parseCardAction(JSON.stringify({
+      event_id: 'e1', operator_id: { open_id: owner }, message_id: 'om_card', action_name: 'jv_answer_n1',
+      form_value: { owner_answer: '周五' },
+    }))).toMatchObject({ value: { verb: 'answer', nonce: 'n1' }, formValue: { owner_answer: '周五' } });
+  });
+
+  it('rejects malformed lines', () => {
+    expect(parseCardAction('not json')).toBeNull();
+    expect(parseCardAction('{"event_id":"e1"}')).toBeNull();
+  });
+});
+
+function channel(respond: (args: readonly string[]) => { stdout: string; failed?: boolean }) {
+  const { calls, cli } = fakeCli(respond);
+  const cursors = new Map<string, string>();
+  let now = 1_000_000;
+  const instance = new LarkChannel({
+    cli,
+    ownerId: owner,
+    conversations: ['oc_test_dm'],
+    replyMark: 'Agent Reply',
+    cursors: { get: (k) => cursors.get(k) ?? null, set: (k, v) => { cursors.set(k, v); } },
+    now: () => now,
+    warn: () => {},
+  });
+  return { calls, cursors, instance, advance: (ms: number) => { now += ms; } };
+}
+
+describe('LarkChannel', () => {
+  const signal = new AbortController().signal;
+
+  it('replies as the owner with the reply mark, in thread when asked', async () => {
+    const t = channel(() => ok({ message_id: 'om_r' }));
+    await t.instance.reply({ conversationId: 'oc_test_dm', text: '好的', idempotencyKey: 'k1', signal });
+    await t.instance.reply({ conversationId: 'oc_test_dm', text: '好的', replyToMessageId: 'om_1', idempotencyKey: 'k2', signal });
+    expect(t.calls[0]?.slice(0, 6)).toEqual(['im', '+messages-send', '--as', 'user', '--chat-id', 'oc_test_dm']);
+    expect(t.calls[1]?.slice(0, 6)).toEqual(['im', '+messages-reply', '--as', 'user', '--message-id', 'om_1']);
+    expect(t.calls[0]?.join(' ')).toContain('Agent Reply');
+    expect(t.calls[0]).toContain('k1');
+  });
+
+  it('reports API refusals as definite delivery failures', async () => {
+    const t = channel(() => ({ stdout: '{"ok":false,"error":{"code":1}}', failed: true }));
+    await expect(t.instance.reply({ conversationId: 'oc_test_dm', text: 'x', idempotencyKey: 'k', signal }))
+      .rejects.toBeInstanceOf(DeliveryRejectedError);
+  });
+
+  it('sends owner cards from the bot to the owner', async () => {
+    const t = channel(() => ok({ message_id: 'om_c' }));
+    await t.instance.sendOwnerCard({ card: { title: 't', tone: 'info', sections: [], buttons: [] }, idempotencyKey: 'k', signal });
+    expect(t.calls[0]?.slice(0, 6)).toEqual(['im', '+messages-send', '--as', 'bot', '--user-id', owner]);
+  });
+
+  it('reads history as the owner and resolves sender names', async () => {
+    const t = channel((args) => args.includes('/open-apis/im/v1/messages')
+      ? ok({ items: [{ message_id: 'om_1', chat_id: 'oc_test_dm', msg_type: 'text', create_time: '1000', sender: { id: 'ou_test_colleague' }, body: { content: '{"text":"hi"}' } }], has_more: false })
+      : ok({ user: { name: '同事甲' } }));
+    const messages = await t.instance.history({ conversationId: 'oc_test_dm', sinceMs: 0, signal });
+    expect(messages.map((m) => m.senderName)).toEqual(['同事甲']);
+    const params = JSON.parse(t.calls[0]?.[t.calls[0].indexOf('--params') + 1] ?? '{}') as Record<string, string>;
+    expect(params).toMatchObject({ container_id_type: 'chat', container_id: 'oc_test_dm', sort_type: 'ByCreateTimeAsc' });
+    expect(t.calls[0]?.slice(3, 5)).toEqual(['--as', 'user']);
+  });
+
+  it('polls with an overlapping window and advances the cursor', async () => {
+    const t = channel(() => ok({ items: [], has_more: false }));
+    const controller = new AbortController();
+    const iterator = t.instance.events(controller.signal)[Symbol.asyncIterator]();
+    void iterator.next();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    controller.abort();
+    const poll = t.calls.find((call) => call.includes('/open-apis/im/v1/messages'));
+    const params = JSON.parse(poll?.[poll.indexOf('--params') + 1] ?? '{}') as Record<string, string>;
+    expect(Number(params.start_time)).toBe(Math.floor((1_000_000 - 600_000 - 120_000) / 1000));
+    expect(t.cursors.get('lark.cursor.oc_test_dm')).toBe('1000000');
+  });
+});
+
+describe('nodeSpawn', () => {
+  it('turns a missing executable into a stream error instead of crashing', async () => {
+    const lines = nodeSpawn('jarvis-test-missing-binary', [], { env: { PATH: '' }, signal: new AbortController().signal });
+    await expect((async () => { for await (const line of lines) void line; })()).rejects.toThrow(/ENOENT/);
+  });
+});

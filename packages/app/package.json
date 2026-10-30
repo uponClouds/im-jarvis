@@ -1,0 +1,23 @@
+{
+  "name": "@im-jarvis/app",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/main.ts"
+  },
+  "dependencies": {
+    "@im-jarvis/kernel": "workspace:*",
+    "@im-jarvis/hub": "workspace:*",
+    "@im-jarvis/brain": "workspace:*",
+    "@im-jarvis/channel-lark": "workspace:*",
+    "@im-jarvis/provider-im": "workspace:*",
+    "yaml": "^2.8.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.4.0"
+  },
+  "bin": {
+    "jarvis": "./src/main.ts"
+  }
+}

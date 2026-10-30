@@ -12,7 +12,7 @@ import {
   parseAllowlist,
   runCheck,
   scanText,
-} from './check_private_data.js';
+} from './check_private_data.ts';
 
 const temporaryDirectories: string[] = [];
 const synthetic = (...parts: string[]): string => parts.join('');

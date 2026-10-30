@@ -1,0 +1,76 @@
+import type { Capability, CapabilityContext } from '@im-jarvis/kernel';
+import { Type } from 'typebox';
+import { describe, expect, it, vi } from 'vitest';
+import { Hub } from './index.ts';
+
+const ctx: CapabilityContext = { taskId: 't1', conversationId: 'oc_test_dm', caller: 'brain', signal: new AbortController().signal };
+
+function capability(name: string, level: 0 | 1 | 2 | 3, execute: () => Promise<unknown> = vi.fn(async () => ({ ok: true }))): Capability {
+  return {
+    name,
+    description: name,
+    parameters: Type.Object({ n: Type.Integer({ minimum: 1 }) }, { additionalProperties: false }),
+    risk: () => level,
+    targets: () => ['target'],
+    execute,
+  };
+}
+
+function hub(capabilities: Capability[]) {
+  const audit = vi.fn();
+  return { audit, hub: new Hub({ capabilities, mode: () => 'ask', audit }) };
+}
+
+describe('Hub', () => {
+  it('exposes only granted, registered capabilities', () => {
+    const { hub: h } = hub([capability('a.read', 0), capability('b.read', 0)]);
+    const session = h.session(ctx, ['a.read', 'unknown.cap']);
+    expect(session.capabilities.map((c) => c.name)).toEqual(['a.read']);
+  });
+
+  it('refuses calls outside the grant even if registered', async () => {
+    const execute = vi.fn(async () => 1);
+    const { hub: h, audit } = hub([capability('a.read', 0), capability('b.read', 0, execute)]);
+    const result = await h.session(ctx, ['a.read']).invoke('b.read', { n: 1 });
+    expect(result).toEqual({ status: 'denied', reason: 'not_granted' });
+    expect(execute).not.toHaveBeenCalled();
+    expect(audit).toHaveBeenCalledWith('capability.denied', 't1', expect.objectContaining({ reason: 'not_granted' }));
+  });
+
+  it('validates arguments against the schema before anything else', async () => {
+    const execute = vi.fn(async () => 1);
+    const { hub: h } = hub([capability('a.read', 0, execute)]);
+    expect(await h.session(ctx, ['a.read']).invoke('a.read', { n: 0 })).toEqual({ status: 'denied', reason: 'invalid_arguments' });
+    expect(await h.session(ctx, ['a.read']).invoke('a.read', { n: 1, extra: true })).toEqual({ status: 'denied', reason: 'invalid_arguments' });
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('executes L0 and L1, holds L2, refuses L3', async () => {
+    const executions = [vi.fn(async () => 'r0'), vi.fn(async () => 'r1'), vi.fn(async () => 'r2'), vi.fn(async () => 'r3')];
+    const { hub: h } = hub(executions.map((execute, level) => capability(`c${level}`, level as 0 | 1 | 2 | 3, execute)));
+    const session = h.session(ctx, ['c0', 'c1', 'c2', 'c3']);
+    expect(await session.invoke('c0', { n: 1 })).toEqual({ status: 'ok', data: 'r0' });
+    expect(await session.invoke('c1', { n: 1 })).toEqual({ status: 'ok', data: 'r1' });
+    expect(await session.invoke('c2', { n: 1 })).toEqual({ status: 'pending_approval', reason: 'owner_approval_required' });
+    expect(await session.invoke('c3', { n: 1 })).toEqual({ status: 'denied', reason: 'forbidden' });
+    expect(executions[2]).not.toHaveBeenCalled();
+    expect(executions[3]).not.toHaveBeenCalled();
+  });
+
+  it('treats a capability that cannot classify its call as forbidden', async () => {
+    const execute = vi.fn(async () => 1);
+    const broken: Capability = { ...capability('x', 0, execute), risk: () => { throw new Error('unknown'); } };
+    const { hub: h } = hub([broken]);
+    expect(await h.session(ctx, ['x']).invoke('x', { n: 1 })).toEqual({ status: 'denied', reason: 'unclassifiable' });
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('bounds results and reports execution failures without throwing', async () => {
+    const big = capability('big', 0, vi.fn(async () => 'x'.repeat(100)));
+    const failing = capability('fail', 0, vi.fn(async () => { throw new Error('upstream down'); }));
+    const h = new Hub({ capabilities: [big, failing], mode: () => 'ask', audit: () => {}, maxResultChars: 10 });
+    const session = h.session(ctx, ['big', 'fail']);
+    expect(await session.invoke('big', { n: 1 })).toEqual({ status: 'ok', data: { truncated: true, preview: '"xxxxxxxxx' } });
+    expect(await session.invoke('fail', { n: 1 })).toEqual({ status: 'error', reason: 'execution_failed' });
+  });
+});

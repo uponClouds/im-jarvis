@@ -1,0 +1,346 @@
+import { describe, expect, it } from 'vitest';
+import { clarifyInputName } from './approval.ts';
+import { Engine, isPaused, pause } from './engine.ts';
+import type { EngineConfig } from './engine.ts';
+import { Store } from './store.ts';
+import { FakeChannel, emptyHub, makeMessage } from './testing.ts';
+import { DeliveryRejectedError } from './types.ts';
+import type { Brain, BrainDecision, BrainInput, CardAction } from './types.ts';
+
+const owner = 'ou_test_owner';
+const dm = 'oc_test_dm';
+const group = 'oc_test_group';
+
+class ScriptedBrain implements Brain {
+  readonly inputs: BrainInput[] = [];
+  readonly #decisions: (BrainDecision | Error)[];
+
+  constructor(decisions: (BrainDecision | Error)[]) {
+    this.#decisions = decisions;
+  }
+
+  async run(input: BrainInput): Promise<BrainDecision> {
+    this.inputs.push(input);
+    const next = this.#decisions.shift();
+    if (next === undefined) throw new Error('no scripted decision');
+    if (next instanceof Error) throw next;
+    return next;
+  }
+}
+
+const reply = (draft: string, extra: Partial<Extract<BrainDecision, { kind: 'reply' }>> = {}): BrainDecision => ({
+  kind: 'reply',
+  draft,
+  confidence: 0.95,
+  riskHint: 0,
+  summary: '对方问发版时间',
+  ...extra,
+});
+
+function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfig> = {}) {
+  let clock = 10_000;
+  let ids = 0;
+  const store = Store.open(':memory:');
+  const channel = new FakeChannel();
+  const brain = new ScriptedBrain(decisions);
+  const engine = new Engine({
+    store,
+    channel,
+    brain,
+    hub: emptyHub,
+    now: () => clock,
+    newId: () => `id${(ids += 1)}`,
+    log: { info() {}, warn() {}, error() {} },
+    config: {
+      owner: { id: owner, name: '主人', aliases: ['老板'] },
+      mode: 'ask',
+      conversations: new Map([
+        [dm, { kind: 'p2p', name: '与同事甲的私聊' }],
+        [group, { kind: 'group', name: '测试群' }],
+      ]),
+      reportAllDecisions: false,
+      approvalTtlMs: 60_000,
+      autoConfidenceThreshold: 0.8,
+      ownerActiveWindowMs: 5_000,
+      historyWindowMs: 86_400_000,
+      retentionMs: 7 * 86_400_000,
+      maxClarifyRounds: 3,
+      replyMark: 'Agent Reply',
+      brainGrant: [],
+      concurrency: 2,
+      ...config,
+    },
+  });
+  const advance = (ms: number) => { clock += ms; };
+  const receive = async (id: string, overrides: Parameters<typeof makeMessage>[0] extends infer T ? Partial<T> : never = {}) => {
+    await engine.handle({ type: 'message', message: makeMessage({ id, conversationId: dm, createdAt: clock, ...overrides }) });
+    await engine.idle();
+  };
+  const click = async (cardIndex: number, buttonIndex: number, overrides: Partial<CardAction> = {}) => {
+    const sent = channel.cards[cardIndex];
+    if (sent === undefined) throw new Error('no such card');
+    const button = sent.card.buttons[buttonIndex];
+    if (button === undefined) throw new Error('no such button');
+    await engine.handle({
+      type: 'card_action',
+      action: {
+        eventId: `ev${(ids += 1)}`,
+        operatorId: owner,
+        cardMessageId: sent.messageId,
+        value: button.value,
+        formValue: {},
+        ...overrides,
+      },
+    });
+    await engine.idle();
+  };
+  return { store, channel, brain, engine, advance, receive, click };
+}
+
+describe('Engine in ask mode', () => {
+  it('sends a reply only after the owner approves the bound card', async () => {
+    const t = setup([reply('下午三点发版。 Agent Reply')]);
+    await t.receive('om_1', { text: '今天几点发版？' });
+
+    expect(t.channel.replies).toEqual([]);
+    expect(t.channel.cards).toHaveLength(1);
+    const card = t.channel.cards[0]?.card;
+    expect(card?.title).toContain('回复审批');
+    expect(card?.sections.find((s) => s.label === '拟回复')?.text).toBe('下午三点发版。');
+
+    await t.click(0, 0);
+    expect(t.channel.replies).toEqual([{ conversationId: dm, text: '下午三点发版。', idempotencyKey: expect.any(String) }]);
+    expect(t.channel.updates.at(-1)?.card.buttons).toEqual([]);
+    expect(t.store.activeTask(dm)).toBeNull();
+  });
+
+  it('ignores card actions from anyone but the owner', async () => {
+    const t = setup([reply('好的')]);
+    await t.receive('om_1');
+    await t.click(0, 0, { operatorId: 'ou_test_colleague' });
+    expect(t.channel.replies).toEqual([]);
+    expect(t.store.auditLog().map((r) => r.data)).toContainEqual({ reason: 'not_owner' });
+  });
+
+  it('sends at most once even if the owner clicks twice', async () => {
+    const t = setup([reply('好的')]);
+    await t.receive('om_1');
+    await t.click(0, 0);
+    await t.click(0, 0);
+    expect(t.channel.replies).toHaveLength(1);
+  });
+
+  it('drops the draft when the owner rejects it', async () => {
+    const t = setup([reply('好的')]);
+    await t.receive('om_1');
+    await t.click(0, 1);
+    expect(t.channel.replies).toEqual([]);
+    expect(t.store.activeTask(dm)).toBeNull();
+  });
+
+  it('refuses drafts with secrets without offering approval (R4 L3)', async () => {
+    const t = setup([reply('key 是 sk-abcdefghijklmnopqrstuvwx')]);
+    await t.receive('om_1');
+    expect(t.channel.cards).toHaveLength(1);
+    expect(t.channel.cards[0]?.card.title).toContain('已拦截');
+    expect(t.channel.cards[0]?.card.buttons).toEqual([]);
+  });
+
+  it('expires approvals and refuses late clicks', async () => {
+    const t = setup([reply('好的')]);
+    await t.receive('om_1');
+    t.advance(60_000);
+    await t.engine.tick();
+    await t.click(0, 0);
+    expect(t.channel.replies).toEqual([]);
+    expect(t.store.approvalByCard(t.channel.cards[0]?.messageId ?? '')?.status).toBe('expired');
+  });
+
+  it('replaces a pending draft when the requester adds a message', async () => {
+    const t = setup([reply('第一版'), reply('第二版')]);
+    await t.receive('om_1', { text: '帮我看下' });
+    t.advance(1_000);
+    await t.receive('om_2', { text: '算了，改成明天' });
+    expect(t.brain.inputs[1]?.requests.map((r) => r.text)).toEqual(['帮我看下', '算了，改成明天']);
+    expect(t.channel.updates[0]?.card.footnote).toBe('已被新消息取代');
+    await t.click(0, 0);
+    expect(t.channel.replies).toEqual([]);
+    await t.click(1, 0);
+    expect(t.channel.replies.map((r) => r.text)).toEqual(['第二版']);
+  });
+
+  it('asks the owner privately and re-drafts with the answer', async () => {
+    const t = setup([
+      { kind: 'ask_owner', question: '这周能上线吗？', summary: '对方问上线时间' },
+      reply('这周五上线'),
+    ]);
+    await t.receive('om_1', { text: '什么时候上线？' });
+    expect(t.channel.cards[0]?.card.input?.name).toBe(clarifyInputName);
+    await t.click(0, 0, { formValue: { [clarifyInputName]: '周五' } });
+    expect(t.brain.inputs[1]?.ownerNotes).toEqual([{ question: '这周能上线吗？', answer: '周五' }]);
+    expect(t.channel.cards[1]?.card.title).toContain('回复审批');
+    expect(t.channel.replies).toEqual([]);
+  });
+
+  it('notifies the owner when the brain fails', async () => {
+    const t = setup([new Error('model down')]);
+    await t.receive('om_1');
+    expect(t.channel.cards[0]?.card.title).toContain('处理失败');
+    expect(t.store.tasksInState('failed')).toHaveLength(1);
+  });
+
+  it('reports every decision when report_all_decisions is on', async () => {
+    const t = setup([{ kind: 'ignore', summary: '闲聊，与主人无关' }], { reportAllDecisions: true });
+    await t.receive('om_1');
+    expect(t.channel.cards[0]?.card.title).toContain('决策记录');
+  });
+
+  it('only wakes the brain for watched conversations and member messages', async () => {
+    const t = setup([]);
+    await t.receive('om_1', { conversationId: 'oc_test_unwatched' });
+    await t.receive('om_2', { senderId: owner });
+    await t.receive('om_3', { senderIsBot: true });
+    expect(t.brain.inputs).toEqual([]);
+    expect(t.store.getMessage('om_1')).toBeNull();
+  });
+
+  it('marks failed deliveries without retrying (R6)', async () => {
+    const t = setup([reply('好的'), reply('好的')]);
+    await t.receive('om_1');
+    t.channel.replyError = new Error('socket hang up');
+    await t.click(0, 0);
+    expect(t.store.tasksInState('uncertain')).toHaveLength(1);
+    expect(t.channel.cards.at(-1)?.card.title).toBe('回复结果不明');
+
+    await t.receive('om_2');
+    t.channel.replyError = new DeliveryRejectedError('chat not found');
+    await t.click(2, 0);
+    expect(t.store.tasksInState('failed')).toHaveLength(1);
+  });
+
+  it('turns interrupted sends into uncertain tasks on recovery', async () => {
+    const t = setup([]);
+    t.store.createTask('t1', dm, 0);
+    t.store.insertOutbox({ id: 'o1', taskId: 't1', approvalId: null, conversationId: dm, idempotencyKey: 'o1', createdAt: 0 });
+    await t.engine.recover();
+    expect(t.store.outboxInState('uncertain')).toHaveLength(1);
+    expect(t.store.getTask('t1')?.state).toBe('uncertain');
+  });
+});
+
+describe('Engine kill switch', () => {
+  it('stores messages but does not think while paused', async () => {
+    const t = setup([reply('好的')]);
+    pause(t.store, 0);
+    await t.receive('om_1');
+    expect(isPaused(t.store)).toBe(true);
+    expect(t.store.getMessage('om_1')).not.toBeNull();
+    expect(t.brain.inputs).toEqual([]);
+  });
+
+  it('cancels pending approvals so later clicks send nothing', async () => {
+    const t = setup([reply('好的')]);
+    await t.receive('om_1');
+    expect(pause(t.store, 0)).toBe(1);
+    await t.engine.tick();
+    expect(t.channel.updates.at(-1)?.card.footnote).toContain('已取消');
+    await t.click(0, 0);
+    expect(t.channel.replies).toEqual([]);
+  });
+});
+
+describe('Engine in auto mode', () => {
+  it('sends confident low-risk replies directly', async () => {
+    const t = setup([reply('好的')], { mode: 'auto' });
+    await t.receive('om_1');
+    expect(t.channel.replies.map((r) => r.text)).toEqual(['好的']);
+    expect(t.channel.cards).toEqual([]);
+  });
+
+  it('falls back to approval when the owner has just spoken', async () => {
+    const t = setup([reply('好的')], { mode: 'auto' });
+    t.channel.historyMessages = [makeMessage({ id: 'om_owner', conversationId: dm, senderId: owner, createdAt: 9_999 })];
+    await t.receive('om_1');
+    expect(t.channel.replies).toEqual([]);
+    expect(t.channel.cards[0]?.card.title).toContain('回复审批');
+  });
+
+  it('asks for approval on public replies in groups where nobody mentioned the owner', async () => {
+    const t = setup([reply('我来处理')], { mode: 'auto' });
+    await t.receive('om_1', { conversationId: group });
+    expect(t.channel.replies).toEqual([]);
+    expect(t.channel.cards[0]?.card.sections.find((s) => s.label === '风险')?.text).toContain('未被 @');
+  });
+
+  it('replies in thread to the last request in groups', async () => {
+    const t = setup([reply('收到')], { mode: 'auto' });
+    await t.receive('om_1', { conversationId: group, mentions: [{ id: owner }] });
+    expect(t.channel.replies[0]?.replyToMessageId).toBe('om_1');
+  });
+});
+
+describe('Engine edge cases', () => {
+  it('notifies the owner without replying', async () => {
+    const t = setup([{ kind: 'notify_owner', notice: '需要你亲自看合同', summary: '合同' }]);
+    await t.receive('om_1');
+    expect(t.channel.cards[0]?.card.title).toContain('需要你知道');
+    expect(t.channel.replies).toEqual([]);
+  });
+
+  it('stops asking after the clarification limit', async () => {
+    const ask = { kind: 'ask_owner' as const, question: '?', summary: 's' };
+    const t = setup([ask], { maxClarifyRounds: 0 });
+    await t.receive('om_1');
+    expect(t.channel.cards[0]?.card.title).toContain('需要你亲自处理');
+    expect(t.store.pendingApprovals()).toEqual([]);
+  });
+
+  it('treats a draft that is only the reply mark as empty', async () => {
+    const t = setup([reply('Agent Reply')]);
+    await t.receive('om_1');
+    expect(t.channel.cards[0]?.card.title).toContain('需要你亲自处理');
+    expect(t.store.tasksInState('failed')).toHaveLength(1);
+  });
+
+  it('ignores actions on unknown cards and refreshes already-resolved ones', async () => {
+    const t = setup([reply('好的')]);
+    await t.receive('om_1');
+    await t.engine.handle({ type: 'card_action', action: { eventId: 'x1', operatorId: owner, cardMessageId: 'om_nope', value: {}, formValue: {} } });
+    await t.click(0, 1);
+    const updates = t.channel.updates.length;
+    await t.click(0, 0);
+    expect(t.channel.updates.length).toBe(updates + 1);
+    expect(t.channel.replies).toEqual([]);
+    expect(t.store.auditLog().map((r) => r.type)).toContain('card.unknown');
+  });
+
+  it('closes the task when the owner declines to clarify', async () => {
+    const t = setup([{ kind: 'ask_owner', question: '?', summary: 's' }]);
+    await t.receive('om_1');
+    await t.click(0, 1);
+    expect(t.store.activeTask(dm)).toBeNull();
+    expect(t.brain.inputs).toHaveLength(1);
+  });
+
+  it('re-thinks tasks whose brain run was interrupted by a crash', async () => {
+    const t = setup([{ kind: 'ignore', summary: 's' }]);
+    t.store.upsertMessage(makeMessage({ id: 'om_1', conversationId: dm }), 0);
+    const task = t.store.createTask('t1', dm, 0);
+    t.store.assignMessages(task.id, ['om_1']);
+    t.store.updateTask(task.id, { state: 'working' }, 0);
+    await t.engine.recover();
+    t.engine.schedule();
+    await t.engine.idle();
+    expect(t.brain.inputs[0]?.requests.map((r) => r.text)).toEqual(['你好']);
+    expect(t.store.getTask('t1')?.state).toBe('done');
+  });
+
+  it('expires approvals on a late click even before the next tick', async () => {
+    const t = setup([reply('好的')]);
+    await t.receive('om_1');
+    t.advance(60_000);
+    await t.click(0, 0);
+    expect(t.channel.replies).toEqual([]);
+    expect(t.channel.updates.at(-1)?.card.footnote).toBe('已过期');
+  });
+});

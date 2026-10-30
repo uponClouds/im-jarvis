@@ -1,0 +1,571 @@
+import { DatabaseSync } from 'node:sqlite';
+import type { SQLInputValue } from 'node:sqlite';
+import { redact } from './redact.ts';
+import type { Message } from './types.ts';
+
+export type TaskState = 'open' | 'working' | 'waiting_owner' | 'done' | 'failed' | 'uncertain';
+
+export interface TaskRecord {
+  id: string;
+  conversationId: string;
+  state: TaskState;
+  createdAt: number;
+  updatedAt: number;
+  clarifyRounds: number;
+  ownerNotes: { question: string; answer: string }[];
+  outcome: string | null;
+}
+
+export type ApprovalKind = 'reply' | 'clarify';
+export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled' | 'superseded';
+
+export interface ReplyPayload {
+  draft: string;
+  replyToMessageId: string | null;
+  level: number;
+  reasons: string[];
+  summary: string;
+}
+
+export interface ClarifyPayload {
+  question: string;
+  summary: string;
+}
+
+export interface ApprovalRecord {
+  id: string;
+  taskId: string;
+  kind: ApprovalKind;
+  status: ApprovalStatus;
+  hash: string;
+  nonce: string;
+  /** Null once purged by retention. */
+  payload: ReplyPayload | ClarifyPayload | null;
+  cardMessageId: string | null;
+  cardSynced: boolean;
+  createdAt: number;
+  expiresAt: number;
+  decidedAt: number | null;
+}
+
+export type OutboxStatus = 'sending' | 'sent' | 'failed' | 'uncertain';
+
+export interface OutboxRecord {
+  id: string;
+  taskId: string;
+  approvalId: string | null;
+  conversationId: string;
+  idempotencyKey: string;
+  status: OutboxStatus;
+  messageId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AuditRecord {
+  seq: number;
+  at: number;
+  type: string;
+  taskId: string | null;
+  data: unknown;
+}
+
+const migrations: readonly string[] = [
+  `
+  CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  CREATE TABLE lease (id INTEGER PRIMARY KEY CHECK (id = 1), holder TEXT NOT NULL, expires_at INTEGER NOT NULL);
+  CREATE TABLE messages (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    sender_name TEXT,
+    sender_is_bot INTEGER NOT NULL,
+    text TEXT,
+    mentions TEXT NOT NULL,
+    parent_id TEXT,
+    root_id TEXT,
+    thread_id TEXT,
+    created_at INTEGER NOT NULL,
+    recalled INTEGER NOT NULL,
+    received_at INTEGER NOT NULL,
+    task_id TEXT
+  );
+  CREATE INDEX messages_conversation ON messages (conversation_id, created_at);
+  CREATE TABLE tasks (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    clarify_rounds INTEGER NOT NULL DEFAULT 0,
+    owner_notes TEXT NOT NULL DEFAULT '[]',
+    outcome TEXT
+  );
+  CREATE INDEX tasks_conversation ON tasks (conversation_id, state);
+  CREATE TABLE approvals (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks (id),
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    nonce TEXT NOT NULL,
+    payload TEXT,
+    card_message_id TEXT,
+    card_synced INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    decided_at INTEGER
+  );
+  CREATE INDEX approvals_task ON approvals (task_id, status);
+  CREATE UNIQUE INDEX approvals_card ON approvals (card_message_id);
+  CREATE TABLE outbox (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks (id),
+    approval_id TEXT,
+    conversation_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL,
+    message_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX outbox_approval ON outbox (approval_id);
+  CREATE TABLE processed_events (event_id TEXT PRIMARY KEY, at INTEGER NOT NULL);
+  CREATE TABLE audit (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    type TEXT NOT NULL,
+    task_id TEXT,
+    data TEXT NOT NULL
+  );
+  CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END;
+  CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END;
+  `,
+];
+
+type Row = Record<string, SQLInputValue>;
+
+function str(row: Row, key: string): string {
+  const value = row[key];
+  if (typeof value !== 'string') throw new Error(`column ${key} is not text`);
+  return value;
+}
+
+function strOrNull(row: Row, key: string): string | null {
+  const value = row[key];
+  return typeof value === 'string' ? value : null;
+}
+
+function num(row: Row, key: string): number {
+  const value = row[key];
+  if (typeof value === 'number') return value;
+  if (typeof value === 'bigint') return Number(value);
+  throw new Error(`column ${key} is not numeric`);
+}
+
+function numOrNull(row: Row, key: string): number | null {
+  return row[key] === null || row[key] === undefined ? null : num(row, key);
+}
+
+function toMessage(row: Row): Message {
+  const senderName = strOrNull(row, 'sender_name');
+  return {
+    id: str(row, 'id'),
+    conversationId: str(row, 'conversation_id'),
+    senderId: str(row, 'sender_id'),
+    ...(senderName === null ? {} : { senderName }),
+    senderIsBot: num(row, 'sender_is_bot') === 1,
+    text: strOrNull(row, 'text'),
+    mentions: JSON.parse(str(row, 'mentions')) as Message['mentions'],
+    parentId: strOrNull(row, 'parent_id'),
+    rootId: strOrNull(row, 'root_id'),
+    threadId: strOrNull(row, 'thread_id'),
+    createdAt: num(row, 'created_at'),
+    recalled: num(row, 'recalled') === 1,
+  };
+}
+
+function toTask(row: Row): TaskRecord {
+  return {
+    id: str(row, 'id'),
+    conversationId: str(row, 'conversation_id'),
+    state: str(row, 'state') as TaskState,
+    createdAt: num(row, 'created_at'),
+    updatedAt: num(row, 'updated_at'),
+    clarifyRounds: num(row, 'clarify_rounds'),
+    ownerNotes: JSON.parse(str(row, 'owner_notes')) as TaskRecord['ownerNotes'],
+    outcome: strOrNull(row, 'outcome'),
+  };
+}
+
+function toApproval(row: Row): ApprovalRecord {
+  const payload = strOrNull(row, 'payload');
+  return {
+    id: str(row, 'id'),
+    taskId: str(row, 'task_id'),
+    kind: str(row, 'kind') as ApprovalKind,
+    status: str(row, 'status') as ApprovalStatus,
+    hash: str(row, 'hash'),
+    nonce: str(row, 'nonce'),
+    payload: payload === null ? null : (JSON.parse(payload) as ApprovalRecord['payload']),
+    cardMessageId: strOrNull(row, 'card_message_id'),
+    cardSynced: num(row, 'card_synced') === 1,
+    createdAt: num(row, 'created_at'),
+    expiresAt: num(row, 'expires_at'),
+    decidedAt: numOrNull(row, 'decided_at'),
+  };
+}
+
+function toOutbox(row: Row): OutboxRecord {
+  return {
+    id: str(row, 'id'),
+    taskId: str(row, 'task_id'),
+    approvalId: strOrNull(row, 'approval_id'),
+    conversationId: str(row, 'conversation_id'),
+    idempotencyKey: str(row, 'idempotency_key'),
+    status: str(row, 'status') as OutboxStatus,
+    messageId: strOrNull(row, 'message_id'),
+    createdAt: num(row, 'created_at'),
+    updatedAt: num(row, 'updated_at'),
+  };
+}
+
+/** SQLite persistence. The only place Jarvis keeps state. */
+export class Store {
+  readonly #db: DatabaseSync;
+
+  private constructor(db: DatabaseSync) {
+    this.#db = db;
+  }
+
+  static open(path: string): Store {
+    const db = new DatabaseSync(path);
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+    const store = new Store(db);
+    store.#migrate();
+    return store;
+  }
+
+  close(): void {
+    this.#db.close();
+  }
+
+  #migrate(): void {
+    const version = num(this.#db.prepare('PRAGMA user_version').get() as Row, 'user_version');
+    for (let index = version; index < migrations.length; index += 1) {
+      this.transaction(() => {
+        this.#db.exec(migrations[index] ?? '');
+        this.#db.exec(`PRAGMA user_version = ${index + 1}`);
+      });
+    }
+  }
+
+  transaction<T>(fn: () => T): T {
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.#db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.#db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  #get(sql: string, ...params: SQLInputValue[]): Row | undefined {
+    return this.#db.prepare(sql).get(...params) as Row | undefined;
+  }
+
+  #all(sql: string, ...params: SQLInputValue[]): Row[] {
+    return this.#db.prepare(sql).all(...params) as Row[];
+  }
+
+  #run(sql: string, ...params: SQLInputValue[]): number {
+    return Number(this.#db.prepare(sql).run(...params).changes);
+  }
+
+  // -- settings & lease ------------------------------------------------------
+
+  getSetting(key: string): string | null {
+    const row = this.#get('SELECT value FROM settings WHERE key = ?', key);
+    return row === undefined ? null : str(row, 'value');
+  }
+
+  setSetting(key: string, value: string): void {
+    this.#run('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value', key, value);
+  }
+
+  /** Atomically takes or renews the single-instance lease. */
+  acquireLease(holder: string, now: number, ttlMs: number): boolean {
+    const changes = this.#run(
+      `INSERT INTO lease (id, holder, expires_at) VALUES (1, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET holder = excluded.holder, expires_at = excluded.expires_at
+       WHERE lease.holder = excluded.holder OR lease.expires_at <= ?`,
+      holder,
+      now + ttlMs,
+      now,
+    );
+    return changes === 1;
+  }
+
+  releaseLease(holder: string): void {
+    this.#run('DELETE FROM lease WHERE holder = ?', holder);
+  }
+
+  // -- messages --------------------------------------------------------------
+
+  /** Inserts or refreshes a message; keeps the task it was assigned to. */
+  upsertMessage(message: Message, receivedAt: number): 'inserted' | 'updated' | 'unchanged' {
+    const existing = this.getMessage(message.id);
+    const values: SQLInputValue[] = [
+      message.conversationId,
+      message.senderId,
+      message.senderName ?? null,
+      message.senderIsBot ? 1 : 0,
+      message.recalled ? null : message.text,
+      JSON.stringify(message.mentions),
+      message.parentId,
+      message.rootId,
+      message.threadId,
+      message.createdAt,
+      message.recalled ? 1 : 0,
+    ];
+    if (existing === null) {
+      this.#run(
+        `INSERT INTO messages (conversation_id, sender_id, sender_name, sender_is_bot, text, mentions, parent_id,
+           root_id, thread_id, created_at, recalled, id, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ...values,
+        message.id,
+        receivedAt,
+      );
+      return 'inserted';
+    }
+    if (existing.text === (message.recalled ? null : message.text) && existing.recalled === message.recalled) {
+      return 'unchanged';
+    }
+    this.#run(
+      `UPDATE messages SET conversation_id = ?, sender_id = ?, sender_name = ?, sender_is_bot = ?, text = ?, mentions = ?,
+         parent_id = ?, root_id = ?, thread_id = ?, created_at = ?, recalled = ? WHERE id = ?`,
+      ...values,
+      message.id,
+    );
+    return 'updated';
+  }
+
+  getMessage(id: string): Message | null {
+    const row = this.#get('SELECT * FROM messages WHERE id = ?', id);
+    return row === undefined ? null : toMessage(row);
+  }
+
+  /** Most recent messages since `sinceMs`, returned in ascending order. */
+  recentMessages(conversationId: string, sinceMs: number, limit: number): Message[] {
+    return this.#all(
+      'SELECT * FROM messages WHERE conversation_id = ? AND created_at >= ? ORDER BY created_at DESC, id DESC LIMIT ?',
+      conversationId,
+      sinceMs,
+      limit,
+    ).map(toMessage).reverse();
+  }
+
+  /** Requests not yet handed to any task. */
+  unassignedRequests(conversationId: string, ownerId: string): Message[] {
+    return this.#all(
+      `SELECT * FROM messages WHERE conversation_id = ? AND task_id IS NULL AND sender_id != ? AND sender_is_bot = 0
+         AND recalled = 0 AND text IS NOT NULL ORDER BY created_at ASC, id ASC`,
+      conversationId,
+      ownerId,
+    ).map(toMessage);
+  }
+
+  assignMessages(taskId: string, messageIds: readonly string[]): void {
+    for (const id of messageIds) this.#run('UPDATE messages SET task_id = ? WHERE id = ? AND task_id IS NULL', taskId, id);
+  }
+
+  taskMessages(taskId: string): Message[] {
+    return this.#all('SELECT * FROM messages WHERE task_id = ? ORDER BY created_at ASC, id ASC', taskId).map(toMessage);
+  }
+
+  conversationsWithUnassignedRequests(ownerId: string): string[] {
+    return this.#all(
+      `SELECT DISTINCT conversation_id FROM messages WHERE task_id IS NULL AND sender_id != ? AND sender_is_bot = 0
+         AND recalled = 0 AND text IS NOT NULL`,
+      ownerId,
+    ).map((row) => str(row, 'conversation_id'));
+  }
+
+  lastOwnerMessageAt(conversationId: string, ownerId: string): number | null {
+    const row = this.#get('SELECT MAX(created_at) AS at FROM messages WHERE conversation_id = ? AND sender_id = ?', conversationId, ownerId);
+    return row === undefined ? null : numOrNull(row, 'at');
+  }
+
+  // -- tasks -----------------------------------------------------------------
+
+  createTask(id: string, conversationId: string, now: number): TaskRecord {
+    this.#run(
+      "INSERT INTO tasks (id, conversation_id, state, created_at, updated_at) VALUES (?, ?, 'open', ?, ?)",
+      id,
+      conversationId,
+      now,
+      now,
+    );
+    const task = this.getTask(id);
+    if (task === null) throw new Error('task insert failed');
+    return task;
+  }
+
+  getTask(id: string): TaskRecord | null {
+    const row = this.#get('SELECT * FROM tasks WHERE id = ?', id);
+    return row === undefined ? null : toTask(row);
+  }
+
+  /** The unfinished task of a conversation, if any. */
+  activeTask(conversationId: string): TaskRecord | null {
+    const row = this.#get(
+      "SELECT * FROM tasks WHERE conversation_id = ? AND state IN ('open', 'working', 'waiting_owner') ORDER BY created_at DESC LIMIT 1",
+      conversationId,
+    );
+    return row === undefined ? null : toTask(row);
+  }
+
+  tasksInState(state: TaskState): TaskRecord[] {
+    return this.#all('SELECT * FROM tasks WHERE state = ? ORDER BY created_at ASC', state).map(toTask);
+  }
+
+  updateTask(
+    id: string,
+    patch: Partial<Pick<TaskRecord, 'state' | 'clarifyRounds' | 'ownerNotes' | 'outcome'>>,
+    now: number,
+  ): void {
+    const current = this.getTask(id);
+    if (current === null) throw new Error('unknown task');
+    const next = { ...current, ...patch };
+    this.#run(
+      'UPDATE tasks SET state = ?, clarify_rounds = ?, owner_notes = ?, outcome = ?, updated_at = ? WHERE id = ?',
+      next.state,
+      next.clarifyRounds,
+      JSON.stringify(next.ownerNotes),
+      next.outcome,
+      now,
+      id,
+    );
+  }
+
+  // -- approvals -------------------------------------------------------------
+
+  insertApproval(record: Omit<ApprovalRecord, 'cardMessageId' | 'cardSynced' | 'decidedAt' | 'status'>): void {
+    this.#run(
+      `INSERT INTO approvals (id, task_id, kind, status, hash, nonce, payload, created_at, expires_at)
+       VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+      record.id,
+      record.taskId,
+      record.kind,
+      record.hash,
+      record.nonce,
+      record.payload === null ? null : JSON.stringify(record.payload),
+      record.createdAt,
+      record.expiresAt,
+    );
+  }
+
+  approvalByCard(cardMessageId: string): ApprovalRecord | null {
+    const row = this.#get('SELECT * FROM approvals WHERE card_message_id = ?', cardMessageId);
+    return row === undefined ? null : toApproval(row);
+  }
+
+  setApprovalCard(id: string, cardMessageId: string): void {
+    this.#run('UPDATE approvals SET card_message_id = ? WHERE id = ?', cardMessageId, id);
+  }
+
+  getApproval(id: string): ApprovalRecord | null {
+    const row = this.#get('SELECT * FROM approvals WHERE id = ?', id);
+    return row === undefined ? null : toApproval(row);
+  }
+
+  pendingApprovals(taskId?: string): ApprovalRecord[] {
+    const rows = taskId === undefined
+      ? this.#all("SELECT * FROM approvals WHERE status = 'pending' ORDER BY created_at ASC")
+      : this.#all("SELECT * FROM approvals WHERE status = 'pending' AND task_id = ? ORDER BY created_at ASC", taskId);
+    return rows.map(toApproval);
+  }
+
+  unsyncedApprovals(): ApprovalRecord[] {
+    return this.#all('SELECT * FROM approvals WHERE card_synced = 0 AND card_message_id IS NOT NULL').map(toApproval);
+  }
+
+  markApprovalSynced(id: string): void {
+    this.#run('UPDATE approvals SET card_synced = 1 WHERE id = ?', id);
+  }
+
+  /** Moves a pending approval to a final status exactly once. */
+  resolveApproval(id: string, status: Exclude<ApprovalStatus, 'pending'>, now: number): boolean {
+    return this.#run(
+      "UPDATE approvals SET status = ?, decided_at = ?, card_synced = 0 WHERE id = ? AND status = 'pending'",
+      status,
+      now,
+      id,
+    ) === 1;
+  }
+
+  /** Records a callback event; false if it was seen before. */
+  claimEvent(eventId: string, now: number): boolean {
+    return this.#run('INSERT OR IGNORE INTO processed_events (event_id, at) VALUES (?, ?)', eventId, now) === 1;
+  }
+
+  // -- outbox ----------------------------------------------------------------
+
+  insertOutbox(record: Omit<OutboxRecord, 'status' | 'messageId' | 'updatedAt'>): void {
+    this.#run(
+      `INSERT INTO outbox (id, task_id, approval_id, conversation_id, idempotency_key, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'sending', ?, ?)`,
+      record.id,
+      record.taskId,
+      record.approvalId,
+      record.conversationId,
+      record.idempotencyKey,
+      record.createdAt,
+      record.createdAt,
+    );
+  }
+
+  finishOutbox(id: string, status: Exclude<OutboxStatus, 'sending'>, messageId: string | null, now: number): void {
+    this.#run("UPDATE outbox SET status = ?, message_id = ?, updated_at = ? WHERE id = ? AND status = 'sending'", status, messageId, now, id);
+  }
+
+  outboxInState(status: OutboxStatus): OutboxRecord[] {
+    return this.#all('SELECT * FROM outbox WHERE status = ? ORDER BY created_at ASC', status).map(toOutbox);
+  }
+
+  countSentSince(conversationId: string, sinceMs: number): number {
+    const row = this.#get("SELECT COUNT(*) AS n FROM outbox WHERE conversation_id = ? AND status = 'sent' AND updated_at >= ?", conversationId, sinceMs);
+    return row === undefined ? 0 : num(row, 'n');
+  }
+
+  // -- audit -----------------------------------------------------------------
+
+  /** Appends a redacted audit record. */
+  audit(type: string, taskId: string | null, data: Record<string, unknown>, now: number): void {
+    this.#run('INSERT INTO audit (at, type, task_id, data) VALUES (?, ?, ?, ?)', now, type, taskId, JSON.stringify(redact(data)));
+  }
+
+  auditLog(limit = 100): AuditRecord[] {
+    return this.#all('SELECT * FROM audit ORDER BY seq DESC LIMIT ?', limit).map((row) => ({
+      seq: num(row, 'seq'),
+      at: num(row, 'at'),
+      type: str(row, 'type'),
+      taskId: strOrNull(row, 'task_id'),
+      data: JSON.parse(str(row, 'data')) as unknown,
+    })).reverse();
+  }
+
+  // -- retention -------------------------------------------------------------
+
+  /** Drops message bodies and draft payloads older than `cutoff`. */
+  purgeBefore(cutoff: number): void {
+    this.transaction(() => {
+      this.#run('DELETE FROM messages WHERE created_at < ?', cutoff);
+      this.#run("UPDATE approvals SET payload = NULL WHERE created_at < ? AND status != 'pending'", cutoff);
+      this.#run("UPDATE tasks SET owner_notes = '[]' WHERE updated_at < ? AND state IN ('done', 'failed')", cutoff);
+      this.#run('DELETE FROM processed_events WHERE at < ?', cutoff);
+    });
+  }
+}

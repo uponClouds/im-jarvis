@@ -1,0 +1,13 @@
+{
+  "name": "@im-jarvis/hub",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@im-jarvis/kernel": "workspace:*",
+    "typebox": "1.3.27"
+  }
+}

@@ -1,0 +1,125 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai';
+import { PiBrain } from '@im-jarvis/brain';
+import { Store } from '@im-jarvis/kernel';
+import { FakeChannel, makeMessage } from '@im-jarvis/kernel/testing';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { pauseCommand, resolveCommand, resumeCommand, statusCommand } from './commands.ts';
+import { parseConfig } from './config.ts';
+import { createLogger } from './log.ts';
+import { main } from './main.ts';
+import { resolvePaths } from './paths.ts';
+import { createEngine } from './runtime.ts';
+
+const config = parseConfig(`
+owner: { open_id: ou_test_owner, name: 主人 }
+report_all_decisions: false
+conversations:
+  - { id: oc_test_dm, kind: p2p, name: 与同事甲的私聊 }
+`);
+
+function capture() {
+  const lines: string[] = [];
+  return { lines, output: { out: (line: string) => lines.push(line), err: (line: string) => lines.push(line) } };
+}
+
+describe('end to end with the Pi brain', () => {
+  it('drafts with the brain, reads history through the hub, and sends after approval', async () => {
+    const store = Store.open(':memory:');
+    const channel = new FakeChannel();
+    const faux = fauxProvider();
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const brain = new PiBrain({ model: faux.getModel(), streamFn: models.streamSimple.bind(models) });
+    let clock = 1_000_000;
+    const engine = createEngine(config, { store, channel, brain, log: createLogger(() => {}), now: () => clock });
+
+    store.upsertMessage(makeMessage({ id: 'om_old', createdAt: 900_000, text: '发版定在周五' }), 0);
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall('im_history_read', { days: 1, limit: 10 })], { stopReason: 'toolUse' }),
+      (context) => {
+        expect(JSON.stringify(context.messages)).toContain('发版定在周五');
+        return fauxAssistantMessage([fauxToolCall('reply', { draft: '周五发版。', confidence: 0.9, risk: 1, summary: '问发版时间' })], { stopReason: 'toolUse' });
+      },
+    ]);
+
+    await engine.handle({ type: 'message', message: makeMessage({ id: 'om_1', createdAt: clock, text: '哪天发版？' }) });
+    await engine.idle();
+    expect(channel.cards[0]?.card.sections.find((s) => s.label === '拟回复')?.text).toBe('周五发版。');
+
+    clock += 1_000;
+    const card = channel.cards[0];
+    await engine.handle({
+      type: 'card_action',
+      action: { eventId: 'e1', operatorId: 'ou_test_owner', cardMessageId: card?.messageId ?? '', value: card?.card.buttons[0]?.value ?? {}, formValue: {} },
+    });
+    expect(channel.replies.map((r) => r.text)).toEqual(['周五发版。']);
+    const audit = store.auditLog().map((r) => r.type);
+    expect(audit).toEqual(expect.arrayContaining(['capability.executed', 'brain.decision', 'approval.approved', 'reply.sent']));
+    expect(JSON.stringify(store.auditLog())).not.toContain('周五发版');
+  });
+});
+
+describe('commands', () => {
+  let dir: string;
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'jarvis-app-')); });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  it('pauses, reports status, resumes', () => {
+    const store = Store.open(join(dir, 'jarvis.db'));
+    const { lines, output } = capture();
+    pauseCommand(store, output);
+    statusCommand(store, config, output);
+    resumeCommand(store, output);
+    statusCommand(store, null, output);
+    expect(lines.join('\n')).toContain('已暂停（paused）');
+    expect(lines.at(-3)).toBe('状态：运行中');
+  });
+
+  it('resolves only uncertain tasks', () => {
+    const store = Store.open(':memory:');
+    store.createTask('t1', 'oc_test_dm', 0);
+    const { output } = capture();
+    expect(resolveCommand(store, 't1', output)).toBe(1);
+    store.updateTask('t1', { state: 'uncertain' }, 0);
+    expect(resolveCommand(store, 't1', output)).toBe(0);
+    expect(store.getTask('t1')?.state).toBe('done');
+    expect(resolveCommand(store, undefined, output)).toBe(2);
+  });
+
+  it('runs CLI commands against the configured state directory', async () => {
+    process.env.IM_JARVIS_STATE_DIR = dir;
+    process.env.IM_JARVIS_CONFIG = join(dir, 'config.yaml');
+    writeFileSync(join(dir, 'config.yaml'), 'owner: { open_id: ou_test_owner, name: 主人 }\n');
+    try {
+      const { lines, output } = capture();
+      expect(await main(['pause'], output)).toBe(0);
+      expect(await main(['status'], output)).toBe(0);
+      expect(await main(['bogus'], output)).toBe(2);
+      expect(lines.join('\n')).toContain('已暂停');
+      expect(lines.join('\n')).toContain('监听会话：0 个');
+    } finally {
+      delete process.env.IM_JARVIS_STATE_DIR;
+      delete process.env.IM_JARVIS_CONFIG;
+    }
+  });
+});
+
+describe('paths and logging', () => {
+  it('keeps state out of the repository and rejects relative overrides', () => {
+    expect(resolvePaths({ HOME: '/home/example' })).toEqual({
+      configFile: '/home/example/.config/im-jarvis/config.yaml',
+      stateDir: '/home/example/.local/state/im-jarvis',
+      database: '/home/example/.local/state/im-jarvis/jarvis.db',
+    });
+    expect(() => resolvePaths({ HOME: '/home/example', IM_JARVIS_STATE_DIR: 'state' })).toThrow(/absolute/);
+  });
+
+  it('redacts message bodies in logs', () => {
+    const lines: string[] = [];
+    createLogger((line) => lines.push(line)).info('x', { text: '机密', count: 1 });
+    expect(JSON.parse(lines[0] ?? '{}')).toMatchObject({ event: 'x', text: '[2 chars]', count: 1 });
+  });
+});

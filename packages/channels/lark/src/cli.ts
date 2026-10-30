@@ -1,0 +1,113 @@
+import { execFile, spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+
+/** The platform answered and refused the request. */
+export class LarkApiError extends Error {
+  override readonly name = 'LarkApiError';
+}
+
+/** The request may or may not have reached the platform. */
+export class LarkTransportError extends Error {
+  override readonly name = 'LarkTransportError';
+}
+
+export type Exec = (
+  file: string,
+  args: readonly string[],
+  options: { env: NodeJS.ProcessEnv; timeout: number; maxBuffer: number; signal: AbortSignal },
+) => Promise<{ stdout: string; failed: boolean; reason: string }>;
+
+export type Spawn = (
+  file: string,
+  args: readonly string[],
+  options: { env: NodeJS.ProcessEnv; signal: AbortSignal },
+) => AsyncIterable<string>;
+
+const passthroughEnv = ['HOME', 'PATH', 'LANG', 'LC_ALL', 'TMPDIR', 'XDG_CONFIG_HOME', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY'] as const;
+
+function safeEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of passthroughEnv) if (source[key] !== undefined) env[key] = source[key];
+  return env;
+}
+
+export const nodeExec: Exec = async (file, args, options) =>
+  await new Promise((resolve) => {
+    execFile(file, [...args], { ...options, encoding: 'utf8', shell: false }, (error, stdout) => {
+      resolve({ stdout: stdout ?? '', failed: error !== null, reason: error === null ? '' : error.message });
+    });
+  });
+
+export const nodeSpawn: Spawn = async function* (file, args, options) {
+  const child = spawn(file, [...args], { env: options.env, signal: options.signal, shell: false, stdio: ['ignore', 'pipe', 'ignore'] });
+  const lines = createInterface({ input: child.stdout });
+  let failure: Error | null = null;
+  // Without a listener a failed spawn would crash the whole process.
+  child.on('error', (error) => {
+    failure = error;
+    lines.close();
+  });
+  try {
+    for await (const line of lines) yield line;
+  } finally {
+    lines.close();
+    if (child.exitCode === null && failure === null) child.kill();
+  }
+  if (failure !== null) throw failure;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export interface LarkCliOptions {
+  path: string;
+  profile?: string;
+  env?: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+  exec?: Exec;
+  spawn?: Spawn;
+}
+
+/** Thin wrapper over `lark-cli`; argument arrays only, never a shell. */
+export class LarkCli {
+  readonly #options: LarkCliOptions;
+  readonly #env: NodeJS.ProcessEnv;
+
+  constructor(options: LarkCliOptions) {
+    this.#options = options;
+    this.#env = safeEnv(options.env ?? process.env);
+  }
+
+  #withProfile(args: readonly string[]): string[] {
+    return this.#options.profile === undefined ? [...args] : [...args, '--profile', this.#options.profile];
+  }
+
+  /** Runs a command and returns `data` from `{ ok: true, data }`. */
+  async call(args: readonly string[], signal: AbortSignal): Promise<Record<string, unknown>> {
+    const exec = this.#options.exec ?? nodeExec;
+    const result = await exec(this.#options.path, this.#withProfile(args), {
+      env: this.#env,
+      timeout: this.#options.timeoutMs ?? 30_000,
+      maxBuffer: 16 * 1024 * 1024,
+      signal,
+    });
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(result.stdout) as unknown;
+    } catch {
+      throw new LarkTransportError(result.failed ? `lark-cli failed: ${result.reason}` : 'lark-cli returned invalid JSON');
+    }
+    if (isRecord(parsed) && parsed.ok === true) return isRecord(parsed.data) ? parsed.data : {};
+    if (isRecord(parsed) && parsed.ok === false) {
+      const error = isRecord(parsed.error) ? parsed.error : {};
+      throw new LarkApiError(`lark api error ${String(error.code ?? parsed.code ?? 'unknown')}`);
+    }
+    throw new LarkTransportError('lark-cli response shape changed');
+  }
+
+  stream(args: readonly string[], signal: AbortSignal): AsyncIterable<string> {
+    const run = this.#options.spawn ?? nodeSpawn;
+    return run(this.#options.path, this.#withProfile(args), { env: this.#env, signal });
+  }
+}

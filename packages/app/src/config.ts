@@ -1,0 +1,160 @@
+import { parse } from 'yaml';
+import type { Mode, WatchedConversation } from '@im-jarvis/kernel';
+
+export interface JarvisConfig {
+  owner: { openId: string; name: string; aliases: string[]; profile: string };
+  mode: Mode;
+  reportAllDecisions: boolean;
+  brain: { model: string; maxTurns: number; timeoutMs: number };
+  lark: { cliPath: string; profile?: string; pollIntervalMs: number };
+  conversations: Map<string, WatchedConversation>;
+  reply: { mark: string; approvalTtlMs: number; autoConfidenceThreshold: number; ownerActiveWindowMs: number };
+  retentionMs: number;
+}
+
+export class ConfigError extends Error {
+  override readonly name = 'ConfigError';
+}
+
+type Raw = Record<string, unknown>;
+
+function isRecord(value: unknown): value is Raw {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+class Reader {
+  readonly errors: string[] = [];
+
+  section(parent: Raw, key: string, required = false): Raw {
+    const value = parent[key];
+    if (value === undefined && !required) return {};
+    if (!isRecord(value)) {
+      this.errors.push(`${key} 必须是对象`);
+      return {};
+    }
+    return value;
+  }
+
+  string(parent: Raw, key: string, path: string, fallback?: string): string {
+    const value = parent[key];
+    if (value === undefined && fallback !== undefined) return fallback;
+    if (typeof value !== 'string' || value.trim().length === 0) {
+      this.errors.push(`${path} 必须是非空字符串`);
+      return '';
+    }
+    return value.trim();
+  }
+
+  number(parent: Raw, key: string, path: string, fallback: number, min: number, max: number): number {
+    const value = parent[key] ?? fallback;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
+      this.errors.push(`${path} 必须是 ${min}–${max} 之间的数字`);
+      return fallback;
+    }
+    return value;
+  }
+
+  boolean(parent: Raw, key: string, path: string, fallback: boolean): boolean {
+    const value = parent[key] ?? fallback;
+    if (typeof value !== 'boolean') {
+      this.errors.push(`${path} 必须是 true 或 false`);
+      return fallback;
+    }
+    return value;
+  }
+
+  mode(value: unknown, path: string): Mode | undefined {
+    if (value === undefined) return undefined;
+    if (value === 'ask') return 'ask';
+    if (value === 'auto') {
+      this.errors.push(`${path}: auto 模式在 M2 才开放，M1 只支持 ask`);
+      return undefined;
+    }
+    this.errors.push(`${path} 只能是 ask`);
+    return undefined;
+  }
+}
+
+const minute = 60_000;
+
+/** Parses and validates the YAML config. Defaults are the safe ones (INV: default deny). */
+export function parseConfig(text: string): JarvisConfig {
+  let raw: unknown;
+  try {
+    raw = parse(text) as unknown;
+  } catch (error) {
+    throw new ConfigError(`配置不是合法的 YAML：${String(error)}`);
+  }
+  if (!isRecord(raw)) throw new ConfigError('配置必须是 YAML 对象');
+  const r = new Reader();
+
+  const owner = r.section(raw, 'owner', true);
+  const aliasesRaw = owner.aliases ?? [];
+  const aliases = Array.isArray(aliasesRaw) && aliasesRaw.every((alias) => typeof alias === 'string')
+    ? (aliasesRaw as string[]).map((alias) => alias.trim()).filter((alias) => alias.length > 0)
+    : (r.errors.push('owner.aliases 必须是字符串列表'), []);
+  const profile = owner.profile ?? '';
+  if (typeof profile !== 'string') r.errors.push('owner.profile 必须是字符串');
+
+  const brain = r.section(raw, 'brain');
+  const lark = r.section(raw, 'lark');
+  const reply = r.section(raw, 'reply');
+
+  const conversations = new Map<string, WatchedConversation>();
+  const list = raw.conversations ?? [];
+  if (!Array.isArray(list)) {
+    r.errors.push('conversations 必须是列表');
+  } else {
+    list.forEach((item, index) => {
+      const path = `conversations[${index}]`;
+      if (!isRecord(item)) {
+        r.errors.push(`${path} 必须是对象`);
+        return;
+      }
+      const id = r.string(item, 'id', `${path}.id`);
+      const kind = item.kind;
+      if (kind !== 'p2p' && kind !== 'group') r.errors.push(`${path}.kind 只能是 p2p 或 group`);
+      const mode = r.mode(item.mode, `${path}.mode`);
+      if (conversations.has(id)) r.errors.push(`${path}.id 重复`);
+      conversations.set(id, {
+        kind: kind === 'group' ? 'group' : 'p2p',
+        name: r.string(item, 'name', `${path}.name`),
+        ...(mode === undefined ? {} : { mode }),
+      });
+    });
+  }
+
+  const larkProfile = lark.profile;
+  if (larkProfile !== undefined && (typeof larkProfile !== 'string' || larkProfile.length === 0)) r.errors.push('lark.profile 必须是非空字符串');
+
+  const config: JarvisConfig = {
+    owner: {
+      openId: r.string(owner, 'open_id', 'owner.open_id'),
+      name: r.string(owner, 'name', 'owner.name'),
+      aliases,
+      profile: typeof profile === 'string' ? profile : '',
+    },
+    mode: r.mode(raw.mode ?? 'ask', 'mode') ?? 'ask',
+    reportAllDecisions: r.boolean(raw, 'report_all_decisions', 'report_all_decisions', false),
+    brain: {
+      model: r.string(brain, 'model', 'brain.model', 'deepseek/deepseek-flash'),
+      maxTurns: r.number(brain, 'max_turns', 'brain.max_turns', 6, 1, 20),
+      timeoutMs: r.number(brain, 'timeout_seconds', 'brain.timeout_seconds', 120, 10, 900) * 1_000,
+    },
+    lark: {
+      cliPath: r.string(lark, 'cli_path', 'lark.cli_path', 'lark-cli'),
+      ...(typeof larkProfile === 'string' && larkProfile.length > 0 ? { profile: larkProfile } : {}),
+      pollIntervalMs: r.number(lark, 'poll_interval_seconds', 'lark.poll_interval_seconds', 15, 5, 600) * 1_000,
+    },
+    conversations,
+    reply: {
+      mark: r.string(reply, 'mark', 'reply.mark', 'Agent Reply'),
+      approvalTtlMs: r.number(reply, 'approval_ttl_minutes', 'reply.approval_ttl_minutes', 60, 1, 24 * 60) * minute,
+      autoConfidenceThreshold: r.number(reply, 'auto_confidence_threshold', 'reply.auto_confidence_threshold', 0.85, 0.5, 1),
+      ownerActiveWindowMs: r.number(reply, 'owner_active_minutes', 'reply.owner_active_minutes', 15, 0, 24 * 60) * minute,
+    },
+    retentionMs: r.number(raw, 'retention_days', 'retention_days', 7, 1, 90) * 24 * 60 * minute,
+  };
+  if (r.errors.length > 0) throw new ConfigError(`配置有误：\n- ${r.errors.join('\n- ')}`);
+  return config;
+}

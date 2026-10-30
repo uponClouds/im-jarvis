@@ -1,0 +1,95 @@
+import { describe, expect, it } from 'vitest';
+import { buildClarifyCard, buildReplyApprovalCard, buildResolvedCard, clarifyInputName, replyHash, verifyCardAction } from './approval.ts';
+import type { ApprovalRecord } from './store.ts';
+import type { CardAction } from './types.ts';
+
+const owner = 'ou_test_owner';
+
+function approval(overrides: Partial<ApprovalRecord> = {}): ApprovalRecord {
+  return {
+    id: 'a1',
+    taskId: 't1',
+    kind: 'reply',
+    status: 'pending',
+    hash: 'h1',
+    nonce: 'n1',
+    payload: { draft: 'ok', replyToMessageId: null, level: 1, reasons: [], summary: 's' },
+    cardMessageId: 'om_card',
+    cardSynced: true,
+    createdAt: 0,
+    expiresAt: 100,
+    decidedAt: null,
+    ...overrides,
+  };
+}
+
+function action(overrides: Partial<CardAction> = {}, value: Record<string, string> = {}): CardAction {
+  return {
+    eventId: 'e1',
+    operatorId: owner,
+    cardMessageId: 'om_card',
+    value: { nonce: 'n1', verb: 'approve', ...value },
+    formValue: {},
+    ...overrides,
+  };
+}
+
+describe('verifyCardAction', () => {
+  const check = (a: CardAction, r = approval(), now = 10) => verifyCardAction({ action: a, approval: r, ownerId: owner, now });
+
+  it('accepts the owner approving the bound card', () => {
+    expect(check(action())).toEqual({ ok: true, verb: 'approve', answer: null });
+  });
+
+  it('rejects anyone who is not the owner', () => {
+    expect(check(action({ operatorId: 'ou_test_other' }))).toEqual({ ok: false, reason: 'not_owner' });
+  });
+
+  it('rejects actions from another card or with a stale nonce', () => {
+    expect(check(action({ cardMessageId: 'om_other' }))).toMatchObject({ ok: false, reason: 'card_mismatch' });
+    expect(check(action({}, { nonce: 'x' }))).toMatchObject({ ok: false, reason: 'binding_mismatch' });
+  });
+
+  it('rejects resolved or expired approvals', () => {
+    expect(check(action(), approval({ status: 'approved' }))).toMatchObject({ ok: false, reason: 'already_approved' });
+    expect(check(action(), approval(), 100)).toMatchObject({ ok: false, reason: 'expired' });
+  });
+
+  it('rejects verbs that do not belong to the approval kind', () => {
+    expect(check(action({}, { verb: 'answer' }))).toMatchObject({ ok: false, reason: 'invalid_verb' });
+  });
+
+  it('requires a non-empty answer for clarification', () => {
+    const clarify = approval({ kind: 'clarify' });
+    expect(check(action({}, { verb: 'answer' }), clarify)).toMatchObject({ ok: false, reason: 'empty_answer' });
+    expect(check(action({ formValue: { [clarifyInputName]: ' 周五上线 ' } }, { verb: 'answer' }), clarify))
+      .toEqual({ ok: true, verb: 'answer', answer: '周五上线' });
+  });
+});
+
+describe('cards', () => {
+  const label = { name: '与同事甲的私聊', requester: '同事甲', requestPreview: '帮我看下' };
+
+  it('binds every button to the approval nonce only', () => {
+    const card = buildReplyApprovalCard(approval(), { draft: 'd', replyToMessageId: null, level: 2, reasons: ['commitment'], summary: 's' }, label);
+    expect(card.buttons.map((b) => b.value)).toEqual([
+      { verb: 'approve', nonce: 'n1' },
+      { verb: 'reject', nonce: 'n1' },
+    ]);
+    expect(card.tone).toBe('warning');
+  });
+
+  it('removes buttons and inputs once resolved', () => {
+    const card = buildClarifyCard(approval({ kind: 'clarify' }), { question: 'q', summary: 's' }, label);
+    const resolved = buildResolvedCard(card, 'expired');
+    expect(resolved.buttons).toEqual([]);
+    expect(resolved.input).toBeUndefined();
+    expect(resolved.footnote).toBe('已过期');
+  });
+
+  it('changes the reply hash when any bound field changes', () => {
+    const base = { taskId: 't1', conversationId: 'c1', draft: 'd', replyToMessageId: null };
+    expect(replyHash(base)).not.toBe(replyHash({ ...base, draft: 'd2' }));
+    expect(replyHash(base)).not.toBe(replyHash({ ...base, replyToMessageId: 'm1' }));
+  });
+});

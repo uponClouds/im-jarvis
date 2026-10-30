@@ -32,12 +32,14 @@ im-jarvis 是主人的个人 IM 助手：读取 Lark 私聊与群聊，由中央
 8. **依赖方向**：`app → 插件 → kernel`；插件之间不得互相 import，只依赖 `kernel` 的接口。
    跨包引用必须通过 workspace 包名，不得用 `../../other-package/src` 相对路径。
 9. **新增依赖要说明理由**，偏好少而稳的依赖。已批准：`@earendil-works/pi-agent-core`、
-   `@earendil-works/pi-ai`、`better-sqlite3`、`yaml`、TypeBox（与 Pi 使用的版本一致）、`vitest`、`typescript`、`eslint`。
+   `@earendil-works/pi-ai`、`yaml`、TypeBox（与 Pi 使用的版本一致）、`vitest`、`typescript`、`eslint`。
 10. **不要放宽默认值**：默认监听范围为空、未登记能力不暴露、无法定级按更高等级。放宽
     必须由主人明确提出。
 11. **规格不明确就停**，向主人提问，不要猜。
 
 ## 技术栈与命令
+
+- 存储用 Node 内置 `node:sqlite`；不需要构建，Node 直接运行 `.ts`（只用可擦除的 TS 语法）。
 
 - Node 22.19+、TypeScript（`strict`、`noUncheckedIndexedAccess`）、pnpm workspaces、
   vitest、eslint。

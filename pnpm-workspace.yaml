@@ -1,4 +1,4 @@
 packages:
   - 'packages/*'
-  - 'packages/connectors/*'
-  - 'packages/agents/*'
+  - 'packages/channels/*'
+  - 'packages/providers/*'

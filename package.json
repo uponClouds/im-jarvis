@@ -1,36 +1,27 @@
 {
-  "name": "im-steward",
+  "name": "im-jarvis",
   "version": "0.0.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@9.0.0",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.19.0"
   },
   "scripts": {
-    "build:runtime": "tsc --project packages/app/tsconfig.json",
-    "build:private-data": "tsc --project tsconfig.check-private-data.json",
-    "check:private-data": "pnpm build:private-data && node .build/scripts/check_private_data.js",
-    "check": "pnpm typecheck && pnpm build:runtime && pnpm lint && pnpm test && pnpm check:private-data",
-    "im-steward": "pnpm build:runtime && node .build/runtime/packages/app/src/main.js",
-    "lint": "eslint . --ext .ts --max-warnings 0",
-    "macos:acceptance": "sh scripts/macos-shadow-acceptance.sh",
-    "start": "pnpm im-steward -- run",
+    "check": "pnpm typecheck && pnpm lint && pnpm test && pnpm check:private-data",
+    "check:private-data": "node scripts/check_private_data.ts",
+    "jarvis": "node packages/app/src/main.ts",
+    "lint": "eslint . --max-warnings 0",
     "test": "vitest run",
-    "typecheck": "tsc --project tsconfig.base.json --noEmit"
-  },
-  "dependencies": {
-    "ajv": "^8.17.1",
-    "better-sqlite3": "^12.11.1",
-    "yaml": "^2.7.0"
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test:coverage": "vitest run --coverage"
   },
   "devDependencies": {
-    "@types/node": "^20.17.10",
-    "@typescript-eslint/eslint-plugin": "^8.18.1",
-    "@typescript-eslint/parser": "^8.18.1",
-    "@vitest/coverage-v8": "^2.1.8",
-    "eslint": "^8.57.1",
-    "typescript": "^5.6.3",
-    "vitest": "^2.1.8"
+    "@types/node": "^22.19.0",
+    "@vitest/coverage-v8": "3.2.7",
+    "eslint": "^9.0.0",
+    "typescript": "^5.9.0",
+    "typescript-eslint": "^8.0.0",
+    "vitest": "^3.2.0"
   }
 }

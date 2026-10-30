@@ -1,0 +1,39 @@
+# im-jarvis 配置示例。复制到 ~/.config/im-jarvis/config.yaml 后按需修改。
+# 仓库里只放这个示例；真实 open_id、会话 ID 永远不要提交。
+
+owner:
+  open_id: ou_example_owner        # 你的 Lark open_id
+  name: 主人
+  aliases: [老板]                  # 同事对你的其他称呼，帮助判断「是不是在说我」
+  profile: |                       # 可选：你的团队、负责的事、说话风格，供大脑参考
+    负责支付后端与发布流程。回复简短直接。
+
+mode: ask                          # M1 只支持 ask：每条回复都要你在卡片上确认
+report_all_decisions: true         # 测试期建议开：每个决策（含忽略）都私聊告诉你
+
+brain:
+  model: deepseek/deepseek-flash   # provider/model；换模型只改这里。凭据用 DEEPSEEK_API_KEY
+  max_turns: 6
+  timeout_seconds: 120
+
+lark:
+  cli_path: lark-cli
+  # profile: jarvis                # lark-cli 的 profile（可选）
+  poll_interval_seconds: 15
+
+# 只处理这里列出的会话；默认为空 = 什么都不处理。
+# 测试时只放测试群 / 测试私聊：ask 模式下点「同意发送」会真实以你的身份发出。
+conversations:
+  - id: oc_example_dm
+    kind: p2p                      # p2p | group
+    name: 与测试同事的私聊
+  - id: oc_example_group
+    kind: group
+    name: 测试群
+
+reply:
+  mark: Agent Reply                # 回复右下角的小字
+  approval_ttl_minutes: 60
+  owner_active_minutes: 15
+
+retention_days: 7

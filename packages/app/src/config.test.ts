@@ -1,0 +1,56 @@
+import { describe, expect, it } from 'vitest';
+import { ConfigError, parseConfig } from './config.ts';
+
+const minimal = `
+owner:
+  open_id: ou_test_owner
+  name: 主人
+`;
+
+describe('parseConfig', () => {
+  it('fills safe defaults: ask mode, nothing watched, DeepSeek brain', () => {
+    const config = parseConfig(minimal);
+    expect(config.mode).toBe('ask');
+    expect(config.conversations.size).toBe(0);
+    expect(config.reportAllDecisions).toBe(false);
+    expect(config.brain.model).toBe('deepseek/deepseek-flash');
+    expect(config.reply.mark).toBe('Agent Reply');
+    expect(config.retentionMs).toBe(7 * 86_400_000);
+  });
+
+  it('reads watched conversations', () => {
+    const config = parseConfig(`${minimal}
+conversations:
+  - { id: oc_test_dm, kind: p2p, name: 与同事甲的私聊 }
+  - { id: oc_test_group, kind: group, name: 测试群, mode: ask }
+`);
+    expect([...config.conversations.entries()]).toEqual([
+      ['oc_test_dm', { kind: 'p2p', name: '与同事甲的私聊' }],
+      ['oc_test_group', { kind: 'group', name: '测试群', mode: 'ask' }],
+    ]);
+  });
+
+  it('collects every problem in one error', () => {
+    expect(() => parseConfig(`
+owner: { name: 主人 }
+mode: auto
+conversations:
+  - { id: oc_test_dm, kind: channel }
+reply: { approval_ttl_minutes: 0 }
+`)).toThrow(ConfigError);
+    try {
+      parseConfig('owner: { name: 主人 }\nmode: auto\nconversations: [{ id: oc_x, kind: channel }]');
+    } catch (error) {
+      const message = String(error);
+      expect(message).toContain('owner.open_id');
+      expect(message).toContain('auto 模式在 M2');
+      expect(message).toContain('conversations[0].kind');
+      expect(message).toContain('conversations[0].name');
+    }
+  });
+
+  it('rejects non-objects and invalid YAML', () => {
+    expect(() => parseConfig('- a')).toThrow(ConfigError);
+    expect(() => parseConfig('owner: [')).toThrow(ConfigError);
+  });
+});

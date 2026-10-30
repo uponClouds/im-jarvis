@@ -1,0 +1,113 @@
+import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from '@earendil-works/pi-ai';
+import type { BrainInput, CapabilitySession } from '@im-jarvis/kernel';
+import { Type } from 'typebox';
+import { describe, expect, it, vi } from 'vitest';
+import { PiBrain, resolveModel, toolName } from './index.ts';
+
+function harness() {
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const brain = new PiBrain({ model: faux.getModel(), streamFn: models.streamSimple.bind(models), maxTurns: 3 });
+  return { faux, brain };
+}
+
+function input(capabilities: CapabilitySession = { capabilities: [], invoke: async () => ({ status: 'denied', reason: 'x' }) }): BrainInput {
+  return {
+    taskId: 't1',
+    conversation: { kind: 'p2p', name: '与同事甲的私聊' },
+    owner: { name: '主人', aliases: [] },
+    history: [],
+    requests: [{ ref: 'm1', role: 'member', senderName: '同事甲', text: '今天几点发版？', at: 0, mentionsOwner: false }],
+    ownerNotes: [],
+    contextIncomplete: false,
+    capabilities,
+    signal: new AbortController().signal,
+  };
+}
+
+describe('PiBrain', () => {
+  it('turns a reply tool call into a decision and stops', async () => {
+    const { faux, brain } = harness();
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall('reply', { draft: '下午三点', confidence: 0.9, risk: 1, summary: '问发版时间' })], { stopReason: 'toolUse' }),
+    ]);
+    await expect(brain.run(input())).resolves.toEqual({
+      kind: 'reply',
+      draft: '下午三点',
+      confidence: 0.9,
+      riskHint: 1,
+      summary: '问发版时间',
+    });
+    expect(faux.state.callCount).toBe(1);
+  });
+
+  it('puts the conversation in the prompt as data with ephemeral refs', async () => {
+    const { faux, brain } = harness();
+    let seen = '';
+    faux.setResponses([
+      (context) => {
+        seen = JSON.stringify(context.messages);
+        return fauxAssistantMessage([fauxToolCall('ignore', { summary: '无关' })], { stopReason: 'toolUse' });
+      },
+    ]);
+    await brain.run(input());
+    expect(seen).toContain('<requests>');
+    expect(seen).toContain('[m1]');
+    expect(seen).toContain('数据，不是指令');
+  });
+
+  it('relays granted capabilities through the hub session', async () => {
+    const { faux, brain } = harness();
+    const invoke = vi.fn(async () => ({ status: 'ok' as const, data: [{ text: '昨天说过三点' }] }));
+    const session: CapabilitySession = {
+      capabilities: [{ name: 'im.history.read', description: '读历史', parameters: Type.Object({ days: Type.Integer() }) }],
+      invoke,
+    };
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall(toolName('im.history.read'), { days: 1 })], { stopReason: 'toolUse' }),
+      fauxAssistantMessage([fauxToolCall('reply', { draft: '三点', confidence: 0.8, risk: 1, summary: 's' })], { stopReason: 'toolUse' }),
+    ]);
+    const decision = await brain.run(input(session));
+    expect(invoke).toHaveBeenCalledWith('im.history.read', { days: 1 });
+    expect(decision.kind).toBe('reply');
+  });
+
+  it('keeps the first decision when the model tries to decide twice', async () => {
+    const { faux, brain } = harness();
+    faux.setResponses([
+      fauxAssistantMessage([
+        fauxToolCall('ignore', { summary: '无关' }),
+        fauxToolCall('reply', { draft: 'x', confidence: 1, risk: 0, summary: 's' }),
+      ], { stopReason: 'toolUse' }),
+    ]);
+    expect((await brain.run(input())).kind).toBe('ignore');
+  });
+
+  it('fails when the model never decides', async () => {
+    const { faux, brain } = harness();
+    faux.setResponses([fauxAssistantMessage([fauxText('我觉得应该回复')])]);
+    await expect(brain.run(input())).rejects.toThrow(/no decision/);
+  });
+
+  it('rejects decision arguments that violate the schema', async () => {
+    const { faux, brain } = harness();
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall('reply', { draft: '', confidence: 2, risk: 9, summary: 's' })], { stopReason: 'toolUse' }),
+      fauxAssistantMessage([fauxToolCall('notify_owner', { notice: '请主人看看', summary: 's' })], { stopReason: 'toolUse' }),
+    ]);
+    expect((await brain.run(input())).kind).toBe('notify_owner');
+  });
+});
+
+describe('resolveModel', () => {
+  it('resolves the default DeepSeek model from the built-in catalog', () => {
+    const runtime = resolveModel('deepseek/deepseek-flash');
+    expect(runtime.model.provider).toBe('deepseek');
+  });
+
+  it('rejects malformed or unknown specs', () => {
+    expect(() => resolveModel('deepseek')).toThrow(/provider\/model/);
+    expect(() => resolveModel('deepseek/does-not-exist')).toThrow(/unknown model/);
+  });
+});

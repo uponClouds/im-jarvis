@@ -1,0 +1,75 @@
+import type { CapabilityHub, Channel, ChannelEvent, Message, OwnerCard } from './types.ts';
+
+/** Synthetic message factory for tests. */
+export function makeMessage(overrides: Partial<Message> & Pick<Message, 'id'>): Message {
+  return {
+    conversationId: 'oc_test_dm',
+    senderId: 'ou_test_colleague',
+    senderName: '同事甲',
+    senderIsBot: false,
+    text: '你好',
+    mentions: [],
+    parentId: null,
+    rootId: null,
+    threadId: null,
+    createdAt: 1_000,
+    recalled: false,
+    ...overrides,
+  };
+}
+
+
+export interface SentReply {
+  conversationId: string;
+  text: string;
+  replyToMessageId?: string;
+  idempotencyKey: string;
+}
+
+/** In-memory channel that records everything Jarvis sends. */
+export class FakeChannel implements Channel {
+  readonly replies: SentReply[] = [];
+  readonly cards: { messageId: string; card: OwnerCard }[] = [];
+  readonly updates: { messageId: string; card: OwnerCard }[] = [];
+  historyMessages: Message[] = [];
+  replyError: Error | null = null;
+  #counter = 0;
+
+  async *events(): AsyncIterable<ChannelEvent> {
+    // Tests drive the engine directly.
+  }
+
+  async reply(input: { conversationId: string; text: string; replyToMessageId?: string; idempotencyKey: string }) {
+    if (this.replyError !== null) throw this.replyError;
+    this.replies.push({
+      conversationId: input.conversationId,
+      text: input.text,
+      idempotencyKey: input.idempotencyKey,
+      ...(input.replyToMessageId === undefined ? {} : { replyToMessageId: input.replyToMessageId }),
+    });
+    return { messageId: `om_reply_${this.replies.length}` };
+  }
+
+  async sendOwnerCard(input: { card: OwnerCard }) {
+    this.#counter += 1;
+    const messageId = `om_card_${this.#counter}`;
+    this.cards.push({ messageId, card: input.card });
+    return { messageId };
+  }
+
+  async updateOwnerCard(input: { messageId: string; card: OwnerCard }) {
+    this.updates.push({ messageId: input.messageId, card: input.card });
+  }
+
+  async history(input: { conversationId: string; sinceMs: number }) {
+    return this.historyMessages.filter((m) => m.conversationId === input.conversationId && m.createdAt >= input.sinceMs);
+  }
+}
+
+/** A hub that grants nothing. */
+export const emptyHub: CapabilityHub = {
+  session: () => ({
+    capabilities: [],
+    invoke: async () => ({ status: 'denied', reason: 'no capabilities' }),
+  }),
+};

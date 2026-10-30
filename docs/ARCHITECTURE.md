@@ -107,7 +107,9 @@ Agent，把需要主人判断的事交给主人，并在授权范围内以主人
   动作先写账本再执行。
 - **Policy**：给提议与能力调用定级（规则 + Brain 自评 + Hub 判定取最高），按模式输出
   `allow | require_approval | deny`。
-- **Approval**：生成审批卡片、核验回调（R2）、绑定哈希、TTL；超时不通过。
+- **Approval**：生成审批卡片、核验回调（R2）、绑定哈希、TTL；超时不通过。卡片按钮只携带
+  动作与一次性 nonce；审批按卡片消息 ID 查找，哈希由 Kernel 从存储的提议重新计算后比对，
+  回调里的任何内容都不被当作绑定依据。
 - **Audit**：只追加的审计表，只记录状态、哈希、长度等元数据。
 - **Scheduler**：会话级串行、全局并发上限、单实例锁、超时与取消。
 
@@ -235,7 +237,8 @@ packages/
 
 - Node 22.19+（Pi 的要求）、TypeScript（`strict`、`noUncheckedIndexedAccess`）、
   pnpm workspaces、vitest、eslint。
-- 存储：SQLite（WAL）。配置：YAML + schema 校验。
+- 存储：Node 内置 `node:sqlite`（WAL），无原生依赖。配置：YAML + 手写校验，错误一次性列出。
+- 不需要构建步骤：Node 22.19+ 直接运行 TypeScript（type stripping），`tsc` 只做类型检查。
 - 子进程一律 `execFile` / `spawn` + 参数数组，禁止 `shell: true`。
 - 配置目录 `~/.config/im-jarvis/`，状态目录 `~/.local/state/im-jarvis/`，仓库内只放示例。
 

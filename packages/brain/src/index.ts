@@ -1,0 +1,154 @@
+import { Agent } from '@earendil-works/pi-agent-core';
+import type { AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
+import type { Api, Model } from '@earendil-works/pi-ai';
+import type { Brain, BrainDecision, BrainInput, CapabilityDescriptor, CapabilitySession, RiskLevel } from '@im-jarvis/kernel';
+import { Type } from 'typebox';
+import type { Static } from 'typebox';
+import { systemPrompt, userPrompt } from './prompt.ts';
+
+export { systemPrompt, userPrompt } from './prompt.ts';
+
+export interface PiBrainOptions {
+  model: Model<Api>;
+  streamFn: StreamFn;
+  /** Free-form notes about the owner: team, responsibilities, tone. */
+  ownerProfile?: string;
+  /** Provider round-trips allowed per run. */
+  maxTurns?: number;
+  timeoutMs?: number;
+}
+
+const summary = Type.String({ minLength: 1, maxLength: 500, description: '一句话：你对请求的理解与决定理由' });
+
+const decisionTools = {
+  reply: Type.Object({
+    draft: Type.String({ minLength: 1, maxLength: 4_000, description: '以主人口吻写的回复正文' }),
+    confidence: Type.Number({ minimum: 0, maximum: 1 }),
+    risk: Type.Integer({ minimum: 0, maximum: 3 }),
+    summary,
+  }, { additionalProperties: false }),
+  ask_owner: Type.Object({
+    question: Type.String({ minLength: 1, maxLength: 1_000, description: '要私下问主人的具体问题' }),
+    summary,
+  }, { additionalProperties: false }),
+  notify_owner: Type.Object({
+    notice: Type.String({ minLength: 1, maxLength: 1_000, description: '要告诉主人的内容' }),
+    summary,
+  }, { additionalProperties: false }),
+  ignore: Type.Object({ summary }, { additionalProperties: false }),
+};
+
+const decisionDescriptions: Record<keyof typeof decisionTools, string> = {
+  reply: '起草一条以主人身份发出的回复（发送前会经过审核）。',
+  ask_owner: '私下向主人提一个问题，等主人补充后再处理。',
+  notify_owner: '只通知主人，不回复对方。',
+  ignore: '与主人无关，不处理。',
+};
+
+/** Provider-safe tool name for a capability (`im.history.read` → `im_history_read`). */
+export function toolName(capability: string): string {
+  return capability.replace(/[^A-Za-z0-9_-]/gu, '_');
+}
+
+function text(value: string) {
+  return { content: [{ type: 'text' as const, text: value }], details: undefined };
+}
+
+/** The central brain: one stateless Pi agent run per wake-up. */
+export class PiBrain implements Brain {
+  readonly #options: PiBrainOptions;
+
+  constructor(options: PiBrainOptions) {
+    this.#options = options;
+  }
+
+  async run(input: BrainInput): Promise<BrainDecision> {
+    let decision: BrainDecision | null = null;
+    const decide = (next: BrainDecision) => {
+      if (decision !== null) throw new Error('已经做出决策，不能再次决策');
+      decision = next;
+      return { ...text('已记录'), terminate: true };
+    };
+
+    const tools: AgentTool[] = [
+      this.#decisionTool('reply', async (args) => decide({
+        kind: 'reply',
+        draft: args.draft,
+        confidence: args.confidence,
+        riskHint: args.risk as RiskLevel,
+        summary: args.summary,
+      })),
+      this.#decisionTool('ask_owner', async (args) => decide({ kind: 'ask_owner', question: args.question, summary: args.summary })),
+      this.#decisionTool('notify_owner', async (args) => decide({ kind: 'notify_owner', notice: args.notice, summary: args.summary })),
+      this.#decisionTool('ignore', async (args) => decide({ kind: 'ignore', summary: args.summary })),
+      ...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities)),
+    ];
+
+    const maxTurns = this.#options.maxTurns ?? 6;
+    let turns = 0;
+    const agent = new Agent({
+      initialState: {
+        systemPrompt: systemPrompt(input.owner, this.#options.ownerProfile ?? ''),
+        model: this.#options.model,
+        thinkingLevel: 'off',
+        tools,
+      },
+      streamFn: this.#options.streamFn,
+      sessionId: input.taskId,
+      identity: { attribution: null, userAgent: 'short' },
+      toolExecution: 'sequential',
+      finishTurn: async () => {
+        turns += 1;
+        return decision !== null || turns >= maxTurns ? { action: 'end' } : undefined;
+      },
+    });
+
+    const timeout = AbortSignal.timeout(this.#options.timeoutMs ?? 120_000);
+    const stop = () => agent.abort();
+    input.signal.addEventListener('abort', stop, { once: true });
+    timeout.addEventListener('abort', stop, { once: true });
+    try {
+      await agent.prompt(userPrompt(input));
+    } finally {
+      input.signal.removeEventListener('abort', stop);
+      timeout.removeEventListener('abort', stop);
+    }
+    if (input.signal.aborted) throw new Error('brain run aborted');
+    if (decision === null) {
+      const reason = timeout.aborted ? 'timeout' : agent.state.errorMessage ?? `no decision after ${turns} turns`;
+      throw new Error(`brain made no decision: ${reason}`);
+    }
+    return decision;
+  }
+
+  #decisionTool<K extends keyof typeof decisionTools>(
+    name: K,
+    execute: (args: Static<(typeof decisionTools)[K]>) => Promise<ReturnType<typeof text> & { terminate: boolean }>,
+  ): AgentTool {
+    return {
+      name,
+      label: name,
+      description: decisionDescriptions[name],
+      parameters: decisionTools[name],
+      executionMode: 'sequential',
+      execute: async (_id, params) => await execute(params as Static<(typeof decisionTools)[K]>),
+    };
+  }
+}
+
+function capabilityTool(descriptor: CapabilityDescriptor, session: CapabilitySession): AgentTool {
+  return {
+    name: toolName(descriptor.name),
+    label: descriptor.name,
+    description: descriptor.description,
+    parameters: descriptor.parameters,
+    execute: async (_id, params) => {
+      // The hub enforces grant, schema, risk and audit; the brain only relays.
+      const result = await session.invoke(descriptor.name, params);
+      if (result.status !== 'ok') throw new Error(`${result.status}: ${result.reason}`);
+      return text(JSON.stringify(result.data));
+    },
+  };
+}
+export { modelAuthSource, resolveModel } from './models.ts';
+export type { ModelRuntime } from './models.ts';

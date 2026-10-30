@@ -1,0 +1,142 @@
+import type { CardButton, OwnerCard } from '@im-jarvis/kernel';
+
+const escapes: Readonly<Record<string, string>> = {
+  '&': '&amp;',
+  '<': '&#60;',
+  '>': '&#62;',
+  '*': '&#42;',
+  '~': '&#126;',
+  '[': '&#91;',
+  ']': '&#93;',
+  '(': '&#40;',
+  ')': '&#41;',
+  '#': '&#35;',
+  _: '&#95;',
+  '`': '&#96;',
+};
+
+/** Escapes text so Lark markdown shows it literally (no links, no formatting). */
+export function escapeMarkdown(value: string): string {
+  return [...value]
+    .filter((character) => {
+      const code = character.codePointAt(0) ?? 0;
+      return code === 9 || code === 10 || (code >= 32 && code !== 127);
+    })
+    .map((character) => escapes[character] ?? character)
+    .join('');
+}
+
+function plain(content: string) {
+  return { tag: 'plain_text', content: content.slice(0, 200) };
+}
+
+const templates: Record<OwnerCard['tone'], string> = {
+  info: 'blue',
+  warning: 'orange',
+  danger: 'red',
+  success: 'green',
+  neutral: 'grey',
+};
+
+const buttonTypes: Record<CardButton['style'], string> = {
+  primary: 'primary_filled',
+  danger: 'danger',
+  default: 'default',
+};
+
+/**
+ * Form submissions report the button `name` rather than its callback value,
+ * so the verb and nonce are encoded in both.
+ */
+export function buttonName(value: Record<string, string>): string {
+  return `jv_${value.verb ?? 'none'}_${value.nonce ?? 'none'}`;
+}
+
+const buttonNamePattern = /^jv_(approve|reject|answer|cancel)_([A-Za-z0-9-]{1,64})$/u;
+
+export function parseButtonName(name: string): Record<string, string> | null {
+  const match = buttonNamePattern.exec(name);
+  return match === null ? null : { verb: match[1] ?? '', nonce: match[2] ?? '' };
+}
+
+function button(spec: CardButton, submit: boolean) {
+  return {
+    tag: 'button',
+    name: buttonName(spec.value),
+    text: plain(spec.label),
+    type: buttonTypes[spec.style],
+    width: 'fill',
+    ...(submit ? { form_action_type: 'submit' } : {}),
+    behaviors: [{ type: 'callback', value: spec.value }],
+  };
+}
+
+/** Card JSON 2.0 for a channel-neutral owner card. */
+export function renderOwnerCard(card: OwnerCard): Record<string, unknown> {
+  const elements: unknown[] = card.sections.map((section) => ({
+    tag: 'markdown',
+    content: section.label === undefined
+      ? escapeMarkdown(section.text)
+      : `**${escapeMarkdown(section.label)}**\n${escapeMarkdown(section.text)}`,
+  }));
+  if (card.input !== undefined) {
+    const [submit, ...rest] = card.buttons;
+    elements.push({
+      tag: 'form',
+      name: 'jarvis_form',
+      elements: [
+        {
+          tag: 'input',
+          name: card.input.name,
+          required: true,
+          input_type: 'multiline_text',
+          rows: 3,
+          max_length: 2_000,
+          width: 'fill',
+          placeholder: plain(card.input.placeholder),
+        },
+        ...(submit === undefined ? [] : [button(submit, true)]),
+      ],
+    });
+    elements.push(...rest.map((spec) => button(spec, false)));
+  } else if (card.buttons.length > 0) {
+    elements.push({
+      tag: 'column_set',
+      flex_mode: 'bisect',
+      columns: card.buttons.map((spec) => ({ tag: 'column', elements: [button(spec, false)] })),
+    });
+  }
+  if (card.footnote !== undefined) {
+    elements.push({ tag: 'markdown', content: `<font color='grey'>${escapeMarkdown(card.footnote)}</font>`, text_size: 'notation' });
+  }
+  return {
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'default', enable_forward: false },
+    header: { title: plain(card.title), template: templates[card.tone] },
+    body: { direction: 'vertical', vertical_spacing: '12px', elements },
+  };
+}
+
+/** The reply as sent to colleagues: the text plus the grey reply mark. */
+export function renderReplyCard(text: string, mark: string): Record<string, unknown> {
+  return {
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'default' },
+    body: {
+      direction: 'vertical',
+      elements: [
+        { tag: 'markdown', content: escapeMarkdown(text) },
+        {
+          tag: 'column_set',
+          flex_mode: 'none',
+          horizontal_align: 'right',
+          columns: [{
+            tag: 'column',
+            width: 'auto',
+            elements: [{ tag: 'markdown', content: `<font color='grey'>${escapeMarkdown(mark)}</font>`, text_size: 'notation', text_align: 'right' }],
+          }],
+        },
+      ],
+    },
+  };
+}

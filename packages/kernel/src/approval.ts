@@ -1,0 +1,154 @@
+import { hashOf } from './canonical.ts';
+import type { ApprovalRecord, ApprovalStatus, ClarifyPayload, ReplyPayload } from './store.ts';
+import type { CardAction, OwnerCard, RiskLevel } from './types.ts';
+
+export type CardVerb = 'approve' | 'reject' | 'answer' | 'cancel';
+
+const verbsByKind: Record<ApprovalRecord['kind'], readonly CardVerb[]> = {
+  reply: ['approve', 'reject'],
+  clarify: ['answer', 'cancel'],
+};
+
+export const clarifyInputName = 'owner_answer';
+
+export function replyHash(input: {
+  taskId: string;
+  conversationId: string;
+  draft: string;
+  replyToMessageId: string | null;
+}): string {
+  return hashOf({ kind: 'reply', ...input });
+}
+
+export function clarifyHash(input: { taskId: string; question: string }): string {
+  return hashOf({ kind: 'clarify', ...input });
+}
+
+/**
+ * Buttons carry only the verb and the approval's one-time nonce. The approval
+ * is looked up by card message ID and its hash is re-derived from the stored
+ * payload, so nothing security-relevant is trusted from the callback itself.
+ */
+function buttonValue(approval: Pick<ApprovalRecord, 'nonce'>, verb: CardVerb): Record<string, string> {
+  return { verb, nonce: approval.nonce };
+}
+
+const riskLabel: Record<RiskLevel, string> = { 0: 'L0 只读', 1: 'L1 低风险', 2: 'L2 需审批', 3: 'L3 禁止' };
+
+const reasonLabel: Record<string, string> = {
+  secret: '疑似包含密钥',
+  commitment: '涉及付款、合同或人事承诺',
+  public_unmentioned: '群聊中未被 @ 的公开回复',
+  brain_hint: '大脑自评风险较高',
+};
+
+export function describeReasons(reasons: readonly string[]): string {
+  return reasons.map((reason) => reasonLabel[reason] ?? reason).join('；');
+}
+
+export interface ConversationLabel {
+  name: string;
+  requester: string;
+  requestPreview: string;
+}
+
+export function buildReplyApprovalCard(
+  approval: Pick<ApprovalRecord, 'id' | 'nonce'>,
+  payload: ReplyPayload,
+  label: ConversationLabel,
+): OwnerCard {
+  const level = payload.level as RiskLevel;
+  return {
+    title: `回复审批 · ${label.name}`,
+    tone: level >= 2 ? 'warning' : 'info',
+    sections: [
+      { label: `${label.requester} 的请求`, text: label.requestPreview },
+      { label: 'Jarvis 的理解', text: payload.summary },
+      { label: '拟回复', text: payload.draft },
+      {
+        label: '风险',
+        text: payload.reasons.length === 0 ? riskLabel[level] : `${riskLabel[level]}（${describeReasons(payload.reasons)}）`,
+      },
+    ],
+    buttons: [
+      { label: '同意发送', style: 'primary', value: buttonValue(approval, 'approve') },
+      { label: '不发送', style: 'default', value: buttonValue(approval, 'reject') },
+    ],
+    footnote: `同意后将以你的身份发送。审批编号 ${approval.id.slice(0, 8)}`,
+  };
+}
+
+export function buildClarifyCard(
+  approval: Pick<ApprovalRecord, 'nonce'>,
+  payload: ClarifyPayload,
+  label: ConversationLabel,
+): OwnerCard {
+  return {
+    title: `需要你补充信息 · ${label.name}`,
+    tone: 'info',
+    sections: [
+      { label: `${label.requester} 的请求`, text: label.requestPreview },
+      { label: 'Jarvis 的理解', text: payload.summary },
+      { label: '问题', text: payload.question },
+    ],
+    input: { name: clarifyInputName, placeholder: '在这里补充，Jarvis 会据此重新拟稿' },
+    buttons: [
+      { label: '补充并继续', style: 'primary', value: buttonValue(approval, 'answer') },
+      { label: '不处理', style: 'default', value: buttonValue(approval, 'cancel') },
+    ],
+    footnote: '补充内容只用于拟稿，最终回复仍需你审批。',
+  };
+}
+
+const statusText: Record<Exclude<ApprovalStatus, 'pending'>, string> = {
+  approved: '已同意',
+  rejected: '已放弃',
+  expired: '已过期',
+  cancelled: '已取消（Jarvis 已暂停）',
+  superseded: '已被新消息取代',
+};
+
+/** The card after a decision: same content, no buttons. */
+export function buildResolvedCard(original: OwnerCard, status: Exclude<ApprovalStatus, 'pending'>, detail?: string): OwnerCard {
+  const rest = { ...original };
+  delete rest.input;
+  return {
+    ...rest,
+    tone: status === 'approved' ? 'success' : 'neutral',
+    buttons: [],
+    footnote: detail === undefined ? statusText[status] : `${statusText[status]} · ${detail}`,
+  };
+}
+
+export function buildNoticeCard(title: string, sections: OwnerCard['sections'], tone: OwnerCard['tone'] = 'info'): OwnerCard {
+  return { title, tone, sections, buttons: [] };
+}
+
+export type VerifyResult =
+  | { ok: true; verb: CardVerb; answer: string | null }
+  | { ok: false; reason: string };
+
+/** Checks that a card action is a genuine owner decision on this exact approval (R2, R4). */
+export function verifyCardAction(input: {
+  action: CardAction;
+  approval: ApprovalRecord;
+  ownerId: string;
+  now: number;
+}): VerifyResult {
+  const { action, approval } = input;
+  if (action.operatorId !== input.ownerId) return { ok: false, reason: 'not_owner' };
+  if (approval.cardMessageId === null || action.cardMessageId !== approval.cardMessageId) {
+    return { ok: false, reason: 'card_mismatch' };
+  }
+  if (action.value.nonce !== approval.nonce) {
+    return { ok: false, reason: 'binding_mismatch' };
+  }
+  if (approval.status !== 'pending') return { ok: false, reason: `already_${approval.status}` };
+  if (input.now >= approval.expiresAt) return { ok: false, reason: 'expired' };
+  const verb = action.value.verb as CardVerb;
+  if (!verbsByKind[approval.kind].includes(verb)) return { ok: false, reason: 'invalid_verb' };
+  if (verb !== 'answer') return { ok: true, verb, answer: null };
+  const answer = (action.formValue[clarifyInputName] ?? '').trim();
+  if (answer.length === 0) return { ok: false, reason: 'empty_answer' };
+  return { ok: true, verb, answer: answer.slice(0, 2_000) };
+}
