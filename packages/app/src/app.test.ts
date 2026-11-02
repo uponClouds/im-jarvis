@@ -108,15 +108,16 @@ describe('commands', () => {
 });
 
 describe('wiring', () => {
-  it('grants github.issue.read to the brain and Codex only when repositories are configured', () => {
+  it('grants GitHub read tools to the brain and Codex only when repositories are configured', () => {
     expect(brainGrant(config)).toEqual(['im.history.read']);
     const withRepos = parseConfig(`
 owner: { open_id: ou_test_owner, name: 主人 }
 github: { repos: [example/app] }
 workers: { codex: { enabled: true } }
 `);
-    expect(brainGrant(withRepos)).toEqual(['im.history.read', 'github.issue.read']);
-    expect(engineConfig(withRepos)).toMatchObject({ workerGrants: { codex: ['github.issue.read'] }, repos: ['example/app'], maxDelegations: 2 });
+    const github = ['github.issue.read', 'github.branches.list', 'github.pr.list'];
+    expect(brainGrant(withRepos)).toEqual(['im.history.read', ...github]);
+    expect(engineConfig(withRepos)).toMatchObject({ workerGrants: { codex: github }, repos: ['example/app'], maxDelegations: 2 });
     expect(engineConfig(config).workerGrants).toEqual({ codex: [] });
   });
 

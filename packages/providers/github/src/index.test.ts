@@ -5,7 +5,7 @@ import type { CapabilityContext } from '@im-jarvis/kernel';
 import { describe, expect, it } from 'vitest';
 import { GhCli } from './gh.ts';
 import type { GhExec } from './gh.ts';
-import { githubIssueCapability, RepoAllowlist, snapshotRepo } from './index.ts';
+import { githubBranchesCapability, githubIssueCapability, githubPrCapability, RepoAllowlist, sanitizeSearch, snapshotRepo } from './index.ts';
 
 const ctx: CapabilityContext = { taskId: 't1', conversationId: 'oc_test_dm', caller: 'worker', signal: new AbortController().signal };
 
@@ -47,6 +47,44 @@ describe('github.issue.read', () => {
     expect(calls[0]?.env).toEqual({ GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', GIT_TERMINAL_PROMPT: '0', HOME: '/h', PATH: '/bin' });
     expect(String(result.body).endsWith('…[截断]')).toBe(true);
     expect(result.labels).toEqual(['bug']);
+  });
+});
+
+describe('github.branches.list', () => {
+  it('lists branches of an allowlisted repo and filters by keyword', async () => {
+    const { gh, calls } = fakeGh(() => ({
+      stdout: [
+        JSON.stringify({ name: 'main', sha: 'aaaaaaaaaaaaaaaa', protected: true }),
+        JSON.stringify({ name: 'feat/agent-api', sha: 'bbbbbbbbbbbbbbbb', protected: false }),
+        JSON.stringify({ name: 'fix/AgentAPI-timeout', sha: 'cccccccccccccccc', protected: false }),
+      ].join('\n'),
+    }));
+    const capability = githubBranchesCapability({ gh, repos: new RepoAllowlist(['example/app']) });
+    const result = await capability.execute({ repo: 'example/app', keyword: 'agentapi' }, ctx);
+    expect(calls[0]?.args.slice(0, 3)).toEqual(['api', '--paginate', 'repos/example/app/branches?per_page=100']);
+    expect(result).toEqual({ total: 3, matched: 1, branches: [{ name: 'fix/AgentAPI-timeout', sha: 'cccccccccccc', protected: false }] });
+    expect(capability.risk({ repo: 'other/repo' }, ctx)).toBe(3);
+  });
+});
+
+describe('github.pr.list', () => {
+  it('searches PRs with plain keywords only and keeps results from the allowlisted repo', async () => {
+    const { gh, calls } = fakeGh(() => ({
+      stdout: JSON.stringify([
+        { number: 12, title: 'AgentAPI v2', state: 'OPEN', headRefName: 'feat/agent-api', baseRefName: 'test', author: { login: 'a' }, updatedAt: '2026-11-01T00:00:00Z', url: 'https://github.com/example/app/pull/12' },
+        { number: 99, title: 'elsewhere', state: 'OPEN', headRefName: 'x', baseRefName: 'main', author: null, updatedAt: '', url: 'https://github.com/other/secret/pull/99' },
+      ]),
+    }));
+    const capability = githubPrCapability({ gh, repos: new RepoAllowlist(['example/app']) });
+    const result = await capability.execute({ repo: 'example/app', keyword: 'AgentAPI repo:other/secret org:other' }, ctx) as { number: number; head: string; base: string }[];
+    expect(calls[0]?.args).toContain('--search');
+    expect(calls[0]?.args[calls[0].args.indexOf('--search') + 1]).toBe('AgentAPI');
+    expect(result.map((pr) => [pr.number, pr.head, pr.base])).toEqual([[12, 'feat/agent-api', 'test']]);
+  });
+
+  it('strips search qualifiers and quotes', () => {
+    expect(sanitizeSearch('  login "fix" is:merged author:x  ')).toBe('login fix');
+    expect(sanitizeSearch(undefined)).toBe('');
   });
 });
 

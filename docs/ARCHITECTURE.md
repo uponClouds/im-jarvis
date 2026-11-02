@@ -173,8 +173,8 @@ Agent，把需要主人判断的事交给主人，并在授权范围内以主人
     stdio 桥接脚本连到该端口。
 - **流水线**：校验调用方与任务 → 校验授予范围 → 参数 schema 校验 → 解析目标资源 →
   定级与决策 → 执行 / 登记意图待审批 / 拒绝 → 结果净化 → 审计。
-- **授予（grant）**：每个 Worker 的能力集合在配置组合时固定（M2b：Codex 只有
-  `github.issue.read`），由 Kernel 在委派时绑定到该次运行，最小权限。
+- **授予（grant）**：每个 Worker 的能力集合在配置组合时固定（M2b：Codex 只有 GitHub 的
+  三个只读能力），由 Kernel 在委派时绑定到该次运行，最小权限。
 - 接入新外部系统 = 写一个 Provider + 声明能力与定级规则；所有 Agent 自动可用，并自动
   受策略与审计约束。
 
@@ -188,7 +188,7 @@ Agent，把需要主人判断的事交给主人，并在授权范围内以主人
 
   | 能力 | 等级 |
   |---|---|
-  | 拉取仓库快照、读 issue | L0 |
+  | 拉取仓库快照、读 issue、列分支（`github.branches.list`）、搜 PR（`github.pr.list`） | L0 |
   | 新开 `jarvis/<task-id>` 分支并创建 Draft PR | L1，自动执行 |
   | 把 Draft PR 转为 Ready for review | L2，需审批 |
   | 推送到默认/受保护分支、force push、合并 PR、删除分支 | L3，禁止 |
@@ -299,7 +299,9 @@ packages/
 - **M2a**：开放 `auto` 模式；经主人补充后的草稿始终需审批。
 - **M2b**（只读排查）：Worker 接口与 `delegate`、Sandbox（Seatbelt + 八项自检）、Hub MCP
   传输、Codex Worker（app-server；shell 在 Codex 只读模式与外层 Seatbelt 内可用，其余工具
-  面关闭，MCP 只连 Hub）；GitHub 只读部分（白名单仓库快照、`github.issue.read`）。
+  面关闭，MCP 只连 Hub）；GitHub 只读部分（白名单仓库快照、`github.issue.read`、
+  `github.branches.list`、`github.pr.list`；后两者供大脑直接回答分支类问题，PR 搜索会剔除
+  `repo:` 等限定词，结果再按仓库过滤，避免越出白名单）。
 - **M2c**：Draft PR 创建与转 Ready；Hub 的 L2 审批路径（登记意图 → 卡片审批 → 原样执行）；
   Codex 切换为 `workspace-write` 并经 npm registry 安装依赖、跑测试。
 

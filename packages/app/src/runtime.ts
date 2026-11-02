@@ -7,15 +7,17 @@ import { LarkChannel, LarkCli } from '@im-jarvis/channel-lark';
 import { Hub, HubMcpServer, mcpBridgePath } from '@im-jarvis/hub';
 import { eraseCapability, Engine } from '@im-jarvis/kernel';
 import type { Brain, Capability, Channel, EngineConfig, Logger, Store, Worker } from '@im-jarvis/kernel';
-import { GhCli, githubIssueCapability, RepoAllowlist, snapshotRepo } from '@im-jarvis/provider-github';
+import { GhCli, githubBranchesCapability, githubIssueCapability, githubPrCapability, RepoAllowlist, snapshotRepo } from '@im-jarvis/provider-github';
 import { imHistoryCapability } from '@im-jarvis/provider-im';
 import { codexEgressHosts, probeWorkerPath } from '@im-jarvis/sandbox';
 import { CodexLogin, CodexWorker } from '@im-jarvis/worker-codex';
 import type { JarvisConfig } from './config.ts';
 
 /** Capabilities the brain may use; github only when repositories are configured. */
+const githubReadCapabilities = ['github.issue.read', 'github.branches.list', 'github.pr.list'];
+
 export function brainGrant(config: JarvisConfig): string[] {
-  return ['im.history.read', ...(config.github.repos.length > 0 ? ['github.issue.read'] : [])];
+  return ['im.history.read', ...(config.github.repos.length > 0 ? githubReadCapabilities : [])];
 }
 
 /** Resolves a command name against PATH (or returns an absolute path as is). */
@@ -48,7 +50,7 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     brainGrant: brainGrant(config),
     concurrency: 2,
     loopBreaker: { maxReplies: 4, windowMs: 10 * 60_000, pauseMs: 30 * 60_000 },
-    workerGrants: { codex: config.github.repos.length > 0 ? ['github.issue.read'] : [] },
+    workerGrants: { codex: config.github.repos.length > 0 ? githubReadCapabilities : [] },
     repos: config.github.repos,
     maxDelegations: 2,
     workerTimeoutMs: config.codex.timeoutMs,
@@ -79,7 +81,12 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
   ];
   if (config.github.repos.length > 0) {
     const gh = components.gh ?? new GhCli({ path: config.github.ghPath });
-    capabilities.push(eraseCapability(githubIssueCapability({ gh, repos: new RepoAllowlist(config.github.repos) })));
+    const repos = new RepoAllowlist(config.github.repos);
+    capabilities.push(
+      eraseCapability(githubIssueCapability({ gh, repos })),
+      eraseCapability(githubBranchesCapability({ gh, repos })),
+      eraseCapability(githubPrCapability({ gh, repos })),
+    );
   }
   const hub = new Hub({
     capabilities,

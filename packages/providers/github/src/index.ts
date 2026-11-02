@@ -80,6 +80,103 @@ export function githubIssueCapability(options: { gh: GhCli; repos: RepoAllowlist
   };
 }
 
+const keyword = Type.Optional(Type.String({ maxLength: 100, description: '关键字（不区分大小写）；省略则不过滤' }));
+
+const branchParameters = Type.Object(
+  { repo: Type.String({ description: '仓库，格式 owner/repo，必须在白名单内' }), keyword },
+  { additionalProperties: false },
+);
+
+/** `github.branches.list`: branch names (with head SHA), optionally filtered by keyword. */
+export function githubBranchesCapability(options: { gh: GhCli; repos: RepoAllowlist }): Capability<typeof branchParameters> {
+  return {
+    name: 'github.branches.list',
+    description: `列出 GitHub 仓库的分支（只读），可按关键字过滤。回答「某功能在哪个分支」时先用它和 github.pr.list。可用仓库：${options.repos.list.join('、') || '（无）'}`,
+    parameters: branchParameters,
+    risk: (args): RiskLevel => (options.repos.resolve(args.repo) === null ? 3 : 0),
+    targets: (args) => [`github:${args.repo}`],
+    async execute(args, ctx) {
+      const repo = options.repos.resolve(args.repo);
+      if (repo === null) throw new Error('repository not allowed');
+      const stdout = await options.gh.gh(
+        ['api', '--paginate', `repos/${repo}/branches?per_page=100`, '--jq', '.[] | {name: .name, sha: .commit.sha, protected: .protected}'],
+        { signal: ctx.signal },
+      );
+      const branches = stdout.split('\n').filter((line) => line.trim().length > 0).flatMap((line) => {
+        try {
+          const value = JSON.parse(line) as unknown;
+          return isRecord(value) && typeof value.name === 'string'
+            ? [{ name: value.name, sha: typeof value.sha === 'string' ? value.sha.slice(0, 12) : null, protected: value.protected === true }]
+            : [];
+        } catch {
+          return [];
+        }
+      });
+      const needle = args.keyword?.trim().toLowerCase() ?? '';
+      const matched = needle.length === 0 ? branches : branches.filter((branch) => branch.name.toLowerCase().includes(needle));
+      return { total: branches.length, matched: matched.length, branches: matched.slice(0, 100) };
+    },
+  };
+}
+
+const prParameters = Type.Object(
+  {
+    repo: Type.String({ description: '仓库，格式 owner/repo，必须在白名单内' }),
+    keyword,
+    state: Type.Optional(Type.Union([Type.Literal('open'), Type.Literal('closed'), Type.Literal('merged'), Type.Literal('all')], { description: '默认 all' })),
+  },
+  { additionalProperties: false },
+);
+
+/** Plain words only: search qualifiers (`repo:`, `org:` ...) could widen the search beyond the allowlist. */
+export function sanitizeSearch(text: string | undefined): string {
+  return (text ?? '')
+    .split(/\s+/u)
+    .filter((word) => word.length > 0 && !word.includes(':'))
+    .map((word) => word.replace(/["\\]/gu, ''))
+    .filter((word) => word.length > 0)
+    .join(' ')
+    .slice(0, 100);
+}
+
+/** `github.pr.list`: pull requests matching a keyword, with their head and base branches. */
+export function githubPrCapability(options: { gh: GhCli; repos: RepoAllowlist }): Capability<typeof prParameters> {
+  return {
+    name: 'github.pr.list',
+    description: `按关键字搜索 GitHub 仓库的 PR（只读），返回标题、状态、来源分支与目标分支。可用仓库：${options.repos.list.join('、') || '（无）'}`,
+    parameters: prParameters,
+    risk: (args): RiskLevel => (options.repos.resolve(args.repo) === null ? 3 : 0),
+    targets: (args) => [`github:${args.repo}`],
+    async execute(args, ctx) {
+      const repo = options.repos.resolve(args.repo);
+      if (repo === null) throw new Error('repository not allowed');
+      const search = sanitizeSearch(args.keyword);
+      const stdout = await options.gh.gh(
+        ['pr', 'list', '--repo', repo, '--state', args.state ?? 'all', '--limit', '20',
+          ...(search.length === 0 ? [] : ['--search', search]),
+          '--json', 'number,title,state,headRefName,baseRefName,author,updatedAt,url'],
+        { signal: ctx.signal },
+      );
+      const raw = JSON.parse(stdout) as unknown;
+      if (!Array.isArray(raw)) throw new Error('unexpected gh output');
+      const prefix = `https://github.com/${repo}/pull/`.toLowerCase();
+      return raw.filter(isRecord)
+        // Defence in depth: keep only PRs that really belong to the allowlisted repository.
+        .filter((pr) => typeof pr.url === 'string' && pr.url.toLowerCase().startsWith(prefix))
+        .map((pr) => ({
+          number: pr.number,
+          title: clip(pr.title, 300),
+          state: pr.state,
+          head: pr.headRefName,
+          base: pr.baseRefName,
+          author: isRecord(pr.author) ? pr.author.login : null,
+          updatedAt: pr.updatedAt,
+          url: pr.url,
+        }));
+    },
+  };
+}
+
 export interface RepoSnapshot {
   repo: string;
   dir: string;
