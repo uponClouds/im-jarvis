@@ -1,7 +1,7 @@
 import { DeliveryRejectedError } from '@im-jarvis/kernel';
 import type { OwnerCard } from '@im-jarvis/kernel';
 import { describe, expect, it } from 'vitest';
-import { buttonName, escapeMarkdown, renderOwnerCard } from './cards.ts';
+import { buttonName, escapeMarkdown, renderOwnerCard, renderReplyCard } from './cards.ts';
 import { LarkChannel, parseCardAction } from './channel.ts';
 import { LarkApiError, LarkCli, LarkTransportError } from './cli.ts';
 import type { Exec, Spawn } from './cli.ts';
@@ -195,6 +195,11 @@ describe('cards', () => {
     expect(submit).not.toHaveProperty('behaviors');
     const cancel = card.body.elements.find((element) => element.tag === 'button');
     expect(cancel).toHaveProperty('behaviors');
+  });
+
+  it('renders replies at compact width so short messages do not stretch across the chat', () => {
+    const card = renderReplyCard('可以的', 'Reply By Agent') as { config: Record<string, unknown> };
+    expect(card.config.width_mode).toBe('compact');
   });
 });
 

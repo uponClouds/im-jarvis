@@ -122,7 +122,8 @@ export function renderOwnerCard(card: OwnerCard): Record<string, unknown> {
 export function renderReplyCard(text: string, mark: string): Record<string, unknown> {
   return {
     schema: '2.0',
-    config: { update_multi: true, width_mode: 'default' },
+    // Cards do not shrink to their text; compact (~400px) keeps short replies close to a chat bubble.
+    config: { update_multi: true, width_mode: 'compact' },
     body: {
       direction: 'vertical',
       elements: [
