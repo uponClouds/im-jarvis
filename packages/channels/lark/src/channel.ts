@@ -246,6 +246,8 @@ export class LarkChannel implements Channel {
       if (item.p2p_target_type !== undefined && item.p2p_target_type !== 'user') continue;
       if (typeof item.chat_status === 'string' && item.chat_status !== 'normal') continue;
       let name = typeof item.name === 'string' ? item.name.trim() : '';
+      // A private chat is named after the other person: remember it for their messages.
+      if (name !== '' && typeof item.p2p_target_id === 'string') this.#names.set(item.p2p_target_id, { name, at: this.#o.now() });
       if (name === '' && typeof item.p2p_target_id === 'string') name = (await this.#senderName(item.p2p_target_id, signal)) ?? '';
       if (options.onDiscovered(item.chat_id, name === '' ? '私聊' : `与${name}的私聊`)) accepted.push(item.chat_id);
     }
@@ -304,7 +306,43 @@ export class LarkChannel implements Channel {
     return found;
   }
 
+  /**
+   * Fills sender names (mentions → cache → one batched `+messages-mget` →
+   * contacts API) and, for cards Jarvis could not read itself, takes the
+   * text lark-cli renders.
+   */
   async #nameSenders(messages: Message[], signal: AbortSignal): Promise<void> {
+    const now = this.#o.now();
+    for (const message of messages) {
+      for (const mention of message.mentions) if (mention.name !== undefined) this.#names.set(mention.id, { name: mention.name, at: now });
+    }
+    const known = (id: string) => this.#names.get(id)?.name != null;
+    const pick = new Map<string, Message>();
+    for (const message of messages) {
+      if (pick.size >= 50) break;
+      const unnamed = !message.senderIsBot && !known(message.senderId) && ![...pick.values()].some((m) => m.senderId === message.senderId);
+      if (unnamed || message.text === '[卡片消息]') pick.set(message.id, message);
+    }
+    if (pick.size > 0) {
+      try {
+        const data = await this.#o.cli.call(
+          ['im', '+messages-mget', '--as', 'user', '--message-ids', [...pick.keys()].join(','), '--no-reactions', '--format', 'json'],
+          signal,
+        );
+        for (const item of Array.isArray(data.messages) ? data.messages : []) {
+          if (!isRecord(item) || typeof item.message_id !== 'string') continue;
+          const message = pick.get(item.message_id);
+          if (message === undefined) continue;
+          const name = isRecord(item.sender) && typeof item.sender.name === 'string' ? item.sender.name.trim() : '';
+          if (name !== '' && !message.senderIsBot) this.#names.set(message.senderId, { name, at: now });
+          if (message.text === '[卡片消息]' && typeof item.content === 'string' && item.content.trim() !== '' && !item.content.trim().startsWith('{')) {
+            message.text = `[卡片] ${item.content.trim().slice(0, 16_000)}`;
+          }
+        }
+      } catch (error) {
+        this.#o.warn('lark.mget_failed', { error: String(error) });
+      }
+    }
     for (const message of messages) {
       // Bots are not in the contact directory.
       const name = message.senderIsBot ? '机器人' : await this.#senderName(message.senderId, signal);

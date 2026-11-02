@@ -6,7 +6,7 @@ import { LarkChannel, parseCardAction } from './channel.ts';
 import { LarkApiError, LarkCli, LarkTransportError } from './cli.ts';
 import type { Exec, Spawn } from './cli.ts';
 import { nodeSpawn, stderrSummary } from './cli.ts';
-import { normalizeMessage, parseHistoryPage } from './normalize.ts';
+import { cardText, normalizeMessage, parseHistoryPage } from './normalize.ts';
 
 const owner = 'ou_test_owner';
 
@@ -87,6 +87,36 @@ describe('normalize', () => {
   it('counts malformed items and validates pagination', () => {
     expect(parseHistoryPage({ items: [raw, { message_id: 'x' }], has_more: false })).toMatchObject({ rejected: 1, nextPageToken: null });
     expect(() => parseHistoryPage({ items: [], has_more: true })).toThrow(/pagination/);
+  });
+});
+
+describe('cardText', () => {
+  it('reads the simplified card form returned by message history', () => {
+    const content = { title: 'PR #929 评论', elements: [[{ tag: 'text', text: '验收范围：' }, { tag: 'a', text: '查看 PR', href: 'https://example.invalid/929' }], [{ tag: 'at', user_name: '主人' }, { tag: 'text', text: ' 请确认' }]] };
+    expect(cardText(content)).toBe('PR #929 评论\n验收范围：\n查看 PR\n@主人\n请确认');
+  });
+
+  it('reads Card 2.0 and skips callback values, URLs and styling', () => {
+    const content = {
+      schema: '2.0',
+      header: { title: { tag: 'plain_text', content: '部署通知' }, template: 'blue' },
+      body: { elements: [
+        { tag: 'markdown', content: '**服务**已上线' },
+        { tag: 'column_set', columns: [{ tag: 'column', elements: [{ tag: 'div', text: { tag: 'lark_md', content: '版本 1.2.3' } }] }] },
+        { tag: 'button', text: { tag: 'plain_text', content: '回滚' }, behaviors: [{ type: 'callback', value: { secret: 'do-not-read' } }], url: 'https://example.invalid/x' },
+        { tag: 'img', img_key: 'img_v3_x' },
+      ] },
+    };
+    const text = cardText(content);
+    expect(text).toBe('部署通知\n**服务**已上线\n版本 1.2.3\n回滚\n[图片]');
+    expect(text).not.toContain('do-not-read');
+    expect(text).not.toContain('example.invalid');
+  });
+
+  it('turns interactive messages into readable requests', () => {
+    const raw = { message_id: 'om_c', chat_id: 'oc_test_dm', msg_type: 'interactive', create_time: '1', sender: { id: 'ou_test_a', sender_type: 'user' }, body: { content: JSON.stringify({ title: '标题', elements: [[{ tag: 'text', text: '正文' }]] }) } };
+    expect(normalizeMessage(raw)?.text).toBe('[卡片] 标题\n正文');
+    expect(normalizeMessage({ ...raw, body: { content: '{}' } })?.text).toBe('[卡片消息]');
   });
 });
 
@@ -207,6 +237,28 @@ describe('LarkChannel', () => {
     const threadCall = t.calls.find((call) => call.join(' ').includes('"container_id_type":"thread"'));
     expect(threadCall?.join(' ')).not.toContain('start_time');
     expect(t.calls.filter((call) => call.join(' ').includes('"container_id_type":"thread"'))).toHaveLength(1);
+  });
+
+  it('names senders from mentions and a batched mget, and takes rendered text for unreadable cards', async () => {
+    const t = channel((args) => {
+      if (args.includes('/open-apis/im/v1/messages')) {
+        return ok({ items: [
+          { message_id: 'om_1', chat_id: 'oc_test_dm', msg_type: 'interactive', create_time: '1000', sender: { id: 'ou_test_sammy', sender_type: 'user' }, body: { content: '{}' } },
+          { message_id: 'om_2', chat_id: 'oc_test_dm', msg_type: 'text', create_time: '1001', sender: { id: 'ou_test_sammy', sender_type: 'user' }, body: { content: '{"text":"@_user_1 好"}' }, mentions: [{ key: '@_user_1', id: 'ou_test_c', name: '同事丙' }] },
+          { message_id: 'om_3', chat_id: 'oc_test_dm', msg_type: 'text', create_time: '1002', sender: { id: 'ou_test_c', sender_type: 'user' }, body: { content: '{"text":"收到"}' } },
+        ], has_more: false });
+      }
+      if (args.includes('+messages-mget')) {
+        return ok({ messages: [{ message_id: 'om_1', sender: { name: 'Sammy Shi' }, content: 'PR #929 验收范围：只验收登录模块' }] });
+      }
+      return { stdout: '{"ok":false,"error":{"code":99991672,"message":"no permission"}}', failed: true };
+    });
+    const messages = await t.instance.history({ conversationId: 'oc_test_dm', sinceMs: 0, signal });
+    expect(messages.map((m) => m.senderName)).toEqual(['Sammy Shi', 'Sammy Shi', '同事丙']);
+    expect(messages[0]?.text).toBe('[卡片] PR #929 验收范围：只验收登录模块');
+    const mget = t.calls.find((call) => call.includes('+messages-mget'));
+    expect(mget?.[mget.indexOf('--message-ids') + 1]).toBe('om_1');
+    expect(t.calls.filter((call) => call.join(' ').includes('/open-apis/contact/'))).toEqual([]);
   });
 
   it('discovers recently active private chats and polls them', async () => {

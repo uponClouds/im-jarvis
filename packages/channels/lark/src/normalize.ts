@@ -55,6 +55,61 @@ function withMentionNames(text: string, mentions: readonly { key: string; name?:
   return result;
 }
 
+const skippedCardKeys = new Set(['value', 'behaviors', 'url', 'multi_url', 'href', 'icon', 'img_key', 'image_key', 'config', 'confirm', 'style', 'template']);
+const textTags = new Set(['text', 'plain_text', 'lark_md', 'markdown', 'md', 'a', 'note', 'div']);
+
+/**
+ * Readable text of an interactive card, whatever the shape (Card 1.0, 2.0, or
+ * the simplified form the history API returns): titles, text, markdown,
+ * link text and @mentions, in document order. Callback values, URLs and
+ * styling are skipped.
+ */
+export function cardText(content: unknown): string {
+  const lines: string[] = [];
+  const push = (text: unknown) => {
+    if (typeof text !== 'string') return;
+    const trimmed = text.trim();
+    if (trimmed.length > 0 && lines.at(-1) !== trimmed) lines.push(trimmed);
+  };
+  const walk = (node: unknown, depth: number): void => {
+    if (depth > 30 || lines.length > 500) return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+    if (!isRecord(node)) return;
+    const tag = typeof node.tag === 'string' ? node.tag : '';
+    if (tag === 'at') {
+      push(`@${nonempty(node.user_name) ?? nonempty(node.name) ?? '成员'}`);
+      return;
+    }
+    if (tag === 'img' || tag === 'image') {
+      push('[图片]');
+      return;
+    }
+    if (textTags.has(tag)) {
+      push(typeof node.content === 'string' ? node.content : node.text);
+      if (typeof node.text === 'object') walk(node.text, depth + 1);
+    }
+    for (const [key, value] of Object.entries(node)) {
+      if (skippedCardKeys.has(key)) continue;
+      if (key === 'title' || key === 'subtitle') {
+        if (typeof value === 'string') push(value);
+        else walk(value, depth + 1);
+        continue;
+      }
+      if (typeof value === 'string') {
+        // Only text-bearing fields; never IDs, tags or keys.
+        if ((key === 'content' || key === 'text') && !textTags.has(tag)) push(value);
+        continue;
+      }
+      walk(value, depth + 1);
+    }
+  };
+  walk(content, 0);
+  return lines.join('\n').slice(0, maxText);
+}
+
 function messageText(type: string, raw: Record<string, unknown>, mentions: { key: string; name?: string }[]): string | null {
   const content = decodedContent(raw);
   if (type === 'post') return postText(content);
@@ -64,7 +119,10 @@ function messageText(type: string, raw: Record<string, unknown>, mentions: { key
   }
   if (type === 'image') return '[图片]';
   if (type === 'file') return '[文件]';
-  if (type === 'interactive') return '[卡片消息]';
+  if (type === 'interactive') {
+    const text = cardText(content);
+    return text.length === 0 ? '[卡片消息]' : `[卡片] ${withMentionNames(text, mentions)}`;
+  }
   return null;
 }
 
