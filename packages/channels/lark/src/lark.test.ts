@@ -209,6 +209,23 @@ describe('LarkChannel', () => {
 });
 
 describe('nodeSpawn', () => {
+  it('keeps stdin open so consumers that exit on EOF keep streaming', async () => {
+    const controller = new AbortController();
+    // Mimics `lark-cli event consume`: exits on stdin EOF, emits an event a moment later.
+    const script = "process.stdin.on('end', () => process.exit(0)); process.stdin.resume(); setTimeout(() => console.log('event'), 100);";
+    const received: string[] = [];
+    for await (const line of nodeSpawn(process.execPath, ['-e', script], { env: {}, signal: controller.signal })) {
+      received.push(line);
+      controller.abort();
+    }
+    expect(received).toEqual(['event']);
+  });
+
+  it('reports a stream that ends on its own as an error', async () => {
+    const lines = nodeSpawn(process.execPath, ['-e', "console.log('x')"], { env: {}, signal: new AbortController().signal });
+    await expect((async () => { for await (const line of lines) void line; })()).rejects.toThrow(/exited unexpectedly/);
+  });
+
   it('turns a missing executable into a stream error instead of crashing', async () => {
     const lines = nodeSpawn('jarvis-test-missing-binary', [], { env: { PATH: '' }, signal: new AbortController().signal });
     await expect((async () => { for await (const line of lines) void line; })()).rejects.toThrow(/ENOENT/);

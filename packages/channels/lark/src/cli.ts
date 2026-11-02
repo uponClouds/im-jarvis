@@ -38,22 +38,32 @@ export const nodeExec: Exec = async (file, args, options) =>
     });
   });
 
+/**
+ * Streams stdout lines of a long-running command. stdin stays open as a pipe:
+ * `lark-cli event consume` exits as soon as its stdin reaches EOF.
+ */
 export const nodeSpawn: Spawn = async function* (file, args, options) {
-  const child = spawn(file, [...args], { env: options.env, signal: options.signal, shell: false, stdio: ['ignore', 'pipe', 'ignore'] });
+  const child = spawn(file, [...args], { env: options.env, signal: options.signal, shell: false, stdio: ['pipe', 'pipe', 'ignore'] });
   const lines = createInterface({ input: child.stdout });
   let failure: Error | null = null;
   // Without a listener a failed spawn would crash the whole process.
   child.on('error', (error) => {
-    failure = error;
+    if (!options.signal.aborted) failure = error;
     lines.close();
   });
+  child.stdin.on('error', () => {});
   try {
     for await (const line of lines) yield line;
   } finally {
     lines.close();
+    child.stdin.end();
     if (child.exitCode === null && failure === null) child.kill();
   }
   if (failure !== null) throw failure;
+  if (!options.signal.aborted) {
+    const code = child.exitCode ?? await new Promise<number | null>((resolve) => child.once('exit', (exitCode) => resolve(exitCode)));
+    throw new Error(`stream exited unexpectedly (code ${String(code)})`);
+  }
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
