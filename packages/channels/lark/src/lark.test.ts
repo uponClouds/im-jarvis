@@ -5,7 +5,7 @@ import { buttonName, escapeMarkdown, renderOwnerCard } from './cards.ts';
 import { LarkChannel, parseCardAction } from './channel.ts';
 import { LarkApiError, LarkCli, LarkTransportError } from './cli.ts';
 import type { Exec, Spawn } from './cli.ts';
-import { nodeSpawn } from './cli.ts';
+import { nodeSpawn, stderrSummary } from './cli.ts';
 import { normalizeMessage, parseHistoryPage } from './normalize.ts';
 
 const owner = 'ou_test_owner';
@@ -247,6 +247,50 @@ describe('LarkChannel', () => {
     expect(calls.some((call) => call.join(' ').includes('oc_test_family') && call.includes('/open-apis/im/v1/messages'))).toBe(false);
   });
 
+  it('backs off reconnecting a failing event stream and logs the reason with the next delay', async () => {
+    const delays: number[] = [];
+    const warnings: Record<string, unknown>[] = [];
+    const controller = new AbortController();
+    let streams = 0;
+    const cli = new LarkCli({
+      path: 'lark-cli',
+      exec: async () => ({ stdout: JSON.stringify({ ok: true, data: { items: [], has_more: false } }), failed: false, reason: '' }),
+      spawn: async function* (_file, args) {
+        if (args[2] !== 'im.message.receive_v1') {
+          await new Promise((resolve) => controller.signal.addEventListener('abort', resolve, { once: true }));
+          return;
+        }
+        streams += 1;
+        yield* [];
+        throw new Error('stream exited unexpectedly (code 1): missing scope');
+      },
+    });
+    const instance = new LarkChannel({
+      cli,
+      ownerId: owner,
+      conversations: [],
+      replyMark: 'Agent Reply',
+      cursors: { get: () => null, set: () => {} },
+      now: () => 0,
+      warn: (event, data) => { if (event === 'lark.stream_failed') warnings.push(data ?? {}); },
+      reconnectMs: 5_000,
+      maxReconnectMs: 20_000,
+      pollIntervalMs: 1_000_000,
+      sleep: async (ms, signal) => {
+        if (ms !== 1_000_000) delays.push(ms);
+        if (delays.length >= 5) controller.abort();
+        await Promise.resolve();
+        if (ms === 1_000_000) await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+      },
+    });
+    const iterator = instance.events(controller.signal)[Symbol.asyncIterator]();
+    void iterator.next();
+    await new Promise((resolve) => controller.signal.addEventListener('abort', resolve, { once: true }));
+    expect(delays.slice(0, 5)).toEqual([5_000, 10_000, 20_000, 20_000, 20_000]);
+    expect(warnings[0]).toMatchObject({ stream: 'im.message.receive_v1', retryInSeconds: 5, error: expect.stringContaining('missing scope') });
+    expect(streams).toBeGreaterThanOrEqual(5);
+  });
+
   it('reports API refusals as definite delivery failures', async () => {
     const t = channel(() => ({ stdout: '{"ok":false,"error":{"code":1}}', failed: true }));
     await expect(t.instance.reply({ conversationId: 'oc_test_dm', text: 'x', idempotencyKey: 'k', signal }))
@@ -294,6 +338,18 @@ describe('LarkChannel', () => {
 });
 
 describe('nodeSpawn', () => {
+  it('says why a stream died, from the tail of its stderr', async () => {
+    const script = "console.error('checking preconditions'); console.error('missing scope: im:message.p2p_msg:readonly'); process.exit(1)";
+    const lines = nodeSpawn(process.execPath, ['-e', script], { env: {}, signal: new AbortController().signal });
+    await expect((async () => { for await (const line of lines) void line; })())
+      .rejects.toThrow('stream exited unexpectedly (code 1): checking preconditions | missing scope: im:message.p2p_msg:readonly');
+  });
+
+  it('summarizes stderr to the last three lines, at most 300 characters', () => {
+    expect(stderrSummary('a\n\nb\nc\nd\n')).toBe('b | c | d');
+    expect(stderrSummary('x'.repeat(500)).length).toBe(300);
+  });
+
   it('keeps stdin open so consumers that exit on EOF keep streaming', async () => {
     const controller = new AbortController();
     // Mimics `lark-cli event consume`: exits on stdin EOF, emits an event a moment later.

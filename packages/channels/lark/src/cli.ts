@@ -42,8 +42,18 @@ export const nodeExec: Exec = async (file, args, options) =>
  * Streams stdout lines of a long-running command. stdin stays open as a pipe:
  * `lark-cli event consume` exits as soon as its stdin reaches EOF.
  */
+/** Last few stderr lines, single-spaced and capped: enough to say why a stream died. */
+export function stderrSummary(tail: string): string {
+  return tail.split('\n').map((line) => line.trim()).filter(Boolean).slice(-3).join(' | ').slice(-300);
+}
+
 export const nodeSpawn: Spawn = async function* (file, args, options) {
-  const child = spawn(file, [...args], { env: options.env, signal: options.signal, shell: false, stdio: ['pipe', 'pipe', 'ignore'] });
+  const child = spawn(file, [...args], { env: options.env, signal: options.signal, shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
+  // stderr is only kept as a short rolling tail, used when the stream fails.
+  let stderrTail = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk: string) => { stderrTail = `${stderrTail}${chunk}`.slice(-2_048); });
+  const closed = new Promise<number | null>((resolve) => child.once('close', (code) => resolve(code)));
   const lines = createInterface({ input: child.stdout });
   let failure: Error | null = null;
   // Without a listener a failed spawn would crash the whole process.
@@ -61,8 +71,9 @@ export const nodeSpawn: Spawn = async function* (file, args, options) {
   }
   if (failure !== null) throw failure;
   if (!options.signal.aborted) {
-    const code = child.exitCode ?? await new Promise<number | null>((resolve) => child.once('exit', (exitCode) => resolve(exitCode)));
-    throw new Error(`stream exited unexpectedly (code ${String(code)})`);
+    const code = await closed;
+    const reason = stderrSummary(stderrTail);
+    throw new Error(`stream exited unexpectedly (code ${String(code)})${reason === '' ? '' : `: ${reason}`}`);
   }
 };
 

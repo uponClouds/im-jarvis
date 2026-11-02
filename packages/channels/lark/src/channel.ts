@@ -21,8 +21,9 @@ export interface LarkChannelOptions {
   pollIntervalMs?: number;
   overlapMs?: number;
   initialLookbackMs?: number;
-  /** Delay before re-opening an event stream that ended. */
+  /** First delay before re-opening an event stream that ended; doubles up to `maxReconnectMs`. */
   reconnectMs?: number;
+  maxReconnectMs?: number;
   /**
    * Watch every private chat: each cycle lists the most recently active ones
    * (Lark pushes no event for user-to-user chats) and polls the top `topK`.
@@ -154,20 +155,35 @@ export class LarkChannel implements Channel {
       }
     };
 
+    // Reconnects with exponential backoff (5 s doubling up to 5 min); a stream
+    // that delivered events or stayed up for a minute counts as healthy again.
     const streamLoop = async (args: string[], onLine: (line: string) => void) => {
+      const base = this.#o.reconnectMs ?? 5_000;
+      const max = this.#o.maxReconnectMs ?? 5 * 60_000;
+      let delay = base;
       while (!signal.aborted) {
+        const startedAt = this.#o.now();
+        let delivered = false;
         try {
-          for await (const line of this.#o.cli.stream(args, signal)) onLine(line);
+          for await (const line of this.#o.cli.stream(args, signal)) {
+            delivered = true;
+            onLine(line);
+          }
         } catch (error) {
-          if (!signal.aborted) this.#o.warn('lark.stream_failed', { stream: args[2], error: String(error) });
+          if (!signal.aborted) {
+            if (delivered || this.#o.now() - startedAt >= 60_000) delay = base;
+            this.#o.warn('lark.stream_failed', { stream: args[2], error: String(error), retryInSeconds: Math.round(delay / 1_000) });
+          }
         }
-        await sleep(this.#o.reconnectMs ?? 5_000, signal);
+        await sleep(delay, signal);
+        delay = Math.min(delay * 2, max);
       }
     };
 
     void pollLoop();
     void streamLoop(
-      ['event', 'consume', 'im.message.receive_v1', '--as', 'bot', '--jq', '{chat_id,message_id,create_time,thread_id}'],
+      // --quiet: stderr then only carries failures, which is all the error tail should contain.
+      ['event', 'consume', 'im.message.receive_v1', '--as', 'bot', '--quiet', '--jq', '{chat_id,message_id,create_time,thread_id}'],
       (line) => {
         const hint = asRecord(line);
         if (hint !== null && typeof hint.chat_id === 'string' && this.#watched.has(hint.chat_id)) {
@@ -180,7 +196,7 @@ export class LarkChannel implements Channel {
       },
     );
     void streamLoop(
-      ['event', 'consume', 'card.action.trigger', '--as', 'bot', '--jq',
+      ['event', 'consume', 'card.action.trigger', '--as', 'bot', '--quiet', '--jq',
         '{event_id,operator_id,message_id,action_tag,action_value,action_name,form_value}'],
       (line) => {
         const action = parseCardAction(line);
