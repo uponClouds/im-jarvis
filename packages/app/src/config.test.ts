@@ -45,7 +45,10 @@ github:
 `);
     expect(config.codex).toMatchObject({ enabled: true, binary: '/opt/codex', authFile: '/Users/example/.codex/auth.json', timeoutMs: 600_000, allowFakeIp: true });
     expect(config.github.repos).toEqual(['example/app']);
+    expect(config.codex.packageRegistries).toEqual(['registry.npmjs.org']);
+    expect(config.github.autoDraftRepos).toEqual([]);
     expect(() => parseConfig(`${minimal}\ngithub: { repos: ['not a repo'] }\n`)).toThrow(/github.repos/);
+    expect(() => parseConfig(`${minimal}\ngithub: { repos: [example/app], auto_draft_repos: [example/other] }\n`)).toThrow(/不在 github.repos/);
     expect(() => parseConfig(`${minimal}\nworkers: { codex: { auth_file: relative/auth.json } }\n`)).toThrow(/绝对路径/);
   });
 

@@ -181,6 +181,8 @@ export interface RepoSnapshot {
   repo: string;
   dir: string;
   head: string;
+  /** The default branch that was cloned. */
+  branch: string;
 }
 
 /**
@@ -205,6 +207,11 @@ export async function snapshotRepo(input: {
   });
   const remotes = (await input.gh.git(input.dir, ['remote'], input.signal)).split('\n').map((line) => line.trim()).filter(Boolean);
   for (const remote of remotes) await input.gh.git(input.dir, ['remote', 'remove', remote], input.signal);
+  // Read before any worker touches the clone, so this git never sees worker-written config.
   const head = (await input.gh.git(input.dir, ['rev-parse', 'HEAD'], input.signal)).trim();
-  return { repo, dir: input.dir, head };
+  const branch = (await input.gh.git(input.dir, ['rev-parse', '--abbrev-ref', 'HEAD'], input.signal)).trim();
+  return { repo, dir: input.dir, head, branch };
 }
+
+export { githubDraftPrCapability, githubPrReadyCapability, normalizeBranchName } from './pr.ts';
+export type { ChangeSource } from './pr.ts';

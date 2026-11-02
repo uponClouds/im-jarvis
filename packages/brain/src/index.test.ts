@@ -122,7 +122,13 @@ describe('PiBrain delegation', () => {
       repos: ['example/app'],
     });
     expect(tools).toEqual(['delegate']);
-    expect(decision).toEqual({ kind: 'delegate', worker: 'codex', brief: '查 500', repo: 'example/app', summary: 's' });
+    expect(decision).toEqual({ kind: 'delegate', worker: 'codex', mode: 'investigate', brief: '查 500', repo: 'example/app', summary: 's' });
+  });
+
+  it('passes fix mode through', async () => {
+    const { faux, brain } = harness();
+    faux.setResponses([fauxAssistantMessage([fauxToolCall('delegate', { worker: 'codex', mode: 'fix', brief: 'b', repo: 'example/app', summary: 's' })], { stopReason: 'toolUse' })]);
+    expect(await brain.run({ ...input(), canDelegate: true, workers: [{ name: 'codex', description: 'd' }] })).toMatchObject({ kind: 'delegate', mode: 'fix' });
   });
 
   it('treats an omitted repo as none', async () => {

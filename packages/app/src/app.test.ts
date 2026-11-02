@@ -116,7 +116,7 @@ github: { repos: [example/app] }
 workers: { codex: { enabled: true } }
 `);
     const github = ['github.issue.read', 'github.branches.list', 'github.pr.list'];
-    expect(brainGrant(withRepos)).toEqual(['im.history.read', ...github]);
+    expect(brainGrant(withRepos)).toEqual(['im.history.read', ...github, 'github.pr.ready']);
     expect(engineConfig(withRepos)).toMatchObject({ workerGrants: { codex: github }, repos: ['example/app'], maxDelegations: 2 });
     expect(engineConfig(config).workerGrants).toEqual({ codex: [] });
   });

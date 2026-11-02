@@ -101,11 +101,22 @@ export class DeliveryRejectedError extends Error {
 // ---------------------------------------------------------------------------
 // Capabilities (implemented by providers, enforced by the hub).
 
+export interface CapabilityIntent {
+  capability: string;
+  args: unknown;
+  targets: string[];
+  level: RiskLevel;
+  /** Human-readable account of the exact call, shown on the approval card. */
+  description: string;
+}
+
 export interface CapabilityContext {
   taskId: string;
   conversationId: string;
-  caller: 'brain' | 'worker';
+  caller: 'brain' | 'worker' | 'kernel';
   signal: AbortSignal;
+  /** Registers an L2 call for owner approval; returns the approval ID. Absent: L2 calls are just refused. */
+  requestApproval?: (intent: CapabilityIntent) => Promise<string>;
 }
 
 export interface Capability<S extends TSchema = TSchema> {
@@ -116,6 +127,8 @@ export interface Capability<S extends TSchema = TSchema> {
   risk(args: Static<S>, ctx: CapabilityContext): RiskLevel;
   /** Human-readable targets, used in audit and approval cards. */
   targets(args: Static<S>, ctx: CapabilityContext): string[];
+  /** Plain-text account of the call for approval cards; defaults to the targets. */
+  describe?(args: Static<S>): string;
   execute(args: Static<S>, ctx: CapabilityContext): Promise<unknown>;
 }
 
@@ -127,7 +140,7 @@ export function eraseCapability<S extends TSchema>(capability: Capability<S>): C
 export type CapabilityResult =
   | { status: 'ok'; data: unknown }
   | { status: 'denied'; reason: string }
-  | { status: 'pending_approval'; reason: string }
+  | { status: 'pending_approval'; reason: string; approvalId?: string }
   | { status: 'error'; reason: string };
 
 export interface CapabilityDescriptor {
@@ -149,13 +162,38 @@ export function capabilityToolName(capability: string): string {
 
 export interface CapabilityHub {
   session(ctx: CapabilityContext, grant: readonly string[]): CapabilitySession;
+  /** Runs a call the owner approved: schema and risk are checked again, L3 is still refused. */
+  executeApproved(ctx: CapabilityContext, name: string, args: unknown): Promise<CapabilityResult>;
 }
 
 // ---------------------------------------------------------------------------
 // Workers: specialist agents that run sandboxed and only report back.
 
+/** One file of a proposed change; `content` is base64, null means deleted. */
+export interface ChangeFile {
+  path: string;
+  mode: '100644' | '100755';
+  content: string | null;
+}
+
+/** Code changes a worker proposes; turned into a Draft PR on the trusted side. */
+export interface ProposedChange {
+  repo: string;
+  baseBranch: string;
+  baseSha: string;
+  branch: string;
+  title: string;
+  body: string;
+  files: ChangeFile[];
+  /** Review hints such as `ci_config`, `lockfile`; `secret` means the change must not be submitted. */
+  flags: string[];
+}
+
+export type WorkerMode = 'investigate' | 'fix';
+
 export interface WorkerTask {
   taskId: string;
+  mode: WorkerMode;
   /** Written by the brain; untrusted like everything derived from messages. */
   brief: string;
   /** Allowlisted repository to snapshot into the workspace, if any. */
@@ -169,7 +207,7 @@ export interface Worker {
   /** Shown to the brain so it knows when to delegate. */
   readonly description: string;
   /** Resolves with a plain-text report; throws on failure (including a failed sandbox self-test). */
-  run(task: WorkerTask): Promise<{ report: string }>;
+  run(task: WorkerTask): Promise<{ report: string; change?: ProposedChange }>;
 }
 
 // ---------------------------------------------------------------------------
@@ -210,7 +248,7 @@ export type BrainDecision =
   | { kind: 'ask_owner'; question: string; summary: string }
   | { kind: 'notify_owner'; notice: string; summary: string }
   | { kind: 'ignore'; summary: string }
-  | { kind: 'delegate'; worker: string; brief: string; repo: string | null; summary: string };
+  | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string };
 
 export interface Brain {
   run(input: BrainInput): Promise<BrainDecision>;

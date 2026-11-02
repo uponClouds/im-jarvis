@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmod, copyFile, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, cp, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { buildSeatbeltProfile } from './profile.ts';
 import type { SeatbeltProfileInput } from './profile.ts';
 
@@ -16,6 +16,10 @@ export interface TaskSandbox {
   /** A host file outside the sandbox that the worker must not be able to read. */
   readonly canaryPath: string;
   stage(source: string, options?: { name?: string; executable?: boolean }): Promise<string>;
+  /** Copies a whole directory (symlinks resolved) into the runtime. */
+  stageDir(source: string, name: string): Promise<string>;
+  /** Writes a small file (e.g. a launcher script) into the runtime. */
+  writeRuntimeFile(name: string, content: string, executable: boolean): Promise<string>;
   writeProfile(input: Omit<SeatbeltProfileInput, 'runtimeRoot' | 'taskWorkspace'>): Promise<void>;
   destroy(): Promise<void>;
 }
@@ -44,6 +48,18 @@ export async function createTaskSandbox(): Promise<TaskSandbox> {
       const target = join(runtimeRoot, options.name ?? basename(source));
       await copyFile(await realpath(source), target);
       await chmod(target, options.executable === true ? 0o755 : 0o644);
+      return target;
+    },
+    async stageDir(source, name) {
+      const target = join(runtimeRoot, name);
+      await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+      await cp(await realpath(source), target, { recursive: true, dereference: true });
+      return target;
+    },
+    async writeRuntimeFile(name, content, executable) {
+      const target = join(runtimeRoot, name);
+      await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+      await writeFile(target, content, { mode: executable ? 0o755 : 0o644 });
       return target;
     },
     async writeProfile(input) {

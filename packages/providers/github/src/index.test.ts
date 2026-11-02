@@ -94,11 +94,12 @@ describe('snapshotRepo', () => {
     try {
       const { gh, calls } = fakeGh((file, args) => {
         if (file === 'git' && args.includes('remote') && args.length === 3) return { stdout: 'origin\nupstream\n' };
+        if (file === 'git' && args.includes('--abbrev-ref')) return { stdout: 'main\n' };
         if (file === 'git' && args.includes('rev-parse')) return { stdout: 'abc123\n' };
         return {};
       });
       const snapshot = await snapshotRepo({ gh, repos: new RepoAllowlist(['example/app']), repo: 'example/app', dir });
-      expect(snapshot).toEqual({ repo: 'example/app', dir, head: 'abc123' });
+      expect(snapshot).toEqual({ repo: 'example/app', dir, head: 'abc123', branch: 'main' });
       expect(calls[0]?.args).toEqual(['repo', 'clone', 'example/app', dir, '--no-upstream', '--', '--depth', '50', '--single-branch', '--no-tags']);
       expect(calls.filter((c) => c.args.includes('remove')).map((c) => c.args.at(-1))).toEqual(['origin', 'upstream']);
     } finally {

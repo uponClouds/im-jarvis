@@ -74,6 +74,7 @@ export const emptyHub: CapabilityHub = {
     capabilities: [],
     invoke: async () => ({ status: 'denied', reason: 'no capabilities' }),
   }),
+  executeApproved: async () => ({ status: 'denied', reason: 'no capabilities' }),
 };
 
 /**

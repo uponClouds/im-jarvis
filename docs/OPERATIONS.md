@@ -84,6 +84,19 @@ Jarvis 遇到需要看代码的问题时，可以把它交给 Codex 在沙箱里
 如果自检里网络一项失败，而你的系统代理使用 fake-IP 模式，可把 `workers.codex.allow_fake_ip`
 设为 `true` 后重试。Codex 升级后（当前实测版本 0.162.1）请重新运行 `selftest`。
 
+## 让 Codex 修复并开 Draft PR（M2c）
+
+对方明确要求修复、且仓库在 `github.repos` 里时，大脑可以用修复模式委派 Codex：Codex 在沙箱里
+改代码、经 npm registry 装依赖跑测试，Jarvis 在沙箱外核对改动后开 Draft PR。
+
+- 分支名有实际含义，例如 `fix/agent-runtime-bug`；重名时自动加 `-2`。
+- 默认开 Draft PR 前要你在「操作审批」卡片上同意（卡片列出分支、文件与审查标记）。如果你确认
+  某个仓库的 Draft PR 不会触发带 secrets 的 CI，可以把它加入 `github.auto_draft_repos`，之后
+  无审查标记的修改会自动开 Draft PR。
+- 改动 CI、锁文件、依赖声明时一律要审批；疑似含密钥的改动会被拦截，不能审批放行。
+- 转为 Ready for review 总是需要你审批；合并永远由你在 GitHub 上完成。
+- `pnpm jarvis selftest` 同时检查修复模式用到的 npm / corepack 能否在沙箱内运行。
+
 ## 手机上暂停 / 恢复
 
 Jarvis 启动后会通过 Bot 私聊发一张「Jarvis 控制面板」卡片，按钮在「暂停 Jarvis」和「恢复」之间切换。

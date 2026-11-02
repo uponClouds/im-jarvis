@@ -1,5 +1,5 @@
 import { hashOf } from './canonical.ts';
-import type { ApprovalRecord, ApprovalStatus, ClarifyPayload, ReplyPayload } from './store.ts';
+import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, ReplyPayload } from './store.ts';
 import type { CardAction, OwnerCard, RiskLevel } from './types.ts';
 
 export type CardVerb = 'approve' | 'reject' | 'answer' | 'cancel';
@@ -7,6 +7,7 @@ export type CardVerb = 'approve' | 'reject' | 'answer' | 'cancel';
 const verbsByKind: Record<ApprovalRecord['kind'], readonly CardVerb[]> = {
   reply: ['approve', 'reject'],
   clarify: ['answer', 'cancel'],
+  action: ['approve', 'reject'],
 };
 
 export const clarifyInputName = 'owner_answer';
@@ -25,6 +26,11 @@ export function replyHash(input: {
 
 export function clarifyHash(input: { taskId: string; question: string }): string {
   return hashOf({ kind: 'clarify', ...input });
+}
+
+/** Binds an action approval to the exact capability call (R4). */
+export function actionHash(input: { taskId: string; capability: string; args: unknown }): string {
+  return hashOf({ kind: 'action', taskId: input.taskId, capability: input.capability, args: input.args });
 }
 
 /**
@@ -100,6 +106,29 @@ export function buildClarifyCard(
       { label: '不处理', style: 'default', value: buttonValue(approval, 'cancel') },
     ],
     footnote: '补充内容只用于拟稿，最终回复仍需你审批。',
+  };
+}
+
+export function buildActionApprovalCard(
+  approval: Pick<ApprovalRecord, 'id' | 'nonce'>,
+  payload: ActionPayload,
+  label: ConversationLabel,
+): OwnerCard {
+  const level = payload.level as RiskLevel;
+  return {
+    title: `操作审批 · ${label.name}`,
+    tone: 'warning',
+    sections: [
+      { label: `${label.requester} 的请求`, text: label.requestPreview },
+      { label: '待执行操作', text: payload.description },
+      { label: '目标', text: payload.targets.join('\n') || '（无）' },
+      { label: '风险', text: riskLabel[level] },
+    ],
+    buttons: [
+      { label: '同意执行', style: 'primary', value: buttonValue(approval, 'approve') },
+      { label: '拒绝', style: 'default', value: buttonValue(approval, 'reject') },
+    ],
+    footnote: `同意后 Jarvis 将原样执行上述操作，不会做任何改动。审批编号 ${approval.id.slice(0, 8)}`,
   };
 }
 

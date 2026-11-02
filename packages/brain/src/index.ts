@@ -39,6 +39,9 @@ const decisionTools = {
   ignore: Type.Object({ summary }, { additionalProperties: false }),
   delegate: Type.Object({
     worker: Type.String({ minLength: 1, maxLength: 64, description: '要委派的助手名称' }),
+    mode: Type.Optional(Type.Union([Type.Literal('investigate'), Type.Literal('fix')], {
+      description: 'investigate：只读排查（默认）；fix：修改代码并开 Draft PR，需指定仓库，仅在对方明确需要修复时使用',
+    })),
     brief: Type.String({ minLength: 1, maxLength: 4_000, description: '交给助手的任务说明：要查什么、已知线索、希望得到什么结论' }),
     repo: Type.Optional(Type.String({ maxLength: 200, description: '需要阅读的仓库（owner/repo，必须在可用列表中）；不需要代码时省略' })),
     summary,
@@ -90,6 +93,7 @@ export class PiBrain implements Brain {
         ? [this.#decisionTool('delegate', async (args) => decide({
           kind: 'delegate',
           worker: args.worker,
+          mode: args.mode ?? 'investigate',
           brief: args.brief,
           repo: args.repo === undefined || args.repo.trim().length === 0 ? null : args.repo.trim(),
           summary: args.summary,

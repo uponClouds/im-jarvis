@@ -1,4 +1,6 @@
 import {
+  actionHash,
+  buildActionApprovalCard,
   buildClarifyCard,
   buildControlCard,
   buildNoticeCard,
@@ -10,17 +12,20 @@ import {
   verifyCardAction,
 } from './approval.ts';
 import type { ConversationLabel } from './approval.ts';
+import { hashOf } from './canonical.ts';
 import { buildContext } from './context.ts';
 import { assessReply, decideReply, sanitizeDraft } from './policy.ts';
 import { KeyedRunner } from './queue.ts';
 import { redact } from './redact.ts';
-import type { ApprovalRecord, ApprovalStatus, ClarifyPayload, ReplyPayload, Store, TaskRecord } from './store.ts';
+import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, ReplyPayload, Store, TaskRecord } from './store.ts';
 import {
   DeliveryRejectedError,
 } from './types.ts';
 import type {
   Brain,
   BrainDecision,
+  CapabilityIntent,
+  ProposedChange,
   Worker,
   CapabilityHub,
   CardAction,
@@ -286,8 +291,12 @@ export class Engine {
     for (const approval of store.pendingApprovals()) {
       if (now < approval.expiresAt) continue;
       if (store.resolveApproval(approval.id, 'expired', now)) {
-        store.updateTask(approval.taskId, { state: 'done', outcome: 'approval_expired' }, now);
         store.audit('approval.expired', approval.taskId, { kind: approval.kind }, now);
+        if (approval.kind !== 'action') {
+          store.updateTask(approval.taskId, { state: 'done', outcome: 'approval_expired' }, now);
+        } else {
+          this.#actionDecided(approval, `[未批准] 主人没有在有效期内批准：${(approval.payload as ActionPayload | null)?.description ?? '操作'}`);
+        }
       }
     }
     for (const approval of store.unsyncedApprovals()) await this.#syncCard(approval);
@@ -356,7 +365,10 @@ export class Engine {
     if (task !== null && task.state === 'waiting_owner') {
       if (fresh.length === 0) return;
       // New messages change the situation: earlier drafts and questions are stale.
-      for (const approval of store.pendingApprovals(task.id)) store.resolveApproval(approval.id, 'superseded', now);
+      for (const approval of store.pendingApprovals(task.id)) {
+        // Owner-approved operations stand on their own; only drafts and questions go stale.
+        if (approval.kind !== 'action') store.resolveApproval(approval.id, 'superseded', now);
+      }
     }
     if (task === null) {
       if (fresh.length === 0) return;
@@ -387,7 +399,13 @@ export class Engine {
     });
     const signal = this.#abort.signal;
     const capabilities = this.#d.hub.session(
-      { taskId: task.id, conversationId: task.conversationId, caller: 'brain', signal },
+      {
+        taskId: task.id,
+        conversationId: task.conversationId,
+        caller: 'brain',
+        signal,
+        requestApproval: async (intent) => await this.#requestActionApproval(task.id, intent, false),
+      },
       config.brainGrant,
     );
 
@@ -543,8 +561,9 @@ export class Engine {
     const used = store.workerRuns(task.id).length;
     const refusal = worker === undefined ? `没有名为 ${decision.worker} 的助手`
       : repo === undefined ? `仓库 ${decision.repo ?? ''} 不在白名单内`
-        : used >= config.maxDelegations ? `已达到每个任务最多 ${config.maxDelegations} 次委派的上限`
-          : null;
+        : decision.mode === 'fix' && repo === null ? '修复代码需要指定仓库'
+          : used >= config.maxDelegations ? `已达到每个任务最多 ${config.maxDelegations} 次委派的上限`
+            : null;
     if (worker === undefined || repo === undefined || refusal !== null) {
       store.updateTask(task.id, { state: 'done', outcome: 'delegate_refused' }, now);
       store.audit('worker.refused', task.id, { worker: decision.worker, reason: refusal }, now);
@@ -557,8 +576,8 @@ export class Engine {
     const runId = this.#d.newId();
     store.insertWorkerRun({ id: runId, taskId: task.id, worker: worker.name, repo, brief: decision.brief, createdAt: now });
     store.updateTask(task.id, { state: 'working', outcome: 'delegated' }, now);
-    store.audit('worker.started', task.id, { worker: worker.name, repo, brief: decision.brief }, now);
-    await this.#notify(`已委派 ${worker.name} · ${conversation.name}`, [
+    store.audit('worker.started', task.id, { worker: worker.name, mode: decision.mode, repo, brief: decision.brief }, now);
+    await this.#notify(`已委派 ${worker.name}${decision.mode === 'fix' ? ' 修复' : ' 排查'} · ${conversation.name}`, [
       { label: `${label.requester} 的请求`, text: label.requestPreview },
       { label: '委派说明', text: decision.brief },
       ...(repo === null ? [] : [{ label: '代码', text: repo }]),
@@ -572,12 +591,17 @@ export class Engine {
     );
     const done = (async () => {
       try {
-        const result = await worker.run({ taskId: task.id, brief: decision.brief, repo, capabilities, signal });
+        const result = await worker.run({ taskId: task.id, mode: decision.mode, brief: decision.brief, repo, capabilities, signal });
         const report = [...result.report].slice(0, 8_000).join('');
         store.finishWorkerRun(runId, { status: 'succeeded', report }, this.#d.now());
-        store.audit('worker.succeeded', task.id, { worker: worker.name, report }, this.#d.now());
-        store.updateTask(task.id, { state: 'open' }, this.#d.now());
-        if (!isPaused(store)) this.#runner.request(task.conversationId);
+        store.audit('worker.succeeded', task.id, { worker: worker.name, report, change: result.change === undefined ? 0 : result.change.files.length }, this.#d.now());
+        const waiting = result.change !== undefined && decision.mode === 'fix'
+          ? await this.#submitChange(task, result.change, conversation, label)
+          : false;
+        if (!waiting) {
+          store.updateTask(task.id, { state: 'open' }, this.#d.now());
+          if (!isPaused(store)) this.#runner.request(task.conversationId);
+        }
       } catch (error) {
         const reason = signal.aborted ? (controller.signal.aborted ? '已被暂停' : this.#abort.signal.aborted ? 'Jarvis 正在停止' : '超时')
           : [...String(error instanceof Error ? error.message : error)].slice(0, 300).join('');
@@ -598,13 +622,83 @@ export class Engine {
     this.#workerRuns.set(runId, { controller, done });
   }
 
+  /**
+   * Turns a worker's change into a Draft PR through the hub. Returns true when
+   * the owner must approve first (the task then waits for that decision).
+   */
+  async #submitChange(task: TaskRecord, change: ProposedChange, conversation: WatchedConversation, label: ConversationLabel): Promise<boolean> {
+    const { store } = this.#d;
+    const now = this.#d.now();
+    if (change.flags.includes('secret')) {
+      store.appendWorkerReport(task.id, '[提交结果] 修改中疑似包含密钥，Jarvis 拒绝提交，未创建 PR。');
+      store.audit('change.refused', task.id, { reason: 'secret' }, now);
+      await this.#notify(`已拦截代码提交 · ${conversation.name}`, [
+        { label: `${label.requester} 的请求`, text: label.requestPreview },
+        { text: '助手的修改中疑似包含密钥，Jarvis 不会提交，也不能审批放行。' },
+      ], 'danger');
+      return false;
+    }
+    const changeId = this.#d.newId();
+    const contentHash = hashOf(change);
+    store.insertChange(changeId, task.id, contentHash, change, now);
+    store.audit('change.proposed', task.id, { repo: change.repo, branch: change.branch, files: change.files.length, flags: change.flags }, now);
+    const session = this.#d.hub.session(
+      {
+        taskId: task.id,
+        conversationId: task.conversationId,
+        caller: 'kernel',
+        signal: this.#abort.signal,
+        requestApproval: async (intent) => await this.#requestActionApproval(task.id, intent, true),
+      },
+      ['github.draft_pr.create'],
+    );
+    const result = await session.invoke('github.draft_pr.create', { change_id: changeId, content_hash: contentHash });
+    if (result.status === 'pending_approval') return true;
+    store.appendWorkerReport(task.id, result.status === 'ok'
+      ? `[Draft PR 已创建] ${JSON.stringify(result.data)}`
+      : `[Draft PR 未创建] ${result.reason}`);
+    return false;
+  }
+
+  /** Registers an L2 capability call as an owner approval; deduplicated by its hash. */
+  async #requestActionApproval(taskId: string, intent: CapabilityIntent, resumeTask: boolean): Promise<string> {
+    const { store } = this.#d;
+    const task = store.getTask(taskId);
+    if (task === null) throw new Error('unknown task');
+    const hash = actionHash({ taskId, capability: intent.capability, args: intent.args });
+    const existing = store.pendingApprovals(taskId).find((approval) => approval.hash === hash);
+    if (existing !== undefined) return existing.id;
+    const payload: ActionPayload = {
+      capability: intent.capability,
+      args: intent.args,
+      targets: intent.targets,
+      level: intent.level,
+      description: intent.description,
+      resumeTask,
+    };
+    return await this.#requestApproval(task, 'action', hash, payload, this.#labelFor(task, store.taskMessages(task.id)), resumeTask);
+  }
+
+  /** Records the outcome of an action approval and, if the task waited for it, wakes the brain. */
+  #actionDecided(approval: ApprovalRecord, note: string): void {
+    const { store } = this.#d;
+    const payload = approval.payload as ActionPayload | null;
+    store.appendWorkerReport(approval.taskId, note);
+    if (payload?.resumeTask !== true) return;
+    const task = store.getTask(approval.taskId);
+    if (task === null || task.state !== 'waiting_owner') return;
+    store.updateTask(task.id, { state: 'open' }, this.#d.now());
+    if (!isPaused(store)) this.#runner.request(task.conversationId);
+  }
+
   async #requestApproval(
     task: TaskRecord,
     kind: ApprovalRecord['kind'],
     hash: string,
-    payload: ReplyPayload | ClarifyPayload,
+    payload: ReplyPayload | ClarifyPayload | ActionPayload,
     label: ConversationLabel,
-  ): Promise<void> {
+    blocksTask = true,
+  ): Promise<string> {
     const { store, config } = this.#d;
     const now = this.#d.now();
     const approval: Omit<ApprovalRecord, 'cardMessageId' | 'cardSynced' | 'decidedAt' | 'status'> = {
@@ -619,12 +713,18 @@ export class Engine {
     };
     store.transaction(() => {
       store.insertApproval(approval);
-      store.updateTask(task.id, { state: 'waiting_owner' }, now);
+      if (blocksTask) store.updateTask(task.id, { state: 'waiting_owner' }, now);
     });
-    store.audit('approval.requested', task.id, { kind, level: kind === 'reply' ? (payload as ReplyPayload).level : null }, now);
+    store.audit('approval.requested', task.id, {
+      kind,
+      level: kind === 'clarify' ? null : (payload as ReplyPayload | ActionPayload).level,
+      ...(kind === 'action' ? { capability: (payload as ActionPayload).capability } : {}),
+    }, now);
     const card = kind === 'reply'
       ? buildReplyApprovalCard(approval, payload as ReplyPayload, label)
-      : buildClarifyCard(approval, payload as ClarifyPayload, label);
+      : kind === 'clarify'
+        ? buildClarifyCard(approval, payload as ClarifyPayload, label)
+        : buildActionApprovalCard(approval, payload as ActionPayload, label);
     try {
       const sent = await this.#d.channel.sendOwnerCard({ card, idempotencyKey: approval.id, signal: this.#abort.signal });
       store.setApprovalCard(approval.id, sent.messageId);
@@ -634,13 +734,15 @@ export class Engine {
       const failedAt = this.#d.now();
       store.resolveApproval(approval.id, 'cancelled', failedAt);
       store.markApprovalSynced(approval.id);
-      store.updateTask(task.id, { state: 'done', outcome: 'card_failed' }, failedAt);
+      if (blocksTask) store.updateTask(task.id, { state: 'done', outcome: 'card_failed' }, failedAt);
       store.audit('approval.card_failed', task.id, { kind }, failedAt);
+      const what = kind === 'reply' ? '回复审批' : kind === 'clarify' ? '补充信息' : '操作审批';
       await this.#notify(`需要你亲自处理 · ${label.name}`, [
         { label: `${label.requester} 的请求`, text: label.requestPreview },
-        { text: `Jarvis 无法发送${kind === 'reply' ? '回复审批' : '补充信息'}卡片，这条请求已取消，请直接在会话中处理。` },
+        { text: `Jarvis 无法发送${what}卡片，${kind === 'action' ? '该操作不会执行' : '这条请求已取消'}，请直接处理。` },
       ], 'danger');
     }
+    return approval.id;
   }
 
   // -- owner actions ---------------------------------------------------------
@@ -674,6 +776,10 @@ export class Engine {
     const task = store.getTask(approval.taskId);
     if (task === null) return;
 
+    if (approval.kind === 'action') {
+      await this.#decideAction(approval, verdict.verb === 'approve', now);
+      return;
+    }
     switch (verdict.verb) {
       case 'approve': {
         const payload = approval.payload as ReplyPayload | null;
@@ -721,6 +827,36 @@ export class Engine {
         return;
       }
     }
+  }
+
+  /** Executes exactly the approved call through the hub, or records the refusal (R4). */
+  async #decideAction(approval: ApprovalRecord, approved: boolean, now: number): Promise<void> {
+    const { store } = this.#d;
+    const payload = approval.payload as ActionPayload | null;
+    const task = store.getTask(approval.taskId);
+    if (payload === null || task === null) return;
+    if (actionHash({ taskId: task.id, capability: payload.capability, args: payload.args }) !== approval.hash) {
+      store.audit('card.rejected', task.id, { reason: 'payload_mismatch' }, now);
+      return;
+    }
+    if (!store.resolveApproval(approval.id, approved ? 'approved' : 'rejected', now)) return;
+    store.audit(approved ? 'approval.approved' : 'approval.rejected', task.id, { kind: 'action', capability: payload.capability }, now);
+    if (!approved) {
+      await this.#syncCard(store.getApproval(approval.id) ?? approval);
+      this.#actionDecided(approval, `[主人拒绝] ${payload.description}`);
+      return;
+    }
+    const result = await this.#d.hub.executeApproved(
+      { taskId: task.id, conversationId: task.conversationId, caller: 'kernel', signal: this.#abort.signal },
+      payload.capability,
+      payload.args,
+    );
+    const outcome = result.status === 'ok'
+      ? `已执行：${[...JSON.stringify(result.data ?? null)].slice(0, 300).join('')}`
+      // No automatic retry (R6): the owner checks and decides.
+      : `执行失败（${result.reason}），Jarvis 不会自动重试，请到目标系统确认`;
+    await this.#syncCard(store.getApproval(approval.id) ?? approval, outcome);
+    this.#actionDecided(approval, `[已批准操作] ${payload.description}：${outcome}`);
   }
 
   // -- delivery --------------------------------------------------------------
@@ -809,7 +945,9 @@ export class Engine {
       ? buildNoticeCard(label.name, [{ text: '（内容已过保留期）' }])
       : approval.kind === 'reply'
         ? buildReplyApprovalCard(approval, approval.payload as ReplyPayload, label)
-        : buildClarifyCard(approval, approval.payload as ClarifyPayload, label);
+        : approval.kind === 'clarify'
+          ? buildClarifyCard(approval, approval.payload as ClarifyPayload, label)
+          : buildActionApprovalCard(approval, approval.payload as ActionPayload, label);
     try {
       await this.#d.channel.updateOwnerCard({
         messageId: approval.cardMessageId,

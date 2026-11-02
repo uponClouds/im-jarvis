@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -115,13 +115,21 @@ describe('CodexWorker', () => {
     };
   }
 
-  function worker(overrides: { observations?: (r: ProbeRequest) => ProbeObservations; reply?: string } = {}) {
+  function worker(overrides: { observations?: (r: ProbeRequest) => ProbeObservations; reply?: string; edit?: (cwd: string) => void; toolsFail?: boolean } = {}) {
     const fakeBinary = join(dir, 'codex');
     writeFileSync(fakeBinary, '#!/bin/sh\n');
     writeFileSync(join(dir, 'auth.json'), 'synthetic-login');
     const revoke = vi.fn();
     const launches: { command: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv }[] = [];
-    const snapshot = vi.fn(async () => ({ head: 'abcdef1234567890' }));
+    const proxyHosts: string[][] = [];
+    const modules = join(dir, 'node_modules');
+    mkdirSync(join(modules, 'npm', 'bin'), { recursive: true });
+    writeFileSync(join(modules, 'npm', 'bin', 'npm-cli.js'), '');
+    const snapshot = vi.fn(async (_repo: string, dir: string) => {
+      mkdirSync(join(dir, 'src'), { recursive: true });
+      writeFileSync(join(dir, 'src', 'login.ts'), 'old');
+      return { head: 'abcdef1234567890', branch: 'main' };
+    });
     const instance = new CodexWorker({
       codexBinary: fakeBinary,
       nodeBinary: fakeBinary,
@@ -134,23 +142,30 @@ describe('CodexWorker', () => {
       probeScript: fakeBinary,
       snapshot,
       timeoutMs: 2_000,
-      createProxy: () => ({ start: async () => 'http://127.0.0.1:40001', stop: async () => {} }),
+      createProxy: (hosts) => {
+        proxyHosts.push([...hosts]);
+        return { start: async () => 'http://127.0.0.1:40001', stop: async () => {} };
+      },
+      packageRegistries: ['registry.npmjs.org'],
+      nodeModulesDir: modules,
       runSandboxed: async (_profile, _command, args) => {
+        if (args[0] === '--version') return { exitCode: overrides.toolsFail === true ? 1 : 0, timedOut: false };
         const request = JSON.parse(readFileSync(args[1] ?? '', 'utf8')) as ProbeRequest;
         await writeFile(args[2] ?? '', JSON.stringify((overrides.observations ?? goodObservations)(request)));
         return { exitCode: 0, timedOut: false };
       },
       connect: (launch) => {
         launches.push(launch);
+        overrides.edit?.(launch.cwd);
         return new FakeAppServer(overrides.reply ?? JSON.stringify({ summary: '空指针在 src/a.ts:12' }));
       },
     });
-    return { instance, revoke, launches, snapshot };
+    return { instance, revoke, launches, snapshot, proxyHosts };
   }
 
   it('self-tests, snapshots the repo, runs Codex under sandbox-exec and returns its summary', async () => {
     const t = worker();
-    const result = await t.instance.run({ taskId: 't1', brief: '排查崩溃', repo: 'example/app', capabilities, signal: new AbortController().signal });
+    const result = await t.instance.run({ taskId: 't1', mode: 'investigate', brief: '排查崩溃', repo: 'example/app', capabilities, signal: new AbortController().signal });
     expect(result).toEqual({ report: '空指针在 src/a.ts:12' });
     expect(t.snapshot).toHaveBeenCalledWith('example/app', expect.stringMatching(/workspace\/repo$/u), expect.anything());
     const launch = t.launches[0];
@@ -164,7 +179,7 @@ describe('CodexWorker', () => {
 
   it('refuses to start Codex when the self-test fails', async () => {
     const t = worker({ observations: (r) => ({ ...goodObservations(r), proxyDisallowed: 'allowed' }) });
-    await expect(t.instance.run({ taskId: 't1', brief: 'b', repo: null, capabilities, signal: new AbortController().signal }))
+    await expect(t.instance.run({ taskId: 't1', mode: 'investigate', brief: 'b', repo: null, capabilities, signal: new AbortController().signal }))
       .rejects.toBeInstanceOf(SandboxSelfTestFailed);
     expect(t.launches).toEqual([]);
     expect(t.snapshot).not.toHaveBeenCalled();
@@ -181,9 +196,40 @@ describe('CodexWorker', () => {
     expect(ok.launches).toEqual([]);
   });
 
+  it('checks in the self-test that the staged package tools start in the sandbox', async () => {
+    expect((await worker().instance.selfTest({ fix: true })).tools).toEqual([{ name: 'npm', ok: true }]);
+    expect((await worker({ toolsFail: true }).instance.selfTest({ fix: true })).tools).toEqual([{ name: 'npm', ok: false }]);
+  });
+
   it('rejects reports that are not the expected JSON', async () => {
     const t = worker({ reply: 'just text' });
-    await expect(t.instance.run({ taskId: 't1', brief: 'b', repo: null, capabilities, signal: new AbortController().signal })).rejects.toThrow(/valid JSON/);
+    await expect(t.instance.run({ taskId: 't1', mode: 'investigate', brief: 'b', repo: null, capabilities, signal: new AbortController().signal })).rejects.toThrow(/valid JSON/);
+  });
+
+  it('fix mode: write sandbox, registry egress, staged npm, and a change collected against the pre-run manifest', async () => {
+    const t = worker({
+      edit: (cwd) => writeFileSync(join(cwd, 'src', 'login.ts'), 'fixed'),
+      reply: JSON.stringify({ summary: '已修复，测试通过', change: { branch: 'fix/login-null-check', title: 'Fix login null check', body: 'b', files: ['src/login.ts'] } }),
+    });
+    const result = await t.instance.run({ taskId: 't1', mode: 'fix', brief: '修复', repo: 'example/app', capabilities, signal: new AbortController().signal });
+    expect(t.proxyHosts[0]).toEqual(['chatgpt.com', 'registry.npmjs.org']);
+    expect(t.launches[0]?.env.COREPACK_HOME).toMatch(/\.corepack$/u);
+    expect(result.report).toBe('已修复，测试通过');
+    expect(result.change).toMatchObject({ repo: 'example/app', baseBranch: 'main', baseSha: 'abcdef1234567890', branch: 'fix/login-null-check', flags: [] });
+    expect(result.change?.files.map((f) => [f.path, Buffer.from(f.content ?? '', 'base64').toString()])).toEqual([['src/login.ts', 'fixed']]);
+  });
+
+  it('fix mode without edits reports why nothing was submitted', async () => {
+    const t = worker({ reply: JSON.stringify({ summary: '改不了', change: { branch: 'fix/x', title: 't', body: '', files: ['src/login.ts'] } }) });
+    const result = await t.instance.run({ taskId: 't1', mode: 'fix', brief: '修复', repo: 'example/app', capabilities, signal: new AbortController().signal });
+    expect(result.change).toBeUndefined();
+    expect(result.report).toContain('[未提交修改] 没有实际改动');
+  });
+
+  it('investigate mode keeps registries closed', async () => {
+    const t = worker();
+    await t.instance.run({ taskId: 't1', mode: 'investigate', brief: 'b', repo: null, capabilities, signal: new AbortController().signal });
+    expect(t.proxyHosts[0]).toEqual(['chatgpt.com']);
   });
 
   it('frames the brief as data in the prompt', () => {

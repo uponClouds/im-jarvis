@@ -51,10 +51,32 @@ describe('Hub', () => {
     const session = h.session(ctx, ['c0', 'c1', 'c2', 'c3']);
     expect(await session.invoke('c0', { n: 1 })).toEqual({ status: 'ok', data: 'r0' });
     expect(await session.invoke('c1', { n: 1 })).toEqual({ status: 'ok', data: 'r1' });
-    expect(await session.invoke('c2', { n: 1 })).toEqual({ status: 'pending_approval', reason: 'owner_approval_required' });
+    expect(await session.invoke('c2', { n: 1 })).toEqual({ status: 'denied', reason: 'owner_approval_required' });
     expect(await session.invoke('c3', { n: 1 })).toEqual({ status: 'denied', reason: 'forbidden' });
     expect(executions[2]).not.toHaveBeenCalled();
     expect(executions[3]).not.toHaveBeenCalled();
+  });
+
+  it('registers L2 calls for owner approval with a description of the exact call', async () => {
+    const execute = vi.fn(async () => 'done');
+    const write = { ...capability('w', 2, execute), describe: (args: { n: number }) => `写入第 ${args.n} 项` } as Capability;
+    const { hub: h } = hub([write]);
+    const requestApproval = vi.fn(async () => 'approval-1');
+    const session = h.session({ ...ctx, requestApproval }, ['w']);
+    expect(await session.invoke('w', { n: 3 })).toEqual({ status: 'pending_approval', reason: 'owner_approval_required', approvalId: 'approval-1' });
+    expect(requestApproval).toHaveBeenCalledWith({ capability: 'w', args: { n: 3 }, targets: ['target'], level: 2, description: '写入第 3 项' });
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('executes approved calls after re-checking schema and risk; L3 stays forbidden', async () => {
+    const execute = vi.fn(async () => 'done');
+    const { hub: h, audit } = hub([capability('w', 2, execute), capability('x', 3, execute)]);
+    expect(await h.executeApproved(ctx, 'w', { n: 1 })).toEqual({ status: 'ok', data: 'done' });
+    expect(await h.executeApproved(ctx, 'w', { n: 0 })).toEqual({ status: 'denied', reason: 'invalid_approved_call' });
+    expect(await h.executeApproved(ctx, 'x', { n: 1 })).toEqual({ status: 'denied', reason: 'forbidden' });
+    expect(await h.executeApproved(ctx, 'missing', { n: 1 })).toEqual({ status: 'denied', reason: 'invalid_approved_call' });
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(audit).toHaveBeenCalledWith('capability.executed', 't1', expect.objectContaining({ approved: true }));
   });
 
   it('treats a capability that cannot classify its call as forbidden', async () => {

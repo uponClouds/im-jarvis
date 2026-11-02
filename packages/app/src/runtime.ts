@@ -6,8 +6,17 @@ import { resolveModel, PiBrain } from '@im-jarvis/brain';
 import { LarkChannel, LarkCli } from '@im-jarvis/channel-lark';
 import { Hub, HubMcpServer, mcpBridgePath } from '@im-jarvis/hub';
 import { eraseCapability, Engine } from '@im-jarvis/kernel';
-import type { Brain, Capability, Channel, EngineConfig, Logger, Store, Worker } from '@im-jarvis/kernel';
-import { GhCli, githubBranchesCapability, githubIssueCapability, githubPrCapability, RepoAllowlist, snapshotRepo } from '@im-jarvis/provider-github';
+import type { Brain, Capability, Channel, EngineConfig, Logger, ProposedChange, Store, Worker } from '@im-jarvis/kernel';
+import {
+  GhCli,
+  githubBranchesCapability,
+  githubDraftPrCapability,
+  githubIssueCapability,
+  githubPrCapability,
+  githubPrReadyCapability,
+  RepoAllowlist,
+  snapshotRepo,
+} from '@im-jarvis/provider-github';
 import { imHistoryCapability } from '@im-jarvis/provider-im';
 import { codexEgressHosts, probeWorkerPath } from '@im-jarvis/sandbox';
 import { CodexLogin, CodexWorker } from '@im-jarvis/worker-codex';
@@ -16,8 +25,9 @@ import type { JarvisConfig } from './config.ts';
 /** Capabilities the brain may use; github only when repositories are configured. */
 const githubReadCapabilities = ['github.issue.read', 'github.branches.list', 'github.pr.list'];
 
+/** The brain may also ask for `github.pr.ready`, which is always L2 (owner approval). */
 export function brainGrant(config: JarvisConfig): string[] {
-  return ['im.history.read', ...(config.github.repos.length > 0 ? githubReadCapabilities : [])];
+  return ['im.history.read', ...(config.github.repos.length > 0 ? [...githubReadCapabilities, 'github.pr.ready'] : [])];
 }
 
 /** Resolves a command name against PATH (or returns an absolute path as is). */
@@ -86,6 +96,16 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
       eraseCapability(githubIssueCapability({ gh, repos })),
       eraseCapability(githubBranchesCapability({ gh, repos })),
       eraseCapability(githubPrCapability({ gh, repos })),
+      eraseCapability(githubDraftPrCapability({
+        gh,
+        repos,
+        autoDraftRepos: config.github.autoDraftRepos,
+        changes: (id) => {
+          const stored = store.getChange(id);
+          return stored === null ? null : { contentHash: stored.contentHash, change: stored.payload as ProposedChange };
+        },
+      })),
+      eraseCapability(githubPrReadyCapability({ gh, repos })),
     );
   }
   const hub = new Hub({
@@ -137,6 +157,7 @@ export function createCodexWorker(config: JarvisConfig, hub: { port: number; ser
     probeScript: probeWorkerPath,
     snapshot: async (repo, dir, signal) => await snapshotRepo({ gh, repos, repo, dir, signal }),
     timeoutMs: config.codex.timeoutMs,
+    packageRegistries: config.codex.packageRegistries,
     onSelfTest: (report) => {
       store.audit('sandbox.selftest', null, { passed: report.passed, failed: report.checks.filter((c) => !c.ok).map((c) => c.id) }, Date.now());
       if (!report.passed) log.warn('sandbox.selftest_failed', { failed: report.checks.filter((c) => !c.ok).map((c) => c.id) });

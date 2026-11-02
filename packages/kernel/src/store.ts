@@ -16,7 +16,7 @@ export interface TaskRecord {
   outcome: string | null;
 }
 
-export type ApprovalKind = 'reply' | 'clarify';
+export type ApprovalKind = 'reply' | 'clarify' | 'action';
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled' | 'superseded';
 
 export interface ReplyPayload {
@@ -34,6 +34,16 @@ export interface ClarifyPayload {
   summary: string;
 }
 
+export interface ActionPayload {
+  capability: string;
+  args: unknown;
+  targets: string[];
+  level: number;
+  description: string;
+  /** Re-think the task once the owner decides (the task waits meanwhile). */
+  resumeTask: boolean;
+}
+
 export interface ApprovalRecord {
   id: string;
   taskId: string;
@@ -42,7 +52,7 @@ export interface ApprovalRecord {
   hash: string;
   nonce: string;
   /** Null once purged by retention. */
-  payload: ReplyPayload | ClarifyPayload | null;
+  payload: ReplyPayload | ClarifyPayload | ActionPayload | null;
   cardMessageId: string | null;
   cardSynced: boolean;
   createdAt: number;
@@ -161,6 +171,15 @@ const migrations: readonly string[] = [
     finished_at INTEGER
   );
   CREATE INDEX worker_runs_task ON worker_runs (task_id, status);
+  `,
+  `
+  CREATE TABLE changes (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks (id),
+    content_hash TEXT NOT NULL,
+    payload TEXT,
+    created_at INTEGER NOT NULL
+  );
   `,
 ];
 
@@ -632,6 +651,25 @@ export class Store {
     );
   }
 
+  /** Adds a note (e.g. an approved action's outcome) to the task's latest worker report. */
+  appendWorkerReport(taskId: string, note: string): void {
+    const latest = this.#get("SELECT id FROM worker_runs WHERE task_id = ? AND status = 'succeeded' ORDER BY created_at DESC LIMIT 1", taskId);
+    if (latest === undefined) return;
+    this.#run("UPDATE worker_runs SET report = COALESCE(report, '') || ? WHERE id = ?", `\n\n${note}`, String(latest.id));
+  }
+
+  // -- proposed changes ------------------------------------------------------
+
+  insertChange(id: string, taskId: string, contentHash: string, payload: unknown, now: number): void {
+    this.#run('INSERT INTO changes (id, task_id, content_hash, payload, created_at) VALUES (?, ?, ?, ?, ?)', id, taskId, contentHash, JSON.stringify(payload), now);
+  }
+
+  getChange(id: string): { taskId: string; contentHash: string; payload: unknown } | null {
+    const row = this.#get('SELECT * FROM changes WHERE id = ?', id);
+    if (row === undefined || typeof row.payload !== 'string') return null;
+    return { taskId: String(row.task_id), contentHash: String(row.content_hash), payload: JSON.parse(row.payload) as unknown };
+  }
+
   workerRuns(taskId: string): WorkerRunRecord[] {
     return this.#all('SELECT * FROM worker_runs WHERE task_id = ? ORDER BY created_at ASC', taskId).map(toWorkerRun);
   }
@@ -666,6 +704,7 @@ export class Store {
       this.#run("UPDATE approvals SET payload = NULL WHERE created_at < ? AND status != 'pending'", cutoff);
       this.#run("UPDATE tasks SET owner_notes = '[]' WHERE updated_at < ? AND state IN ('done', 'failed')", cutoff);
       this.#run("UPDATE worker_runs SET brief = NULL, report = NULL, error = NULL WHERE created_at < ? AND status != 'running'", cutoff);
+      this.#run('UPDATE changes SET payload = NULL WHERE created_at < ?', cutoff);
       this.#run('DELETE FROM processed_events WHERE at < ?', cutoff);
     });
   }

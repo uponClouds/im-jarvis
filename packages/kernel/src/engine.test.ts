@@ -5,7 +5,7 @@ import type { EngineConfig } from './engine.ts';
 import { Store } from './store.ts';
 import { FakeChannel, emptyHub, fakeSecrets, makeMessage } from './testing.ts';
 import { DeliveryRejectedError } from './types.ts';
-import type { Brain, BrainDecision, BrainInput, CardAction, Worker, WorkerTask } from './types.ts';
+import type { Brain, BrainDecision, BrainInput, CapabilityContext, CapabilityHub, CardAction, ProposedChange, Worker, WorkerTask } from './types.ts';
 
 const owner = 'ou_test_owner';
 const dm = 'oc_test_dm';
@@ -38,7 +38,7 @@ const reply = (draft: string, extra: Partial<Extract<BrainDecision, { kind: 'rep
   ...extra,
 });
 
-function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfig> = {}, workers: Worker[] = []) {
+function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfig> = {}, workers: Worker[] = [], hub: CapabilityHub = emptyHub) {
   let clock = 10_000;
   let ids = 0;
   const store = Store.open(':memory:');
@@ -48,7 +48,7 @@ function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfi
     store,
     channel,
     brain,
-    hub: emptyHub,
+    hub,
     workers,
     now: () => clock,
     newId: () => `id${(ids += 1)}`,
@@ -451,7 +451,7 @@ class FakeWorker implements Worker {
 }
 
 const delegate = (extra: Partial<Extract<BrainDecision, { kind: 'delegate' }>> = {}): BrainDecision => ({
-  kind: 'delegate', worker: 'codex', brief: '查一下登录接口为什么 500', repo: 'example/app', summary: '需要看代码', ...extra,
+  kind: 'delegate', worker: 'codex', mode: 'investigate', brief: '查一下登录接口为什么 500', repo: 'example/app', summary: '需要看代码', ...extra,
 });
 
 describe('Engine delegation', () => {
@@ -581,5 +581,133 @@ describe('Engine control card', () => {
     pause(t.store, 0);
     await t.engine.tick();
     expect(t.channel.updates.at(-1)?.card.buttons[0]?.label).toBe('恢复');
+  });
+});
+
+/** A hub whose draft-PR call is L1 (runs) or L2 (asks the owner), recording what it was asked to do. */
+class ScriptedHub implements CapabilityHub {
+  readonly calls: { caller: string; name: string; args: unknown }[] = [];
+  readonly executed: { name: string; args: unknown }[] = [];
+  draftLevel: 1 | 2 = 1;
+  executeResult: { status: 'ok'; data: unknown } | { status: 'error'; reason: string } = { status: 'ok', data: { number: 12, url: 'https://example.invalid/pull/12', branch: 'fix/login-null-check' } };
+
+  session(ctx: CapabilityContext) {
+    return {
+      capabilities: [],
+      invoke: async (name: string, args: unknown) => {
+        this.calls.push({ caller: ctx.caller, name, args });
+        if (name === 'github.draft_pr.create' && this.draftLevel === 1) return { status: 'ok' as const, data: { number: 12, url: 'https://example.invalid/pull/12', branch: 'fix/login-null-check' } };
+        if (ctx.requestApproval === undefined) return { status: 'denied' as const, reason: 'no approvals' };
+        const approvalId = await ctx.requestApproval({ capability: name, args, targets: ['github:example/app'], level: 2, description: `执行 ${name}` });
+        return { status: 'pending_approval' as const, reason: 'owner_approval_required', approvalId };
+      },
+    };
+  }
+
+  async executeApproved(_ctx: CapabilityContext, name: string, args: unknown) {
+    this.executed.push({ name, args });
+    return this.executeResult;
+  }
+}
+
+const change = (flags: string[] = []): ProposedChange => ({
+  repo: 'example/app', baseBranch: 'main', baseSha: 'abc', branch: 'fix/login-null-check', title: '修复登录空指针', body: 'b',
+  files: [{ path: 'src/login.ts', mode: '100644', content: Buffer.from('x').toString('base64') }], flags,
+});
+
+class FixingWorker implements Worker {
+  readonly name = 'codex';
+  readonly description = 'd';
+  readonly tasks: WorkerTask[] = [];
+  readonly #change: ProposedChange | undefined;
+  constructor(proposed: ProposedChange | undefined) { this.#change = proposed; }
+  async run(task: WorkerTask) {
+    this.tasks.push(task);
+    return this.#change === undefined ? { report: '已定位' } : { report: '已修复并跑过测试', change: this.#change };
+  }
+}
+
+describe('Engine fixes and action approvals', () => {
+  const fix = (extra: Partial<Extract<BrainDecision, { kind: 'delegate' }>> = {}) => delegate({ mode: 'fix', brief: '修复登录 500', ...extra });
+
+  it('opens a Draft PR right away when the hub allows it, then re-thinks with the PR in the report', async () => {
+    const hub = new ScriptedHub();
+    const worker = new FixingWorker(change());
+    const t = setup([fix(), reply('已提 PR')], {}, [worker], hub);
+    await t.receive('om_1');
+    await t.engine.idle();
+    expect(worker.tasks[0]?.mode).toBe('fix');
+    expect(hub.calls[0]).toMatchObject({ caller: 'kernel', name: 'github.draft_pr.create' });
+    expect(hub.calls[0]?.args).toMatchObject({ change_id: expect.any(String), content_hash: expect.stringMatching(/^[0-9a-f]{64}$/u) });
+    expect(t.brain.inputs[1]?.workerReports[0]?.report).toContain('fix/login-null-check');
+  });
+
+  it('waits for the owner when the Draft PR needs approval and runs exactly the approved call', async () => {
+    const hub = new ScriptedHub();
+    hub.draftLevel = 2;
+    const t = setup([fix(), reply('已提 PR')], {}, [new FixingWorker(change())], hub);
+    await t.receive('om_1');
+    await t.engine.idle();
+    expect(t.brain.inputs).toHaveLength(1);
+    expect(t.store.activeTask(dm)?.state).toBe('waiting_owner');
+    const cardIndex = t.channel.cards.findIndex((c) => c.card.title.startsWith('操作审批'));
+    expect(t.channel.cards[cardIndex]?.card.sections.find((s) => s.label === '待执行操作')?.text).toBe('执行 github.draft_pr.create');
+    await t.click(cardIndex, 0);
+    await t.engine.idle();
+    expect(hub.executed).toEqual([{ name: 'github.draft_pr.create', args: hub.calls[0]?.args }]);
+    expect(t.brain.inputs[1]?.workerReports[0]?.report).toContain('[已批准操作]');
+    expect(t.channel.updates.at(-1)?.card.footnote).toContain('已执行');
+  });
+
+  it('tells the brain when the owner rejects the operation', async () => {
+    const hub = new ScriptedHub();
+    hub.draftLevel = 2;
+    const t = setup([fix(), { kind: 'notify_owner', notice: 'n', summary: 's' }], {}, [new FixingWorker(change())], hub);
+    await t.receive('om_1');
+    await t.engine.idle();
+    await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('操作审批')), 1);
+    await t.engine.idle();
+    expect(hub.executed).toEqual([]);
+    expect(t.brain.inputs[1]?.workerReports[0]?.report).toContain('[主人拒绝]');
+  });
+
+  it('never submits a change flagged as containing a secret', async () => {
+    const hub = new ScriptedHub();
+    const t = setup([fix(), { kind: 'notify_owner', notice: 'n', summary: 's' }], {}, [new FixingWorker(change(['secret']))], hub);
+    await t.receive('om_1');
+    await t.engine.idle();
+    expect(hub.calls).toEqual([]);
+    expect(t.channel.cards.some((c) => c.card.title.startsWith('已拦截代码提交'))).toBe(true);
+  });
+
+  it('refuses fix mode without a repository', async () => {
+    const worker = new FixingWorker(change());
+    const t = setup([fix({ repo: null })], {}, [worker]);
+    await t.receive('om_1');
+    expect(worker.tasks).toEqual([]);
+    expect(t.channel.cards[0]?.card.sections.at(-1)?.text).toContain('需要指定仓库');
+  });
+
+  it('lets the brain request L2 operations, keeps them across new messages and deduplicates them', async () => {
+    const hub = new ScriptedHub();
+    const brain: Brain = {
+      run: async (input) => {
+        await input.capabilities.invoke('github.pr.ready', { repo: 'example/app', number: 12 });
+        await input.capabilities.invoke('github.pr.ready', { repo: 'example/app', number: 12 });
+        return reply('PR 已开，等你确认转 Ready');
+      },
+    };
+    const t = setup([], {}, [], hub);
+    const engine = new Engine({ store: t.store, channel: t.channel, brain, hub, now: () => 10_000, newId: (() => { let i = 0; return () => `x${(i += 1)}`; })(), log: { info() {}, warn() {}, error() {} }, config: {
+      owner: { id: owner, name: '主人', aliases: [] }, mode: 'ask', conversations: new Map([[dm, { kind: 'p2p', name: '私聊' }]]), reportAllDecisions: false,
+      approvalTtlMs: 60_000, autoConfidenceThreshold: 0.8, ownerActiveWindowMs: 5_000, historyWindowMs: 86_400_000, retentionMs: 86_400_000,
+      maxClarifyRounds: 3, replyMark: 'Agent Reply', brainGrant: [], concurrency: 1, loopBreaker: { maxReplies: 4, windowMs: 1, pauseMs: 1 },
+      workerGrants: {}, repos: [], maxDelegations: 2, workerTimeoutMs: 1_000,
+    } });
+    await engine.handle({ type: 'message', message: makeMessage({ id: 'om_1', conversationId: dm, createdAt: 10_000 }) });
+    await engine.idle();
+    const actions = t.store.pendingApprovals().filter((a) => a.kind === 'action');
+    expect(actions).toHaveLength(1);
+    expect(t.store.pendingApprovals().filter((a) => a.kind === 'reply')).toHaveLength(1);
   });
 });

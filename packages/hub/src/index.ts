@@ -60,6 +60,41 @@ export class Hub implements CapabilityHub {
     };
   }
 
+  /**
+   * Runs a call the owner approved. Everything is checked again: the capability
+   * must exist, the arguments must validate, and the risk must still be at most
+   * L2 (R4: L3 is never approvable).
+   */
+  async executeApproved(ctx: CapabilityContext, name: string, args: unknown): Promise<CapabilityResult> {
+    const capability = this.#capabilities.get(name);
+    const base = { capability: name, caller: ctx.caller, approved: true };
+    if (capability === undefined || !Check(capability.parameters, args)) {
+      this.#options.audit('capability.denied', ctx.taskId, { ...base, reason: 'invalid_approved_call' });
+      return { status: 'denied', reason: 'invalid_approved_call' };
+    }
+    let level;
+    let targets: string[];
+    try {
+      level = capability.risk(args, ctx);
+      targets = capability.targets(args, ctx);
+    } catch {
+      this.#options.audit('capability.denied', ctx.taskId, { ...base, reason: 'unclassifiable' });
+      return { status: 'denied', reason: 'unclassifiable' };
+    }
+    if (level >= 3) {
+      this.#options.audit('capability.denied', ctx.taskId, { ...base, level, targets, reason: 'forbidden' });
+      return { status: 'denied', reason: 'forbidden' };
+    }
+    try {
+      const data = sanitize(await capability.execute(args, ctx), this.#options.maxResultChars ?? 20_000);
+      this.#options.audit('capability.executed', ctx.taskId, { ...base, level, targets });
+      return { status: 'ok', data };
+    } catch (error) {
+      this.#options.audit('capability.failed', ctx.taskId, { ...base, level, targets, error: String(error) });
+      return { status: 'error', reason: 'execution_failed' };
+    }
+  }
+
   async #invoke(
     ctx: CapabilityContext,
     granted: ReadonlyMap<string, Capability>,
@@ -93,9 +128,19 @@ export class Hub implements CapabilityHub {
       return { status: 'denied', reason: 'forbidden' };
     }
     if (decision === 'require_approval') {
-      // Approval-gated capabilities arrive with the first write providers (M2).
-      this.#options.audit('capability.pending', ctx.taskId, record);
-      return { status: 'pending_approval', reason: 'owner_approval_required' };
+      if (ctx.requestApproval === undefined) {
+        this.#options.audit('capability.denied', ctx.taskId, { ...record, reason: 'approval_unavailable' });
+        return { status: 'denied', reason: 'owner_approval_required' };
+      }
+      const description = capability.describe?.(args) ?? `${capability.name}：${targets.join('、')}`;
+      try {
+        const approvalId = await ctx.requestApproval({ capability: capability.name, args, targets, level, description });
+        this.#options.audit('capability.pending', ctx.taskId, record);
+        return { status: 'pending_approval', reason: 'owner_approval_required', approvalId };
+      } catch {
+        this.#options.audit('capability.denied', ctx.taskId, { ...record, reason: 'approval_failed' });
+        return { status: 'denied', reason: 'approval_failed' };
+      }
     }
     try {
       const data = sanitize(await capability.execute(args, ctx), this.#options.maxResultChars ?? 20_000);

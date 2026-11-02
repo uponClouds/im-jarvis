@@ -10,8 +10,8 @@ export interface JarvisConfig {
   conversations: Map<string, WatchedConversation>;
   reply: { mark: string; approvalTtlMs: number; autoConfidenceThreshold: number; ownerActiveWindowMs: number };
   retentionMs: number;
-  codex: { enabled: boolean; binary: string; authFile: string | null; timeoutMs: number; allowFakeIp: boolean; egressHosts: string[] | null };
-  github: { ghPath: string; repos: string[] };
+  codex: { enabled: boolean; binary: string; authFile: string | null; timeoutMs: number; allowFakeIp: boolean; egressHosts: string[] | null; packageRegistries: string[] };
+  github: { ghPath: string; repos: string[]; autoDraftRepos: string[] };
 }
 
 export class ConfigError extends Error {
@@ -180,12 +180,20 @@ export function parseConfig(text: string): JarvisConfig {
       timeoutMs: r.number(codex, 'timeout_minutes', 'workers.codex.timeout_minutes', 15, 1, 120) * minute,
       allowFakeIp: r.boolean(codex, 'allow_fake_ip', 'workers.codex.allow_fake_ip', false),
       egressHosts: egress,
+      packageRegistries: codex.package_registries === undefined
+        ? ['registry.npmjs.org']
+        : stringList(codex.package_registries, 'workers.codex.package_registries', /^[a-z0-9.-]+\.[a-z]{2,}$/u, '域名'),
     },
     github: {
       ghPath: r.string(github, 'gh_path', 'github.gh_path', 'gh'),
       repos: stringList(github.repos, 'github.repos', /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/u, ' owner/repo '),
+      autoDraftRepos: stringList(github.auto_draft_repos, 'github.auto_draft_repos', /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/u, ' owner/repo '),
     },
   };
+  const known = new Set(config.github.repos.map((repo) => repo.toLowerCase()));
+  for (const repo of config.github.autoDraftRepos) {
+    if (!known.has(repo.toLowerCase())) r.errors.push(`github.auto_draft_repos 中的 ${repo} 不在 github.repos 里`);
+  }
   if (r.errors.length > 0) throw new ConfigError(`配置有误：\n- ${r.errors.join('\n- ')}`);
   return config;
 }

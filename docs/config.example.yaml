@@ -52,7 +52,9 @@ workers:
     # auth_file: /Users/example/.codex/auth.json   # 默认是家目录下的 .codex/auth.json；每次复制进沙箱，用完销毁
     timeout_minutes: 15
     allow_fake_ip: false           # 系统代理使用 fake-IP（198.18.0.0/15）时设为 true
+    package_registries: [registry.npmjs.org]   # 修复模式下沙箱可访问的包源
 
 # GitHub（经 gh CLI，先运行 gh auth login）。只允许操作这里列出的仓库。
 github:
   repos: []                        # 例如 [example-org/example-app]
+  auto_draft_repos: []             # 确认 Draft PR 不跑带 secrets 的 CI 的仓库：无审查标记时自动开 Draft PR

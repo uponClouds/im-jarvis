@@ -259,6 +259,23 @@ open → working ─┬→ waiting_owner → working
 **前提**：开启 Draft PR 自动创建前，目标仓库必须配置为 Draft PR 不运行带 secrets 的
 CI；`doctor` 无法确认时，`github.draft_pr.create` 定为 L2。
 
+### 7.1 修复模式的实现要点（M2c）
+
+- **分支名有实际含义**：由 Codex 按 `<类型>/<短横线英文>` 提出，例如 `fix/agent-runtime-bug`；
+  类型限 `fix`、`feat`、`refactor`、`chore`、`docs`、`test`、`perf`（`feature`→`feat` 等别名
+  自动归一），不合规时由 PR 标题生成，重名时追加 `-2`、`-3`。强制前缀保证不会是默认分支。
+- **可信侧不在 Worker 改过的仓库里运行 git**：Codex 能写 `.git/config` 与 hooks，宿主上的
+  `git diff` 可能被诱导执行任意命令。因此在 Codex 启动前对快照做文件清单（路径 → sha256、
+  可执行位），结束后在 Node 里逐文件比对：只认仓库内的普通文件，任一路径分量是符号链接、
+  文件有多个硬链接都跳过并标记；单文件 ≤1 MB、总计 ≤5 MB、≤100 个文件；未申报却改动的
+  已跟踪文件也会纳入并标记 `unreported_files`。
+- **改动审查标记**：含疑似密钥 → `secret`，拒绝提交且不可审批放行；改 CI/workflow →
+  `ci_config`；改锁文件 → `lockfile`；改依赖声明 → `dependency_manifest`。
+- **Draft PR 定级**：仓库列在 `github.auto_draft_repos`（主人确认过 Draft PR 不跑带 secrets
+  的 CI）且无审查标记时 L1 自动；否则 L2，审批卡片列出分支、基线、文件与标记。提交前再次
+  核对改动内容哈希，与审批时完全一致才执行。
+- **转 Ready**：`github.pr.ready` 固定 L2，由大脑在拿到 PR 后发起，主人在卡片上确认。
+
 ## 8. 仓库结构
 
 ```
@@ -268,9 +285,9 @@ packages/
   brain/             # Pi 封装、提示词、Brain 工具、上下文组装
   hub/               # 能力注册表、策略流水线、进程内与 MCP 传输
   providers/im/      # im 能力
-  providers/github/  # github 能力（M2）
-  workers/codex/     # Worker 接口的 Codex 实现（M2）
-  sandbox/           # seatbelt + 自检（M2）
+  providers/github/  # github 能力：只读查询、Draft PR、转 Ready
+  workers/codex/     # Worker 接口的 Codex 实现：排查与修复
+  sandbox/           # Seatbelt profile、出口代理、自检
   app/               # 组合根、CLI、运维
 ```
 
@@ -295,7 +312,7 @@ packages/
 - 模式：`ask` + `paused` + `report_all_decisions`；显式监听范围。
 - CLI：`run`、`pause`、`resume`、`doctor`。
 
-**M2：专业 Agent 与外部系统**（按 M2a → M2b → M2c 顺序推进；M2a、M2b 已完成）
+**M2：专业 Agent 与外部系统**（M2a、M2b、M2c 已完成）
 
 - **M2a**：开放 `auto` 模式；经主人补充后的草稿始终需审批。
 - **M2b**（只读排查）：Worker 接口与 `delegate`、Sandbox（Seatbelt + 八项自检）、Hub MCP
@@ -303,7 +320,8 @@ packages/
   面关闭，MCP 只连 Hub）；GitHub 只读部分（白名单仓库快照、`github.issue.read`、
   `github.branches.list`、`github.pr.list`；后两者供大脑直接回答分支类问题，PR 搜索会剔除
   `repo:` 等限定词，结果再按仓库过滤，避免越出白名单）。
-- **M2c**：Draft PR 创建与转 Ready；Hub 的 L2 审批路径（登记意图 → 卡片审批 → 原样执行）；
-  Codex 切换为 `workspace-write` 并经 npm registry 安装依赖、跑测试。
+- **M2c**：委派的 fix 模式（Codex `workspace-write`，经 npm registry 装依赖、跑测试）；
+  可信侧收集改动（见 7.1）并经 Git Data API 开 Draft PR；`github.pr.ready`；Hub 的 L2 审批
+  路径（登记意图 → 操作审批卡片 → 原样执行，按哈希去重，L3 仍不可放行）。
 
 **之后**：更多 IM、更多 Worker、知识库、定期摘要、评测集与回放。
