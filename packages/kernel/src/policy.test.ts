@@ -53,6 +53,10 @@ describe('decideReply', () => {
     expect(decideReply({ ...auto, level: 1, ownerActive: true })).toBe('require_approval');
   });
 
+  it('always asks for drafts rewritten after the owner clarified', () => {
+    expect(decideReply({ ...auto, level: 1, ownerClarified: true })).toBe('require_approval');
+  });
+
   it('denies L3 in every mode', () => {
     expect(decideReply({ ...auto, level: 3 })).toBe('deny');
     expect(decideReply({ ...auto, mode: 'ask', level: 3 })).toBe('deny');

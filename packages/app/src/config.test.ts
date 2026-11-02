@@ -30,6 +30,16 @@ conversations:
     ]);
   });
 
+  it('accepts auto globally and ask overrides per conversation', () => {
+    const config = parseConfig(`${minimal}
+mode: auto
+conversations:
+  - { id: oc_test_group, kind: group, name: 测试群, mode: ask }
+`);
+    expect(config.mode).toBe('auto');
+    expect(config.conversations.get('oc_test_group')?.mode).toBe('ask');
+  });
+
   it('accepts test bots on groups only', () => {
     const config = parseConfig(`${minimal}
 conversations:
@@ -49,17 +59,17 @@ conversations:
   it('collects every problem in one error', () => {
     expect(() => parseConfig(`
 owner: { name: 主人 }
-mode: auto
+mode: always
 conversations:
   - { id: oc_test_dm, kind: channel }
 reply: { approval_ttl_minutes: 0 }
 `)).toThrow(ConfigError);
     try {
-      parseConfig('owner: { name: 主人 }\nmode: auto\nconversations: [{ id: oc_x, kind: channel }]');
+      parseConfig('owner: { name: 主人 }\nmode: always\nconversations: [{ id: oc_x, kind: channel }]');
     } catch (error) {
       const message = String(error);
       expect(message).toContain('owner.open_id');
-      expect(message).toContain('auto 模式在 M2');
+      expect(message).toContain('mode 只能是 ask 或 auto');
       expect(message).toContain('conversations[0].kind');
       expect(message).toContain('conversations[0].name');
     }

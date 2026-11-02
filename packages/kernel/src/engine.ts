@@ -372,6 +372,7 @@ export class Engine {
           confidence: decision.confidence,
           threshold: config.autoConfidenceThreshold,
           ownerActive: lastOwnerAt !== null && lastOwnerAt >= now - config.ownerActiveWindowMs,
+          ownerClarified: task.ownerNotes.length > 0,
         });
         store.audit('reply.assessed', task.id, { level: assessment.level, reasons: assessment.reasons, verdict, mode }, now);
         const lastRequest = requests.at(-1);

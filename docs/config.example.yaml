@@ -8,7 +8,8 @@ owner:
   profile: |                       # 可选：你的团队、负责的事、说话风格，供大脑参考
     负责支付后端与发布流程。回复简短直接。
 
-mode: ask                          # M1 只支持 ask：每条回复都要你在卡片上确认
+mode: ask                          # ask：每条回复都要你在卡片上确认
+                                   # auto：你不活跃、把握足够、风险 L0/L1 时自动发送，其余转审批
 report_all_decisions: true         # 测试期建议开：每个决策（含忽略）都私聊告诉你
 
 brain:
@@ -27,6 +28,7 @@ conversations:
   - id: oc_example_dm
     kind: p2p                      # p2p | group
     name: 与测试同事的私聊
+    # mode: ask                    # 可按会话覆盖全局模式
   - id: oc_example_group
     kind: group
     name: 测试群
@@ -37,6 +39,7 @@ conversations:
 reply:
   mark: Agent Reply                # 回复右下角的小字
   approval_ttl_minutes: 60
-  owner_active_minutes: 15
+  owner_active_minutes: 15         # 你在会话里发言后这段时间内，auto 不自动发送
+  auto_confidence_threshold: 0.85  # auto 下大脑把握低于此值时转审批
 
 retention_days: 7

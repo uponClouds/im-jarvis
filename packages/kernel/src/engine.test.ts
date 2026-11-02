@@ -267,6 +267,14 @@ describe('Engine in auto mode', () => {
     expect(t.channel.cards[0]?.card.title).toContain('回复审批');
   });
 
+  it('never auto-sends a draft rewritten after the owner clarified', async () => {
+    const t = setup([{ kind: 'ask_owner', question: '能上线吗？', summary: 's' }, reply('周五上线')], { mode: 'auto' });
+    await t.receive('om_1');
+    await t.click(0, 0, { formValue: { [clarifyInputName]: '周五' } });
+    expect(t.channel.replies).toEqual([]);
+    expect(t.channel.cards[1]?.card.title).toContain('回复审批');
+  });
+
   it('asks for approval on public replies in groups where nobody mentioned the owner', async () => {
     const t = setup([reply('我来处理')], { mode: 'auto' });
     await t.receive('om_1', { conversationId: group });

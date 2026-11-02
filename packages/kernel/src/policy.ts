@@ -49,9 +49,11 @@ export function decideReply(input: {
   confidence: number;
   threshold: number;
   ownerActive: boolean;
+  /** The draft was rewritten after the owner answered a private question. */
+  ownerClarified?: boolean;
 }): ReplyDecision {
   if (input.level >= 3) return 'deny';
-  if (input.mode === 'ask') return 'require_approval';
+  if (input.mode === 'ask' || input.ownerClarified === true) return 'require_approval';
   const confident = Number.isFinite(input.confidence) && input.confidence >= input.threshold;
   return input.level <= 1 && confident && !input.ownerActive ? 'send' : 'require_approval';
 }

@@ -65,12 +65,8 @@ class Reader {
 
   mode(value: unknown, path: string): Mode | undefined {
     if (value === undefined) return undefined;
-    if (value === 'ask') return 'ask';
-    if (value === 'auto') {
-      this.errors.push(`${path}: auto 模式在 M2 才开放，M1 只支持 ask`);
-      return undefined;
-    }
-    this.errors.push(`${path} 只能是 ask`);
+    if (value === 'ask' || value === 'auto') return value;
+    this.errors.push(`${path} 只能是 ask 或 auto`);
     return undefined;
   }
 }

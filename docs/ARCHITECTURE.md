@@ -84,6 +84,8 @@ Agent，把需要主人判断的事交给主人，并在授权范围内以主人
 - 作用域：单个会话覆盖全局。
 - `auto` 自动发送的条件：主人在该会话不活跃、Brain 决定回复、置信度达到阈值、
   最终风险为 L0/L1。任一不满足即降级为回复审批。
+- **经主人补充后的草稿始终需审批**：任务一旦经过 `ask_owner` 补充信息，无论 `ask` 或
+  `auto`，最终草稿都进入回复审批，不自动发送。
 - **主人已介入不抢答**：发送前最后一步检查主人是否已在该会话发言；已发言则不发送，
   除非持有与该草稿绑定的有效回复审批。
 - **机器人消息**：默认只存不处理。测试时可在群会话上配置 `test_bots` 白名单，只有名单内的
@@ -168,12 +170,33 @@ Agent，把需要主人判断的事交给主人，并在授权范围内以主人
 - 接入新外部系统 = 写一个 Provider + 声明能力与定级规则；所有 Agent 自动可用，并自动
   受策略与审计约束。
 
+**GitHub Provider（M2c）**
+
+- 包装 `gh` 命令行，与 lark-cli 同一模式：`execFile` + 参数数组，不经过 shell。Jarvis
+  不读取令牌本身；授权由主人本人运行 `gh auth login`（浏览器 OAuth）完成。
+- OAuth 令牌的权限是主人整个账号，因此在 Jarvis 这一层收紧：配置
+  `github.repos: [owner/repo]` 白名单，白名单之外的仓库 Hub 一律拒绝。
+- 定级：
+
+  | 能力 | 等级 |
+  |---|---|
+  | 拉取仓库快照、读 issue | L0 |
+  | 新开 `jarvis/<task-id>` 分支并创建 Draft PR | L1，自动执行 |
+  | 把 Draft PR 转为 Ready for review | L2，需审批 |
+  | 推送到默认/受保护分支、force push、合并 PR、删除分支 | L3，禁止 |
+
+- `doctor` 只检查 `gh` 的登录状态，不输出令牌。Worker 只能连 Hub，碰不到 `gh` 及其
+  登录信息（R3）。
+- Provider 接口保留凭据来源的抽象，以后可换成 fine-grained PAT 或 GitHub App。
+
 ### 5.5 Workers
 
 统一接口：`run(brief, workspace, grant) → { result, proposals }`，支持超时与取消。
 
-- **codex-cli（首个实现，M2）**：用于 bug 排查、读改代码。使用专用的 Codex 登录，
-  不与主人日常登录共用。
+- **codex-cli（首个实现，M2b）**：用于 bug 排查、读改代码。使用主人日常的 Codex 登录
+  （主人只有一个 ChatGPT 账号）：每个任务把登录复制进沙箱工作区，任务结束即销毁；Jarvis
+  只复制文件、不读取其内容。由于沙箱内可读到该令牌，出口代理只放行 OpenAI 模型域名，
+  Worker 无法把它带到其他地方；令牌异常时主人可在 ChatGPT 侧登出该设备。
 - Worker 的结果交回 Brain，由 Brain 组织成回复提议；Worker 不直接对 IM 发言。
 
 ### 5.6 Sandbox
@@ -182,7 +205,7 @@ Agent，把需要主人判断的事交给主人，并在授权范围内以主人
 
 - 视图：任务临时工作区可写（任务结束销毁），宿主机其余部分不可写；无主人家目录与
   凭据路径。
-- 网络：只通往模型服务、Hub 与配置中显式列出的包源（如 npm registry），默认拒绝。
+- 网络：只通往模型服务、Hub 与配置中显式列出的包源，默认拒绝。首批只放行 npm registry。
 - 自检（每次拉起前）：写宿主机失败、凭据路径不可见、直连非放行域名失败、环境变量
   无密钥、非 root。任一失败不拉起 Worker，任务降级为通知主人。
 
@@ -207,13 +230,13 @@ open → working ─┬→ waiting_owner → working
 2. Brain 判定为 bug 排查：提议回复「收到，正在看」（`ask` 下需确认），调用
    `delegate(codex, brief, [github.repo.snapshot, github.issue.read, github.draft_pr.create])`；
    同时通知主人已委派。
-3. Hub 用自己的凭据把仓库快照放进任务工作区（`.git` 中不留 token）。Kernel 运行沙箱
+3. Hub 经 `gh` 把白名单内仓库的快照放进任务工作区（`.git` 中不留 token）。Kernel 运行沙箱
    自检、签发授予，拉起 Codex。
 4. Codex 在沙箱中改代码、安装依赖（经放行包源）、跑测试，产出修改提议。
 5. Kernel 从工作区自行提取 diff（不信任 Worker 的描述），做密钥扫描；涉及 CI、
    workflow、依赖锁文件时上调风险并在后续卡片醒目标出。
-6. Hub 通过 GitHub API 创建新分支 `jarvis/<task-id>` 并开 **Draft PR**（L1，自动；
-   推送到默认分支或受保护分支、force push、合并均为 L3）。
+6. Hub 经 `gh` 创建新分支 `jarvis/<task-id>` 并开 **Draft PR**（L1，自动；推送到默认
+   分支或受保护分支、force push、合并、删除分支均为 L3）。
 7. Brain 起草带 PR 链接的回复，主人在 GitHub 上查看完整 diff 后，在审批卡片上批准
    「转为 Ready for review 并回复 A」（L2）。
 8. 合并由主人在 GitHub 上手动完成。
@@ -257,10 +280,13 @@ packages/
 - 模式：`ask` + `paused` + `report_all_decisions`；显式监听范围。
 - CLI：`run`、`pause`、`resume`、`doctor`。
 
-**M2：专业 Agent 与外部系统**
+**M2：专业 Agent 与外部系统**（按 M2a → M2b → M2c 顺序推进）
 
-- Hub MCP 传输、Sandbox（Seatbelt + 自检）、Codex Worker、`delegate`。
-- GitHub Provider：仓库快照、issue 读取、Draft PR 创建与转 Ready。
-- `auto` 模式。
+- **M2a**：开放 `auto` 模式；经主人补充后的草稿始终需审批。
+- **M2b**（只读排查）：Worker 接口与 `delegate`、Sandbox（Seatbelt + 自检）、Hub MCP 传输、
+  Codex Worker（app-server，关闭 shell 工具，只连网关）。
+- **M2c**：GitHub Provider（`gh` CLI + 仓库白名单）：仓库快照、issue 读取、Draft PR 创建与
+  转 Ready；Hub 的 L2 审批路径（登记意图 → 卡片审批 → 原样执行）；沙箱内经 npm registry
+  安装依赖、跑测试。
 
 **之后**：更多 IM、更多 Worker、知识库、定期摘要、评测集与回放。
