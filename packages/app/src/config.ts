@@ -114,6 +114,7 @@ export function parseConfig(text: string): JarvisConfig {
   const reply = r.section(raw, 'reply');
 
   const conversations = new Map<string, WatchedConversation>();
+  const unnamed = new Set<string>();
   let allP2p: AllP2pRule | null = null;
   const list = raw.conversations ?? [];
   if (!Array.isArray(list)) {
@@ -154,9 +155,11 @@ export function parseConfig(text: string): JarvisConfig {
         r.errors.push(`${path}.test_bots 只能用于群聊`);
       }
       const bots = Array.isArray(testBots) ? testBots.filter((bot): bot is string => typeof bot === 'string') : [];
+      if (item.name === undefined) unnamed.add(id);
       conversations.set(id, {
         kind: kind === 'group' ? 'group' : 'p2p',
-        name: r.string(item, 'name', `${path}.name`),
+        // Without a name, a placeholder shows until the channel looks up the real one.
+        name: r.string(item, 'name', `${path}.name`, kind === 'group' ? '群聊' : '私聊'),
         ...(mode === undefined ? {} : { mode }),
         ...(bots.length === 0 ? {} : { testBots: bots }),
       });
@@ -185,7 +188,7 @@ export function parseConfig(text: string): JarvisConfig {
       ...(typeof larkProfile === 'string' && larkProfile.length > 0 ? { profile: larkProfile } : {}),
       pollIntervalMs: r.number(lark, 'poll_interval_seconds', 'lark.poll_interval_seconds', 15, 5, 600) * 1_000,
     },
-    conversations: new WatchedConversations(conversations, allP2p),
+    conversations: new WatchedConversations(conversations, allP2p, unnamed),
     reply: {
       mark: r.string(reply, 'mark', 'reply.mark', 'Agent Reply'),
       approvalTtlMs: r.number(reply, 'approval_ttl_minutes', 'reply.approval_ttl_minutes', 60, 1, 24 * 60) * minute,

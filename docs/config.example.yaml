@@ -34,7 +34,8 @@ conversations:
     # mode: ask                    # 可按会话覆盖全局模式
   - id: oc_example_group
     kind: group
-    name: 测试群
+    # name 可省略：启动后从飞书读取真实群名（读取前显示「群聊」）；填写则以你写的为准。
+    # name: 测试群
     # 仅测试用：允许这些应用（App ID）发的消息触发处理，且消息必须 @ 你。
     # 其他机器人的消息一律只存不处理；只能用于群聊。
     test_bots: [cli_example_app]

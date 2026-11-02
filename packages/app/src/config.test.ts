@@ -31,6 +31,19 @@ conversations:
     ]);
   });
 
+  it('lets listed conversations omit name, using a placeholder until Lark supplies the real one', () => {
+    const config = parseConfig(`${minimal}
+conversations:
+  - { id: oc_test_group, kind: group }
+  - { id: oc_test_dm, kind: p2p }
+  - { id: oc_test_named, kind: group, name: 测试群 }
+`);
+    expect(config.conversations.get('oc_test_group')?.name).toBe('群聊');
+    expect(config.conversations.get('oc_test_dm')?.name).toBe('私聊');
+    expect(config.conversations.unnamed()).toEqual(['oc_test_group', 'oc_test_dm']);
+    expect(() => parseConfig(`${minimal}\nconversations:\n  - { id: oc_test_group, kind: group, name: '' }\n`)).toThrow(/name/);
+  });
+
   it('keeps Codex and GitHub off unless configured', () => {
     const config = parseConfig(minimal);
     expect(config.codex).toMatchObject({ enabled: false, binary: 'codex', authFile: null, allowFakeIp: false, egressHosts: null });
@@ -109,7 +122,7 @@ conversations:
 reply: { approval_ttl_minutes: 0 }
 `)).toThrow(ConfigError);
     try {
-      parseConfig('owner: { name: 主人 }\nmode: always\nconversations: [{ id: oc_x, kind: channel }]');
+      parseConfig('owner: { name: 主人 }\nmode: always\nconversations: [{ id: oc_x, kind: channel, name: \'\' }]');
     } catch (error) {
       const message = String(error);
       expect(message).toContain('owner.open_id');

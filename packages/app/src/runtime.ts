@@ -134,6 +134,9 @@ export function createLarkChannel(config: JarvisConfig, store: Store, log: Logge
     ...(config.conversations.allP2p === null
       ? {}
       : { allP2p: { onDiscovered: (conversationId: string, name: string) => config.conversations.discover(conversationId, name) } }),
+    ...(config.conversations.unnamed().length === 0
+      ? {}
+      : { unnamed: { conversationIds: config.conversations.unnamed(), onNamed: (conversationId: string, name: string) => config.conversations.name(conversationId, name) } }),
     replyMark: config.reply.mark,
     cursors: { get: (key) => store.getSetting(key), set: (key, value) => store.setSetting(key, value) },
     now: Date.now,

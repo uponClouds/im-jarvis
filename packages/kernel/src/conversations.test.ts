@@ -27,4 +27,21 @@ describe('WatchedConversations', () => {
     expect(watched.discover('oc_test_dm', '别名')).toBe(false);
     expect(watched.get('oc_test_dm')).toEqual({ kind: 'p2p', name: '与同事甲的私聊', mode: 'auto' });
   });
+
+  it('shows a placeholder for unnamed listed entries until the real name arrives; explicit names win', () => {
+    const entries = new Map([
+      ['oc_test_group', { kind: 'group' as const, name: '群聊' }],
+      ['oc_test_dm', { kind: 'p2p' as const, name: '与同事甲的私聊' }],
+    ]);
+    const watched = new WatchedConversations(entries, null, new Set(['oc_test_group']));
+    expect(watched.unnamed()).toEqual(['oc_test_group']);
+    expect(watched.get('oc_test_group')?.name).toBe('群聊');
+    watched.name('oc_test_group', ' 测试群 ');
+    watched.name('oc_test_dm', '别名');
+    watched.name('oc_test_unknown', '别名');
+    expect(watched.get('oc_test_group')).toEqual({ kind: 'group', name: '测试群' });
+    expect(watched.get('oc_test_dm')?.name).toBe('与同事甲的私聊');
+    expect(watched.has('oc_test_unknown')).toBe(false);
+    expect(watched.unnamed()).toEqual([]);
+  });
 });

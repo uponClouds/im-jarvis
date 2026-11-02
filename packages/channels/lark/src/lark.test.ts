@@ -369,6 +369,51 @@ describe('LarkChannel', () => {
     expect(calls.some((call) => call.join(' ').includes('oc_test_family') && call.includes('/open-apis/im/v1/messages'))).toBe(false);
   });
 
+  it('looks up real chat names for unnamed conversations, retrying only network failures', async () => {
+    const chats: Record<string, () => { stdout: string; failed?: boolean }> = {
+      oc_test_group: () => ok({ name: '测试群', chat_mode: 'group' }),
+      oc_test_denied: () => ({ stdout: JSON.stringify({ ok: false, error: { type: 'api_error', code: 232011, message: 'not in chat' } }), failed: true }),
+      oc_test_flaky: () => ({ stdout: JSON.stringify({ ok: false, error: { type: 'network', message: 'EOF' } }), failed: true }),
+    };
+    const { cli, calls } = fakeCli((args) => {
+      const path = args.find((arg) => arg.startsWith('/open-apis/im/v1/chats/'));
+      if (path !== undefined) return chats[decodeURIComponent(path.split('/').pop() ?? '')]?.() ?? ok({});
+      return ok({ items: [], has_more: false });
+    });
+    const named: [string, string][] = [];
+    const warnings: string[] = [];
+    const controller = new AbortController();
+    let cycles = 0;
+    const instance = new LarkChannel({
+      cli,
+      ownerId: owner,
+      conversations: ['oc_test_group', 'oc_test_denied', 'oc_test_flaky'],
+      replyMark: 'Agent Reply',
+      cursors: { get: () => null, set: () => {} },
+      now: () => 1_000_000,
+      warn: (event) => warnings.push(event),
+      unnamed: { conversationIds: ['oc_test_group', 'oc_test_denied', 'oc_test_flaky'], onNamed: (id, name) => named.push([id, name]) },
+      sleep: async (_ms, sleepSignal) => {
+        cycles += 1;
+        if (cycles === 1) chats.oc_test_flaky = () => ok({ name: '恢复的群' });
+        if (cycles >= 3) {
+          controller.abort();
+          return;
+        }
+        if (sleepSignal.aborted) return;
+      },
+    });
+    const iterator = instance.events(controller.signal)[Symbol.asyncIterator]();
+    await iterator.next();
+    const lookups = (id: string) => calls.filter((call) => call.includes(`/open-apis/im/v1/chats/${id}`));
+    expect(named).toEqual([['oc_test_group', '测试群'], ['oc_test_flaky', '恢复的群']]);
+    expect(lookups('oc_test_group')).toHaveLength(1);
+    expect(lookups('oc_test_denied')).toHaveLength(1);
+    expect(lookups('oc_test_flaky')).toHaveLength(2);
+    expect(lookups('oc_test_group')[0]).toEqual(['api', 'GET', '/open-apis/im/v1/chats/oc_test_group', '--as', 'user', '--format', 'json']);
+    expect(warnings.filter((event) => event === 'lark.chat_name_failed')).toHaveLength(2);
+  });
+
   it('backs off reconnecting a failing event stream and logs the reason with the next delay', async () => {
     const delays: number[] = [];
     const warnings: Record<string, unknown>[] = [];

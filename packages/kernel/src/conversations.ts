@@ -23,16 +23,23 @@ export class WatchedConversations implements ConversationDirectory {
   readonly allP2p: AllP2pRule | null;
   readonly #excluded: ReadonlySet<string>;
   readonly #discovered = new Map<string, string>();
+  /** Listed entries without a configured name, mapped to the real name once the channel finds it. */
+  readonly #unnamed = new Map<string, string | null>();
 
-  constructor(listed: ReadonlyMap<string, WatchedConversation>, allP2p: AllP2pRule | null = null) {
+  /** `unnamed`: listed entries whose `name` is only a placeholder until `name()` supplies the real one. */
+  constructor(listed: ReadonlyMap<string, WatchedConversation>, allP2p: AllP2pRule | null = null, unnamed: ReadonlySet<string> = new Set()) {
     this.listed = listed;
     this.allP2p = allP2p;
     this.#excluded = new Set(allP2p?.exclude ?? []);
+    for (const conversationId of unnamed) if (listed.has(conversationId)) this.#unnamed.set(conversationId, null);
   }
 
   get(conversationId: string): WatchedConversation | undefined {
     const listed = this.listed.get(conversationId);
-    if (listed !== undefined) return listed;
+    if (listed !== undefined) {
+      const real = this.#unnamed.get(conversationId);
+      return typeof real === 'string' ? { ...listed, name: real } : listed;
+    }
     if (this.allP2p === null || this.#excluded.has(conversationId)) return undefined;
     const name = this.#discovered.get(conversationId);
     if (name === undefined) return undefined;
@@ -48,6 +55,16 @@ export class WatchedConversations implements ConversationDirectory {
     if (this.allP2p === null || this.#excluded.has(conversationId) || this.listed.has(conversationId)) return false;
     this.#discovered.set(conversationId, name.trim().length === 0 ? '私聊' : name.trim());
     return true;
+  }
+
+  /** Listed conversations still showing a placeholder name. */
+  unnamed(): string[] {
+    return [...this.#unnamed].filter(([, name]) => name === null).map(([conversationId]) => conversationId);
+  }
+
+  /** Records the real name of an unnamed listed conversation; configured names are never replaced. */
+  name(conversationId: string, name: string): void {
+    if (this.#unnamed.has(conversationId) && name.trim().length > 0) this.#unnamed.set(conversationId, name.trim());
   }
 
   isExcluded(conversationId: string): boolean {

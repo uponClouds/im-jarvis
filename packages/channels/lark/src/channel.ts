@@ -47,6 +47,11 @@ export interface LarkChannelOptions {
    * `onDiscovered` returns false for chats that must not be watched.
    */
   allP2p?: { topK?: number; onDiscovered(conversationId: string, name: string): boolean };
+  /**
+   * Listed conversations configured without a name: each regular cycle looks
+   * up the chat's real name until found. API refusals are not retried.
+   */
+  unnamed?: { conversationIds: readonly string[]; onNamed(conversationId: string, name: string): void };
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
 
@@ -132,10 +137,12 @@ export class LarkChannel implements Channel {
   readonly #o: LarkChannelOptions;
   readonly #names = new Map<string, { name: string | null; at: number }>();
   readonly #watched: ReadonlySet<string>;
+  readonly #unnamed: Set<string>;
 
   constructor(options: LarkChannelOptions) {
     this.#o = options;
     this.#watched = new Set(options.conversations);
+    this.#unnamed = new Set(options.unnamed?.conversationIds ?? []);
   }
 
   events(signal: AbortSignal): AsyncIterable<ChannelEvent> {
@@ -149,6 +156,7 @@ export class LarkChannel implements Channel {
         const woken = wake.size > 0;
         const targets = woken ? [...wake] : [...this.#watched];
         wake.clear();
+        if (!woken) await this.#lookUpNames(signal);
         if (!woken && this.#o.allP2p !== undefined) {
           try {
             for (const conversationId of await this.#activeP2p(signal)) if (!targets.includes(conversationId)) targets.push(conversationId);
@@ -249,6 +257,25 @@ export class LarkChannel implements Channel {
       messages.push(...replies);
     }
     return messages;
+  }
+
+  /** Fetches the real names of unnamed conversations; network failures are retried next cycle. */
+  async #lookUpNames(signal: AbortSignal): Promise<void> {
+    for (const conversationId of [...this.#unnamed]) {
+      if (signal.aborted) return;
+      try {
+        const data = await this.#o.cli.call(
+          ['api', 'GET', `/open-apis/im/v1/chats/${encodeURIComponent(conversationId)}`, '--as', 'user', '--format', 'json'],
+          signal,
+        );
+        this.#unnamed.delete(conversationId);
+        const name = typeof data.name === 'string' ? data.name.trim() : '';
+        if (name !== '') this.#o.unnamed?.onNamed(conversationId, name);
+      } catch (error) {
+        if (error instanceof LarkApiError) this.#unnamed.delete(conversationId);
+        this.#o.warn('lark.chat_name_failed', { retry: !(error instanceof LarkApiError), error: String(error instanceof Error ? error.message : error) });
+      }
+    }
   }
 
   /** The most recently active private chats with people, registered through `allP2p.onDiscovered`. */
