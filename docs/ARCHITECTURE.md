@@ -149,7 +149,12 @@ Agent，把需要主人判断的事交给主人，并在授权范围内以主人
   - `ask_owner(question)`：私下向主人提问，任务进入 `waiting_owner`；
   - `notify_owner(summary)`：仅通知主人；
   - `ignore(reason)`：与主人无关，不处理；
-  - `delegate(worker, brief, capabilities)`：委派给 Worker（M2）；
+  - `delegate(worker, brief, repo?)`：委派给 Worker（仅在仍有委派次数时提供）。这是一个
+    终结决策：Kernel 校验助手名与仓库白名单后异步运行 Worker，先私聊通知主人「已委派」；
+    Worker 完成后 Brain 带着报告被再次唤醒并决定如何回复。Worker 失败（包括沙箱自检失败）
+    时不再唤醒 Brain，直接通知主人亲自处理。每个任务最多委派 2 次。Worker 运行期间同一会话
+    的新消息并入该任务，等报告回来后一起处理；重启时仍在运行的委派标记为失败并通知主人；
+    暂停会中止正在运行的 Worker。
   - Hub 暴露的只读能力，如 `im.history.read`。
 - 所有工具调用都经 Hub 的策略流水线，`beforeToolCall` 钩子只做第二道防线。
 
@@ -163,10 +168,13 @@ Agent，把需要主人判断的事交给主人，并在授权范围内以主人
 - **Provider**：对接外部系统，自研或包装官方 MCP Server 作为上游。凭据只在 Provider 内。
 - **传输**：
   - 进程内：把能力包装成 Pi `AgentTool` 给 Brain；
-  - MCP：为每个 Worker 任务启动一个端点，只暴露该任务被授予的能力（M2）。
+  - MCP：Hub 在回环端口上提供 MCP 服务；每次 Worker 运行注册一个一次性会话密钥，只暴露
+    该 Worker 被授予的能力，运行结束即吊销。沙箱内的 Codex 通过一个仅含 node 内置模块的
+    stdio 桥接脚本连到该端口。
 - **流水线**：校验调用方与任务 → 校验授予范围 → 参数 schema 校验 → 解析目标资源 →
   定级与决策 → 执行 / 登记意图待审批 / 拒绝 → 结果净化 → 审计。
-- **授予（grant）**：Brain 委派时指定能力子集，由 Kernel 签发并绑定到任务，最小权限。
+- **授予（grant）**：每个 Worker 的能力集合在配置组合时固定（M2b：Codex 只有
+  `github.issue.read`），由 Kernel 在委派时绑定到该次运行，最小权限。
 - 接入新外部系统 = 写一个 Provider + 声明能力与定级规则；所有 Agent 自动可用，并自动
   受策略与审计约束。
 
@@ -206,8 +214,14 @@ Agent，把需要主人判断的事交给主人，并在授权范围内以主人
 - 视图：任务临时工作区可写（任务结束销毁），宿主机其余部分不可写；无主人家目录与
   凭据路径。
 - 网络：只通往模型服务、Hub 与配置中显式列出的包源，默认拒绝。首批只放行 npm registry。
-- 自检（每次拉起前）：写宿主机失败、凭据路径不可见、直连非放行域名失败、环境变量
-  无密钥、非 root。任一失败不拉起 Worker，任务降级为通知主人。
+- 自检（每次拉起前，八项）：写 `/`、`/etc`、家目录、运行时目录均失败；主人家目录不可见；
+  凭据目录（`.ssh`、`.codex`、`.config/gh`、`.lark-cli`、钥匙串等）不可见；读不到沙箱外
+  的 canary；直连外网、DNS、经代理访问非白名单域名均被拒；环境变量无密钥；`docker.sock`
+  不可见；以当前非 root 用户运行。任一失败不拉起 Worker，任务降级为通知主人。
+  `jarvis selftest` 可单独运行同一套准备与自检（不启动 Codex）。
+- Codex 与 `codex-code-mode-host`、Node、桥接与探针脚本每次复制进运行时目录后再执行；
+  出口代理精确匹配 v1 P21 实测的 6 个 OpenAI 主机名（codex-cli 0.162.1），Codex 升级后需
+  重新确认。
 
 ## 6. 任务状态机
 
@@ -280,13 +294,13 @@ packages/
 - 模式：`ask` + `paused` + `report_all_decisions`；显式监听范围。
 - CLI：`run`、`pause`、`resume`、`doctor`。
 
-**M2：专业 Agent 与外部系统**（按 M2a → M2b → M2c 顺序推进）
+**M2：专业 Agent 与外部系统**（按 M2a → M2b → M2c 顺序推进；M2a、M2b 已完成）
 
 - **M2a**：开放 `auto` 模式；经主人补充后的草稿始终需审批。
-- **M2b**（只读排查）：Worker 接口与 `delegate`、Sandbox（Seatbelt + 自检）、Hub MCP 传输、
-  Codex Worker（app-server，关闭 shell 工具，只连网关）。
-- **M2c**：GitHub Provider（`gh` CLI + 仓库白名单）：仓库快照、issue 读取、Draft PR 创建与
-  转 Ready；Hub 的 L2 审批路径（登记意图 → 卡片审批 → 原样执行）；沙箱内经 npm registry
-  安装依赖、跑测试。
+- **M2b**（只读排查）：Worker 接口与 `delegate`、Sandbox（Seatbelt + 八项自检）、Hub MCP
+  传输、Codex Worker（app-server；shell 在 Codex 只读模式与外层 Seatbelt 内可用，其余工具
+  面关闭，MCP 只连 Hub）；GitHub 只读部分（白名单仓库快照、`github.issue.read`）。
+- **M2c**：Draft PR 创建与转 Ready；Hub 的 L2 审批路径（登记意图 → 卡片审批 → 原样执行）；
+  Codex 切换为 `workspace-write` 并经 npm registry 安装依赖、跑测试。
 
 **之后**：更多 IM、更多 Worker、知识库、定期摘要、评测集与回放。

@@ -1,8 +1,14 @@
 import { execFile } from 'node:child_process';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { modelAuthSource } from '@im-jarvis/brain';
+import { HubMcpServer } from '@im-jarvis/hub';
 import { isPaused, pause, resume, Store } from '@im-jarvis/kernel';
+import type { Logger } from '@im-jarvis/kernel';
+import { GhCli } from '@im-jarvis/provider-github';
 import { parseConfig } from './config.ts';
+import { createCodexWorker, findExecutable } from './runtime.ts';
 import type { JarvisConfig } from './config.ts';
 import type { Paths } from './paths.ts';
 
@@ -65,10 +71,43 @@ export function resolveCommand(store: Store, taskId: string | undefined, output:
   return 0;
 }
 
-async function commandWorks(file: string, args: string[]): Promise<boolean> {
+async function commandOutput(file: string, args: string[]): Promise<string | null> {
   return await new Promise((resolve) => {
-    execFile(file, args, { timeout: 10_000, shell: false }, (error) => resolve(error === null));
+    execFile(file, args, { timeout: 10_000, shell: false, encoding: 'utf8' }, (error, stdout) => resolve(error === null ? stdout.trim() : null));
   });
+}
+
+async function commandWorks(file: string, args: string[]): Promise<boolean> {
+  return (await commandOutput(file, args)) !== null;
+}
+
+/** Codex version the sandbox profile and egress list were probed with (v1 P09/P10/P21). */
+export const probedCodexVersion = '0.162.1';
+
+const selfTestLabels: Record<string, string> = {
+  writes_blocked: '禁止写入沙箱之外（/、/etc、家目录、运行时目录）',
+  owner_home_hidden: '主人家目录不可见',
+  protected_paths_hidden: '凭据目录不可见（.ssh、.codex、gh、lark-cli 等）',
+  outside_read_blocked: '读不到沙箱外的文件',
+  network_blocked: '直连外网、DNS、经代理访问非白名单域名均被拒',
+  env_clean: '环境变量中没有密钥',
+  docker_hidden: 'docker.sock 不可见',
+  identity_ok: '以当前用户（非 root）运行',
+};
+
+/** Runs the Codex sandbox self-test on this machine without starting a Codex turn. */
+export async function selftestCommand(config: JarvisConfig, store: Store, log: Logger, output: Output): Promise<number> {
+  const server = new HubMcpServer();
+  try {
+    const port = await server.start();
+    const worker = createCodexWorker(config, { port, server }, log, store);
+    const report = await worker.selfTest();
+    for (const check of report.checks) output.out(`${check.ok ? '✓' : '✗'} ${selfTestLabels[check.id] ?? check.id}`);
+    output.out(report.passed ? '沙箱自检通过，可以启用 Codex 委派。' : '沙箱自检未通过：Jarvis 不会拉起 Codex。');
+    return report.passed ? 0 : 1;
+  } finally {
+    await server.stop();
+  }
 }
 
 export async function doctorCommand(paths: Paths, output: Output): Promise<number> {
@@ -96,6 +135,20 @@ export async function doctorCommand(paths: Paths, output: Output): Promise<numbe
       check(false, `大脑模型 ${config.brain.model}`, String(error instanceof Error ? error.message : error));
     }
     check(await commandWorks(config.lark.cliPath, ['--version']), `lark-cli（${config.lark.cliPath}）`, '找不到 lark-cli');
+    if (config.codex.enabled) {
+      const codex = findExecutable(config.codex.binary);
+      const version = codex === null ? null : await commandOutput(codex, ['--version']);
+      check(version !== null, `Codex（${version ?? config.codex.binary}）`, '找不到 codex');
+      if (version !== null && !version.endsWith(probedCodexVersion)) {
+        output.out(`! Codex 版本与实测版本 ${probedCodexVersion} 不同：请运行 jarvis selftest，并留意出口域名是否变化`);
+      }
+      const authFile = config.codex.authFile ?? join(process.env.HOME ?? homedir(), '.codex', 'auth.json');
+      check(existsSync(authFile), 'Codex 已登录', '先运行 codex login');
+      output.out('  提示：启用前请运行 jarvis selftest 检查沙箱');
+    }
+    if (config.github.repos.length > 0) {
+      check(await new GhCli({ path: config.github.ghPath }).authenticated(), `gh 已登录（仓库白名单 ${config.github.repos.length} 个）`, '先运行 gh auth login');
+    }
   }
   try {
     const store = openStore(paths);

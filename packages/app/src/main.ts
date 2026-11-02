@@ -1,5 +1,5 @@
 import { pathToFileURL } from 'node:url';
-import { doctorCommand, loadConfig, openStore, pauseCommand, resolveCommand, resumeCommand, statusCommand } from './commands.ts';
+import { doctorCommand, loadConfig, openStore, pauseCommand, resolveCommand, resumeCommand, selftestCommand, statusCommand } from './commands.ts';
 import type { Output } from './commands.ts';
 import { createLogger } from './log.ts';
 import { resolvePaths } from './paths.ts';
@@ -12,7 +12,8 @@ const usage = `用法：jarvis <命令>
   resume           恢复
   status           查看状态
   resolve <task>   确认一个结果不明的任务已由你处理
-  doctor           检查运行环境`;
+  doctor           检查运行环境
+  selftest         运行 Codex 沙箱自检（不启动 Codex）`;
 
 export async function main(argv: string[], output: Output): Promise<number> {
   const [command, ...rest] = argv;
@@ -54,6 +55,15 @@ export async function main(argv: string[], output: Output): Promise<number> {
     }
     case 'doctor':
       return await doctorCommand(paths, output);
+    case 'selftest': {
+      const config = loadConfig(paths);
+      const store = openStore(paths);
+      try {
+        return await selftestCommand(config, store, createLogger(), output);
+      } finally {
+        store.close();
+      }
+    }
     default:
       output.err(usage);
       return command === undefined || command === 'help' || command === '--help' ? 0 : 2;

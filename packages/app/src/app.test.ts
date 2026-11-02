@@ -11,7 +11,7 @@ import { parseConfig } from './config.ts';
 import { createLogger } from './log.ts';
 import { main } from './main.ts';
 import { resolvePaths } from './paths.ts';
-import { createEngine } from './runtime.ts';
+import { brainGrant, createEngine, engineConfig, findExecutable } from './runtime.ts';
 
 const config = parseConfig(`
 owner: { open_id: ou_test_owner, name: 主人 }
@@ -104,6 +104,26 @@ describe('commands', () => {
       delete process.env.IM_JARVIS_STATE_DIR;
       delete process.env.IM_JARVIS_CONFIG;
     }
+  });
+});
+
+describe('wiring', () => {
+  it('grants github.issue.read to the brain and Codex only when repositories are configured', () => {
+    expect(brainGrant(config)).toEqual(['im.history.read']);
+    const withRepos = parseConfig(`
+owner: { open_id: ou_test_owner, name: 主人 }
+github: { repos: [example/app] }
+workers: { codex: { enabled: true } }
+`);
+    expect(brainGrant(withRepos)).toEqual(['im.history.read', 'github.issue.read']);
+    expect(engineConfig(withRepos)).toMatchObject({ workerGrants: { codex: ['github.issue.read'] }, repos: ['example/app'], maxDelegations: 2 });
+    expect(engineConfig(config).workerGrants).toEqual({ codex: [] });
+  });
+
+  it('finds executables on PATH', () => {
+    expect(findExecutable('sh', { PATH: '/usr/bin:/bin' })).toMatch(/\/sh$/u);
+    expect(findExecutable('jarvis-no-such-binary', { PATH: '/usr/bin' })).toBeNull();
+    expect(findExecutable('/bin/sh')).toBe('/bin/sh');
   });
 });
 

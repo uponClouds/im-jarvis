@@ -43,3 +43,16 @@ reply:
   auto_confidence_threshold: 0.85  # auto 下大脑把握低于此值时转审批
 
 retention_days: 7
+
+# 委派 Codex 只读排查（M2b）。启用前先运行 `pnpm jarvis selftest`。
+workers:
+  codex:
+    enabled: false
+    binary: codex                  # 命令名或绝对路径
+    # auth_file: /Users/example/.codex/auth.json   # 默认是家目录下的 .codex/auth.json；每次复制进沙箱，用完销毁
+    timeout_minutes: 15
+    allow_fake_ip: false           # 系统代理使用 fake-IP（198.18.0.0/15）时设为 true
+
+# GitHub（经 gh CLI，先运行 gh auth login）。只允许操作这里列出的仓库。
+github:
+  repos: []                        # 例如 [example-org/example-app]

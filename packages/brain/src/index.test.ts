@@ -20,6 +20,10 @@ function input(capabilities: CapabilitySession = { capabilities: [], invoke: asy
     history: [],
     requests: [{ ref: 'm1', role: 'member', senderName: '同事甲', text: '今天几点发版？', at: 0, mentionsOwner: false }],
     ownerNotes: [],
+    workerReports: [],
+    workers: [],
+    repos: [],
+    canDelegate: false,
     contextIncomplete: false,
     capabilities,
     signal: new AbortController().signal,
@@ -97,6 +101,50 @@ describe('PiBrain', () => {
       fauxAssistantMessage([fauxToolCall('notify_owner', { notice: '请主人看看', summary: 's' })], { stopReason: 'toolUse' }),
     ]);
     expect((await brain.run(input())).kind).toBe('notify_owner');
+  });
+});
+
+describe('PiBrain delegation', () => {
+  it('offers delegate only when allowed and maps it to a decision', async () => {
+    const { faux, brain } = harness();
+    let tools: string[] = [];
+    faux.setResponses([
+      (context) => {
+        tools = JSON.stringify(context.messages).includes('"delegate"') ? ['delegate'] : [];
+        return fauxAssistantMessage([fauxToolCall('delegate', { worker: 'codex', brief: '查 500', repo: 'example/app', summary: 's' })], { stopReason: 'toolUse' });
+      },
+    ]);
+    const decision = await brain.run({
+      ...input(),
+      canDelegate: true,
+      workers: [{ name: 'codex', description: '读代码' }],
+      repos: ['example/app'],
+    });
+    expect(tools).toEqual(['delegate']);
+    expect(decision).toEqual({ kind: 'delegate', worker: 'codex', brief: '查 500', repo: 'example/app', summary: 's' });
+  });
+
+  it('treats an omitted repo as none', async () => {
+    const { faux, brain } = harness();
+    faux.setResponses([fauxAssistantMessage([fauxToolCall('delegate', { worker: 'codex', brief: 'b', summary: 's' })], { stopReason: 'toolUse' })]);
+    const decision = await brain.run({ ...input(), canDelegate: true, workers: [{ name: 'codex', description: 'd' }] });
+    expect(decision).toMatchObject({ kind: 'delegate', repo: null });
+  });
+
+  it('shows worker reports as data and hides delegate once used up', async () => {
+    const { faux, brain } = harness();
+    let seen = '';
+    faux.setResponses([
+      (context) => {
+        seen = JSON.stringify(context.messages);
+        return fauxAssistantMessage([fauxToolCall('delegate', { worker: 'codex', brief: 'b', summary: 's' })], { stopReason: 'toolUse' });
+      },
+      fauxAssistantMessage([fauxToolCall('notify_owner', { notice: '看报告', summary: 's' })], { stopReason: 'toolUse' }),
+    ]);
+    const decision = await brain.run({ ...input(), canDelegate: false, workerReports: [{ worker: 'codex', brief: 'b', report: 'login.ts:42' }] });
+    expect(seen).toContain('<worker_reports>');
+    expect(seen).toContain('login.ts:42');
+    expect(decision.kind).toBe('notify_owner');
   });
 });
 

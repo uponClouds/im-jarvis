@@ -12,7 +12,10 @@
     "@im-jarvis/brain": "workspace:*",
     "@im-jarvis/channel-lark": "workspace:*",
     "@im-jarvis/provider-im": "workspace:*",
-    "yaml": "^2.8.0"
+    "yaml": "^2.8.0",
+    "@im-jarvis/provider-github": "workspace:*",
+    "@im-jarvis/sandbox": "workspace:*",
+    "@im-jarvis/worker-codex": "workspace:*"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.4.0"

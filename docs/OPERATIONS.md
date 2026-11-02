@@ -20,6 +20,7 @@ pnpm jarvis pause      # Kill Switch：只收消息，不唤醒大脑，不发�
 pnpm jarvis resume
 pnpm jarvis status
 pnpm jarvis resolve <task-id>   # 确认一个「结果不明」的发送已由你核实
+pnpm jarvis selftest   # Codex 沙箱自检（不启动 Codex）
 ```
 
 状态库在 `~/.local/state/im-jarvis/jarvis.db`；可用 `IM_JARVIS_CONFIG`、`IM_JARVIS_STATE_DIR`
@@ -59,6 +60,28 @@ pnpm jarvis resolve <task-id>   # 确认一个「结果不明」的发送已由�
 
 防循环：对机器人 10 分钟内回复满 4 次后，该会话里机器人的消息会被暂停处理 30 分钟（期间的
 消息只存不处理，不会在暂停结束后补处理），并私聊通知你。人发的消息不受影响。
+
+## 委派 Codex 排查（M2b）
+
+Jarvis 遇到需要看代码的问题时，可以把它交给 Codex 在沙箱里只读地排查，拿到报告后再起草回复。
+
+1. 确认 `codex` 已登录（Jarvis 借用你日常的登录：每次复制进沙箱、用完销毁，只复制不解析）。
+2. 需要读代码时，运行 `gh auth login`，并在配置 `github.repos` 里列出允许的仓库。
+3. 在配置里设置 `workers.codex.enabled: true`，然后运行：
+
+   ```sh
+   pnpm jarvis doctor
+   pnpm jarvis selftest   # 八项沙箱自检，全部通过才会拉起 Codex
+   ```
+
+4. 运行时的表现：
+   - 大脑决定委派时，你会先收到「已委派 codex」通知；
+   - Codex 完成后，大脑带着报告起草回复，照常走回复审批；
+   - Codex 失败或自检未通过时，你会收到「委派失败」，这条请求需要你亲自处理；
+   - 每个任务最多委派 2 次；`pause` 会中止正在运行的 Codex。
+
+如果自检里网络一项失败，而你的系统代理使用 fake-IP 模式，可把 `workers.codex.allow_fake_ip`
+设为 `true` 后重试。Codex 升级后（当前实测版本 0.162.1）请重新运行 `selftest`。
 
 ## 已知限制
 

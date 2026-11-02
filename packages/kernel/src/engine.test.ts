@@ -5,7 +5,7 @@ import type { EngineConfig } from './engine.ts';
 import { Store } from './store.ts';
 import { FakeChannel, emptyHub, fakeSecrets, makeMessage } from './testing.ts';
 import { DeliveryRejectedError } from './types.ts';
-import type { Brain, BrainDecision, BrainInput, CardAction } from './types.ts';
+import type { Brain, BrainDecision, BrainInput, CardAction, Worker, WorkerTask } from './types.ts';
 
 const owner = 'ou_test_owner';
 const dm = 'oc_test_dm';
@@ -38,7 +38,7 @@ const reply = (draft: string, extra: Partial<Extract<BrainDecision, { kind: 'rep
   ...extra,
 });
 
-function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfig> = {}) {
+function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfig> = {}, workers: Worker[] = []) {
   let clock = 10_000;
   let ids = 0;
   const store = Store.open(':memory:');
@@ -49,6 +49,7 @@ function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfi
     channel,
     brain,
     hub: emptyHub,
+    workers,
     now: () => clock,
     newId: () => `id${(ids += 1)}`,
     log: { info() {}, warn() {}, error() {} },
@@ -70,13 +71,17 @@ function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfi
       brainGrant: [],
       concurrency: 2,
       loopBreaker: { maxReplies: 4, windowMs: 600_000, pauseMs: 1_800_000 },
+      workerGrants: { codex: ['github.issue.read'] },
+      repos: ['example/app'],
+      maxDelegations: 2,
+      workerTimeoutMs: 60_000,
       ...config,
     },
   });
   const advance = (ms: number) => { clock += ms; };
   const receive = async (id: string, overrides: Parameters<typeof makeMessage>[0] extends infer T ? Partial<T> : never = {}) => {
     await engine.handle({ type: 'message', message: makeMessage({ id, conversationId: dm, createdAt: clock, ...overrides }) });
-    await engine.idle();
+    await engine.idle({ workers: false });
   };
   const click = async (cardIndex: number, buttonIndex: number, overrides: Partial<CardAction> = {}) => {
     const sent = channel.cards[cardIndex];
@@ -403,5 +408,111 @@ describe('Engine with test bots', () => {
     await t.receive('om_5', { ...fromBot, mentions: [{ id: owner }] });
     await t.receive('om_6', { conversationId: group, mentions: [{ id: owner }] });
     expect(t.channel.replies.at(-1)?.text).toBe('人类的回复');
+  });
+});
+
+class FakeWorker implements Worker {
+  readonly name = 'codex';
+  readonly description = '读代码排查问题';
+  readonly tasks: WorkerTask[] = [];
+  #release: (value: { report: string } | Error) => void = () => {};
+
+  run(task: WorkerTask): Promise<{ report: string }> {
+    this.tasks.push(task);
+    return new Promise((resolve, reject) => {
+      this.#release = (value) => (value instanceof Error ? reject(value) : resolve(value));
+      task.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    });
+  }
+
+  finish(value: { report: string } | Error): void {
+    this.#release(value);
+  }
+}
+
+const delegate = (extra: Partial<Extract<BrainDecision, { kind: 'delegate' }>> = {}): BrainDecision => ({
+  kind: 'delegate', worker: 'codex', brief: '查一下登录接口为什么 500', repo: 'example/app', summary: '需要看代码', ...extra,
+});
+
+describe('Engine delegation', () => {
+  it('runs the worker, then re-thinks with its report and drafts a reply for approval', async () => {
+    const worker = new FakeWorker();
+    const t = setup([delegate({ repo: 'Example/App' }), reply('是空指针，已经在修')], {}, [worker]);
+    await t.receive('om_1', { text: '登录接口 500 了' });
+    expect(t.brain.inputs[0]).toMatchObject({ canDelegate: true, workers: [{ name: 'codex' }], repos: ['example/app'] });
+    expect(worker.tasks[0]).toMatchObject({ brief: '查一下登录接口为什么 500', repo: 'example/app' });
+    expect(t.channel.cards[0]?.card.title).toContain('已委派 codex');
+    expect(t.store.activeTask(dm)?.state).toBe('working');
+
+    worker.finish({ report: 'src/login.ts:42 未判空' });
+    await t.engine.idle();
+    expect(t.brain.inputs[1]?.workerReports).toEqual([{ worker: 'codex', brief: '查一下登录接口为什么 500', report: 'src/login.ts:42 未判空' }]);
+    expect(t.channel.cards[1]?.card.title).toContain('回复审批');
+    expect(t.store.auditLog().map((r) => r.type)).toEqual(expect.arrayContaining(['worker.started', 'worker.succeeded']));
+    expect(JSON.stringify(t.store.auditLog())).not.toContain('未判空');
+  });
+
+  it('refuses repositories outside the allowlist and unknown workers', async () => {
+    const worker = new FakeWorker();
+    const t = setup([delegate({ repo: 'someone/else' })], {}, [worker]);
+    await t.receive('om_1');
+    expect(worker.tasks).toEqual([]);
+    expect(t.channel.cards[0]?.card.sections.at(-1)?.text).toContain('不在白名单');
+  });
+
+  it('notifies the owner and stops when the worker fails, e.g. on a failed self-test', async () => {
+    const worker = new FakeWorker();
+    const t = setup([delegate()], {}, [worker]);
+    await t.receive('om_1');
+    worker.finish(new Error('sandbox self-test failed: network_blocked'));
+    await t.engine.idle();
+    expect(t.channel.cards.at(-1)?.card.title).toContain('委派失败');
+    expect(t.channel.cards.at(-1)?.card.sections.find((s) => s.label === '原因')?.text).toContain('network_blocked');
+    expect(t.brain.inputs).toHaveLength(1);
+    expect(t.store.activeTask(dm)).toBeNull();
+  });
+
+  it('holds new messages until the worker reports', async () => {
+    const worker = new FakeWorker();
+    const t = setup([delegate(), reply('收到')], {}, [worker]);
+    await t.receive('om_1', { text: '登录 500' });
+    t.advance(1_000);
+    await t.receive('om_2', { text: '注册也 500' });
+    expect(t.brain.inputs).toHaveLength(1);
+    worker.finish({ report: '同一个原因' });
+    await t.engine.idle();
+    expect(t.brain.inputs[1]?.requests.map((r) => r.text)).toEqual(['登录 500', '注册也 500']);
+  });
+
+  it('stops offering delegation once the limit is reached', async () => {
+    const worker = new FakeWorker();
+    const t = setup([delegate(), delegate()], { maxDelegations: 1 }, [worker]);
+    await t.receive('om_1');
+    worker.finish({ report: 'r' });
+    await t.engine.idle();
+    expect(t.brain.inputs[1]?.canDelegate).toBe(false);
+    expect(worker.tasks).toHaveLength(1);
+    expect(t.channel.cards.at(-1)?.card.sections.at(-1)?.text).toContain('上限');
+  });
+
+  it('aborts running workers when paused from the CLI', async () => {
+    const worker = new FakeWorker();
+    const t = setup([delegate()], {}, [worker]);
+    await t.receive('om_1');
+    pause(t.store, 0);
+    await t.engine.tick();
+    await t.engine.idle();
+    expect(t.store.workerRuns(t.store.tasksInState('done')[0]?.id ?? '')[0]).toMatchObject({ status: 'failed', error: '已被暂停' });
+  });
+
+  it('reports runs interrupted by a restart', async () => {
+    const t = setup([]);
+    t.store.createTask('t1', dm, 0);
+    t.store.insertWorkerRun({ id: 'w1', taskId: 't1', worker: 'codex', repo: null, brief: 'b', createdAt: 0 });
+    t.store.updateTask('t1', { state: 'working' }, 0);
+    await t.engine.recover();
+    expect(t.store.workerRuns('t1')[0]?.status).toBe('failed');
+    expect(t.store.getTask('t1')?.state).toBe('done');
+    expect(t.channel.cards[0]?.card.title).toContain('委派中断');
   });
 });

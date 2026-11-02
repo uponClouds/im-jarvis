@@ -1,0 +1,83 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { CapabilityContext } from '@im-jarvis/kernel';
+import { describe, expect, it } from 'vitest';
+import { GhCli } from './gh.ts';
+import type { GhExec } from './gh.ts';
+import { githubIssueCapability, RepoAllowlist, snapshotRepo } from './index.ts';
+
+const ctx: CapabilityContext = { taskId: 't1', conversationId: 'oc_test_dm', caller: 'worker', signal: new AbortController().signal };
+
+function fakeGh(respond: (file: string, args: readonly string[]) => { stdout?: string; ok?: boolean } = () => ({})) {
+  const calls: { file: string; args: string[]; env: NodeJS.ProcessEnv }[] = [];
+  const exec: GhExec = async (file, args, options) => {
+    calls.push({ file, args: [...args], env: options.env });
+    const result = respond(file, args);
+    return { stdout: result.stdout ?? '', ok: result.ok ?? true };
+  };
+  return { calls, gh: new GhCli({ exec, env: { HOME: '/h', PATH: '/bin', GITHUB_TOKEN: 'x', DEEPSEEK_API_KEY: 'y' } }) };
+}
+
+describe('RepoAllowlist', () => {
+  it('matches case-insensitively and rejects malformed names', () => {
+    const repos = new RepoAllowlist(['Example/App']);
+    expect(repos.resolve('example/app')).toBe('Example/App');
+    expect(repos.resolve('example/other')).toBeNull();
+    expect(repos.resolve('example/app; rm -rf /')).toBeNull();
+    expect(() => new RepoAllowlist(['not a repo'])).toThrow();
+  });
+});
+
+describe('github.issue.read', () => {
+  it('is L0 inside the allowlist and L3 outside', () => {
+    const { gh } = fakeGh();
+    const capability = githubIssueCapability({ gh, repos: new RepoAllowlist(['example/app']) });
+    expect(capability.risk({ repo: 'example/app', number: 1 }, ctx)).toBe(0);
+    expect(capability.risk({ repo: 'someone/else', number: 1 }, ctx)).toBe(3);
+  });
+
+  it('reads through gh with an allowlisted environment and bounds the result', async () => {
+    const { gh, calls } = fakeGh(() => ({
+      stdout: JSON.stringify({ number: 7, title: 'crash', body: 'x'.repeat(9_000), state: 'OPEN', url: 'https://example.invalid/7', author: { login: 'a' }, labels: [{ name: 'bug' }], comments: [{ author: { login: 'b' }, body: 'same here' }] }),
+    }));
+    const capability = githubIssueCapability({ gh, repos: new RepoAllowlist(['example/app']) });
+    const result = await capability.execute({ repo: 'Example/App', number: 7 }, ctx) as Record<string, unknown>;
+    expect(calls[0]?.args).toEqual(['issue', 'view', '7', '--repo', 'example/app', '--json', 'number,title,body,state,author,labels,comments,url']);
+    expect(calls[0]?.env).toEqual({ GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', GIT_TERMINAL_PROMPT: '0', HOME: '/h', PATH: '/bin' });
+    expect(String(result.body).endsWith('…[截断]')).toBe(true);
+    expect(result.labels).toEqual(['bug']);
+  });
+});
+
+describe('snapshotRepo', () => {
+  it('clones shallowly, strips remotes and reports HEAD', async () => {
+    const dir = join(mkdtempSync(join(tmpdir(), 'jarvis-gh-')), 'repo');
+    try {
+      const { gh, calls } = fakeGh((file, args) => {
+        if (file === 'git' && args.includes('remote') && args.length === 3) return { stdout: 'origin\nupstream\n' };
+        if (file === 'git' && args.includes('rev-parse')) return { stdout: 'abc123\n' };
+        return {};
+      });
+      const snapshot = await snapshotRepo({ gh, repos: new RepoAllowlist(['example/app']), repo: 'example/app', dir });
+      expect(snapshot).toEqual({ repo: 'example/app', dir, head: 'abc123' });
+      expect(calls[0]?.args).toEqual(['repo', 'clone', 'example/app', dir, '--no-upstream', '--', '--depth', '50', '--single-branch', '--no-tags']);
+      expect(calls.filter((c) => c.args.includes('remove')).map((c) => c.args.at(-1))).toEqual(['origin', 'upstream']);
+    } finally {
+      rmSync(join(dir, '..'), { recursive: true, force: true });
+    }
+  });
+
+  it('refuses repositories outside the allowlist and non-empty targets', async () => {
+    const { gh, calls } = fakeGh();
+    await expect(snapshotRepo({ gh, repos: new RepoAllowlist(['example/app']), repo: 'other/repo', dir: '/nonexistent' })).rejects.toThrow(/not allowed/);
+    const dir = mkdtempSync(join(tmpdir(), 'jarvis-gh-'));
+    writeFileSync(join(dir, 'x'), '');
+    try {
+      await expect(snapshotRepo({ gh, repos: new RepoAllowlist(['example/app']), repo: 'example/app', dir })).rejects.toThrow(/empty/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    expect(calls).toEqual([]);
+  });
+});

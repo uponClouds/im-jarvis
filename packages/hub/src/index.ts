@@ -10,6 +10,11 @@ import type {
 } from '@im-jarvis/kernel';
 import { Check } from 'typebox/value';
 
+export { HubMcpServer } from './mcp.ts';
+
+/** Absolute path of the in-sandbox MCP bridge script, for staging. */
+export const mcpBridgePath = new URL('./mcp-bridge.ts', import.meta.url).pathname;
+
 export type AuditSink = (type: string, taskId: string | null, data: Record<string, unknown>) => void;
 
 export interface HubOptions {

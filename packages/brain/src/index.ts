@@ -1,6 +1,7 @@
 import { Agent } from '@earendil-works/pi-agent-core';
 import type { AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
 import type { Api, Model } from '@earendil-works/pi-ai';
+import { capabilityToolName } from '@im-jarvis/kernel';
 import type { Brain, BrainDecision, BrainInput, CapabilityDescriptor, CapabilitySession, RiskLevel } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 import type { Static } from 'typebox';
@@ -36,6 +37,12 @@ const decisionTools = {
     summary,
   }, { additionalProperties: false }),
   ignore: Type.Object({ summary }, { additionalProperties: false }),
+  delegate: Type.Object({
+    worker: Type.String({ minLength: 1, maxLength: 64, description: '要委派的助手名称' }),
+    brief: Type.String({ minLength: 1, maxLength: 4_000, description: '交给助手的任务说明：要查什么、已知线索、希望得到什么结论' }),
+    repo: Type.Optional(Type.String({ maxLength: 200, description: '需要阅读的仓库（owner/repo，必须在可用列表中）；不需要代码时省略' })),
+    summary,
+  }, { additionalProperties: false }),
 };
 
 const decisionDescriptions: Record<keyof typeof decisionTools, string> = {
@@ -43,12 +50,10 @@ const decisionDescriptions: Record<keyof typeof decisionTools, string> = {
   ask_owner: '私下向主人提一个问题，等主人补充后再处理。',
   notify_owner: '只通知主人，不回复对方。',
   ignore: '与主人无关，不处理。',
+  delegate: '把需要看代码或深入排查的问题委派给专业助手。助手完成后你会收到它的报告，再决定如何回复。',
 };
 
-/** Provider-safe tool name for a capability (`im.history.read` → `im_history_read`). */
-export function toolName(capability: string): string {
-  return capability.replace(/[^A-Za-z0-9_-]/gu, '_');
-}
+export { capabilityToolName as toolName } from '@im-jarvis/kernel';
 
 function text(value: string) {
   return { content: [{ type: 'text' as const, text: value }], details: undefined };
@@ -81,6 +86,15 @@ export class PiBrain implements Brain {
       this.#decisionTool('ask_owner', async (args) => decide({ kind: 'ask_owner', question: args.question, summary: args.summary })),
       this.#decisionTool('notify_owner', async (args) => decide({ kind: 'notify_owner', notice: args.notice, summary: args.summary })),
       this.#decisionTool('ignore', async (args) => decide({ kind: 'ignore', summary: args.summary })),
+      ...(input.canDelegate
+        ? [this.#decisionTool('delegate', async (args) => decide({
+          kind: 'delegate',
+          worker: args.worker,
+          brief: args.brief,
+          repo: args.repo === undefined || args.repo.trim().length === 0 ? null : args.repo.trim(),
+          summary: args.summary,
+        }))]
+        : []),
       ...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities)),
     ];
 
@@ -138,7 +152,7 @@ export class PiBrain implements Brain {
 
 function capabilityTool(descriptor: CapabilityDescriptor, session: CapabilitySession): AgentTool {
   return {
-    name: toolName(descriptor.name),
+    name: capabilityToolName(descriptor.name),
     label: descriptor.name,
     description: descriptor.description,
     parameters: descriptor.parameters,

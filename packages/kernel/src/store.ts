@@ -145,7 +145,54 @@ const migrations: readonly string[] = [
   ALTER TABLE messages ADD COLUMN is_request INTEGER NOT NULL DEFAULT 0;
   UPDATE messages SET is_request = 1 WHERE sender_is_bot = 0;
   `,
+  `
+  CREATE TABLE worker_runs (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks (id),
+    worker TEXT NOT NULL,
+    repo TEXT,
+    status TEXT NOT NULL,
+    brief TEXT,
+    report TEXT,
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    finished_at INTEGER
+  );
+  CREATE INDEX worker_runs_task ON worker_runs (task_id, status);
+  `,
 ];
+
+export type WorkerRunStatus = 'running' | 'succeeded' | 'failed';
+
+export interface WorkerRunRecord {
+  id: string;
+  taskId: string;
+  worker: string;
+  repo: string | null;
+  status: WorkerRunStatus;
+  /** Null once purged by retention. */
+  brief: string | null;
+  report: string | null;
+  error: string | null;
+  createdAt: number;
+  finishedAt: number | null;
+}
+
+function toWorkerRun(row: Record<string, SQLInputValue>): WorkerRunRecord {
+  const text = (key: string) => (typeof row[key] === 'string' ? (row[key] as string) : null);
+  return {
+    id: String(row.id),
+    taskId: String(row.task_id),
+    worker: String(row.worker),
+    repo: text('repo'),
+    status: String(row.status) as WorkerRunStatus,
+    brief: text('brief'),
+    report: text('report'),
+    error: text('error'),
+    createdAt: Number(row.created_at),
+    finishedAt: row.finished_at === null || row.finished_at === undefined ? null : Number(row.finished_at),
+  };
+}
 
 type Row = Record<string, SQLInputValue>;
 
@@ -558,6 +605,39 @@ export class Store {
     return row === undefined ? 0 : num(row, 'n');
   }
 
+  // -- worker runs -----------------------------------------------------------
+
+  insertWorkerRun(record: Pick<WorkerRunRecord, 'id' | 'taskId' | 'worker' | 'repo' | 'brief' | 'createdAt'>): void {
+    this.#run(
+      "INSERT INTO worker_runs (id, task_id, worker, repo, status, brief, created_at) VALUES (?, ?, ?, ?, 'running', ?, ?)",
+      record.id,
+      record.taskId,
+      record.worker,
+      record.repo,
+      record.brief,
+      record.createdAt,
+    );
+  }
+
+  finishWorkerRun(id: string, outcome: { status: 'succeeded'; report: string } | { status: 'failed'; error: string }, now: number): void {
+    this.#run(
+      "UPDATE worker_runs SET status = ?, report = ?, error = ?, finished_at = ? WHERE id = ? AND status = 'running'",
+      outcome.status,
+      outcome.status === 'succeeded' ? outcome.report : null,
+      outcome.status === 'failed' ? outcome.error : null,
+      now,
+      id,
+    );
+  }
+
+  workerRuns(taskId: string): WorkerRunRecord[] {
+    return this.#all('SELECT * FROM worker_runs WHERE task_id = ? ORDER BY created_at ASC', taskId).map(toWorkerRun);
+  }
+
+  runningWorkerRuns(): WorkerRunRecord[] {
+    return this.#all("SELECT * FROM worker_runs WHERE status = 'running' ORDER BY created_at ASC").map(toWorkerRun);
+  }
+
   // -- audit -----------------------------------------------------------------
 
   /** Appends a redacted audit record. */
@@ -583,6 +663,7 @@ export class Store {
       this.#run('DELETE FROM messages WHERE created_at < ?', cutoff);
       this.#run("UPDATE approvals SET payload = NULL WHERE created_at < ? AND status != 'pending'", cutoff);
       this.#run("UPDATE tasks SET owner_notes = '[]' WHERE updated_at < ? AND state IN ('done', 'failed')", cutoff);
+      this.#run("UPDATE worker_runs SET brief = NULL, report = NULL, error = NULL WHERE created_at < ? AND status != 'running'", cutoff);
       this.#run('DELETE FROM processed_events WHERE at < ?', cutoff);
     });
   }

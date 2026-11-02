@@ -117,6 +117,11 @@ export interface Capability<S extends TSchema = TSchema> {
   execute(args: Static<S>, ctx: CapabilityContext): Promise<unknown>;
 }
 
+/** Widens a concrete capability for registration; its schema still guards every call at the hub. */
+export function eraseCapability<S extends TSchema>(capability: Capability<S>): Capability {
+  return capability as unknown as Capability;
+}
+
 export type CapabilityResult =
   | { status: 'ok'; data: unknown }
   | { status: 'denied'; reason: string }
@@ -135,8 +140,34 @@ export interface CapabilitySession {
   invoke(name: string, args: unknown): Promise<CapabilityResult>;
 }
 
+/** Provider-safe tool name for a capability (`im.history.read` → `im_history_read`). */
+export function capabilityToolName(capability: string): string {
+  return capability.replace(/[^A-Za-z0-9_-]/gu, '_');
+}
+
 export interface CapabilityHub {
   session(ctx: CapabilityContext, grant: readonly string[]): CapabilitySession;
+}
+
+// ---------------------------------------------------------------------------
+// Workers: specialist agents that run sandboxed and only report back.
+
+export interface WorkerTask {
+  taskId: string;
+  /** Written by the brain; untrusted like everything derived from messages. */
+  brief: string;
+  /** Allowlisted repository to snapshot into the workspace, if any. */
+  repo: string | null;
+  capabilities: CapabilitySession;
+  signal: AbortSignal;
+}
+
+export interface Worker {
+  readonly name: string;
+  /** Shown to the brain so it knows when to delegate. */
+  readonly description: string;
+  /** Resolves with a plain-text report; throws on failure (including a failed sandbox self-test). */
+  run(task: WorkerTask): Promise<{ report: string }>;
 }
 
 // ---------------------------------------------------------------------------
@@ -160,6 +191,13 @@ export interface BrainInput {
   history: ContextMessage[];
   requests: ContextMessage[];
   ownerNotes: { question: string; answer: string }[];
+  /** Reports from workers this task delegated to (untrusted data). */
+  workerReports: { worker: string; brief: string; report: string }[];
+  /** Workers the brain may delegate to, and repositories they may read. */
+  workers: { name: string; description: string }[];
+  repos: string[];
+  /** False once the task has used up its delegations. */
+  canDelegate: boolean;
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;
@@ -169,7 +207,8 @@ export type BrainDecision =
   | { kind: 'reply'; draft: string; confidence: number; riskHint: RiskLevel; summary: string }
   | { kind: 'ask_owner'; question: string; summary: string }
   | { kind: 'notify_owner'; notice: string; summary: string }
-  | { kind: 'ignore'; summary: string };
+  | { kind: 'ignore'; summary: string }
+  | { kind: 'delegate'; worker: string; brief: string; repo: string | null; summary: string };
 
 export interface Brain {
   run(input: BrainInput): Promise<BrainDecision>;

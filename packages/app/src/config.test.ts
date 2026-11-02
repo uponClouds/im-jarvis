@@ -30,6 +30,25 @@ conversations:
     ]);
   });
 
+  it('keeps Codex and GitHub off unless configured', () => {
+    const config = parseConfig(minimal);
+    expect(config.codex).toMatchObject({ enabled: false, binary: 'codex', authFile: null, allowFakeIp: false, egressHosts: null });
+    expect(config.github.repos).toEqual([]);
+  });
+
+  it('reads the Codex worker and the GitHub allowlist', () => {
+    const config = parseConfig(`${minimal}
+workers:
+  codex: { enabled: true, binary: /opt/codex, auth_file: /Users/example/.codex/auth.json, timeout_minutes: 10, allow_fake_ip: true }
+github:
+  repos: [example/app]
+`);
+    expect(config.codex).toMatchObject({ enabled: true, binary: '/opt/codex', authFile: '/Users/example/.codex/auth.json', timeoutMs: 600_000, allowFakeIp: true });
+    expect(config.github.repos).toEqual(['example/app']);
+    expect(() => parseConfig(`${minimal}\ngithub: { repos: ['not a repo'] }\n`)).toThrow(/github.repos/);
+    expect(() => parseConfig(`${minimal}\nworkers: { codex: { auth_file: relative/auth.json } }\n`)).toThrow(/绝对路径/);
+  });
+
   it('accepts auto globally and ask overrides per conversation', () => {
     const config = parseConfig(`${minimal}
 mode: auto

@@ -1,13 +1,36 @@
 import { randomUUID } from 'node:crypto';
+import { accessSync, constants } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, join } from 'node:path';
 import { resolveModel, PiBrain } from '@im-jarvis/brain';
 import { LarkChannel, LarkCli } from '@im-jarvis/channel-lark';
-import { Hub } from '@im-jarvis/hub';
-import { Engine } from '@im-jarvis/kernel';
-import type { Brain, Channel, EngineConfig, Logger, Store } from '@im-jarvis/kernel';
+import { Hub, HubMcpServer, mcpBridgePath } from '@im-jarvis/hub';
+import { eraseCapability, Engine } from '@im-jarvis/kernel';
+import type { Brain, Capability, Channel, EngineConfig, Logger, Store, Worker } from '@im-jarvis/kernel';
+import { GhCli, githubIssueCapability, RepoAllowlist, snapshotRepo } from '@im-jarvis/provider-github';
 import { imHistoryCapability } from '@im-jarvis/provider-im';
+import { codexEgressHosts, probeWorkerPath } from '@im-jarvis/sandbox';
+import { CodexLogin, CodexWorker } from '@im-jarvis/worker-codex';
 import type { JarvisConfig } from './config.ts';
 
-export const brainGrant = ['im.history.read'] as const;
+/** Capabilities the brain may use; github only when repositories are configured. */
+export function brainGrant(config: JarvisConfig): string[] {
+  return ['im.history.read', ...(config.github.repos.length > 0 ? ['github.issue.read'] : [])];
+}
+
+/** Resolves a command name against PATH (or returns an absolute path as is). */
+export function findExecutable(command: string, env: NodeJS.ProcessEnv = process.env): string | null {
+  const candidates = command.includes('/') ? [command] : (env.PATH ?? '').split(delimiter).filter(Boolean).map((dir) => join(dir, command));
+  for (const candidate of candidates) {
+    try {
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // keep looking
+    }
+  }
+  return null;
+}
 
 export function engineConfig(config: JarvisConfig): EngineConfig {
   return {
@@ -22,9 +45,13 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     retentionMs: config.retentionMs,
     maxClarifyRounds: 3,
     replyMark: config.reply.mark,
-    brainGrant,
+    brainGrant: brainGrant(config),
     concurrency: 2,
     loopBreaker: { maxReplies: 4, windowMs: 10 * 60_000, pauseMs: 30 * 60_000 },
+    workerGrants: { codex: config.github.repos.length > 0 ? ['github.issue.read'] : [] },
+    repos: config.github.repos,
+    maxDelegations: 2,
+    workerTimeoutMs: config.codex.timeoutMs,
   };
 }
 
@@ -33,6 +60,8 @@ export interface Components {
   channel: Channel;
   brain: Brain;
   log: Logger;
+  workers?: readonly Worker[];
+  gh?: GhCli;
   now?: () => number;
   newId?: () => string;
 }
@@ -41,14 +70,19 @@ export interface Components {
 export function createEngine(config: JarvisConfig, components: Components): Engine {
   const { store, log } = components;
   const now = components.now ?? Date.now;
+  const capabilities: Capability[] = [
+    eraseCapability(imHistoryCapability({
+      source: (conversationId, sinceMs, limit) => store.recentMessages(conversationId, sinceMs, limit),
+      ownerId: config.owner.openId,
+      now,
+    })),
+  ];
+  if (config.github.repos.length > 0) {
+    const gh = components.gh ?? new GhCli({ path: config.github.ghPath });
+    capabilities.push(eraseCapability(githubIssueCapability({ gh, repos: new RepoAllowlist(config.github.repos) })));
+  }
   const hub = new Hub({
-    capabilities: [
-      imHistoryCapability({
-        source: (conversationId, sinceMs, limit) => store.recentMessages(conversationId, sinceMs, limit),
-        ownerId: config.owner.openId,
-        now,
-      }),
-    ],
+    capabilities,
     mode: (ctx) => config.conversations.get(ctx.conversationId)?.mode ?? config.mode,
     audit: (type, taskId, data) => store.audit(type, taskId, data, now()),
   });
@@ -57,6 +91,7 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
     channel: components.channel,
     brain: components.brain,
     hub,
+    ...(components.workers === undefined ? {} : { workers: components.workers }),
     config: engineConfig(config),
     now,
     newId: components.newId ?? randomUUID,
@@ -74,6 +109,31 @@ export function createLarkChannel(config: JarvisConfig, store: Store, log: Logge
     now: Date.now,
     pollIntervalMs: config.lark.pollIntervalMs,
     warn: (event, data) => log.warn(event, data),
+  });
+}
+
+/** The Codex worker, sandboxed; needs a running hub MCP server. */
+export function createCodexWorker(config: JarvisConfig, hub: { port: number; server: HubMcpServer }, log: Logger, store: Store): CodexWorker {
+  const binary = findExecutable(config.codex.binary);
+  if (binary === null) throw new Error(`找不到 codex（${config.codex.binary}）`);
+  const home = process.env.HOME ?? homedir();
+  const gh = new GhCli({ path: config.github.ghPath });
+  const repos = new RepoAllowlist(config.github.repos);
+  return new CodexWorker({
+    codexBinary: binary,
+    login: new CodexLogin(config.codex.authFile ?? join(home, '.codex', 'auth.json')),
+    egressHosts: config.codex.egressHosts ?? [...codexEgressHosts],
+    allowFakeIp: config.codex.allowFakeIp,
+    ownerHome: home,
+    hub: { port: hub.port, register: (session) => hub.server.register(session) },
+    bridgeScript: mcpBridgePath,
+    probeScript: probeWorkerPath,
+    snapshot: async (repo, dir, signal) => await snapshotRepo({ gh, repos, repo, dir, signal }),
+    timeoutMs: config.codex.timeoutMs,
+    onSelfTest: (report) => {
+      store.audit('sandbox.selftest', null, { passed: report.passed, failed: report.checks.filter((c) => !c.ok).map((c) => c.id) }, Date.now());
+      if (!report.passed) log.warn('sandbox.selftest_failed', { failed: report.checks.filter((c) => !c.ok).map((c) => c.id) });
+    },
   });
 }
 
@@ -103,7 +163,14 @@ export async function runJarvis(input: {
   const holder = `${process.pid}-${randomUUID()}`;
   const ttl = input.leaseTtlMs ?? 30_000;
   if (!store.acquireLease(holder, Date.now(), ttl)) throw new Error('另一个 Jarvis 实例正在运行');
-  const engine = createEngine(input.config, { store, channel: input.channel, brain: input.brain, log });
+  let hubServer: HubMcpServer | null = null;
+  const workers: Worker[] = [];
+  if (input.config.codex.enabled) {
+    hubServer = new HubMcpServer();
+    const port = await hubServer.start();
+    workers.push(createCodexWorker(input.config, { port, server: hubServer }, log, store));
+  }
+  const engine = createEngine(input.config, { store, channel: input.channel, brain: input.brain, log, workers });
   const stop = () => engine.stop();
   signal.addEventListener('abort', stop, { once: true });
   const timer = setInterval(() => {
@@ -129,6 +196,7 @@ export async function runJarvis(input: {
   } finally {
     clearInterval(timer);
     signal.removeEventListener('abort', stop);
+    await hubServer?.stop();
     store.releaseLease(holder);
     log.info('jarvis.stopped');
   }

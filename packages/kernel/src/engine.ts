@@ -20,6 +20,7 @@ import {
 import type {
   Brain,
   BrainDecision,
+  Worker,
   CapabilityHub,
   CardAction,
   Channel,
@@ -63,6 +64,12 @@ export interface EngineConfig {
   concurrency: number;
   /** Talking to bots: after `maxReplies` sends within `windowMs`, stop for `pauseMs`. */
   loopBreaker: LoopBreaker;
+  /** Capabilities granted to each worker, by worker name. */
+  workerGrants: Readonly<Record<string, readonly string[]>>;
+  /** Repositories workers may snapshot (canonical owner/repo). */
+  repos: readonly string[];
+  maxDelegations: number;
+  workerTimeoutMs: number;
 }
 
 export interface Logger {
@@ -76,6 +83,7 @@ export interface EngineDeps {
   channel: Channel;
   brain: Brain;
   hub: CapabilityHub;
+  workers?: readonly Worker[];
   config: EngineConfig;
   now: () => number;
   newId: () => string;
@@ -121,6 +129,7 @@ export class Engine {
   readonly #d: EngineDeps;
   readonly #runner: KeyedRunner;
   readonly #abort = new AbortController();
+  readonly #workerRuns = new Map<string, { controller: AbortController; done: Promise<void> }>();
 
   constructor(deps: EngineDeps) {
     this.#d = deps;
@@ -139,9 +148,15 @@ export class Engine {
     this.#abort.abort();
   }
 
-  /** Waits until no conversation is being processed. */
-  async idle(): Promise<void> {
-    await this.#runner.idle();
+  /** Waits until no conversation (and, unless told otherwise, no worker run) is in progress. */
+  async idle(options: { workers?: boolean } = {}): Promise<void> {
+    for (;;) {
+      await this.#runner.idle();
+      if (options.workers === false) return;
+      const pending = [...this.#workerRuns.values()].map((run) => run.done);
+      if (pending.length === 0) return;
+      await Promise.all(pending);
+    }
   }
 
   /** Startup recovery (R6). Run once, before consuming events. */
@@ -155,6 +170,15 @@ export class Engine {
       await this.#notify('回复结果不明', [
         { text: `Jarvis 在发送回复时中断，无法确认对方是否已收到（${this.#label(entry.conversationId)}）。请到会话中确认，Jarvis 不会自动重发。` },
       ], 'danger');
+    }
+    for (const run of store.runningWorkerRuns()) {
+      // Worker runs are read-only, but their result is lost; tell the owner rather than silently re-running.
+      store.finishWorkerRun(run.id, { status: 'failed', error: 'interrupted by restart' }, now);
+      store.updateTask(run.taskId, { state: 'done', outcome: 'worker_interrupted' }, now);
+      const task = store.getTask(run.taskId);
+      await this.#notify(`委派中断 · ${task === null ? '未知会话' : this.#label(task.conversationId)}`, [
+        { text: `Jarvis 重启时 ${run.worker} 仍在处理，结果已丢失。这条请求需要你亲自处理，或让对方重新发起。` },
+      ], 'warning');
     }
     for (const task of store.tasksInState('working')) {
       // A brain run has no external side effects, so re-thinking is safe.
@@ -192,6 +216,8 @@ export class Engine {
       }
     }
     for (const approval of store.unsyncedApprovals()) await this.#syncCard(approval);
+    // The kill switch may have been flipped from the CLI: stop running workers too.
+    if (isPaused(store)) for (const run of this.#workerRuns.values()) run.controller.abort();
     store.purgeBefore(now - this.#d.config.retentionMs);
     this.schedule();
   }
@@ -246,6 +272,11 @@ export class Engine {
       fresh = fresh.filter((message) => !message.senderIsBot);
     }
     let task = store.activeTask(conversationId);
+    if (task !== null && store.workerRuns(task.id).some((run) => run.status === 'running')) {
+      // Keep new messages with the task; the brain sees them with the worker's report.
+      store.assignMessages(task.id, fresh.map((message) => message.id));
+      return;
+    }
     if (task !== null && task.state === 'waiting_owner') {
       if (fresh.length === 0) return;
       // New messages change the situation: earlier drafts and questions are stale.
@@ -284,6 +315,7 @@ export class Engine {
       config.brainGrant,
     );
 
+    const runs = store.workerRuns(task.id);
     let decision: BrainDecision;
     try {
       decision = await this.#d.brain.run({
@@ -293,6 +325,12 @@ export class Engine {
         history: context.history,
         requests: context.requests,
         ownerNotes: task.ownerNotes,
+        workerReports: runs.flatMap((run) => (run.status === 'succeeded' && run.report !== null
+          ? [{ worker: run.worker, brief: run.brief ?? '', report: run.report }]
+          : [])),
+        workers: (this.#d.workers ?? []).map((worker) => ({ name: worker.name, description: worker.description })),
+        repos: [...config.repos],
+        canDelegate: runs.length < config.maxDelegations && (this.#d.workers ?? []).length > 0,
         contextIncomplete: context.contextIncomplete,
         capabilities,
         signal,
@@ -322,6 +360,10 @@ export class Engine {
     const label = this.#labelFor(task, requests);
 
     switch (decision.kind) {
+      case 'delegate': {
+        await this.#delegate(task, conversation, label, decision);
+        return;
+      }
       case 'ignore': {
         store.updateTask(task.id, { state: 'done', outcome: 'ignored' }, now);
         await this.#report(label, '忽略', decision.summary);
@@ -407,6 +449,74 @@ export class Engine {
         return;
       }
     }
+  }
+
+  async #delegate(
+    task: TaskRecord,
+    conversation: WatchedConversation,
+    label: ConversationLabel,
+    decision: Extract<BrainDecision, { kind: 'delegate' }>,
+  ): Promise<void> {
+    const { store, config } = this.#d;
+    const now = this.#d.now();
+    const worker = (this.#d.workers ?? []).find((candidate) => candidate.name === decision.worker);
+    const repo = decision.repo === null ? null : config.repos.find((allowed) => allowed.toLowerCase() === decision.repo?.toLowerCase()) ?? undefined;
+    const used = store.workerRuns(task.id).length;
+    const refusal = worker === undefined ? `没有名为 ${decision.worker} 的助手`
+      : repo === undefined ? `仓库 ${decision.repo ?? ''} 不在白名单内`
+        : used >= config.maxDelegations ? `已达到每个任务最多 ${config.maxDelegations} 次委派的上限`
+          : null;
+    if (worker === undefined || repo === undefined || refusal !== null) {
+      store.updateTask(task.id, { state: 'done', outcome: 'delegate_refused' }, now);
+      store.audit('worker.refused', task.id, { worker: decision.worker, reason: refusal }, now);
+      await this.#notify(`需要你亲自处理 · ${conversation.name}`, [
+        { label: `${label.requester} 的请求`, text: label.requestPreview },
+        { text: `Jarvis 想委派处理，但${refusal ?? '委派无效'}。` },
+      ], 'warning');
+      return;
+    }
+    const runId = this.#d.newId();
+    store.insertWorkerRun({ id: runId, taskId: task.id, worker: worker.name, repo, brief: decision.brief, createdAt: now });
+    store.updateTask(task.id, { state: 'working', outcome: 'delegated' }, now);
+    store.audit('worker.started', task.id, { worker: worker.name, repo, brief: decision.brief }, now);
+    await this.#notify(`已委派 ${worker.name} · ${conversation.name}`, [
+      { label: `${label.requester} 的请求`, text: label.requestPreview },
+      { label: '委派说明', text: decision.brief },
+      ...(repo === null ? [] : [{ label: '代码', text: repo }]),
+    ], 'neutral');
+
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, this.#abort.signal, AbortSignal.timeout(config.workerTimeoutMs)]);
+    const capabilities = this.#d.hub.session(
+      { taskId: task.id, conversationId: task.conversationId, caller: 'worker', signal },
+      config.workerGrants[worker.name] ?? [],
+    );
+    const done = (async () => {
+      try {
+        const result = await worker.run({ taskId: task.id, brief: decision.brief, repo, capabilities, signal });
+        const report = [...result.report].slice(0, 8_000).join('');
+        store.finishWorkerRun(runId, { status: 'succeeded', report }, this.#d.now());
+        store.audit('worker.succeeded', task.id, { worker: worker.name, report }, this.#d.now());
+        store.updateTask(task.id, { state: 'open' }, this.#d.now());
+        if (!isPaused(store)) this.#runner.request(task.conversationId);
+      } catch (error) {
+        const reason = signal.aborted ? (controller.signal.aborted ? '已被暂停' : this.#abort.signal.aborted ? 'Jarvis 正在停止' : '超时')
+          : [...String(error instanceof Error ? error.message : error)].slice(0, 300).join('');
+        store.finishWorkerRun(runId, { status: 'failed', error: reason }, this.#d.now());
+        store.audit('worker.failed', task.id, { worker: worker.name, reason }, this.#d.now());
+        store.updateTask(task.id, { state: 'done', outcome: 'worker_failed' }, this.#d.now());
+        if (!this.#abort.signal.aborted) {
+          await this.#notify(`委派失败 · ${conversation.name}`, [
+            { label: `${label.requester} 的请求`, text: label.requestPreview },
+            { label: '原因', text: reason },
+            { text: '这条请求需要你亲自处理。' },
+          ], 'danger');
+        }
+      } finally {
+        this.#workerRuns.delete(runId);
+      }
+    })();
+    this.#workerRuns.set(runId, { controller, done });
   }
 
   async #requestApproval(

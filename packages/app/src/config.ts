@@ -10,6 +10,8 @@ export interface JarvisConfig {
   conversations: Map<string, WatchedConversation>;
   reply: { mark: string; approvalTtlMs: number; autoConfidenceThreshold: number; ownerActiveWindowMs: number };
   retentionMs: number;
+  codex: { enabled: boolean; binary: string; authFile: string | null; timeoutMs: number; allowFakeIp: boolean; egressHosts: string[] | null };
+  github: { ghPath: string; repos: string[] };
 }
 
 export class ConfigError extends Error {
@@ -93,6 +95,19 @@ export function parseConfig(text: string): JarvisConfig {
   if (typeof profile !== 'string') r.errors.push('owner.profile 必须是字符串');
 
   const brain = r.section(raw, 'brain');
+  const codex = r.section(r.section(raw, 'workers'), 'codex');
+  const github = r.section(raw, 'github');
+  const stringList = (value: unknown, path: string, pattern: RegExp, hint: string): string[] => {
+    if (value === undefined) return [];
+    if (!Array.isArray(value) || !value.every((item) => typeof item === 'string' && pattern.test(item))) {
+      r.errors.push(`${path} 必须是${hint}列表`);
+      return [];
+    }
+    return value as string[];
+  };
+  const egress = codex.egress_hosts === undefined ? null : stringList(codex.egress_hosts, 'workers.codex.egress_hosts', /^[a-z0-9.-]+\.[a-z]{2,}$/u, '域名');
+  const authFile = codex.auth_file;
+  if (authFile !== undefined && (typeof authFile !== 'string' || !authFile.startsWith('/'))) r.errors.push('workers.codex.auth_file 必须是绝对路径');
   const lark = r.section(raw, 'lark');
   const reply = r.section(raw, 'reply');
 
@@ -158,6 +173,18 @@ export function parseConfig(text: string): JarvisConfig {
       ownerActiveWindowMs: r.number(reply, 'owner_active_minutes', 'reply.owner_active_minutes', 15, 0, 24 * 60) * minute,
     },
     retentionMs: r.number(raw, 'retention_days', 'retention_days', 7, 1, 90) * 24 * 60 * minute,
+    codex: {
+      enabled: r.boolean(codex, 'enabled', 'workers.codex.enabled', false),
+      binary: r.string(codex, 'binary', 'workers.codex.binary', 'codex'),
+      authFile: typeof authFile === 'string' && authFile.startsWith('/') ? authFile : null,
+      timeoutMs: r.number(codex, 'timeout_minutes', 'workers.codex.timeout_minutes', 15, 1, 120) * minute,
+      allowFakeIp: r.boolean(codex, 'allow_fake_ip', 'workers.codex.allow_fake_ip', false),
+      egressHosts: egress,
+    },
+    github: {
+      ghPath: r.string(github, 'gh_path', 'github.gh_path', 'gh'),
+      repos: stringList(github.repos, 'github.repos', /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/u, ' owner/repo '),
+    },
   };
   if (r.errors.length > 0) throw new ConfigError(`配置有误：\n- ${r.errors.join('\n- ')}`);
   return config;
