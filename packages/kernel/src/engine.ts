@@ -14,6 +14,7 @@ import {
 import type { ConversationLabel } from './approval.ts';
 import { hashOf } from './canonical.ts';
 import { buildContext } from './context.ts';
+import type { ConversationDirectory } from './conversations.ts';
 import { assessReply, decideReply, sanitizeDraft } from './policy.ts';
 import { KeyedRunner } from './queue.ts';
 import { redact } from './redact.ts';
@@ -57,7 +58,7 @@ export interface LoopBreaker {
 export interface EngineConfig {
   owner: { id: string; name: string; aliases: string[] };
   mode: Mode;
-  conversations: ReadonlyMap<string, WatchedConversation>;
+  conversations: ConversationDirectory;
   reportAllDecisions: boolean;
   approvalTtlMs: number;
   autoConfidenceThreshold: number;

@@ -25,6 +25,9 @@ lark:
 # 只处理这里列出的会话；默认为空 = 什么都不处理。
 # 测试时只放测试群 / 测试私聊：ask 模式下点「同意发送」会真实以你的身份发出。
 conversations:
+  # 通配：所有私聊（按最近活跃自动发现）。可设 mode，exclude 里的会话完全不处理。
+  # 群聊不支持通配，需要逐个列出。下面明确列出的会话优先于通配条目。
+  # - { id: '*', kind: p2p, mode: ask, exclude: [oc_example_family] }
   - id: oc_example_dm
     kind: p2p                      # p2p | group
     name: 与测试同事的私聊

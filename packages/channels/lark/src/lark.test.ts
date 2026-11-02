@@ -209,6 +209,44 @@ describe('LarkChannel', () => {
     expect(t.calls.filter((call) => call.join(' ').includes('"container_id_type":"thread"'))).toHaveLength(1);
   });
 
+  it('discovers recently active private chats and polls them', async () => {
+    const { calls, cli } = fakeCli((args) => {
+      if (args.includes('+chat-list')) {
+        return ok({ items: [
+          { chat_id: 'oc_test_new', name: '', chat_mode: 'p2p', p2p_target_type: 'user', p2p_target_id: 'ou_test_b', chat_status: 'normal' },
+          { chat_id: 'oc_test_bot', name: 'Some Bot', chat_mode: 'p2p', p2p_target_type: 'bot' },
+          { chat_id: 'oc_test_gone', name: 'x', chat_mode: 'p2p', p2p_target_type: 'user', chat_status: 'dissolved' },
+          { chat_id: 'oc_test_family', name: '家人', chat_mode: 'p2p', p2p_target_type: 'user', chat_status: 'normal' },
+        ] });
+      }
+      const params = args.includes('--params') ? JSON.parse(args[args.indexOf('--params') + 1] ?? '{}') as Record<string, string> : {};
+      if (params.container_id === 'oc_test_new') {
+        return ok({ items: [{ message_id: 'om_p2p', chat_id: 'oc_test_new', msg_type: 'text', create_time: '1000000', sender: { id: 'ou_test_b' }, body: { content: '{"text":"在吗"}' } }], has_more: false });
+      }
+      if (args.some((arg) => arg.startsWith('/open-apis/contact/'))) return ok({ user: { name: '同事乙' } });
+      return ok({ items: [], has_more: false });
+    });
+    const discovered: [string, string][] = [];
+    const instance = new LarkChannel({
+      cli,
+      ownerId: owner,
+      conversations: [],
+      replyMark: 'Agent Reply',
+      cursors: { get: () => null, set: () => {} },
+      now: () => 1_000_000,
+      warn: () => {},
+      allP2p: { onDiscovered: (id, name) => { discovered.push([id, name]); return id !== 'oc_test_family'; } },
+    });
+    const controller = new AbortController();
+    const first = await instance.events(controller.signal)[Symbol.asyncIterator]().next();
+    controller.abort();
+    expect(discovered).toEqual([['oc_test_new', '与同事乙的私聊'], ['oc_test_family', '与家人的私聊']]);
+    expect((first.value as { message: { id: string } }).message.id).toBe('om_p2p');
+    const listCall = calls.find((call) => call.includes('+chat-list'));
+    expect(listCall).toEqual(['im', '+chat-list', '--as', 'user', '--types', 'p2p', '--sort', 'active_time', '--page-size', '8', '--format', 'json']);
+    expect(calls.some((call) => call.join(' ').includes('oc_test_family') && call.includes('/open-apis/im/v1/messages'))).toBe(false);
+  });
+
   it('reports API refusals as definite delivery failures', async () => {
     const t = channel(() => ({ stdout: '{"ok":false,"error":{"code":1}}', failed: true }));
     await expect(t.instance.reply({ conversationId: 'oc_test_dm', text: 'x', idempotencyKey: 'k', signal }))

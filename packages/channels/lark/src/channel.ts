@@ -23,6 +23,12 @@ export interface LarkChannelOptions {
   initialLookbackMs?: number;
   /** Delay before re-opening an event stream that ended. */
   reconnectMs?: number;
+  /**
+   * Watch every private chat: each cycle lists the most recently active ones
+   * (Lark pushes no event for user-to-user chats) and polls the top `topK`.
+   * `onDiscovered` returns false for chats that must not be watched.
+   */
+  allP2p?: { topK?: number; onDiscovered(conversationId: string, name: string): boolean };
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
 
@@ -122,8 +128,16 @@ export class LarkChannel implements Channel {
 
     const pollLoop = async () => {
       while (!signal.aborted) {
-        const targets = wake.size > 0 ? [...wake] : [...this.#watched];
+        const woken = wake.size > 0;
+        const targets = woken ? [...wake] : [...this.#watched];
         wake.clear();
+        if (!woken && this.#o.allP2p !== undefined) {
+          try {
+            for (const conversationId of await this.#activeP2p(signal)) if (!targets.includes(conversationId)) targets.push(conversationId);
+          } catch (error) {
+            this.#o.warn('lark.p2p_discovery_failed', { error: String(error) });
+          }
+        }
         for (const conversationId of targets) {
           try {
             for (const message of await this.#poll(conversationId, signal)) queue.push({ type: 'message', message });
@@ -197,6 +211,29 @@ export class LarkChannel implements Channel {
       messages.push(...replies);
     }
     return messages;
+  }
+
+  /** The most recently active private chats with people, registered through `allP2p.onDiscovered`. */
+  async #activeP2p(signal: AbortSignal): Promise<string[]> {
+    const options = this.#o.allP2p;
+    if (options === undefined) return [];
+    const topK = options.topK ?? 8;
+    const data = await this.#o.cli.call(
+      ['im', '+chat-list', '--as', 'user', '--types', 'p2p', '--sort', 'active_time', '--page-size', String(topK), '--format', 'json'],
+      signal,
+    );
+    const items = Array.isArray(data.items) ? data.items : Array.isArray(data.chats) ? data.chats : [];
+    const accepted: string[] = [];
+    for (const item of items.slice(0, topK)) {
+      if (!isRecord(item) || typeof item.chat_id !== 'string' || item.chat_id.length === 0) continue;
+      if (item.chat_mode !== undefined && item.chat_mode !== 'p2p') continue;
+      if (item.p2p_target_type !== undefined && item.p2p_target_type !== 'user') continue;
+      if (typeof item.chat_status === 'string' && item.chat_status !== 'normal') continue;
+      let name = typeof item.name === 'string' ? item.name.trim() : '';
+      if (name === '' && typeof item.p2p_target_id === 'string') name = (await this.#senderName(item.p2p_target_id, signal)) ?? '';
+      if (options.onDiscovered(item.chat_id, name === '' ? '私聊' : `与${name}的私聊`)) accepted.push(item.chat_id);
+    }
+    return accepted;
   }
 
   #threadsKey(conversationId: string): string {

@@ -1,5 +1,6 @@
 import { parse } from 'yaml';
-import type { Mode, WatchedConversation } from '@im-jarvis/kernel';
+import { WatchedConversations } from '@im-jarvis/kernel';
+import type { AllP2pRule, Mode, WatchedConversation } from '@im-jarvis/kernel';
 
 export interface JarvisConfig {
   owner: { openId: string; name: string; aliases: string[]; profile: string };
@@ -7,7 +8,8 @@ export interface JarvisConfig {
   reportAllDecisions: boolean;
   brain: { model: string; maxTurns: number; timeoutMs: number };
   lark: { cliPath: string; profile?: string; pollIntervalMs: number };
-  conversations: Map<string, WatchedConversation>;
+  /** Listed conversations, plus every private chat when a `'*'` p2p entry is present. */
+  conversations: WatchedConversations;
   reply: { mark: string; approvalTtlMs: number; autoConfidenceThreshold: number; ownerActiveWindowMs: number };
   retentionMs: number;
   codex: { enabled: boolean; binary: string; authFile: string | null; timeoutMs: number; allowFakeIp: boolean; egressHosts: string[] | null; packageRegistries: string[] };
@@ -112,6 +114,7 @@ export function parseConfig(text: string): JarvisConfig {
   const reply = r.section(raw, 'reply');
 
   const conversations = new Map<string, WatchedConversation>();
+  let allP2p: AllP2pRule | null = null;
   const list = raw.conversations ?? [];
   if (!Array.isArray(list)) {
     r.errors.push('conversations 必须是列表');
@@ -122,6 +125,23 @@ export function parseConfig(text: string): JarvisConfig {
         r.errors.push(`${path} 必须是对象`);
         return;
       }
+      if (item.id === '*') {
+        // Wildcard: every private chat, discovered as it becomes active.
+        if (item.kind !== 'p2p') r.errors.push(`${path}：通配条目只支持 kind: p2p，群聊需要逐个列出`);
+        if (allP2p !== null) r.errors.push(`${path}：只能有一条通配条目`);
+        for (const key of ['name', 'test_bots']) if (item[key] !== undefined) r.errors.push(`${path}：通配条目不能设置 ${key}`);
+        const exclude = item.exclude ?? [];
+        if (!Array.isArray(exclude) || !exclude.every((value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/u.test(value))) {
+          r.errors.push(`${path}.exclude 必须是会话 ID 列表`);
+        }
+        const mode = r.mode(item.mode, `${path}.mode`);
+        allP2p = {
+          ...(mode === undefined ? {} : { mode }),
+          exclude: Array.isArray(exclude) ? exclude.filter((value): value is string => typeof value === 'string') : [],
+        };
+        return;
+      }
+      if (item.exclude !== undefined) r.errors.push(`${path}.exclude 只能用于通配条目`);
       const id = r.string(item, 'id', `${path}.id`);
       const kind = item.kind;
       if (kind !== 'p2p' && kind !== 'group') r.errors.push(`${path}.kind 只能是 p2p 或 group`);
@@ -165,7 +185,7 @@ export function parseConfig(text: string): JarvisConfig {
       ...(typeof larkProfile === 'string' && larkProfile.length > 0 ? { profile: larkProfile } : {}),
       pollIntervalMs: r.number(lark, 'poll_interval_seconds', 'lark.poll_interval_seconds', 15, 5, 600) * 1_000,
     },
-    conversations,
+    conversations: new WatchedConversations(conversations, allP2p),
     reply: {
       mark: r.string(reply, 'mark', 'reply.mark', 'Agent Reply'),
       approvalTtlMs: r.number(reply, 'approval_ttl_minutes', 'reply.approval_ttl_minutes', 60, 1, 24 * 60) * minute,

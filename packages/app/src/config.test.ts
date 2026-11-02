@@ -11,7 +11,8 @@ describe('parseConfig', () => {
   it('fills safe defaults: ask mode, nothing watched, DeepSeek brain', () => {
     const config = parseConfig(minimal);
     expect(config.mode).toBe('ask');
-    expect(config.conversations.size).toBe(0);
+    expect(config.conversations.listed.size).toBe(0);
+    expect(config.conversations.allP2p).toBeNull();
     expect(config.reportAllDecisions).toBe(false);
     expect(config.brain.model).toBe('deepseek/deepseek-flash');
     expect(config.reply.mark).toBe('Agent Reply');
@@ -24,7 +25,7 @@ conversations:
   - { id: oc_test_dm, kind: p2p, name: 与同事甲的私聊 }
   - { id: oc_test_group, kind: group, name: 测试群, mode: ask }
 `);
-    expect([...config.conversations.entries()]).toEqual([
+    expect([...config.conversations.listed.entries()]).toEqual([
       ['oc_test_dm', { kind: 'p2p', name: '与同事甲的私聊' }],
       ['oc_test_group', { kind: 'group', name: '测试群', mode: 'ask' }],
     ]);
@@ -60,6 +61,27 @@ conversations:
 `);
     expect(config.mode).toBe('auto');
     expect(config.conversations.get('oc_test_group')?.mode).toBe('ask');
+  });
+
+  it('reads the wildcard p2p entry with mode and exclude; listed entries win', () => {
+    const config = parseConfig(`${minimal}
+conversations:
+  - { id: '*', kind: p2p, mode: ask, exclude: [oc_test_family] }
+  - { id: oc_test_dm, kind: p2p, name: 与同事甲的私聊, mode: auto }
+`);
+    expect(config.conversations.allP2p).toEqual({ mode: 'ask', exclude: ['oc_test_family'] });
+    expect(config.conversations.discover('oc_test_new', '与同事乙的私聊')).toBe(true);
+    expect(config.conversations.get('oc_test_new')).toEqual({ kind: 'p2p', name: '与同事乙的私聊', mode: 'ask' });
+    expect(config.conversations.discover('oc_test_family', '家人')).toBe(false);
+    expect(config.conversations.get('oc_test_dm')?.mode).toBe('auto');
+  });
+
+  it('rejects wildcard groups, duplicate wildcards and wildcard-only fields elsewhere', () => {
+    const bad = (body: string) => () => parseConfig(`${minimal}\nconversations:\n${body}`);
+    expect(bad("  - { id: '*', kind: group }\n")).toThrow(/只支持 kind: p2p/);
+    expect(bad("  - { id: '*', kind: p2p }\n  - { id: '*', kind: p2p }\n")).toThrow(/只能有一条/);
+    expect(bad("  - { id: '*', kind: p2p, name: x }\n")).toThrow(/不能设置 name/);
+    expect(bad("  - { id: oc_a, kind: p2p, name: a, exclude: [oc_b] }\n")).toThrow(/只能用于通配条目/);
   });
 
   it('accepts test bots on groups only', () => {

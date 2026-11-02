@@ -130,7 +130,10 @@ export function createLarkChannel(config: JarvisConfig, store: Store, log: Logge
   return new LarkChannel({
     cli: new LarkCli({ path: config.lark.cliPath, ...(config.lark.profile === undefined ? {} : { profile: config.lark.profile }) }),
     ownerId: config.owner.openId,
-    conversations: [...config.conversations.keys()],
+    conversations: [...config.conversations.listed.keys()],
+    ...(config.conversations.allP2p === null
+      ? {}
+      : { allP2p: { onDiscovered: (conversationId: string, name: string) => config.conversations.discover(conversationId, name) } }),
     replyMark: config.reply.mark,
     cursors: { get: (key) => store.getSetting(key), set: (key, value) => store.setSetting(key, value) },
     now: Date.now,
@@ -213,7 +216,7 @@ export async function runJarvis(input: {
     await engine.recover();
     await engine.syncControlCard();
     engine.schedule();
-    log.info('jarvis.started', { conversations: input.config.conversations.size, mode: input.config.mode });
+    log.info('jarvis.started', { conversations: input.config.conversations.listed.size, allP2p: input.config.conversations.allP2p !== null, mode: input.config.mode });
     for await (const event of input.channel.events(engine.signal)) {
       try {
         await engine.handle(event);

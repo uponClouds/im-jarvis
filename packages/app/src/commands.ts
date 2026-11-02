@@ -50,7 +50,8 @@ export function controlCommand(store: Store, output: Output): void {
 export function statusCommand(store: Store, config: JarvisConfig | null, output: Output): void {
   output.out(`状态：${isPaused(store) ? '已暂停（paused）' : '运行中'}`);
   if (config !== null) {
-    output.out(`模式：${config.mode}　监听会话：${config.conversations.size} 个　决策播报：${config.reportAllDecisions ? '开' : '关'}`);
+    const all = config.conversations.allP2p === null ? '' : ' + 全部私聊';
+    output.out(`模式：${config.mode}　监听会话：${config.conversations.listed.size} 个${all}　决策播报：${config.reportAllDecisions ? '开' : '关'}`);
   }
   output.out(`待审批：${store.pendingApprovals().length}　待处理任务：${store.tasksInState('open').length + store.tasksInState('working').length}`);
   const uncertain = store.tasksInState('uncertain');
@@ -136,7 +137,11 @@ export async function doctorCommand(paths: Paths, output: Output): Promise<numbe
     check(false, '配置', String(error instanceof Error ? error.message : error));
   }
   if (config !== null) {
-    check(config.conversations.size > 0, `监听会话 ${config.conversations.size} 个`, '未配置任何会话，Jarvis 不会处理消息');
+    const watching = config.conversations.listed.size > 0 || config.conversations.allP2p !== null;
+    check(watching, `监听会话 ${config.conversations.listed.size} 个${config.conversations.allP2p === null ? '' : ' + 全部私聊'}`, '未配置任何会话，Jarvis 不会处理消息');
+    if (config.conversations.allP2p !== null && config.reportAllDecisions) {
+      output.out('! 已监听全部私聊且开启了 report_all_decisions：每条私聊的决策都会通知你，建议关闭');
+    }
     try {
       const source = await modelAuthSource(config.brain.model);
       check(source !== null, `大脑模型 ${config.brain.model}${source === null ? '' : `（凭据来源 ${source}）`}`, '未找到模型凭据，例如设置 DEEPSEEK_API_KEY');

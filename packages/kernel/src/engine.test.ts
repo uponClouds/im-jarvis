@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { clarifyInputName } from './approval.ts';
+import { WatchedConversations } from './conversations.ts';
 import { Engine, isPaused, pause, requestControlCard } from './engine.ts';
 import type { EngineConfig } from './engine.ts';
 import { Store } from './store.ts';
@@ -709,5 +710,19 @@ describe('Engine fixes and action approvals', () => {
     const actions = t.store.pendingApprovals().filter((a) => a.kind === 'action');
     expect(actions).toHaveLength(1);
     expect(t.store.pendingApprovals().filter((a) => a.kind === 'reply')).toHaveLength(1);
+  });
+});
+
+describe('Engine with every private chat watched', () => {
+  it('processes discovered private chats and never stores excluded ones', async () => {
+    const watched = new WatchedConversations(new Map(), { exclude: ['oc_test_family'] });
+    const t = setup([reply('好的')], { conversations: watched });
+    watched.discover('oc_test_new', '与同事乙的私聊');
+    await t.receive('om_1', { conversationId: 'oc_test_new' });
+    await t.receive('om_2', { conversationId: 'oc_test_family' });
+    await t.receive('om_3', { conversationId: 'oc_test_unknown' });
+    expect(t.brain.inputs.map((input) => input.conversation.name)).toEqual(['与同事乙的私聊']);
+    expect(t.store.getMessage('om_2')).toBeNull();
+    expect(t.store.getMessage('om_3')).toBeNull();
   });
 });
