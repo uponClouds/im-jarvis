@@ -55,6 +55,42 @@ function withMentionNames(text: string, mentions: readonly { key: string; name?:
   return result;
 }
 
+function parseNestedJson(value: string): unknown {
+  const trimmed = value.trim();
+  if (trimmed.length < 2 || !((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']')))) return undefined;
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+/** True when card text holds nothing but placeholders such as [图片]. */
+export function isPlaceholderOnly(text: string): boolean {
+  return text.replace(/\[(?:图片|卡片|卡片消息|文件)\]/gu, '').trim().length === 0;
+}
+
+const shapeValueKeys = new Set(['tag', 'type', 'schema', 'template', 'mode', 'msg_type']);
+
+/**
+ * The structure of a card without its content: keys, tag names and string
+ * lengths only. Logged when a card cannot be read, to learn its format.
+ */
+export function cardShape(content: unknown, maxChars = 1_500): string {
+  const sketch = (node: unknown, key: string, depth: number): string => {
+    if (depth > 12) return '…';
+    if (typeof node === 'string') {
+      const nested = parseNestedJson(node);
+      if (nested !== undefined) return `json(${sketch(nested, key, depth + 1)})`;
+      return shapeValueKeys.has(key) && /^[a-z0-9][a-z0-9_.]{0,24}$/u.test(node) ? node : `<${[...node].length}>`;
+    }
+    if (Array.isArray(node)) return node.length === 0 ? '[]' : `[${node.length}×${sketch(node[0], key, depth + 1)}]`;
+    if (isRecord(node)) return `{${Object.entries(node).map(([k, v]) => `${k}:${sketch(v, k, depth + 1)}`).join(',')}}`;
+    return node === null ? 'null' : typeof node;
+  };
+  return sketch(content, '', 0).slice(0, maxChars);
+}
+
 const skippedCardKeys = new Set(['value', 'behaviors', 'url', 'multi_url', 'href', 'icon', 'img_key', 'image_key', 'config', 'confirm', 'style', 'template']);
 const textTags = new Set(['text', 'plain_text', 'lark_md', 'markdown', 'md', 'a', 'note', 'div']);
 
@@ -99,6 +135,12 @@ export function cardText(content: unknown): string {
         continue;
       }
       if (typeof value === 'string') {
+        // Some card formats nest the card itself as a JSON string.
+        const nested = parseNestedJson(value);
+        if (nested !== undefined) {
+          walk(nested, depth + 1);
+          continue;
+        }
         // Only text-bearing fields; never IDs, tags or keys.
         if ((key === 'content' || key === 'text') && !textTags.has(tag)) push(value);
         continue;
@@ -121,7 +163,7 @@ function messageText(type: string, raw: Record<string, unknown>, mentions: { key
   if (type === 'file') return '[文件]';
   if (type === 'interactive') {
     const text = cardText(content);
-    return text.length === 0 ? '[卡片消息]' : `[卡片] ${withMentionNames(text, mentions)}`;
+    return isPlaceholderOnly(text) ? '[卡片消息]' : `[卡片] ${withMentionNames(text, mentions)}`;
   }
   return null;
 }
@@ -166,19 +208,26 @@ export interface HistoryPage {
   messages: Message[];
   rejected: number;
   nextPageToken: string | null;
+  /** Content-free structure of each card message, by message ID (for diagnostics). */
+  cardShapes: Map<string, string>;
 }
 
 export function parseHistoryPage(data: Record<string, unknown>): HistoryPage {
   const items = Array.isArray(data.items) ? data.items : Array.isArray(data.messages) ? data.messages : null;
   if (items === null) throw new Error('lark history response shape changed');
   const messages: Message[] = [];
+  const cardShapes = new Map<string, string>();
   let rejected = 0;
   for (const item of items) {
     const message = normalizeMessage(item);
-    if (message === undefined) rejected += 1;
-    else messages.push(message);
+    if (message === undefined) {
+      rejected += 1;
+      continue;
+    }
+    messages.push(message);
+    if (isRecord(item) && item.msg_type === 'interactive') cardShapes.set(message.id, cardShape(decodedContent(item)));
   }
   const token = nonempty(data.page_token);
   if (data.has_more === true && token === undefined) throw new Error('lark history pagination invalid');
-  return { messages, rejected, nextPageToken: data.has_more === true ? token ?? null : null };
+  return { messages, rejected, nextPageToken: data.has_more === true ? token ?? null : null, cardShapes };
 }

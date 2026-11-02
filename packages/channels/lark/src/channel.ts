@@ -3,7 +3,24 @@ import type { CardAction, Channel, ChannelEvent, Message, OwnerCard } from '@im-
 import { renderOwnerCard, renderReplyCard, parseButtonName } from './cards.ts';
 import { LarkApiError } from './cli.ts';
 import type { LarkCli } from './cli.ts';
-import { parseHistoryPage } from './normalize.ts';
+import { cardText, isPlaceholderOnly, parseHistoryPage } from './normalize.ts';
+
+function isCard(message: Message): boolean {
+  return message.text === '[卡片消息]' || (message.text ?? '').startsWith('[卡片] ');
+}
+
+/** mget content may be rendered text or the card JSON itself. */
+function renderedCardText(content: string): string {
+  const trimmed = content.trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      return cardText(JSON.parse(trimmed) as unknown);
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
 
 export interface CursorStore {
   get(key: string): string | null;
@@ -139,12 +156,17 @@ export class LarkChannel implements Channel {
             this.#o.warn('lark.p2p_discovery_failed', { error: String(error) });
           }
         }
+        // A failed conversation keeps its cursor, so the next cycle re-reads the same window.
+        const failures: string[] = [];
         for (const conversationId of targets) {
           try {
             for (const message of await this.#poll(conversationId, signal)) queue.push({ type: 'message', message });
           } catch (error) {
-            this.#o.warn('lark.poll_failed', { conversationId, error: String(error) });
+            failures.push(String(error instanceof Error ? error.message : error));
           }
+        }
+        if (failures.length > 0 && !signal.aborted) {
+          this.#o.warn('lark.poll_failed', { failed: failures.length, of: targets.length, error: failures[0] });
         }
         if (wake.size > 0) continue;
         const interval = new AbortController();
@@ -287,6 +309,7 @@ export class LarkChannel implements Channel {
   /** Thread containers do not take a time range: page newest-first until older than `sinceMs`. */
   async #threadHistory(threadId: string, sinceMs: number, signal: AbortSignal): Promise<Message[]> {
     const found: Message[] = [];
+    const shapes = new Map<string, string>();
     let pageToken: string | null = null;
     for (let page = 0; page < 5; page += 1) {
       const params: Record<string, string | number> = { container_id_type: 'thread', container_id: threadId, sort_type: 'ByCreateTimeDesc', page_size: 50 };
@@ -298,11 +321,12 @@ export class LarkChannel implements Channel {
       const parsed = parseHistoryPage(data);
       const fresh = parsed.messages.filter((message) => message.createdAt >= sinceMs);
       found.push(...fresh);
+      for (const [id, shape] of parsed.cardShapes) shapes.set(id, shape);
       pageToken = parsed.nextPageToken;
       if (pageToken === null || fresh.length < parsed.messages.length) break;
     }
     found.sort((a, b) => a.createdAt - b.createdAt);
-    await this.#nameSenders(found, signal);
+    await this.#nameSenders(found, signal, shapes);
     return found;
   }
 
@@ -311,7 +335,7 @@ export class LarkChannel implements Channel {
    * contacts API) and, for cards Jarvis could not read itself, takes the
    * text lark-cli renders.
    */
-  async #nameSenders(messages: Message[], signal: AbortSignal): Promise<void> {
+  async #nameSenders(messages: Message[], signal: AbortSignal, shapes: ReadonlyMap<string, string> = new Map()): Promise<void> {
     const now = this.#o.now();
     for (const message of messages) {
       for (const mention of message.mentions) if (mention.name !== undefined) this.#names.set(mention.id, { name: mention.name, at: now });
@@ -321,7 +345,7 @@ export class LarkChannel implements Channel {
     for (const message of messages) {
       if (pick.size >= 50) break;
       const unnamed = !message.senderIsBot && !known(message.senderId) && ![...pick.values()].some((m) => m.senderId === message.senderId);
-      if (unnamed || message.text === '[卡片消息]') pick.set(message.id, message);
+      if (unnamed || isCard(message)) pick.set(message.id, message);
     }
     if (pick.size > 0) {
       try {
@@ -335,8 +359,11 @@ export class LarkChannel implements Channel {
           if (message === undefined) continue;
           const name = isRecord(item.sender) && typeof item.sender.name === 'string' ? item.sender.name.trim() : '';
           if (name !== '' && !message.senderIsBot) this.#names.set(message.senderId, { name, at: now });
-          if (message.text === '[卡片消息]' && typeof item.content === 'string' && item.content.trim() !== '' && !item.content.trim().startsWith('{')) {
-            message.text = `[卡片] ${item.content.trim().slice(0, 16_000)}`;
+          if (isCard(message) && typeof item.content === 'string') {
+            // lark-cli renders cards itself; prefer whichever reading says more.
+            const rendered = renderedCardText(item.content);
+            const current = message.text === '[卡片消息]' ? '' : (message.text ?? '').replace(/^\[卡片\] /u, '');
+            if (!isPlaceholderOnly(rendered) && [...rendered].length > [...current].length) message.text = `[卡片] ${rendered.slice(0, 16_000)}`;
           }
         }
       } catch (error) {
@@ -344,6 +371,7 @@ export class LarkChannel implements Channel {
       }
     }
     for (const message of messages) {
+      if (message.text === '[卡片消息]') this.#o.warn('lark.card_unreadable', { messageType: 'interactive', shape: shapes.get(message.id) ?? 'unknown' });
       // Bots are not in the contact directory.
       const name = message.senderIsBot ? '机器人' : await this.#senderName(message.senderId, signal);
       if (name !== null) message.senderName = name;
@@ -352,6 +380,7 @@ export class LarkChannel implements Channel {
 
   async #history(conversationId: string, startMs: number, endMs: number, signal: AbortSignal): Promise<Message[]> {
     const all: Message[] = [];
+    const shapes = new Map<string, string>();
     let pageToken: string | null = null;
     for (let page = 0; page < 20; page += 1) {
       const params: Record<string, string | number> = {
@@ -370,10 +399,11 @@ export class LarkChannel implements Channel {
       const parsed = parseHistoryPage(data);
       if (parsed.rejected > 0) this.#o.warn('lark.messages_rejected', { count: parsed.rejected });
       all.push(...parsed.messages);
+      for (const [id, shape] of parsed.cardShapes) shapes.set(id, shape);
       pageToken = parsed.nextPageToken;
       if (pageToken === null) break;
     }
-    await this.#nameSenders(all, signal);
+    await this.#nameSenders(all, signal, shapes);
     return all;
   }
 

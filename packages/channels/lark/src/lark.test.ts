@@ -6,7 +6,7 @@ import { LarkChannel, parseCardAction } from './channel.ts';
 import { LarkApiError, LarkCli, LarkTransportError } from './cli.ts';
 import type { Exec, Spawn } from './cli.ts';
 import { nodeSpawn, stderrSummary } from './cli.ts';
-import { cardText, normalizeMessage, parseHistoryPage } from './normalize.ts';
+import { cardShape, cardText, isPlaceholderOnly, normalizeMessage, parseHistoryPage } from './normalize.ts';
 
 const owner = 'ou_test_owner';
 
@@ -33,6 +33,23 @@ describe('LarkCli', () => {
       .rejects.toBeInstanceOf(LarkApiError);
     await expect(fakeCli(() => ({ stdout: '', failed: true })).cli.call([], signal)).rejects.toBeInstanceOf(LarkTransportError);
     await expect(fakeCli(() => ok({ a: 1 })).cli.call([], signal)).resolves.toEqual({ a: 1 });
+  });
+
+  it('never treats a network failure as a refusal, even when lark-cli reports it as ok:false JSON', async () => {
+    const signal = new AbortController().signal;
+    const network = JSON.stringify({ ok: false, identity: 'user', error: { type: 'network', subtype: 'transport', message: 'API call failed: Get "https://open.larksuite.com/open-apis/im/v1/messages?container_id=oc_test_x": read: connection reset by peer' } }, null, 2);
+    const onStdout = fakeCli(() => ({ stdout: network, failed: true })).cli.call([], signal);
+    await expect(onStdout).rejects.toBeInstanceOf(LarkTransportError);
+    await expect(onStdout).rejects.toThrow('lark network: API call failed: Get <url>: read: connection reset by peer');
+    const exec: Exec = async () => ({ stdout: '', stderr: network, failed: true, reason: 'exit 1' });
+    const onStderr = new LarkCli({ path: 'lark-cli', exec }).call(['api', 'GET', '/x'], signal);
+    await expect(onStderr).rejects.toBeInstanceOf(LarkTransportError);
+    await expect(onStderr).rejects.not.toThrow(/oc_test_x|api GET/u);
+  });
+
+  it('keeps API refusals with their code and message', async () => {
+    const exec: Exec = async () => ({ stdout: '', stderr: '{"ok":false,"error":{"type":"api","code":230002,"message":"bot is not in chat"}}', failed: true, reason: 'exit 1' });
+    await expect(new LarkCli({ path: 'lark-cli', exec }).call([], new AbortController().signal)).rejects.toThrow(new LarkApiError('lark api 230002: bot is not in chat'));
   });
 
   it('passes only an allowlisted environment and appends the profile', async () => {
@@ -111,6 +128,24 @@ describe('cardText', () => {
     expect(text).toBe('部署通知\n**服务**已上线\n版本 1.2.3\n回滚\n[图片]');
     expect(text).not.toContain('do-not-read');
     expect(text).not.toContain('example.invalid');
+  });
+
+  it('reads cards nested as JSON strings', () => {
+    const nested = { json_card: JSON.stringify({ body: { elements: [{ tag: 'markdown', content: '专线已开通' }] } }) };
+    expect(cardText(nested)).toBe('专线已开通');
+  });
+
+  it('treats placeholder-only cards as unreadable', () => {
+    expect(isPlaceholderOnly('[图片]')).toBe(true);
+    expect(isPlaceholderOnly('[图片]\n标题')).toBe(false);
+    const raw = { message_id: 'om_c', chat_id: 'oc_test_dm', msg_type: 'interactive', create_time: '1', sender: { id: 'ou_test_a' }, body: { content: JSON.stringify({ elements: [[{ tag: 'img', image_key: 'img_x' }]] }) } };
+    expect(normalizeMessage(raw)?.text).toBe('[卡片消息]');
+  });
+
+  it('sketches card structure without any content', () => {
+    const shape = cardShape({ schema: '2.0', header: { title: { tag: 'plain_text', content: '机密标题' } }, body: { elements: [{ tag: 'markdown', content: 'secret text here' }] }, user_dsl: JSON.stringify({ tag: 'div', text: 'nested secret' }) });
+    expect(shape).toBe('{schema:2.0,header:{title:{tag:plain_text,content:<4>}},body:{elements:[1×{tag:markdown,content:<16>}]},user_dsl:json({tag:div,text:<13>})}');
+    expect(shape).not.toMatch(/机密|secret/u);
   });
 
   it('turns interactive messages into readable requests', () => {
@@ -261,6 +296,36 @@ describe('LarkChannel', () => {
     expect(t.calls.filter((call) => call.join(' ').includes('/open-apis/contact/'))).toEqual([]);
   });
 
+  it('prefers the richer mget rendering for cards and logs the shape of cards it still cannot read', async () => {
+    const warnings: [string, Record<string, unknown>][] = [];
+    const { cli } = fakeCli((args) => {
+      if (args.includes('/open-apis/im/v1/messages')) {
+        return ok({ items: [
+          { message_id: 'om_rich', chat_id: 'oc_test_dm', msg_type: 'interactive', create_time: '1000', sender: { id: 'ou_test_a', sender_type: 'user' }, body: { content: JSON.stringify({ elements: [[{ tag: 'img', image_key: 'img_x' }], [{ tag: 'text', text: '简述' }]] }) } },
+          { message_id: 'om_dark', chat_id: 'oc_test_dm', msg_type: 'interactive', create_time: '1001', sender: { id: 'ou_test_a', sender_type: 'user' }, body: { content: JSON.stringify({ mystery: { payload: 'secret words' } }) } },
+        ], has_more: false });
+      }
+      if (args.includes('+messages-mget')) {
+        return ok({ messages: [
+          { message_id: 'om_rich', sender: { name: '同事甲' }, content: '简述\n完整的卡片正文，包括使用规范' },
+          { message_id: 'om_dark', sender: { name: '同事甲' }, content: '' },
+        ] });
+      }
+      return { stdout: '', failed: true };
+    });
+    const instance = new LarkChannel({
+      cli, ownerId: owner, conversations: ['oc_test_dm'], replyMark: 'Agent Reply',
+      cursors: { get: () => null, set: () => {} }, now: () => 1_000_000,
+      warn: (event, data) => warnings.push([event, data ?? {}]),
+    });
+    const messages = await instance.history({ conversationId: 'oc_test_dm', sinceMs: 0, signal });
+    expect(messages[0]?.text).toBe('[卡片] 简述\n完整的卡片正文，包括使用规范');
+    expect(messages[1]?.text).toBe('[卡片消息]');
+    const unreadable = warnings.find(([event]) => event === 'lark.card_unreadable');
+    expect(unreadable?.[1]).toEqual({ messageType: 'interactive', shape: '{mystery:{payload:<12>}}' });
+    expect(JSON.stringify(warnings)).not.toContain('secret words');
+  });
+
   it('discovers recently active private chats and polls them', async () => {
     const { calls, cli } = fakeCli((args) => {
       if (args.includes('+chat-list')) {
@@ -343,6 +408,33 @@ describe('LarkChannel', () => {
     expect(streams).toBeGreaterThanOrEqual(5);
   });
 
+  it('treats a network failure during a reply as uncertain, not as a refusal', async () => {
+    const t = channel(() => ({ stdout: JSON.stringify({ ok: false, error: { type: 'network', message: 'EOF' } }), failed: true }));
+    const attempt = t.instance.reply({ conversationId: 'oc_test_dm', text: 'x', idempotencyKey: 'k', signal });
+    await expect(attempt).rejects.toBeInstanceOf(LarkTransportError);
+    await expect(attempt).rejects.not.toBeInstanceOf(DeliveryRejectedError);
+  });
+
+  it('logs one poll warning per cycle and keeps the cursor of failed conversations', async () => {
+    const warnings: Record<string, unknown>[] = [];
+    const { cli } = fakeCli((args) => (args.join(' ').includes('oc_test_b')
+      ? { stdout: JSON.stringify({ ok: false, error: { type: 'network', message: 'EOF' } }), failed: true }
+      : ok({ items: [], has_more: false })));
+    const cursors = new Map<string, string>();
+    const controller = new AbortController();
+    const instance = new LarkChannel({
+      cli, ownerId: owner, conversations: ['oc_test_a', 'oc_test_b', 'oc_test_c'], replyMark: 'Agent Reply',
+      cursors: { get: (k) => cursors.get(k) ?? null, set: (k, v) => { cursors.set(k, v); } }, now: () => 1_000_000,
+      warn: (event, data) => { if (event === 'lark.poll_failed') { warnings.push(data ?? {}); controller.abort(); } },
+      sleep: async (_ms, s2) => { await new Promise((resolve) => s2.addEventListener('abort', resolve, { once: true })); },
+    });
+    void instance.events(controller.signal)[Symbol.asyncIterator]().next();
+    await new Promise((resolve) => controller.signal.addEventListener('abort', resolve, { once: true }));
+    expect(warnings).toEqual([{ failed: 1, of: 3, error: 'lark network: EOF' }]);
+    expect(cursors.has('lark.cursor.oc_test_b')).toBe(false);
+    expect(cursors.has('lark.cursor.oc_test_a')).toBe(true);
+  });
+
   it('reports API refusals as definite delivery failures', async () => {
     const t = channel(() => ({ stdout: '{"ok":false,"error":{"code":1}}', failed: true }));
     await expect(t.instance.reply({ conversationId: 'oc_test_dm', text: 'x', idempotencyKey: 'k', signal }))
@@ -395,6 +487,11 @@ describe('nodeSpawn', () => {
     const lines = nodeSpawn(process.execPath, ['-e', script], { env: {}, signal: new AbortController().signal });
     await expect((async () => { for await (const line of lines) void line; })())
       .rejects.toThrow('stream exited unexpectedly (code 1): checking preconditions | missing scope: im:message.p2p_msg:readonly');
+  });
+
+  it('summarizes a multi-line JSON error on stderr by its type and message', () => {
+    const tail = 'starting consumer\n{\n  "ok": false,\n  "error": {\n    "type": "permission",\n    "message": "missing scope im:message.p2p_msg:readonly",\n    "retryable": true\n  }\n}\n';
+    expect(stderrSummary(tail)).toBe('permission: missing scope im:message.p2p_msg:readonly');
   });
 
   it('summarizes stderr to the last three lines, at most 300 characters', () => {

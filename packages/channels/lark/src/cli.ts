@@ -15,7 +15,7 @@ export type Exec = (
   file: string,
   args: readonly string[],
   options: { env: NodeJS.ProcessEnv; timeout: number; maxBuffer: number; signal: AbortSignal },
-) => Promise<{ stdout: string; failed: boolean; reason: string }>;
+) => Promise<{ stdout: string; stderr?: string; failed: boolean; reason: string }>;
 
 export type Spawn = (
   file: string,
@@ -33,26 +33,70 @@ function safeEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 
 export const nodeExec: Exec = async (file, args, options) =>
   await new Promise((resolve) => {
-    execFile(file, [...args], { ...options, encoding: 'utf8', shell: false }, (error, stdout) => {
-      resolve({ stdout: stdout ?? '', failed: error !== null, reason: error === null ? '' : error.message });
+    execFile(file, [...args], { ...options, encoding: 'utf8', shell: false }, (error, stdout, stderr) => {
+      // `reason` is only the exit status: the error message would echo the full command line.
+      const code = error === null ? null : (error as { code?: unknown }).code;
+      resolve({ stdout: stdout ?? '', stderr: stderr ?? '', failed: error !== null, reason: error === null ? '' : `exit ${String(code ?? 'unknown')}` });
     });
   });
+
+export interface LarkCliError {
+  type: string | null;
+  code: string | number | null;
+  message: string;
+}
+
+/** Finds lark-cli's `{ "ok": false, "error": {...} }` in output that may hold other text. */
+export function parseLarkError(text: string): LarkCliError | null {
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start < 0 || end <= start) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text.slice(start, end + 1)) as unknown;
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed) || parsed.ok !== false) return null;
+  const error = isRecord(parsed.error) ? parsed.error : {};
+  const code = typeof error.code === 'number' || typeof error.code === 'string' ? error.code : typeof parsed.code === 'number' ? parsed.code : null;
+  const message = typeof error.message === 'string' ? error.message : typeof parsed.msg === 'string' ? parsed.msg : '';
+  return { type: typeof error.type === 'string' ? error.type : null, code, message };
+}
+
+/** `type code: message`, with URLs (which carry IDs and query strings) removed. */
+export function summarizeLarkError(error: LarkCliError): string {
+  const message = error.message.replace(/"?https?:\/\/[^\s"]+"?/gu, '<url>').replace(/\s+/gu, ' ').trim();
+  return `${error.type ?? 'error'}${error.code === null ? '' : ` ${String(error.code)}`}${message === '' ? '' : `: ${message}`}`.slice(0, 200);
+}
+
+/**
+ * A refusal means the platform answered and did not act. Network-level
+ * failures never qualify: a send may still have arrived (R6).
+ */
+export function larkErrorFor(error: LarkCliError): LarkApiError | LarkTransportError {
+  const summary = `lark ${summarizeLarkError(error)}`;
+  const network = error.type === 'network' || error.type === 'timeout';
+  return !network && error.code !== null ? new LarkApiError(summary) : new LarkTransportError(summary);
+}
+
+/** Why a stream died: lark-cli's JSON error if present, else the last stderr lines. */
+export function stderrSummary(tail: string): string {
+  const parsed = parseLarkError(tail);
+  if (parsed !== null) return summarizeLarkError(parsed);
+  return tail.split('\n').map((line) => line.trim()).filter(Boolean).slice(-3).join(' | ').slice(-300);
+}
 
 /**
  * Streams stdout lines of a long-running command. stdin stays open as a pipe:
  * `lark-cli event consume` exits as soon as its stdin reaches EOF.
  */
-/** Last few stderr lines, single-spaced and capped: enough to say why a stream died. */
-export function stderrSummary(tail: string): string {
-  return tail.split('\n').map((line) => line.trim()).filter(Boolean).slice(-3).join(' | ').slice(-300);
-}
-
 export const nodeSpawn: Spawn = async function* (file, args, options) {
   const child = spawn(file, [...args], { env: options.env, signal: options.signal, shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
   // stderr is only kept as a short rolling tail, used when the stream fails.
   let stderrTail = '';
   child.stderr.setEncoding('utf8');
-  child.stderr.on('data', (chunk: string) => { stderrTail = `${stderrTail}${chunk}`.slice(-2_048); });
+  child.stderr.on('data', (chunk: string) => { stderrTail = `${stderrTail}${chunk}`.slice(-8_192); });
   const closed = new Promise<number | null>((resolve) => child.once('close', (code) => resolve(code)));
   const lines = createInterface({ input: child.stdout });
   let failure: Error | null = null;
@@ -117,15 +161,14 @@ export class LarkCli {
     try {
       parsed = JSON.parse(result.stdout) as unknown;
     } catch {
-      throw new LarkTransportError(result.failed ? `lark-cli failed: ${result.reason}` : 'lark-cli returned invalid JSON');
+      // lark-cli may print its JSON error to stderr; never echo the command line.
+      const error = parseLarkError(`${result.stdout}\n${result.stderr ?? ''}`);
+      if (error !== null) throw larkErrorFor(error);
+      throw new LarkTransportError(result.failed ? `lark-cli failed (${result.reason})` : 'lark-cli returned invalid JSON');
     }
     if (isRecord(parsed) && parsed.ok === true) return isRecord(parsed.data) ? parsed.data : {};
-    if (isRecord(parsed) && parsed.ok === false) {
-      const error = isRecord(parsed.error) ? parsed.error : {};
-      const message = typeof error.message === 'string' ? error.message : typeof parsed.msg === 'string' ? parsed.msg : '';
-      // Code and platform message only (e.g. why a card was rejected); never request content.
-      throw new LarkApiError(`lark api error ${String(error.code ?? parsed.code ?? 'unknown')}${message === '' ? '' : `: ${message.slice(0, 200)}`}`);
-    }
+    const error = parseLarkError(result.stdout);
+    if (error !== null) throw larkErrorFor(error);
     throw new LarkTransportError('lark-cli response shape changed');
   }
 
