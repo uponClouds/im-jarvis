@@ -153,10 +153,13 @@ export class LarkChannel implements Channel {
 
     void pollLoop();
     void streamLoop(
-      ['event', 'consume', 'im.message.receive_v1', '--as', 'bot', '--jq', '{chat_id,message_id,create_time}'],
+      ['event', 'consume', 'im.message.receive_v1', '--as', 'bot', '--jq', '{chat_id,message_id,create_time,thread_id}'],
       (line) => {
         const hint = asRecord(line);
         if (hint !== null && typeof hint.chat_id === 'string' && this.#watched.has(hint.chat_id)) {
+          if (typeof hint.thread_id === 'string' && hint.thread_id.length > 0) {
+            this.#touchThreads(hint.chat_id, [[hint.thread_id, this.#o.now()]]);
+          }
           wake.add(hint.chat_id);
           poke?.();
         }
@@ -175,13 +178,85 @@ export class LarkChannel implements Channel {
   }
 
   async #poll(conversationId: string, signal: AbortSignal): Promise<Message[]> {
-    const key = `lark.cursor.${conversationId}`;
     const now = this.#o.now();
-    const stored = this.#o.cursors.get(key);
-    const cursor = stored === null ? now - (this.#o.initialLookbackMs ?? 10 * 60_000) : Number(stored);
-    const messages = await this.#history(conversationId, cursor - (this.#o.overlapMs ?? 2 * 60_000), now, signal);
-    this.#o.cursors.set(key, String(now));
+    const overlap = this.#o.overlapMs ?? 2 * 60_000;
+    const since = (key: string) => {
+      const stored = this.#o.cursors.get(key);
+      return (stored === null ? now - (this.#o.initialLookbackMs ?? 10 * 60_000) : Number(stored)) - overlap;
+    };
+    const chatKey = `lark.cursor.${conversationId}`;
+    const messages = await this.#history(conversationId, since(chatKey), now, signal);
+    this.#o.cursors.set(chatKey, String(now));
+    // Replies inside topic threads are not on the chat timeline: follow recently active threads.
+    this.#touchThreads(conversationId, messages.flatMap((message) => (message.threadId === null ? [] : [[message.threadId, message.createdAt] as const])));
+    for (const threadId of this.#activeThreads(conversationId, now)) {
+      const threadKey = `lark.cursor.thread.${threadId}`;
+      const replies = await this.#threadHistory(threadId, since(threadKey), signal);
+      this.#o.cursors.set(threadKey, String(now));
+      this.#touchThreads(conversationId, replies.map((message) => [threadId, message.createdAt] as const));
+      messages.push(...replies);
+    }
     return messages;
+  }
+
+  #threadsKey(conversationId: string): string {
+    return `lark.threads.${conversationId}`;
+  }
+
+  #loadThreads(conversationId: string): Record<string, number> {
+    try {
+      const value = JSON.parse(this.#o.cursors.get(this.#threadsKey(conversationId)) ?? '{}') as unknown;
+      return typeof value === 'object' && value !== null ? (value as Record<string, number>) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  #touchThreads(conversationId: string, seen: readonly (readonly [string, number])[]): void {
+    if (seen.length === 0) return;
+    const threads = this.#loadThreads(conversationId);
+    for (const [threadId, at] of seen) threads[threadId] = Math.max(threads[threadId] ?? 0, at);
+    const kept = Object.entries(threads).sort((a, b) => b[1] - a[1]).slice(0, 50);
+    this.#o.cursors.set(this.#threadsKey(conversationId), JSON.stringify(Object.fromEntries(kept)));
+  }
+
+  /** Threads with activity in the last 6 hours, most recent first, at most 10. */
+  #activeThreads(conversationId: string, now: number): string[] {
+    return Object.entries(this.#loadThreads(conversationId))
+      .filter(([, at]) => at >= now - 6 * 3_600_000)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 10)
+      .map(([threadId]) => threadId);
+  }
+
+  /** Thread containers do not take a time range: page newest-first until older than `sinceMs`. */
+  async #threadHistory(threadId: string, sinceMs: number, signal: AbortSignal): Promise<Message[]> {
+    const found: Message[] = [];
+    let pageToken: string | null = null;
+    for (let page = 0; page < 5; page += 1) {
+      const params: Record<string, string | number> = { container_id_type: 'thread', container_id: threadId, sort_type: 'ByCreateTimeDesc', page_size: 50 };
+      if (pageToken !== null) params.page_token = pageToken;
+      const data = await this.#o.cli.call(
+        ['api', 'GET', '/open-apis/im/v1/messages', '--as', 'user', '--params', JSON.stringify(params), '--format', 'json'],
+        signal,
+      );
+      const parsed = parseHistoryPage(data);
+      const fresh = parsed.messages.filter((message) => message.createdAt >= sinceMs);
+      found.push(...fresh);
+      pageToken = parsed.nextPageToken;
+      if (pageToken === null || fresh.length < parsed.messages.length) break;
+    }
+    found.sort((a, b) => a.createdAt - b.createdAt);
+    await this.#nameSenders(found, signal);
+    return found;
+  }
+
+  async #nameSenders(messages: Message[], signal: AbortSignal): Promise<void> {
+    for (const message of messages) {
+      // Bots are not in the contact directory.
+      const name = message.senderIsBot ? '机器人' : await this.#senderName(message.senderId, signal);
+      if (name !== null) message.senderName = name;
+    }
   }
 
   async #history(conversationId: string, startMs: number, endMs: number, signal: AbortSignal): Promise<Message[]> {
@@ -207,11 +282,7 @@ export class LarkChannel implements Channel {
       pageToken = parsed.nextPageToken;
       if (pageToken === null) break;
     }
-    for (const message of all) {
-      // Bots are not in the contact directory.
-      const name = message.senderIsBot ? '机器人' : await this.#senderName(message.senderId, signal);
-      if (name !== null) message.senderName = name;
-    }
+    await this.#nameSenders(all, signal);
     return all;
   }
 
@@ -235,11 +306,11 @@ export class LarkChannel implements Channel {
     return name;
   }
 
-  async reply(input: { conversationId: string; text: string; replyToMessageId?: string; idempotencyKey: string; signal: AbortSignal }) {
+  async reply(input: { conversationId: string; text: string; replyToMessageId?: string; inThread?: boolean; idempotencyKey: string; signal: AbortSignal }) {
     const content = JSON.stringify(renderReplyCard(input.text, this.#o.replyMark));
     const target = input.replyToMessageId === undefined
       ? ['im', '+messages-send', '--as', 'user', '--chat-id', input.conversationId]
-      : ['im', '+messages-reply', '--as', 'user', '--message-id', input.replyToMessageId];
+      : ['im', '+messages-reply', '--as', 'user', '--message-id', input.replyToMessageId, ...(input.inThread === true ? ['--reply-in-thread'] : [])];
     try {
       const data = await this.#o.cli.call(
         [...target, '--msg-type', 'interactive', '--content', content, '--idempotency-key', input.idempotencyKey, '--format', 'json'],

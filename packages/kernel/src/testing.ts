@@ -23,6 +23,7 @@ export interface SentReply {
   conversationId: string;
   text: string;
   replyToMessageId?: string;
+  inThread?: boolean;
   idempotencyKey: string;
 }
 
@@ -39,13 +40,14 @@ export class FakeChannel implements Channel {
     // Tests drive the engine directly.
   }
 
-  async reply(input: { conversationId: string; text: string; replyToMessageId?: string; idempotencyKey: string }) {
+  async reply(input: { conversationId: string; text: string; replyToMessageId?: string; inThread?: boolean; idempotencyKey: string }) {
     if (this.replyError !== null) throw this.replyError;
     this.replies.push({
       conversationId: input.conversationId,
       text: input.text,
       idempotencyKey: input.idempotencyKey,
       ...(input.replyToMessageId === undefined ? {} : { replyToMessageId: input.replyToMessageId }),
+      ...(input.inThread === true ? { inThread: true } : {}),
     });
     return { messageId: `om_reply_${this.replies.length}` };
   }

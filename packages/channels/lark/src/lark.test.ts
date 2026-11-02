@@ -111,6 +111,26 @@ describe('cards', () => {
     expect(json).toContain('"form_action_type":"submit"');
     expect(json).toContain(`"name":"${buttonName({ verb: 'answer', nonce: 'n-1' })}"`);
   });
+
+  it('follows Lark form rules: no behaviors on the submit button, input at most 1000 chars', () => {
+    const card = renderOwnerCard({
+      title: 't',
+      tone: 'info',
+      sections: [],
+      input: { name: 'owner_answer', placeholder: 'p' },
+      buttons: [
+        { label: '提交', style: 'primary', value: { verb: 'answer', nonce: 'n1' } },
+        { label: '取消', style: 'default', value: { verb: 'cancel', nonce: 'n1' } },
+      ],
+    }) as { body: { elements: Record<string, unknown>[] } };
+    const form = card.body.elements.find((element) => element.tag === 'form') as { elements: Record<string, unknown>[] };
+    const [input, submit] = form.elements;
+    expect(input).toMatchObject({ tag: 'input', max_length: 1_000 });
+    expect(submit).toMatchObject({ tag: 'button', form_action_type: 'submit' });
+    expect(submit).not.toHaveProperty('behaviors');
+    const cancel = card.body.elements.find((element) => element.tag === 'button');
+    expect(cancel).toHaveProperty('behaviors');
+  });
 });
 
 describe('parseCardAction', () => {
@@ -160,6 +180,33 @@ describe('LarkChannel', () => {
     expect(t.calls[1]?.slice(0, 6)).toEqual(['im', '+messages-reply', '--as', 'user', '--message-id', 'om_1']);
     expect(t.calls[0]?.join(' ')).toContain('Agent Reply');
     expect(t.calls[0]).toContain('k1');
+  });
+
+  it('adds --reply-in-thread for thread replies', async () => {
+    const t = channel(() => ok({ message_id: 'om_r' }));
+    await t.instance.reply({ conversationId: 'oc_test_dm', text: '好的', replyToMessageId: 'om_1', inThread: true, idempotencyKey: 'k', signal });
+    expect(t.calls[0]).toContain('--reply-in-thread');
+  });
+
+  it('follows threads seen on the chat timeline and polls their replies', async () => {
+    const thread = { message_id: 'om_root', chat_id: 'oc_test_dm', msg_type: 'text', create_time: '999000', thread_id: 'omt_test_1', sender: { id: 'ou_test_a' }, body: { content: '{"text":"root"}' } };
+    const replyItem = { message_id: 'om_in_thread', chat_id: 'oc_test_dm', msg_type: 'text', create_time: '999500', thread_id: 'omt_test_1', sender: { id: 'ou_test_b' }, body: { content: '{"text":"in thread"}' } };
+    const old = { ...replyItem, message_id: 'om_old', create_time: '1' };
+    const t = channel((args) => {
+      const params = args.includes('--params') ? JSON.parse(args[args.indexOf('--params') + 1] ?? '{}') as Record<string, string> : {};
+      if (params.container_id_type === 'chat') return ok({ items: [thread], has_more: false });
+      if (params.container_id_type === 'thread') return ok({ items: [replyItem, old], has_more: true, page_token: 'p2' });
+      return ok({ user: { name: '同事' } });
+    });
+    const controller = new AbortController();
+    const iterator = t.instance.events(controller.signal)[Symbol.asyncIterator]();
+    const first = await iterator.next();
+    const second = await iterator.next();
+    controller.abort();
+    expect([first.value, second.value].map((event) => (event as { message: { id: string } }).message.id)).toEqual(['om_root', 'om_in_thread']);
+    const threadCall = t.calls.find((call) => call.join(' ').includes('"container_id_type":"thread"'));
+    expect(threadCall?.join(' ')).not.toContain('start_time');
+    expect(t.calls.filter((call) => call.join(' ').includes('"container_id_type":"thread"'))).toHaveLength(1);
   });
 
   it('reports API refusals as definite delivery failures', async () => {

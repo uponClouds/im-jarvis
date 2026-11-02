@@ -69,6 +69,8 @@ export interface Channel {
     conversationId: string;
     text: string;
     replyToMessageId?: string;
+    /** Keep the reply inside the topic thread of `replyToMessageId`. */
+    inThread?: boolean;
     idempotencyKey: string;
     signal: AbortSignal;
   }): Promise<{ messageId: string }>;

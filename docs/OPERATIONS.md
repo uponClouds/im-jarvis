@@ -21,6 +21,7 @@ pnpm jarvis resume
 pnpm jarvis status
 pnpm jarvis resolve <task-id>   # 确认一个「结果不明」的发送已由你核实
 pnpm jarvis selftest   # Codex 沙箱自检（不启动 Codex）
+pnpm jarvis control    # 让 Jarvis 发一张新的控制面板卡片
 ```
 
 状态库在 `~/.local/state/im-jarvis/jarvis.db`；可用 `IM_JARVIS_CONFIG`、`IM_JARVIS_STATE_DIR`
@@ -83,9 +84,15 @@ Jarvis 遇到需要看代码的问题时，可以把它交给 Codex 在沙箱里
 如果自检里网络一项失败，而你的系统代理使用 fake-IP 模式，可把 `workers.codex.allow_fake_ip`
 设为 `true` 后重试。Codex 升级后（当前实测版本 0.162.1）请重新运行 `selftest`。
 
+## 手机上暂停 / 恢复
+
+Jarvis 启动后会通过 Bot 私聊发一张「Jarvis 控制面板」卡片，按钮在「暂停 Jarvis」和「恢复」之间切换。
+只有你本人点击有效；用命令行暂停时卡片也会在几秒内同步状态。找不到这张卡片时运行
+`pnpm jarvis control`，运行中的 Jarvis 会发一张新的，旧的随即失效。
+
 ## 已知限制
 
-- 话题群里「在话题内回复」的消息不会被轮询到（只读取会话主时间线）。
+- 话题内的回复：只跟踪最近 6 小时内有动静的话题（每个会话最多 10 个）。
 - 机器人消息只有在 `test_bots` 白名单内且 @ 你时才会被处理。
-- Kill Switch 只能通过本机 CLI 切换；机器人私聊中的控制卡片留待后续。
 - 发送者姓名通过通讯录接口解析，无权限时显示为「未知成员」。
+- 审批或补充信息卡片发送失败时，该请求直接取消，并另发一张通知请你亲自处理。

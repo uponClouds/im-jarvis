@@ -1,5 +1,5 @@
 import { pathToFileURL } from 'node:url';
-import { doctorCommand, loadConfig, openStore, pauseCommand, resolveCommand, resumeCommand, selftestCommand, statusCommand } from './commands.ts';
+import { controlCommand, doctorCommand, loadConfig, openStore, pauseCommand, resolveCommand, resumeCommand, selftestCommand, statusCommand } from './commands.ts';
 import type { Output } from './commands.ts';
 import { createLogger } from './log.ts';
 import { resolvePaths } from './paths.ts';
@@ -11,6 +11,7 @@ const usage = `用法：jarvis <命令>
   pause            暂停：只收消息，不唤醒大脑，不发送（Kill Switch）
   resume           恢复
   status           查看状态
+  control          让 Jarvis 发一张新的控制面板卡片（手机上暂停/恢复）
   resolve <task>   确认一个结果不明的任务已由你处理
   doctor           检查运行环境
   selftest         运行 Codex 沙箱自检（不启动 Codex）`;
@@ -37,10 +38,12 @@ export async function main(argv: string[], output: Output): Promise<number> {
     case 'pause':
     case 'resume':
     case 'status':
-    case 'resolve': {
+    case 'resolve':
+    case 'control': {
       const store = openStore(paths);
       try {
         if (command === 'pause') pauseCommand(store, output);
+        else if (command === 'control') controlCommand(store, output);
         else if (command === 'resume') resumeCommand(store, output);
         else if (command === 'resolve') return resolveCommand(store, rest[0], output);
         else {

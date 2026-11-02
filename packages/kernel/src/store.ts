@@ -22,6 +22,8 @@ export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'expired' | '
 export interface ReplyPayload {
   draft: string;
   replyToMessageId: string | null;
+  /** Absent on payloads written before thread support (treated as false). */
+  inThread?: boolean;
   level: number;
   reasons: string[];
   summary: string;

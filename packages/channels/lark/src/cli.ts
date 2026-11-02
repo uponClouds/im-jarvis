@@ -111,7 +111,9 @@ export class LarkCli {
     if (isRecord(parsed) && parsed.ok === true) return isRecord(parsed.data) ? parsed.data : {};
     if (isRecord(parsed) && parsed.ok === false) {
       const error = isRecord(parsed.error) ? parsed.error : {};
-      throw new LarkApiError(`lark api error ${String(error.code ?? parsed.code ?? 'unknown')}`);
+      const message = typeof error.message === 'string' ? error.message : typeof parsed.msg === 'string' ? parsed.msg : '';
+      // Code and platform message only (e.g. why a card was rejected); never request content.
+      throw new LarkApiError(`lark api error ${String(error.code ?? parsed.code ?? 'unknown')}${message === '' ? '' : `: ${message.slice(0, 200)}`}`);
     }
     throw new LarkTransportError('lark-cli response shape changed');
   }

@@ -66,8 +66,9 @@ function button(spec: CardButton, submit: boolean) {
     text: plain(spec.label),
     type: buttonTypes[spec.style],
     width: 'fill',
-    ...(submit ? { form_action_type: 'submit' } : {}),
-    behaviors: [{ type: 'callback', value: spec.value }],
+    // Lark rejects `behaviors` on a form's submit button; the callback then
+    // identifies the button by `name`, which carries the verb and nonce.
+    ...(submit ? { form_action_type: 'submit' } : { behaviors: [{ type: 'callback', value: spec.value }] }),
   };
 }
 
@@ -91,7 +92,7 @@ export function renderOwnerCard(card: OwnerCard): Record<string, unknown> {
           required: true,
           input_type: 'multiline_text',
           rows: 3,
-          max_length: 2_000,
+          max_length: 1_000,
           width: 'fill',
           placeholder: plain(card.input.placeholder),
         },

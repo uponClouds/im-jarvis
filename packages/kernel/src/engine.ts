@@ -1,5 +1,6 @@
 import {
   buildClarifyCard,
+  buildControlCard,
   buildNoticeCard,
   buildReplyApprovalCard,
   buildResolvedCard,
@@ -91,6 +92,15 @@ export interface EngineDeps {
 }
 
 const pausedKey = 'jarvis.paused';
+const controlCardKey = 'jarvis.control.card';
+const controlNonceKey = 'jarvis.control.nonce';
+const controlStateKey = 'jarvis.control.state';
+const controlRequestKey = 'jarvis.control.request';
+
+/** Asks the running Jarvis (via the shared database) to send a fresh control card. */
+export function requestControlCard(store: Store): void {
+  store.setSetting(controlRequestKey, '1');
+}
 
 export function isPaused(store: Store): boolean {
   return store.getSetting(pausedKey) === '1';
@@ -186,6 +196,71 @@ export class Engine {
     }
   }
 
+  /**
+   * Sends a control card when none exists or one was requested, and refreshes
+   * it when the paused state changed elsewhere (e.g. from the CLI).
+   */
+  async syncControlCard(): Promise<void> {
+    const { store } = this.#d;
+    const paused = isPaused(store);
+    const card = store.getSetting(controlCardKey);
+    const requested = store.getSetting(controlRequestKey) === '1';
+    if (card === null || requested) {
+      const nonce = this.#d.newId();
+      try {
+        const sent = await this.#d.channel.sendOwnerCard({ card: buildControlCard(paused, nonce), idempotencyKey: nonce, signal: this.#abort.signal });
+        store.transaction(() => {
+          store.setSetting(controlCardKey, sent.messageId);
+          store.setSetting(controlNonceKey, nonce);
+          store.setSetting(controlStateKey, paused ? '1' : '0');
+          store.setSetting(controlRequestKey, '0');
+        });
+        if (card !== null) {
+          await this.#d.channel.updateOwnerCard({
+            messageId: card,
+            card: buildNoticeCard('Jarvis 控制面板', [{ text: '此控制面板已失效，请使用最新的一张。' }], 'neutral'),
+            signal: this.#abort.signal,
+          }).catch(() => undefined);
+        }
+      } catch (error) {
+        this.#d.log.warn('control.card_failed', { error: String(error) });
+      }
+      return;
+    }
+    if (store.getSetting(controlStateKey) !== (paused ? '1' : '0')) await this.#refreshControlCard(card, paused);
+  }
+
+  async #refreshControlCard(messageId: string, paused: boolean): Promise<void> {
+    const { store } = this.#d;
+    const nonce = store.getSetting(controlNonceKey) ?? '';
+    try {
+      await this.#d.channel.updateOwnerCard({ messageId, card: buildControlCard(paused, nonce), signal: this.#abort.signal });
+      store.setSetting(controlStateKey, paused ? '1' : '0');
+    } catch (error) {
+      this.#d.log.warn('control.card_update_failed', { error: String(error) });
+    }
+  }
+
+  /** R2: only the owner, on the current control card, with its nonce. */
+  async #handleControlAction(action: CardAction): Promise<void> {
+    const { store, config } = this.#d;
+    const now = this.#d.now();
+    const verb = action.value.verb;
+    if (action.operatorId !== config.owner.id || action.value.nonce !== store.getSetting(controlNonceKey) || (verb !== 'pause' && verb !== 'resume')) {
+      store.audit('control.rejected', null, { reason: action.operatorId !== config.owner.id ? 'not_owner' : 'binding_mismatch' }, now);
+      return;
+    }
+    if (verb === 'pause' && !isPaused(store)) {
+      pause(store, now);
+      for (const run of this.#workerRuns.values()) run.controller.abort();
+      for (const approval of store.unsyncedApprovals()) await this.#syncCard(approval);
+    } else if (verb === 'resume' && isPaused(store)) {
+      resume(store, now);
+      this.schedule();
+    }
+    await this.#refreshControlCard(action.cardMessageId, isPaused(store));
+  }
+
   /** Ingests one channel event. */
   async handle(event: ChannelEvent): Promise<void> {
     if (event.type === 'card_action') {
@@ -218,6 +293,7 @@ export class Engine {
     for (const approval of store.unsyncedApprovals()) await this.#syncCard(approval);
     // The kill switch may have been flipped from the CLI: stop running workers too.
     if (isPaused(store)) for (const run of this.#workerRuns.values()) run.controller.abort();
+    await this.syncControlCard();
     store.purgeBefore(now - this.#d.config.retentionMs);
     this.schedule();
   }
@@ -418,9 +494,11 @@ export class Engine {
         });
         store.audit('reply.assessed', task.id, { level: assessment.level, reasons: assessment.reasons, verdict, mode }, now);
         const lastRequest = requests.at(-1);
+        const inThread = lastRequest !== undefined && lastRequest.threadId !== null;
         const payload: ReplyPayload = {
           draft,
-          replyToMessageId: conversation.kind === 'group' && lastRequest !== undefined ? lastRequest.id : null,
+          replyToMessageId: (conversation.kind === 'group' || inThread) && lastRequest !== undefined ? lastRequest.id : null,
+          inThread,
           level: assessment.level,
           reasons: assessment.reasons,
           summary: decision.summary,
@@ -439,6 +517,7 @@ export class Engine {
           conversationId: task.conversationId,
           draft,
           replyToMessageId: payload.replyToMessageId,
+          inThread: payload.inThread === true,
         });
         if (verdict === 'require_approval') {
           await this.#requestApproval(task, 'reply', hash, payload, label);
@@ -550,9 +629,17 @@ export class Engine {
       const sent = await this.#d.channel.sendOwnerCard({ card, idempotencyKey: approval.id, signal: this.#abort.signal });
       store.setApprovalCard(approval.id, sent.messageId);
     } catch (error) {
-      // Without a card the owner cannot act; the approval simply expires.
+      // Without a card the owner cannot act: close the approval and say so plainly.
       this.#d.log.error('approval.card_failed', { taskId: task.id, error: String(error) });
-      store.audit('approval.card_failed', task.id, {}, this.#d.now());
+      const failedAt = this.#d.now();
+      store.resolveApproval(approval.id, 'cancelled', failedAt);
+      store.markApprovalSynced(approval.id);
+      store.updateTask(task.id, { state: 'done', outcome: 'card_failed' }, failedAt);
+      store.audit('approval.card_failed', task.id, { kind }, failedAt);
+      await this.#notify(`需要你亲自处理 · ${label.name}`, [
+        { label: `${label.requester} 的请求`, text: label.requestPreview },
+        { text: `Jarvis 无法发送${kind === 'reply' ? '回复审批' : '补充信息'}卡片，这条请求已取消，请直接在会话中处理。` },
+      ], 'danger');
     }
   }
 
@@ -562,6 +649,10 @@ export class Engine {
     const { store, config } = this.#d;
     const now = this.#d.now();
     if (!store.claimEvent(action.eventId, now)) return;
+    if (action.cardMessageId === store.getSetting(controlCardKey)) {
+      await this.#handleControlAction(action);
+      return;
+    }
     const approval = store.approvalByCard(action.cardMessageId);
     if (approval === null) {
       store.audit('card.unknown', null, {}, now);
@@ -591,6 +682,7 @@ export class Engine {
           conversationId: task.conversationId,
           draft: payload.draft,
           replyToMessageId: payload.replyToMessageId,
+          inThread: payload.inThread === true,
         }) === approval.hash;
         if (!valid) {
           store.audit('card.rejected', task.id, { reason: 'payload_mismatch' }, now);
@@ -647,6 +739,7 @@ export class Engine {
           conversationId: task.conversationId,
           draft: payload.draft,
           replyToMessageId: payload.replyToMessageId,
+          inThread: payload.inThread === true,
         }), payload, this.#labelFor(task, requests));
         return '主人已介入，转为审批';
       }
@@ -665,6 +758,7 @@ export class Engine {
         conversationId: task.conversationId,
         text: payload.draft,
         ...(payload.replyToMessageId === null ? {} : { replyToMessageId: payload.replyToMessageId }),
+        ...(payload.inThread === true ? { inThread: true } : {}),
         idempotencyKey: outboxId,
         signal: this.#abort.signal,
       });

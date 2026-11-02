@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { clarifyInputName } from './approval.ts';
-import { Engine, isPaused, pause } from './engine.ts';
+import { Engine, isPaused, pause, requestControlCard } from './engine.ts';
 import type { EngineConfig } from './engine.ts';
 import { Store } from './store.ts';
 import { FakeChannel, emptyHub, fakeSecrets, makeMessage } from './testing.ts';
@@ -189,6 +189,20 @@ describe('Engine in ask mode', () => {
     expect(t.channel.replies).toEqual([]);
   });
 
+  it('cancels the approval and alerts the owner when the approval card cannot be sent', async () => {
+    const t = setup([{ kind: 'ask_owner', question: '?', summary: 's' }]);
+    const send = t.channel.sendOwnerCard.bind(t.channel);
+    t.channel.sendOwnerCard = async (input) => {
+      if (input.card.input !== undefined) throw new Error('lark api error 200621: invalid form');
+      return await send(input);
+    };
+    await t.receive('om_1');
+    expect(t.store.pendingApprovals()).toEqual([]);
+    expect(t.store.activeTask(dm)).toBeNull();
+    expect(t.channel.cards[0]?.card.title).toContain('需要你亲自处理');
+    expect(t.channel.cards[0]?.card.sections.at(-1)?.text).toContain('补充信息');
+  });
+
   it('notifies the owner when the brain fails', async () => {
     const t = setup([new Error('model down')]);
     await t.receive('om_1');
@@ -285,6 +299,12 @@ describe('Engine in auto mode', () => {
     await t.receive('om_1', { conversationId: group });
     expect(t.channel.replies).toEqual([]);
     expect(t.channel.cards[0]?.card.sections.find((s) => s.label === '风险')?.text).toContain('未被 @');
+  });
+
+  it('answers inside the topic thread when the request came from one, even in a p2p chat', async () => {
+    const t = setup([reply('收到')], { mode: 'auto' });
+    await t.receive('om_1', { threadId: 'omt_test_1' });
+    expect(t.channel.replies[0]).toMatchObject({ replyToMessageId: 'om_1', inThread: true });
   });
 
   it('replies in thread to the last request in groups', async () => {
@@ -514,5 +534,52 @@ describe('Engine delegation', () => {
     expect(t.store.workerRuns('t1')[0]?.status).toBe('failed');
     expect(t.store.getTask('t1')?.state).toBe('done');
     expect(t.channel.cards[0]?.card.title).toContain('委派中断');
+  });
+});
+
+describe('Engine control card', () => {
+  const controlClick = async (t: ReturnType<typeof setup>, index: number, overrides: Partial<CardAction> = {}) => {
+    const sent = t.channel.cards[index];
+    await t.engine.handle({
+      type: 'card_action',
+      action: { eventId: `ctl${Math.random()}`, operatorId: owner, cardMessageId: sent?.messageId ?? '', value: sent?.card.buttons[0]?.value ?? {}, formValue: {}, ...overrides },
+    });
+  };
+
+  it('sends a control card once and pauses when the owner presses it', async () => {
+    const t = setup([reply('好的')]);
+    await t.receive('om_1');
+    await t.engine.syncControlCard();
+    await t.engine.syncControlCard();
+    const controls = t.channel.cards.filter((c) => c.card.title === 'Jarvis 控制面板');
+    expect(controls).toHaveLength(1);
+    await controlClick(t, t.channel.cards.indexOf(controls[0]!));
+    expect(isPaused(t.store)).toBe(true);
+    expect(t.store.pendingApprovals()).toEqual([]);
+    expect(t.channel.updates.at(-1)?.card.buttons[0]?.label).toBe('恢复');
+    await controlClick(t, t.channel.cards.indexOf(controls[0]!), { value: t.channel.updates.at(-1)?.card.buttons[0]?.value ?? {} });
+    expect(isPaused(t.store)).toBe(false);
+  });
+
+  it('ignores presses by anyone else or on a superseded card', async () => {
+    const t = setup([]);
+    await t.engine.syncControlCard();
+    await controlClick(t, 0, { operatorId: 'ou_test_colleague' });
+    expect(isPaused(t.store)).toBe(false);
+    requestControlCard(t.store);
+    await t.engine.syncControlCard();
+    expect(t.channel.cards).toHaveLength(2);
+    expect(t.channel.updates.at(-1)?.card.sections[0]?.text).toContain('已失效');
+    await controlClick(t, 0);
+    expect(isPaused(t.store)).toBe(false);
+    expect(t.store.auditLog().map((r) => r.type)).toContain('control.rejected');
+  });
+
+  it('refreshes the card when paused from the CLI', async () => {
+    const t = setup([]);
+    await t.engine.syncControlCard();
+    pause(t.store, 0);
+    await t.engine.tick();
+    expect(t.channel.updates.at(-1)?.card.buttons[0]?.label).toBe('恢复');
   });
 });

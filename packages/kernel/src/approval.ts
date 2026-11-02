@@ -16,8 +16,11 @@ export function replyHash(input: {
   conversationId: string;
   draft: string;
   replyToMessageId: string | null;
+  inThread?: boolean;
 }): string {
-  return hashOf({ kind: 'reply', ...input });
+  const { inThread, ...rest } = input;
+  // In-thread replies bind the flag too; older payloads hash as before.
+  return hashOf(inThread === true ? { kind: 'reply', ...rest, inThread: true } : { kind: 'reply', ...rest });
 }
 
 export function clarifyHash(input: { taskId: string; question: string }): string {
@@ -120,6 +123,22 @@ export function buildResolvedCard(original: OwnerCard, status: Exclude<ApprovalS
   };
 }
 
+/** The owner's remote kill switch. Its button carries a nonce that changes whenever a new card is issued. */
+export function buildControlCard(paused: boolean, nonce: string): OwnerCard {
+  return {
+    title: 'Jarvis 控制面板',
+    tone: paused ? 'warning' : 'success',
+    sections: [{
+      label: '当前状态',
+      text: paused ? '已暂停：只收消息，不唤醒大脑，不发送任何内容。' : '运行中：按配置处理消息。',
+    }],
+    buttons: paused
+      ? [{ label: '恢复', style: 'primary', value: { verb: 'resume', nonce } }]
+      : [{ label: '暂停 Jarvis', style: 'danger', value: { verb: 'pause', nonce } }],
+    footnote: '只有你本人点击有效。暂停会作废所有待审批项并中止正在运行的委派。',
+  };
+}
+
 export function buildNoticeCard(title: string, sections: OwnerCard['sections'], tone: OwnerCard['tone'] = 'info'): OwnerCard {
   return { title, tone, sections, buttons: [] };
 }
@@ -150,5 +169,5 @@ export function verifyCardAction(input: {
   if (verb !== 'answer') return { ok: true, verb, answer: null };
   const answer = (action.formValue[clarifyInputName] ?? '').trim();
   if (answer.length === 0) return { ok: false, reason: 'empty_answer' };
-  return { ok: true, verb, answer: answer.slice(0, 2_000) };
+  return { ok: true, verb, answer: [...answer].slice(0, 1_000).join('') };
 }

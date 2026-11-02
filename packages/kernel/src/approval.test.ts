@@ -91,5 +91,7 @@ describe('cards', () => {
     const base = { taskId: 't1', conversationId: 'c1', draft: 'd', replyToMessageId: null };
     expect(replyHash(base)).not.toBe(replyHash({ ...base, draft: 'd2' }));
     expect(replyHash(base)).not.toBe(replyHash({ ...base, replyToMessageId: 'm1' }));
+    expect(replyHash(base)).not.toBe(replyHash({ ...base, inThread: true }));
+    expect(replyHash(base)).toBe(replyHash({ ...base, inThread: false }));
   });
 });

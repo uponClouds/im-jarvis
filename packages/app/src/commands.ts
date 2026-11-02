@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { modelAuthSource } from '@im-jarvis/brain';
 import { HubMcpServer } from '@im-jarvis/hub';
-import { isPaused, pause, resume, Store } from '@im-jarvis/kernel';
+import { isPaused, pause, requestControlCard, resume, Store } from '@im-jarvis/kernel';
 import type { Logger } from '@im-jarvis/kernel';
 import { GhCli } from '@im-jarvis/provider-github';
 import { parseConfig } from './config.ts';
@@ -40,6 +40,11 @@ export function pauseCommand(store: Store, output: Output): void {
 export function resumeCommand(store: Store, output: Output): void {
   resume(store, Date.now());
   output.out('Jarvis 已恢复。暂停期间收到的消息会按会话重新处理。');
+}
+
+export function controlCommand(store: Store, output: Output): void {
+  requestControlCard(store);
+  output.out('已请求新的控制面板：运行中的 Jarvis 会在几秒内通过 Bot 私聊发给你，旧的随即失效。');
 }
 
 export function statusCommand(store: Store, config: JarvisConfig | null, output: Output): void {

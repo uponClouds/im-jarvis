@@ -190,6 +190,7 @@ export async function runJarvis(input: {
   }, input.tickMs ?? 10_000);
   try {
     await engine.recover();
+    await engine.syncControlCard();
     engine.schedule();
     log.info('jarvis.started', { conversations: input.config.conversations.size, mode: input.config.mode });
     for await (const event of input.channel.events(engine.signal)) {
