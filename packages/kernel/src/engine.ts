@@ -34,6 +34,17 @@ export interface WatchedConversation {
   kind: ConversationKind;
   name: string;
   mode?: Mode;
+  /**
+   * Bots (by sender ID) allowed to trigger processing in this conversation,
+   * for testing. Their messages count only when they @ the owner.
+   */
+  testBots?: readonly string[];
+}
+
+export interface LoopBreaker {
+  maxReplies: number;
+  windowMs: number;
+  pauseMs: number;
 }
 
 export interface EngineConfig {
@@ -50,6 +61,8 @@ export interface EngineConfig {
   replyMark: string;
   brainGrant: readonly string[];
   concurrency: number;
+  /** Talking to bots: after `maxReplies` sends within `windowMs`, stop for `pauseMs`. */
+  loopBreaker: LoopBreaker;
 }
 
 export interface Logger {
@@ -187,12 +200,36 @@ export class Engine {
 
   #ingest(message: Message): void {
     const { store, config } = this.#d;
-    const watched = config.conversations.has(message.conversationId);
-    if (!watched) return;
-    const result = store.upsertMessage(message, this.#d.now());
-    if (result === 'unchanged') return;
-    if (message.senderId === config.owner.id || message.senderIsBot || message.recalled) return;
+    const conversation = config.conversations.get(message.conversationId);
+    if (conversation === undefined) return;
+    const request = this.#isRequest(message, conversation);
+    const result = store.upsertMessage(message, this.#d.now(), request);
+    if (result === 'unchanged' || !request || message.recalled) return;
     if (!isPaused(store)) this.#runner.request(message.conversationId);
+  }
+
+  /** People's messages are requests; bots only when allowlisted and addressing the owner. */
+  #isRequest(message: Message, conversation: WatchedConversation): boolean {
+    const ownerId = this.#d.config.owner.id;
+    if (message.senderId === ownerId) return false;
+    if (!message.senderIsBot) return true;
+    return (conversation.testBots ?? []).includes(message.senderId)
+      && message.mentions.some((mention) => mention.id === ownerId);
+  }
+
+  /** True while replies to bots in this conversation are suspended; trips the breaker if needed. */
+  async #loopBroken(conversationId: string, now: number): Promise<boolean> {
+    const { store, config } = this.#d;
+    const key = `jarvis.loop_paused_until.${conversationId}`;
+    if (now < Number(store.getSetting(key) ?? 0)) return true;
+    const { maxReplies, windowMs, pauseMs } = config.loopBreaker;
+    if (store.countSentSince(conversationId, now - windowMs) < maxReplies) return false;
+    store.setSetting(key, String(now + pauseMs));
+    store.audit('loop.paused', null, { conversationId, pauseMs }, now);
+    await this.#notify(`已暂停对机器人的回复 · ${this.#label(conversationId)}`, [
+      { text: `${Math.round(windowMs / 60_000)} 分钟内已回复 ${maxReplies} 次，为防止与机器人互相回复，${Math.round(pauseMs / 60_000)} 分钟内不再处理该会话里机器人的消息。` },
+    ], 'warning');
+    return true;
   }
 
   // -- thinking --------------------------------------------------------------
@@ -201,7 +238,13 @@ export class Engine {
     const { store, config } = this.#d;
     if (isPaused(store) || !config.conversations.has(conversationId)) return;
     const now = this.#d.now();
-    const fresh = store.unassignedRequests(conversationId, config.owner.id);
+    let fresh = store.unassignedRequests(conversationId, config.owner.id);
+    const fromBots = fresh.filter((message) => message.senderIsBot);
+    if (fromBots.length > 0 && await this.#loopBroken(conversationId, now)) {
+      // Dropped, not deferred: a backlog replayed after the pause would restart the loop.
+      store.demoteRequests(fromBots.map((message) => message.id));
+      fresh = fresh.filter((message) => !message.senderIsBot);
+    }
     let task = store.activeTask(conversationId);
     if (task !== null && task.state === 'waiting_owner') {
       if (fresh.length === 0) return;

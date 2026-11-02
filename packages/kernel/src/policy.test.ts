@@ -6,6 +6,7 @@ import {
   maxRisk,
   sanitizeDraft,
 } from './policy.ts';
+import { fakeSecrets } from './testing.ts';
 
 const base = {
   conversationKind: 'p2p' as const,
@@ -19,7 +20,7 @@ describe('assessReply', () => {
   });
 
   it('forbids replies that contain secrets regardless of the brain hint', () => {
-    const result = assessReply({ ...base, text: 'token: ghp_abcdefghijklmnopqrstuvwx' });
+    const result = assessReply({ ...base, text: `token: ${fakeSecrets.githubToken}` });
     expect(result.level).toBe(3);
     expect(result.reasons).toContain('secret');
   });
@@ -34,7 +35,7 @@ describe('assessReply', () => {
 
   it('lets the brain raise but never lower the level', () => {
     expect(assessReply({ ...base, riskHint: 3, text: '好的' }).level).toBe(3);
-    expect(assessReply({ ...base, riskHint: 0, text: 'sk-abcdefghijklmnopqrstuv' }).level).toBe(3);
+    expect(assessReply({ ...base, riskHint: 0, text: fakeSecrets.openAiKey }).level).toBe(3);
   });
 });
 

@@ -116,10 +116,18 @@ export function parseConfig(text: string): JarvisConfig {
       if (kind !== 'p2p' && kind !== 'group') r.errors.push(`${path}.kind 只能是 p2p 或 group`);
       const mode = r.mode(item.mode, `${path}.mode`);
       if (conversations.has(id)) r.errors.push(`${path}.id 重复`);
+      const testBots = item.test_bots ?? [];
+      if (!Array.isArray(testBots) || !testBots.every((bot) => typeof bot === 'string' && /^cli_[A-Za-z0-9]+$/u.test(bot))) {
+        r.errors.push(`${path}.test_bots 必须是 App ID 列表（cli_ 开头）`);
+      } else if (testBots.length > 0 && kind !== 'group') {
+        r.errors.push(`${path}.test_bots 只能用于群聊`);
+      }
+      const bots = Array.isArray(testBots) ? testBots.filter((bot): bot is string => typeof bot === 'string') : [];
       conversations.set(id, {
         kind: kind === 'group' ? 'group' : 'p2p',
         name: r.string(item, 'name', `${path}.name`),
         ...(mode === undefined ? {} : { mode }),
+        ...(bots.length === 0 ? {} : { testBots: bots }),
       });
     });
   }

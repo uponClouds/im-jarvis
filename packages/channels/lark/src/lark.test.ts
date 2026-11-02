@@ -185,6 +185,15 @@ describe('LarkChannel', () => {
     expect(t.calls[0]?.slice(3, 5)).toEqual(['--as', 'user']);
   });
 
+  it('labels bot senders without a contact lookup', async () => {
+    const t = channel((args) => args.includes('/open-apis/im/v1/messages')
+      ? ok({ items: [{ message_id: 'om_1', chat_id: 'oc_test_dm', msg_type: 'text', create_time: '1000', sender: { id: 'cli_test_bot', sender_type: 'app' }, body: { content: '{"text":"hi"}' } }], has_more: false })
+      : ok({ user: { name: 'x' } }));
+    const messages = await t.instance.history({ conversationId: 'oc_test_dm', sinceMs: 0, signal });
+    expect(messages[0]).toMatchObject({ senderId: 'cli_test_bot', senderIsBot: true, senderName: '机器人' });
+    expect(t.calls).toHaveLength(1);
+  });
+
   it('polls with an overlapping window and advances the cursor', async () => {
     const t = channel(() => ok({ items: [], has_more: false }));
     const controller = new AbortController();

@@ -208,7 +208,8 @@ export class LarkChannel implements Channel {
       if (pageToken === null) break;
     }
     for (const message of all) {
-      const name = await this.#senderName(message.senderId, signal);
+      // Bots are not in the contact directory.
+      const name = message.senderIsBot ? '机器人' : await this.#senderName(message.senderId, signal);
       if (name !== null) message.senderName = name;
     }
     return all;

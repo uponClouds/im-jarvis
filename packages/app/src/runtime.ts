@@ -24,6 +24,7 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     replyMark: config.reply.mark,
     brainGrant,
     concurrency: 2,
+    loopBreaker: { maxReplies: 4, windowMs: 10 * 60_000, pauseMs: 30 * 60_000 },
   };
 }
 

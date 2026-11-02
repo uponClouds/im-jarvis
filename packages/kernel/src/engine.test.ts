@@ -3,13 +3,14 @@ import { clarifyInputName } from './approval.ts';
 import { Engine, isPaused, pause } from './engine.ts';
 import type { EngineConfig } from './engine.ts';
 import { Store } from './store.ts';
-import { FakeChannel, emptyHub, makeMessage } from './testing.ts';
+import { FakeChannel, emptyHub, fakeSecrets, makeMessage } from './testing.ts';
 import { DeliveryRejectedError } from './types.ts';
 import type { Brain, BrainDecision, BrainInput, CardAction } from './types.ts';
 
 const owner = 'ou_test_owner';
 const dm = 'oc_test_dm';
 const group = 'oc_test_group';
+const testBot = 'cli_test_bot';
 
 class ScriptedBrain implements Brain {
   readonly inputs: BrainInput[] = [];
@@ -56,7 +57,7 @@ function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfi
       mode: 'ask',
       conversations: new Map([
         [dm, { kind: 'p2p', name: '与同事甲的私聊' }],
-        [group, { kind: 'group', name: '测试群' }],
+        [group, { kind: 'group', name: '测试群', testBots: [testBot] }],
       ]),
       reportAllDecisions: false,
       approvalTtlMs: 60_000,
@@ -68,6 +69,7 @@ function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfi
       replyMark: 'Agent Reply',
       brainGrant: [],
       concurrency: 2,
+      loopBreaker: { maxReplies: 4, windowMs: 600_000, pauseMs: 1_800_000 },
       ...config,
     },
   });
@@ -139,7 +141,7 @@ describe('Engine in ask mode', () => {
   });
 
   it('refuses drafts with secrets without offering approval (R4 L3)', async () => {
-    const t = setup([reply('key 是 sk-abcdefghijklmnopqrstuvwx')]);
+    const t = setup([reply(`key 是 ${fakeSecrets.openAiKey}`)]);
     await t.receive('om_1');
     expect(t.channel.cards).toHaveLength(1);
     expect(t.channel.cards[0]?.card.title).toContain('已拦截');
@@ -342,5 +344,56 @@ describe('Engine edge cases', () => {
     await t.click(0, 0);
     expect(t.channel.replies).toEqual([]);
     expect(t.channel.updates.at(-1)?.card.footnote).toBe('已过期');
+  });
+});
+
+describe('Engine with test bots', () => {
+  const fromBot = { conversationId: group, senderId: testBot, senderName: '测试机器人', senderIsBot: true };
+
+  it('ignores bots that are not allowlisted, and allowlisted bots that do not @ the owner', async () => {
+    const t = setup([]);
+    await t.receive('om_1', { ...fromBot, senderId: 'cli_other_bot', mentions: [{ id: owner }] });
+    await t.receive('om_2', fromBot);
+    expect(t.brain.inputs).toEqual([]);
+    expect(t.store.getMessage('om_2')).not.toBeNull();
+  });
+
+  it('treats an allowlisted bot that @s the owner as a request, keeping its bot identity', async () => {
+    const t = setup([reply('三点')]);
+    await t.receive('om_1', { ...fromBot, mentions: [{ id: owner }], text: '@主人 几点发版？' });
+    expect(t.brain.inputs[0]?.requests).toMatchObject([{ role: 'bot', senderName: '测试机器人' }]);
+    expect(t.channel.cards[0]?.card.title).toContain('回复审批');
+    await t.click(0, 0);
+    expect(t.channel.replies[0]).toMatchObject({ conversationId: group, replyToMessageId: 'om_1' });
+  });
+
+  it('stops answering bots after too many replies and drops their backlog', async () => {
+    const decisions = Array.from({ length: 6 }, () => reply('收到'));
+    const t = setup(decisions, { mode: 'auto' });
+    for (let index = 1; index <= 5; index += 1) {
+      t.advance(1_000);
+      await t.receive(`om_${index}`, { ...fromBot, mentions: [{ id: owner }] });
+    }
+    expect(t.channel.replies).toHaveLength(4);
+    expect(t.channel.cards.at(-1)?.card.title).toContain('已暂停对机器人的回复');
+    t.advance(1_000);
+    await t.receive('om_6', { ...fromBot, mentions: [{ id: owner }] });
+    expect(t.brain.inputs).toHaveLength(4);
+    expect(t.channel.cards.filter((c) => c.card.title.includes('已暂停'))).toHaveLength(1);
+
+    t.advance(1_800_000);
+    await t.engine.tick();
+    await t.engine.idle();
+    expect(t.brain.inputs).toHaveLength(4);
+    await t.receive('om_7', { ...fromBot, mentions: [{ id: owner }] });
+    expect(t.brain.inputs).toHaveLength(5);
+  });
+
+  it('keeps answering people while bots are paused', async () => {
+    const t = setup([reply('收到'), reply('收到'), reply('收到'), reply('收到'), reply('人类的回复')], { mode: 'auto' });
+    for (let index = 1; index <= 4; index += 1) await t.receive(`om_${index}`, { ...fromBot, mentions: [{ id: owner }] });
+    await t.receive('om_5', { ...fromBot, mentions: [{ id: owner }] });
+    await t.receive('om_6', { conversationId: group, mentions: [{ id: owner }] });
+    expect(t.channel.replies.at(-1)?.text).toBe('人类的回复');
   });
 });

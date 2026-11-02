@@ -30,6 +30,9 @@ conversations:
   - id: oc_example_group
     kind: group
     name: 测试群
+    # 仅测试用：允许这些应用（App ID）发的消息触发处理，且消息必须 @ 你。
+    # 其他机器人的消息一律只存不处理；只能用于群聊。
+    test_bots: [cli_example_app]
 
 reply:
   mark: Agent Reply                # 回复右下角的小字

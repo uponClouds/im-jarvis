@@ -30,6 +30,22 @@ conversations:
     ]);
   });
 
+  it('accepts test bots on groups only', () => {
+    const config = parseConfig(`${minimal}
+conversations:
+  - { id: oc_test_group, kind: group, name: 测试群, test_bots: [cli_test1] }
+`);
+    expect(config.conversations.get('oc_test_group')?.testBots).toEqual(['cli_test1']);
+    expect(() => parseConfig(`${minimal}
+conversations:
+  - { id: oc_test_dm, kind: p2p, name: 私聊, test_bots: [cli_test1] }
+`)).toThrow(/只能用于群聊/);
+    expect(() => parseConfig(`${minimal}
+conversations:
+  - { id: oc_test_group, kind: group, name: 测试群, test_bots: [ou_not_a_bot] }
+`)).toThrow(/cli_ 开头/);
+  });
+
   it('collects every problem in one error', () => {
     expect(() => parseConfig(`
 owner: { name: 主人 }

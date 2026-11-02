@@ -30,6 +30,15 @@ describe('Store', () => {
     expect(store.lastOwnerMessageAt('oc_test_dm', owner)).toBe(1_000);
   });
 
+  it('lets the engine mark bot messages as requests and demote them again', () => {
+    const store = Store.open(':memory:');
+    store.upsertMessage(makeMessage({ id: 'b1', senderIsBot: true }), 0, true);
+    expect(store.unassignedRequests('oc_test_dm', owner).map((m) => m.id)).toEqual(['b1']);
+    store.demoteRequests(['b1']);
+    expect(store.unassignedRequests('oc_test_dm', owner)).toEqual([]);
+    expect(store.conversationsWithUnassignedRequests(owner)).toEqual([]);
+  });
+
   it('drops the body when a message is recalled', () => {
     const store = Store.open(':memory:');
     store.upsertMessage(makeMessage({ id: 'm1' }), 0);

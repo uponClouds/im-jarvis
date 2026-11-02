@@ -141,6 +141,10 @@ const migrations: readonly string[] = [
   CREATE TRIGGER audit_no_update BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END;
   CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END;
   `,
+  `
+  ALTER TABLE messages ADD COLUMN is_request INTEGER NOT NULL DEFAULT 0;
+  UPDATE messages SET is_request = 1 WHERE sender_is_bot = 0;
+  `,
 ];
 
 type Row = Record<string, SQLInputValue>;
@@ -314,8 +318,16 @@ export class Store {
 
   // -- messages --------------------------------------------------------------
 
-  /** Inserts or refreshes a message; keeps the task it was assigned to. */
-  upsertMessage(message: Message, receivedAt: number): 'inserted' | 'updated' | 'unchanged' {
+  /**
+   * Inserts or refreshes a message; keeps the task it was assigned to.
+   * `isRequest` says whether it may wake the brain (decided by the engine);
+   * by default only messages from people are requests.
+   */
+  upsertMessage(
+    message: Message,
+    receivedAt: number,
+    isRequest: boolean = !message.senderIsBot,
+  ): 'inserted' | 'updated' | 'unchanged' {
     const existing = this.getMessage(message.id);
     const values: SQLInputValue[] = [
       message.conversationId,
@@ -329,11 +341,12 @@ export class Store {
       message.threadId,
       message.createdAt,
       message.recalled ? 1 : 0,
+      isRequest ? 1 : 0,
     ];
     if (existing === null) {
       this.#run(
         `INSERT INTO messages (conversation_id, sender_id, sender_name, sender_is_bot, text, mentions, parent_id,
-           root_id, thread_id, created_at, recalled, id, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           root_id, thread_id, created_at, recalled, is_request, id, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ...values,
         message.id,
         receivedAt,
@@ -345,7 +358,7 @@ export class Store {
     }
     this.#run(
       `UPDATE messages SET conversation_id = ?, sender_id = ?, sender_name = ?, sender_is_bot = ?, text = ?, mentions = ?,
-         parent_id = ?, root_id = ?, thread_id = ?, created_at = ?, recalled = ? WHERE id = ?`,
+         parent_id = ?, root_id = ?, thread_id = ?, created_at = ?, recalled = ?, is_request = ? WHERE id = ?`,
       ...values,
       message.id,
     );
@@ -370,11 +383,16 @@ export class Store {
   /** Requests not yet handed to any task. */
   unassignedRequests(conversationId: string, ownerId: string): Message[] {
     return this.#all(
-      `SELECT * FROM messages WHERE conversation_id = ? AND task_id IS NULL AND sender_id != ? AND sender_is_bot = 0
+      `SELECT * FROM messages WHERE conversation_id = ? AND task_id IS NULL AND sender_id != ? AND is_request = 1
          AND recalled = 0 AND text IS NOT NULL ORDER BY created_at ASC, id ASC`,
       conversationId,
       ownerId,
     ).map(toMessage);
+  }
+
+  /** Keeps messages as history but stops them from waking the brain. */
+  demoteRequests(messageIds: readonly string[]): void {
+    for (const id of messageIds) this.#run('UPDATE messages SET is_request = 0 WHERE id = ? AND task_id IS NULL', id);
   }
 
   assignMessages(taskId: string, messageIds: readonly string[]): void {
@@ -387,7 +405,7 @@ export class Store {
 
   conversationsWithUnassignedRequests(ownerId: string): string[] {
     return this.#all(
-      `SELECT DISTINCT conversation_id FROM messages WHERE task_id IS NULL AND sender_id != ? AND sender_is_bot = 0
+      `SELECT DISTINCT conversation_id FROM messages WHERE task_id IS NULL AND sender_id != ? AND is_request = 1
          AND recalled = 0 AND text IS NOT NULL`,
       ownerId,
     ).map((row) => str(row, 'conversation_id'));

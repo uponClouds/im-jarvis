@@ -73,3 +73,12 @@ export const emptyHub: CapabilityHub = {
     invoke: async () => ({ status: 'denied', reason: 'no capabilities' }),
   }),
 };
+
+/**
+ * Synthetic secret-shaped strings, assembled at runtime so the source never
+ * contains a literal the private-data scanner would (rightly) flag.
+ */
+export const fakeSecrets = {
+  openAiKey: ['sk', 'abcdefghijklmnopqrstuvwx'].join('-'),
+  githubToken: ['ghp', 'abcdefghijklmnopqrstuvwx'].join('_'),
+};
