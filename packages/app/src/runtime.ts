@@ -6,7 +6,7 @@ import { resolveModel, PiBrain } from '@im-jarvis/brain';
 import { LarkChannel, LarkCli } from '@im-jarvis/channel-lark';
 import type { LarkChannelSettings } from '@im-jarvis/channel-lark';
 import { Hub, HubMcpServer, mcpBridgePath } from '@im-jarvis/hub';
-import { eraseCapability, Engine } from '@im-jarvis/kernel';
+import { eraseCapability, Engine, jarvisStatusCapability } from '@im-jarvis/kernel';
 import type { Brain, Capability, Channel, EngineConfig, Logger, ProposedChange, Store, Worker } from '@im-jarvis/kernel';
 import {
   GhCli,
@@ -18,7 +18,7 @@ import {
   RepoAllowlist,
   snapshotRepo,
 } from '@im-jarvis/provider-github';
-import { imHistoryCapability } from '@im-jarvis/provider-im';
+import { imConversationReadCapability, imConversationsCapability, imHistoryCapability } from '@im-jarvis/provider-im';
 import { codexEgressHosts, probeWorkerPath } from '@im-jarvis/sandbox';
 import { CodexLogin, CodexWorker } from '@im-jarvis/worker-codex';
 import type { JarvisConfig } from './config.ts';
@@ -46,6 +46,13 @@ export function findExecutable(command: string, env: NodeJS.ProcessEnv = process
   return null;
 }
 
+/** Owner tasks (private chat with the bot) read across watched conversations; colleague tasks never get these. */
+const ownerReadCapabilities = ['im.conversations.list', 'im.conversation.read', 'jarvis.status'];
+
+export function ownerGrant(config: JarvisConfig): string[] {
+  return [...ownerReadCapabilities, ...(config.github.repos.length > 0 ? githubReadCapabilities : [])];
+}
+
 export function engineConfig(config: JarvisConfig): EngineConfig {
   return {
     owner: { id: config.owner.openId, name: config.owner.name, aliases: config.owner.aliases },
@@ -60,6 +67,7 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     maxClarifyRounds: 3,
     replyMark: config.reply.mark,
     brainGrant: brainGrant(config),
+    ownerGrant: ownerGrant(config),
     concurrency: 2,
     loopBreaker: { maxReplies: 4, windowMs: 10 * 60_000, pauseMs: 30 * 60_000 },
     workerGrants: { codex: config.github.repos.length > 0 ? githubReadCapabilities : [] },
@@ -93,6 +101,23 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
       now,
     })),
   ];
+  const current = () => components.currentConfig?.() ?? config;
+  const directory = () => current().conversations.entries().map(([id, conversation]) => ({ id, name: conversation.name, kind: conversation.kind }));
+  capabilities.push(
+    eraseCapability(imConversationsCapability({ conversations: directory })),
+    eraseCapability(imConversationReadCapability({
+      conversations: directory,
+      source: (conversationId, sinceMs, limit) => store.recentMessages(conversationId, sinceMs, limit),
+      ownerId: config.owner.openId,
+      now,
+    })),
+    eraseCapability(jarvisStatusCapability({
+      store,
+      mode: () => current().mode,
+      label: (conversationId) => current().conversations.get(conversationId)?.name ?? '你与 Jarvis 的私聊',
+      now,
+    })),
+  );
   if (config.github.repos.length > 0) {
     const gh = components.gh ?? new GhCli({ path: config.github.ghPath });
     const repos = new RepoAllowlist(config.github.repos);
@@ -114,10 +139,7 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
   }
   const hub = new Hub({
     capabilities,
-    mode: (ctx) => {
-      const current = components.currentConfig?.() ?? config;
-      return current.conversations.get(ctx.conversationId)?.mode ?? current.mode;
-    },
+    mode: (ctx) => current().conversations.get(ctx.conversationId)?.mode ?? current().mode,
     audit: (type, taskId, data) => store.audit(type, taskId, data, now()),
   });
   return new Engine({

@@ -5,6 +5,7 @@ import type { Mode } from './types.ts';
 export interface ConversationDirectory {
   get(conversationId: string): WatchedConversation | undefined;
   has(conversationId: string): boolean;
+  entries(): Iterable<[string, WatchedConversation]>;
 }
 
 export interface AllP2pRule {
@@ -55,6 +56,16 @@ export class WatchedConversations implements ConversationDirectory {
     if (this.allP2p === null || this.#excluded.has(conversationId) || this.listed.has(conversationId)) return false;
     this.#discovered.set(conversationId, name.trim().length === 0 ? '私聊' : name.trim());
     return true;
+  }
+
+  /** Every conversation Jarvis currently watches: listed ones, then discovered private chats. */
+  entries(): [string, WatchedConversation][] {
+    const result: [string, WatchedConversation][] = [];
+    for (const conversationId of [...this.listed.keys(), ...this.#discovered.keys()]) {
+      const conversation = this.get(conversationId);
+      if (conversation !== undefined) result.push([conversationId, conversation]);
+    }
+    return result;
   }
 
   /** Listed conversations still showing a placeholder name. */

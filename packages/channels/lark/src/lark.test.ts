@@ -581,6 +581,70 @@ describe('LarkChannel', () => {
     expect(calls.at(-1)?.join(' ')).toContain('助理代回');
   });
 
+  it('reads the owner\'s private chat with the bot as the bot and emits it as owner messages', async () => {
+    const controller = new AbortController();
+    const calls: string[][] = [];
+    const cursors = new Map<string, string>();
+    const ownerLine = JSON.stringify({ chat_id: 'oc_test_owner_bot', chat_type: 'p2p', sender_id: owner, sender_type: 'user', message_id: 'om_o1', create_time: '1000000' });
+    const strangerLine = JSON.stringify({ chat_id: 'oc_test_stranger', chat_type: 'p2p', sender_id: 'ou_test_stranger', sender_type: 'user', message_id: 'om_s1', create_time: '1000000' });
+    const cli = new LarkCli({
+      path: 'lark-cli',
+      exec: async (_file, args) => {
+        calls.push([...args]);
+        const params = args.includes('--params') ? JSON.parse(args[args.indexOf('--params') + 1] ?? '{}') as Record<string, string> : {};
+        if (params.container_id === 'oc_test_owner_bot') {
+          return { stdout: JSON.stringify({ ok: true, data: { has_more: false, items: [
+            { message_id: 'om_o1', chat_id: 'oc_test_owner_bot', msg_type: 'text', create_time: '999000', sender: { id: owner, sender_type: 'user' }, body: { content: '{"text":"测试群在聊什么？"}' } },
+            { message_id: 'om_card', chat_id: 'oc_test_owner_bot', msg_type: 'interactive', create_time: '999500', sender: { id: 'cli_test_jarvis', sender_type: 'app' }, body: { content: '{}' } },
+          ] } }), failed: false, reason: '' };
+        }
+        return { stdout: JSON.stringify({ ok: true, data: { items: [], has_more: false, messages: [] } }), failed: false, reason: '' };
+      },
+      spawn: async function* (_file, args) {
+        if (args[2] === 'im.message.receive_v1') yield* [strangerLine, ownerLine];
+        await new Promise((resolve) => controller.signal.addEventListener('abort', resolve, { once: true }));
+      },
+    });
+    let cycles = 0;
+    const instance = new LarkChannel({
+      cli,
+      ownerId: owner,
+      conversations: [],
+      replyMark: 'Agent Reply',
+      cursors: { get: (k) => cursors.get(k) ?? null, set: (k, v) => { cursors.set(k, v); } },
+      now: () => 1_000_000,
+      warn: () => {},
+      sleep: async (_ms, sleepSignal) => {
+        cycles += 1;
+        if (cycles >= 3) {
+          controller.abort();
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        if (sleepSignal.aborted) return;
+      },
+    });
+    const events: { type: string; message?: { id: string } }[] = [];
+    for await (const event of instance.events(controller.signal)) events.push(event as never);
+    expect(cursors.get('lark.owner_chat')).toBe('oc_test_owner_bot');
+    expect(events.filter((event) => event.type === 'owner_message').map((event) => event.message?.id)).toEqual(['om_o1', 'om_card']);
+    const ownerPolls = calls.filter((call) => call.join(' ').includes('oc_test_owner_bot'));
+    expect(ownerPolls.length).toBeGreaterThan(0);
+    expect(ownerPolls.every((call) => call[call.indexOf('--as') + 1] === 'bot')).toBe(true);
+    expect(calls.some((call) => call.join(' ').includes('oc_test_stranger'))).toBe(false);
+  });
+
+  it('learns the bot chat from the owner card it sends, and answers the owner there as the bot', async () => {
+    const t = channel(() => ok({ message_id: 'om_x', chat_id: 'oc_test_owner_bot' }));
+    await t.instance.sendOwnerCard({ card: { title: 't', tone: 'info', sections: [], buttons: [] }, idempotencyKey: 'k1', signal });
+    expect(t.cursors.get('lark.owner_chat')).toBe('oc_test_owner_bot');
+    await t.instance.replyToOwner({ text: '@/etc/hosts 测试群在讨论发版', replyToMessageId: 'om_o1', idempotencyKey: 'owner-answer-1', signal });
+    expect(t.calls.at(-1)).toEqual([
+      'im', '+messages-reply', '--as', 'bot', '--message-id', 'om_o1', '--msg-type', 'text',
+      '--content', JSON.stringify({ text: '@/etc/hosts 测试群在讨论发版' }), '--idempotency-key', 'owner-answer-1', '--format', 'json',
+    ]);
+  });
+
   it('backs off reconnecting a failing event stream and logs the reason with the next delay', async () => {
     const delays: number[] = [];
     const warnings: Record<string, unknown>[] = [];

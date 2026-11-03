@@ -39,6 +39,8 @@ export interface CardAction {
 
 export type ChannelEvent =
   | { type: 'message'; message: Message }
+  /** A message in the owner's private chat with the bot, whoever sent it; the kernel checks the sender (R2). */
+  | { type: 'owner_message'; message: Message }
   | { type: 'card_action'; action: CardAction };
 
 // ---------------------------------------------------------------------------
@@ -71,6 +73,13 @@ export interface Channel {
     replyToMessageId?: string;
     /** Keep the reply inside the topic thread of `replyToMessageId`. */
     inThread?: boolean;
+    idempotencyKey: string;
+    signal: AbortSignal;
+  }): Promise<{ messageId: string }>;
+  /** Answer the owner as the bot in their private chat, as a reply to their message. Plain text. */
+  replyToOwner(input: {
+    text: string;
+    replyToMessageId: string;
     idempotencyKey: string;
     signal: AbortSignal;
   }): Promise<{ messageId: string }>;
@@ -252,6 +261,26 @@ export type BrainDecision =
   | { kind: 'ignore'; summary: string }
   | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string };
 
+/** A task the owner gave Jarvis in their private chat with the bot (R2, third kind). */
+export interface OwnerTaskInput {
+  taskId: string;
+  owner: { name: string; aliases: string[] };
+  /** Earlier messages of the owner's chat with the bot, both sides. */
+  history: ContextMessage[];
+  requests: ContextMessage[];
+  /** The watched conversations the owner can ask about, by name. */
+  conversations: { name: string; kind: ConversationKind }[];
+  contextIncomplete: boolean;
+  capabilities: CapabilitySession;
+  signal: AbortSignal;
+}
+
+export type OwnerDecision =
+  | { kind: 'respond'; text: string; summary: string }
+  | { kind: 'ignore'; summary: string };
+
 export interface Brain {
   run(input: BrainInput): Promise<BrainDecision>;
+  /** Owner mode; brains without it leave owner requests unanswered. */
+  runOwnerTask?(input: OwnerTaskInput): Promise<OwnerDecision>;
 }

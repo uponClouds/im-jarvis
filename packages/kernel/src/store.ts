@@ -479,6 +479,24 @@ export class Store {
     ).map((row) => str(row, 'conversation_id'));
   }
 
+  /** The owner's own requests in their chat with the bot (the other queries leave the owner out). */
+  unassignedOwnerRequests(conversationId: string, ownerId: string): Message[] {
+    return this.#all(
+      `SELECT * FROM messages WHERE conversation_id = ? AND task_id IS NULL AND sender_id = ? AND is_request = 1
+         AND recalled = 0 AND text IS NOT NULL ORDER BY created_at ASC, id ASC`,
+      conversationId,
+      ownerId,
+    ).map(toMessage);
+  }
+
+  ownerChatsWithUnassignedRequests(ownerId: string): string[] {
+    return this.#all(
+      `SELECT DISTINCT conversation_id FROM messages WHERE task_id IS NULL AND sender_id = ? AND is_request = 1
+         AND recalled = 0 AND text IS NOT NULL`,
+      ownerId,
+    ).map((row) => str(row, 'conversation_id'));
+  }
+
   lastOwnerMessageAt(conversationId: string, ownerId: string): number | null {
     const row = this.#get('SELECT MAX(created_at) AS at FROM messages WHERE conversation_id = ? AND sender_id = ?', conversationId, ownerId);
     return row === undefined ? null : numOrNull(row, 'at');

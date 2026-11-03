@@ -27,6 +27,9 @@ export interface CursorStore {
   set(key: string, value: string): void;
 }
 
+/** Cursor key for the owner's private chat with the bot. */
+const ownerChatKey = 'lark.owner_chat';
+
 /** The options a config reload may change while the channel runs. */
 export type LarkChannelSettings = Pick<LarkChannelOptions, 'conversations' | 'replyMark' | 'allP2p' | 'unnamed' | 'atMeSearch'>;
 
@@ -185,12 +188,15 @@ export class LarkChannel implements Channel {
   events(signal: AbortSignal): AsyncIterable<ChannelEvent> {
     const queue = new EventQueue<ChannelEvent>();
     const wake = new Set<string>();
+    let ownerWake = false;
     let poke: (() => void) | null = null;
     const sleep = this.#o.sleep ?? defaultSleep;
 
     const pollLoop = async () => {
       while (!signal.aborted) {
-        const woken = wake.size > 0;
+        const woken = wake.size > 0 || ownerWake;
+        const pollOwner = (!woken || ownerWake) && this.#o.cursors.get(ownerChatKey) !== null;
+        ownerWake = false;
         const targets = woken ? [...wake] : [...this.#watched];
         wake.clear();
         if (!woken) await this.#lookUpNames(signal);
@@ -211,10 +217,17 @@ export class LarkChannel implements Channel {
             failures.push(String(error instanceof Error ? error.message : error));
           }
         }
-        if (failures.length > 0 && !signal.aborted) {
-          this.#o.warn('lark.poll_failed', { failed: failures.length, of: targets.length, error: failures[0] });
+        if (pollOwner) {
+          try {
+            for (const message of await this.#pollOwnerChat(signal)) queue.push({ type: 'owner_message', message });
+          } catch (error) {
+            failures.push(String(error instanceof Error ? error.message : error));
+          }
         }
-        if (wake.size > 0) continue;
+        if (failures.length > 0 && !signal.aborted) {
+          this.#o.warn('lark.poll_failed', { failed: failures.length, of: targets.length + (pollOwner ? 1 : 0), error: failures[0] });
+        }
+        if (wake.size > 0 || ownerWake) continue;
         const interval = new AbortController();
         poke = () => interval.abort();
         signal.addEventListener('abort', () => interval.abort(), { once: true });
@@ -251,10 +264,19 @@ export class LarkChannel implements Channel {
     void pollLoop();
     void streamLoop(
       // --quiet: stderr then only carries failures, which is all the error tail should contain.
-      ['event', 'consume', 'im.message.receive_v1', '--as', 'bot', '--quiet', '--jq', '{chat_id,message_id,create_time,thread_id}'],
+      ['event', 'consume', 'im.message.receive_v1', '--as', 'bot', '--quiet', '--jq',
+        '{chat_id,chat_type,sender_id,sender_type,message_id,create_time,thread_id}'],
       (line) => {
         const hint = asRecord(line);
-        if (hint !== null && typeof hint.chat_id === 'string' && this.#watched.has(hint.chat_id)) {
+        if (hint === null || typeof hint.chat_id !== 'string') return;
+        if (!this.#watched.has(hint.chat_id) && hint.chat_type === 'p2p' && hint.sender_type === 'user' && hint.sender_id === this.#o.ownerId) {
+          // The owner writing to the bot: that private chat is the owner's task channel.
+          this.#o.cursors.set(ownerChatKey, hint.chat_id);
+          ownerWake = true;
+          poke?.();
+          return;
+        }
+        if (this.#watched.has(hint.chat_id)) {
           if (typeof hint.thread_id === 'string' && hint.thread_id.length > 0) {
             this.#touchThreads(hint.chat_id, [[hint.thread_id, this.#o.now()]]);
           }
@@ -273,6 +295,22 @@ export class LarkChannel implements Channel {
       },
     );
     return queue.drain(signal);
+  }
+
+  /**
+   * The owner's private chat with the bot, read as the bot (the user identity
+   * would not tell the bot's own cards apart any better, and the bot is a member).
+   */
+  async #pollOwnerChat(signal: AbortSignal): Promise<Message[]> {
+    const chatId = this.#o.cursors.get(ownerChatKey);
+    if (chatId === null) return [];
+    const now = this.#o.now();
+    const key = `lark.cursor.owner.${chatId}`;
+    const stored = this.#o.cursors.get(key);
+    const since = (stored === null ? now - (this.#o.initialLookbackMs ?? 10 * 60_000) : Number(stored)) - (this.#o.overlapMs ?? 2 * 60_000);
+    const messages = await this.#history(chatId, since, now, signal, 'bot');
+    this.#o.cursors.set(key, String(now));
+    return messages;
   }
 
   async #poll(conversationId: string, signal: AbortSignal): Promise<Message[]> {
@@ -484,7 +522,7 @@ export class LarkChannel implements Channel {
     }
   }
 
-  async #history(conversationId: string, startMs: number, endMs: number, signal: AbortSignal): Promise<Message[]> {
+  async #history(conversationId: string, startMs: number, endMs: number, signal: AbortSignal, identity: 'user' | 'bot' = 'user'): Promise<Message[]> {
     const all: Message[] = [];
     const shapes = new Map<string, string>();
     let pageToken: string | null = null;
@@ -499,7 +537,7 @@ export class LarkChannel implements Channel {
       };
       if (pageToken !== null) params.page_token = pageToken;
       const data = await this.#o.cli.call(
-        ['api', 'GET', '/open-apis/im/v1/messages', '--as', 'user', '--params', JSON.stringify(params), '--format', 'json'],
+        ['api', 'GET', '/open-apis/im/v1/messages', '--as', identity, '--params', JSON.stringify(params), '--format', 'json'],
         signal,
       );
       const parsed = parseHistoryPage(data);
@@ -642,6 +680,21 @@ export class LarkChannel implements Channel {
     const data = await this.#o.cli.call(
       ['im', '+messages-send', '--as', 'bot', '--user-id', this.#o.ownerId, '--msg-type', 'interactive',
         '--content', JSON.stringify(renderOwnerCard(input.card)), '--idempotency-key', input.idempotencyKey, '--format', 'json'],
+      input.signal,
+    );
+    // Cards go to the owner's private chat with the bot, which is also where the owner gives tasks.
+    if (typeof data.chat_id === 'string' && data.chat_id.length > 0) this.#o.cursors.set(ownerChatKey, data.chat_id);
+    return { messageId: messageIdOf(data) };
+  }
+
+  /**
+   * Plain text through `--content`: the `--text` and `--markdown` flags would
+   * read a local file for values starting with `@`, and `--markdown` fetches image URLs.
+   */
+  async replyToOwner(input: { text: string; replyToMessageId: string; idempotencyKey: string; signal: AbortSignal }) {
+    const data = await this.#o.cli.call(
+      ['im', '+messages-reply', '--as', 'bot', '--message-id', input.replyToMessageId, '--msg-type', 'text',
+        '--content', JSON.stringify({ text: input.text }), '--idempotency-key', input.idempotencyKey, '--format', 'json'],
       input.signal,
     );
     return { messageId: messageIdOf(data) };

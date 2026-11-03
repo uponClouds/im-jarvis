@@ -32,6 +32,7 @@ export class FakeChannel implements Channel {
   readonly replies: SentReply[] = [];
   readonly cards: { messageId: string; card: OwnerCard }[] = [];
   readonly updates: { messageId: string; card: OwnerCard }[] = [];
+  readonly ownerReplies: { text: string; replyToMessageId: string; idempotencyKey: string }[] = [];
   historyMessages: Message[] = [];
   replyError: Error | null = null;
   #counter = 0;
@@ -50,6 +51,11 @@ export class FakeChannel implements Channel {
       ...(input.inThread === true ? { inThread: true } : {}),
     });
     return { messageId: `om_reply_${this.replies.length}` };
+  }
+
+  async replyToOwner(input: { text: string; replyToMessageId: string; idempotencyKey: string }) {
+    this.ownerReplies.push({ text: input.text, replyToMessageId: input.replyToMessageId, idempotencyKey: input.idempotencyKey });
+    return { messageId: `om_owner_reply_${this.ownerReplies.length}` };
   }
 
   async sendOwnerCard(input: { card: OwnerCard }) {

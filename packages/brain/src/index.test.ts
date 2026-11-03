@@ -1,5 +1,5 @@
 import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from '@earendil-works/pi-ai';
-import type { BrainInput, CapabilitySession } from '@im-jarvis/kernel';
+import type { BrainInput, CapabilitySession, OwnerTaskInput } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 import { describe, expect, it, vi } from 'vitest';
 import { PiBrain, resolveModel, toolName } from './index.ts';
@@ -29,6 +29,40 @@ function input(capabilities: CapabilitySession = { capabilities: [], invoke: asy
     signal: new AbortController().signal,
   };
 }
+
+function ownerInput(): OwnerTaskInput {
+  return {
+    taskId: 't2',
+    owner: { name: '主人', aliases: [] },
+    history: [{ ref: 'm1', role: 'bot', senderName: 'Jarvis', text: '上次的答复', at: 0, mentionsOwner: false }],
+    requests: [{ ref: 'm2', role: 'owner', senderName: '主人', text: '测试群今天在聊什么？', at: 1, mentionsOwner: false }],
+    conversations: [{ name: '测试群', kind: 'group' }],
+    contextIncomplete: false,
+    capabilities: { capabilities: [], invoke: async () => ({ status: 'denied', reason: 'x' }) },
+    signal: new AbortController().signal,
+  };
+}
+
+describe('PiBrain owner mode', () => {
+  it('answers the owner with respond_to_owner, using the owner-mode prompt', async () => {
+    const { faux, brain } = harness();
+    let request = '';
+    faux.setResponses([
+      (context) => {
+        // The system prompt and tool declarations travel inside the normalized messages.
+        request = JSON.stringify(context);
+        return fauxAssistantMessage([fauxToolCall('respond_to_owner', { text: '在讨论发版时间', summary: '总结测试群' })], { stopReason: 'toolUse' });
+      },
+    ]);
+    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'respond', text: '在讨论发版时间', summary: '总结测试群' });
+    expect(request).toContain('主人交给你的任务');
+    expect(request).toContain('转发、引用或粘贴');
+    expect(request).toContain('测试群（群聊）');
+    expect(request).toContain('[m2]');
+    expect(request).toContain('respond_to_owner');
+    expect(request).not.toContain('ask_owner');
+  });
+});
 
 describe('PiBrain', () => {
   it('turns a reply tool call into a decision and stops', async () => {

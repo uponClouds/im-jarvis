@@ -25,10 +25,8 @@ import {
 import type {
   Brain,
   BrainDecision,
-  CapabilityIntent,
-  ProposedChange,
-  Worker,
   CapabilityHub,
+  CapabilityIntent,
   CardAction,
   Channel,
   ChannelEvent,
@@ -36,6 +34,9 @@ import type {
   Message,
   Mode,
   OwnerCard,
+  OwnerDecision,
+  ProposedChange,
+  Worker,
 } from './types.ts';
 
 export interface WatchedConversation {
@@ -68,6 +69,8 @@ export interface EngineConfig {
   maxClarifyRounds: number;
   replyMark: string;
   brainGrant: readonly string[];
+  /** Capabilities for owner tasks (the owner's private chat with the bot); never granted to colleague tasks. */
+  ownerGrant?: readonly string[];
   concurrency: number;
   /** Talking to bots: after `maxReplies` sends within `windowMs`, stop for `pauseMs`. */
   loopBreaker: LoopBreaker;
@@ -98,6 +101,8 @@ export interface EngineDeps {
 }
 
 const pausedKey = 'jarvis.paused';
+/** The owner's private chat with the bot, learned from the owner's own messages there. */
+const ownerChatKey = 'jarvis.owner_chat';
 const controlCardKey = 'jarvis.control.card';
 const controlNonceKey = 'jarvis.control.nonce';
 const controlStateKey = 'jarvis.control.state';
@@ -291,6 +296,10 @@ export class Engine {
       await this.#handleCardAction(event.action);
       return;
     }
+    if (event.type === 'owner_message') {
+      this.#ingestOwner(event.message);
+      return;
+    }
     this.#ingest(event.message);
   }
 
@@ -300,6 +309,7 @@ export class Engine {
     for (const conversationId of this.#d.store.conversationsWithUnassignedRequests(this.#d.config.owner.id)) {
       if (this.#d.config.conversations.has(conversationId)) this.#runner.request(conversationId);
     }
+    for (const conversationId of this.#d.store.ownerChatsWithUnassignedRequests(this.#d.config.owner.id)) this.#runner.request(conversationId);
     for (const task of this.#d.store.tasksInState('open')) this.#runner.request(task.conversationId);
   }
 
@@ -338,6 +348,19 @@ export class Engine {
     if (!isPaused(store)) this.#runner.request(message.conversationId);
   }
 
+  /**
+   * Messages in the owner's chat with the bot. Only the owner's own messages
+   * are requests (R2); the bot's cards and answers are kept as history.
+   */
+  #ingestOwner(message: Message): void {
+    const { store, config } = this.#d;
+    const request = message.senderId === config.owner.id && !message.senderIsBot;
+    if (request) store.setSetting(ownerChatKey, message.conversationId);
+    const result = store.upsertMessage(message, this.#d.now(), request);
+    if (result === 'unchanged' || !request || message.recalled) return;
+    if (!isPaused(store)) this.#runner.request(message.conversationId);
+  }
+
   /** People's messages are requests; bots only when allowlisted and addressing the owner. */
   #isRequest(message: Message, conversation: WatchedConversation): boolean {
     const ownerId = this.#d.config.owner.id;
@@ -366,6 +389,10 @@ export class Engine {
 
   async #runConversation(conversationId: string): Promise<void> {
     const { store, config } = this.#d;
+    if (conversationId === store.getSetting(ownerChatKey)) {
+      await this.#runOwner(conversationId);
+      return;
+    }
     if (isPaused(store) || !config.conversations.has(conversationId)) return;
     const now = this.#d.now();
     let fresh = store.unassignedRequests(conversationId, config.owner.id);
@@ -397,6 +424,76 @@ export class Engine {
     store.assignMessages(task.id, fresh.map((message) => message.id));
     for (const approval of store.unsyncedApprovals()) await this.#syncCard(approval);
     await this.#think(task.id);
+  }
+
+  /** One owner task: the owner's new messages in their chat with the bot, answered there by the bot. */
+  async #runOwner(chatId: string): Promise<void> {
+    const { store, config, brain } = this.#d;
+    if (isPaused(store) || brain.runOwnerTask === undefined) return;
+    const now = this.#d.now();
+    const fresh = store.unassignedOwnerRequests(chatId, config.owner.id);
+    let task = store.activeTask(chatId);
+    if (task === null) {
+      if (fresh.length === 0) return;
+      task = store.createTask(this.#d.newId(), chatId, now);
+      store.audit('owner_task.created', task.id, { requests: fresh.length }, now);
+    }
+    store.assignMessages(task.id, fresh.map((message) => message.id));
+    store.updateTask(task.id, { state: 'working' }, now);
+    const requests = store.taskMessages(task.id);
+    const recent = store.recentMessages(chatId, now - config.historyWindowMs, 200);
+    const byId = new Map([...recent, ...requests].map((message) => [message.id, message]));
+    const context = buildContext({
+      messages: [...byId.values()].sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1)),
+      requestIds: new Set(requests.map((message) => message.id)),
+      ownerId: config.owner.id,
+    });
+    const signal = this.#abort.signal;
+    // No approval hook: in this phase owner tasks only read, so L2 calls are refused.
+    const capabilities = this.#d.hub.session({ taskId: task.id, conversationId: chatId, caller: 'brain', signal }, config.ownerGrant ?? []);
+    let decision: OwnerDecision;
+    try {
+      decision = await brain.runOwnerTask({
+        taskId: task.id,
+        owner: { name: config.owner.name, aliases: config.owner.aliases },
+        history: context.history,
+        requests: context.requests,
+        conversations: [...config.conversations.entries()].map(([, conversation]) => ({ name: conversation.name, kind: conversation.kind })),
+        contextIncomplete: context.contextIncomplete,
+        capabilities,
+        signal,
+      });
+    } catch (error) {
+      if (signal.aborted) {
+        store.updateTask(task.id, { state: 'open' }, this.#d.now());
+        return;
+      }
+      this.#d.log.error('brain.failed', { taskId: task.id, error: String(error) });
+      store.updateTask(task.id, { state: 'failed', outcome: 'brain_failed' }, this.#d.now());
+      store.audit('brain.failed', task.id, {}, this.#d.now());
+      await this.#notify('Jarvis 处理失败 · 你的请求', [
+        { label: '请求', text: preview(requests) },
+        { text: '大脑调用失败，请稍后再发一次。' },
+      ], 'danger');
+      return;
+    }
+    store.audit('owner_task.decision', task.id, { kind: decision.kind, contextIncomplete: context.contextIncomplete }, this.#d.now());
+    if (decision.kind === 'ignore') {
+      store.updateTask(task.id, { state: 'done', outcome: 'owner_ignored' }, this.#d.now());
+      return;
+    }
+    const last = requests.at(-1);
+    if (last === undefined) return;
+    try {
+      // Bound to the task: a re-run after a restart sends the same key, so Lark drops the duplicate.
+      await this.#d.channel.replyToOwner({ text: decision.text, replyToMessageId: last.id, idempotencyKey: `owner-answer-${task.id}`, signal });
+      store.updateTask(task.id, { state: 'done', outcome: 'owner_answered' }, this.#d.now());
+      store.audit('owner_task.answered', task.id, {}, this.#d.now());
+    } catch (error) {
+      this.#d.log.error('owner_reply.failed', { taskId: task.id, error: String(error) });
+      store.updateTask(task.id, { state: 'failed', outcome: 'owner_reply_failed' }, this.#d.now());
+      store.audit('owner_task.reply_failed', task.id, {}, this.#d.now());
+    }
   }
 
   async #think(taskId: string): Promise<void> {

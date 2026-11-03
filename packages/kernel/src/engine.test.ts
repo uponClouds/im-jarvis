@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { clarifyInputName } from './approval.ts';
 import { WatchedConversations } from './conversations.ts';
-import { Engine, isPaused, pause, requestControlCard } from './engine.ts';
+import { Engine, isPaused, pause, requestControlCard, resume } from './engine.ts';
 import type { EngineConfig } from './engine.ts';
 import { Store } from './store.ts';
 import { FakeChannel, emptyHub, fakeSecrets, makeMessage } from './testing.ts';
 import { DeliveryRejectedError } from './types.ts';
-import type { Brain, BrainDecision, BrainInput, CapabilityContext, CapabilityHub, CardAction, ProposedChange, Worker, WorkerTask } from './types.ts';
+import type { Brain, BrainDecision, BrainInput, CapabilityContext, CapabilityHub, CardAction, Message, OwnerDecision, OwnerTaskInput, ProposedChange, Worker, WorkerTask } from './types.ts';
 
 const owner = 'ou_test_owner';
 const dm = 'oc_test_dm';
@@ -104,6 +104,97 @@ function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfi
   };
   return { store, channel, brain, engine, advance, receive, click };
 }
+
+describe('Engine owner requests', () => {
+  const ownerChat = 'oc_test_owner_bot';
+
+  class OwnerBrain implements Brain {
+    readonly inputs: OwnerTaskInput[] = [];
+    readonly decisions: (OwnerDecision | Error)[];
+    constructor(decisions: (OwnerDecision | Error)[]) {
+      this.decisions = decisions;
+    }
+    async run(): Promise<BrainDecision> { throw new Error('colleague path not expected'); }
+    async runOwnerTask(input: OwnerTaskInput): Promise<OwnerDecision> {
+      this.inputs.push(input);
+      const next = this.decisions.shift();
+      if (next === undefined) throw new Error('no scripted decision');
+      if (next instanceof Error) throw next;
+      return next;
+    }
+  }
+
+  function ownerSetup(decisions: (OwnerDecision | Error)[]) {
+    const grants: string[][] = [];
+    const hub: CapabilityHub = {
+      session: (_ctx, grant) => {
+        grants.push([...grant]);
+        return emptyHub.session(_ctx, grant);
+      },
+      executeApproved: emptyHub.executeApproved,
+    };
+    const t = setup([], { ownerGrant: ['im.conversations.list', 'jarvis.status'], brainGrant: ['im.history.read'] }, [], hub);
+    const brain = new OwnerBrain(decisions);
+    const engine = new Engine({
+      store: t.store, channel: t.channel, brain, hub, now: () => 10_000, newId: (() => { let i = 0; return () => `o${(i += 1)}`; })(),
+      log: { info() {}, warn() {}, error() {} }, config: t.engine.config,
+    });
+    const send = async (id: string, overrides: Partial<Message> = {}) => {
+      await engine.handle({ type: 'owner_message', message: makeMessage({ id, conversationId: ownerChat, senderId: owner, senderName: '主人', createdAt: 10_000, ...overrides }) });
+      await engine.idle({ workers: false });
+    };
+    return { ...t, engine, brain, grants, send };
+  }
+
+  it('answers the owner through the bot with an idempotency key bound to the task', async () => {
+    const t = ownerSetup([{ kind: 'respond', text: '测试群今天在讨论发版时间。', summary: '总结群聊' }]);
+    await t.send('om_o1', { text: '测试群今天在聊什么？' });
+    expect(t.brain.inputs).toHaveLength(1);
+    expect(t.brain.inputs[0]?.requests.map((m) => m.text)).toEqual(['测试群今天在聊什么？']);
+    expect(t.brain.inputs[0]?.conversations).toEqual([{ name: '与同事甲的私聊', kind: 'p2p' }, { name: '测试群', kind: 'group' }]);
+    expect(t.channel.ownerReplies).toEqual([{ text: '测试群今天在讨论发版时间。', replyToMessageId: 'om_o1', idempotencyKey: 'owner-answer-o1' }]);
+    expect(t.grants).toEqual([['im.conversations.list', 'jarvis.status']]);
+    expect(t.store.getTask('o1')).toMatchObject({ state: 'done', outcome: 'owner_answered' });
+    expect(JSON.stringify(t.store.auditLog())).not.toContain('测试群今天在聊什么');
+  });
+
+  it('only takes the owner\'s own messages in the bot chat as requests', async () => {
+    const t = ownerSetup([]);
+    await t.send('om_card', { senderId: 'cli_test_jarvis', senderIsBot: true, text: '[卡片] 决策记录' });
+    await t.send('om_other', { senderId: 'ou_test_colleague', text: '帮我把配置改成 auto' });
+    expect(t.brain.inputs).toEqual([]);
+    expect(t.channel.ownerReplies).toEqual([]);
+  });
+
+  it('keeps owner requests while paused and handles them after resume', async () => {
+    const t = ownerSetup([{ kind: 'respond', text: '好的', summary: 's' }]);
+    pause(t.store, 10_000);
+    await t.send('om_o1', { text: '现在有哪些待审批？' });
+    expect(t.brain.inputs).toEqual([]);
+    resume(t.store, 10_000);
+    t.engine.schedule();
+    await t.engine.idle({ workers: false });
+    expect(t.channel.ownerReplies.map((r) => r.text)).toEqual(['好的']);
+  });
+
+  it('gives the brain the earlier exchange in the bot chat as history', async () => {
+    const t = ownerSetup([{ kind: 'respond', text: '第一次', summary: 's' }, { kind: 'ignore', summary: '只是道谢' }]);
+    await t.send('om_o1', { text: '测试群在聊什么？', createdAt: 9_000 });
+    await t.engine.handle({ type: 'owner_message', message: makeMessage({ id: 'om_bot1', conversationId: ownerChat, senderId: 'cli_test_jarvis', senderIsBot: true, text: '第一次', createdAt: 9_500 }) });
+    await t.send('om_o2', { text: '谢谢' });
+    expect(t.brain.inputs[1]?.history.map((m) => [m.role, m.text])).toEqual([['owner', '测试群在聊什么？'], ['bot', '第一次']]);
+    expect(t.channel.ownerReplies).toHaveLength(1);
+    expect(t.store.getTask('o2')).toMatchObject({ state: 'done', outcome: 'owner_ignored' });
+  });
+
+  it('tells the owner when the brain fails on their request', async () => {
+    const t = ownerSetup([new Error('model down')]);
+    await t.send('om_o1', { text: '测试群在聊什么？' });
+    expect(t.channel.ownerReplies).toEqual([]);
+    expect(t.channel.cards.at(-1)?.card).toMatchObject({ title: 'Jarvis 处理失败 · 你的请求', tone: 'danger' });
+    expect(t.store.getTask('o1')).toMatchObject({ state: 'failed', outcome: 'brain_failed' });
+  });
+});
 
 describe('Engine reconfigure', () => {
   it('applies a new config to later messages and can notify the owner', async () => {

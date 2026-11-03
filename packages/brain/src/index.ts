@@ -2,12 +2,12 @@ import { Agent } from '@earendil-works/pi-agent-core';
 import type { AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
 import type { Api, Model } from '@earendil-works/pi-ai';
 import { capabilityToolName } from '@im-jarvis/kernel';
-import type { Brain, BrainDecision, BrainInput, CapabilityDescriptor, CapabilitySession, RiskLevel } from '@im-jarvis/kernel';
+import type { Brain, BrainDecision, BrainInput, CapabilityDescriptor, CapabilitySession, OwnerDecision, OwnerTaskInput, RiskLevel } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 import type { Static } from 'typebox';
-import { systemPrompt, userPrompt } from './prompt.ts';
+import { ownerSystemPrompt, ownerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
 
-export { systemPrompt, userPrompt } from './prompt.ts';
+export { ownerSystemPrompt, ownerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
 
 export interface PiBrainOptions {
   model: Model<Api>;
@@ -46,6 +46,19 @@ const decisionTools = {
     repo: Type.Optional(Type.String({ maxLength: 200, description: '需要阅读的仓库（owner/repo，必须在可用列表中）；不需要代码时省略' })),
     summary,
   }, { additionalProperties: false }),
+};
+
+const ownerDecisionTools = {
+  respond_to_owner: Type.Object({
+    text: Type.String({ minLength: 1, maxLength: 4_000, description: '发给主人的答复正文（纯文本）' }),
+    summary,
+  }, { additionalProperties: false }),
+  ignore: Type.Object({ summary }, { additionalProperties: false }),
+};
+
+const ownerDecisionDescriptions: Record<keyof typeof ownerDecisionTools, string> = {
+  respond_to_owner: '在你与主人的私聊里答复主人。',
+  ignore: '主人的消息不需要答复（例如只是道谢）。',
 };
 
 const decisionDescriptions: Record<keyof typeof decisionTools, string> = {
@@ -102,41 +115,76 @@ export class PiBrain implements Brain {
       ...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities)),
     ];
 
+    await this.#runAgent(input.taskId, systemPrompt(input.owner, this.#options.ownerProfile ?? ''), userPrompt(input), tools, input.signal, () => decision !== null);
+    if (decision === null) throw new Error('brain made no decision');
+    return decision;
+  }
+
+  /** Owner mode: a task the owner gave in their private chat with the bot. */
+  async runOwnerTask(input: OwnerTaskInput): Promise<OwnerDecision> {
+    let decision: OwnerDecision | null = null;
+    const decide = (next: OwnerDecision) => {
+      if (decision !== null) throw new Error('已经做出决策，不能再次决策');
+      decision = next;
+      return { ...text('已记录'), terminate: true };
+    };
+    const tool = <K extends keyof typeof ownerDecisionTools>(
+      name: K,
+      execute: (args: Static<(typeof ownerDecisionTools)[K]>) => ReturnType<typeof decide>,
+    ): AgentTool => ({
+      name,
+      label: name,
+      description: ownerDecisionDescriptions[name],
+      parameters: ownerDecisionTools[name],
+      executionMode: 'sequential',
+      execute: async (_id, params) => execute(params as Static<(typeof ownerDecisionTools)[K]>),
+    });
+    const tools: AgentTool[] = [
+      tool('respond_to_owner', (args) => decide({ kind: 'respond', text: args.text, summary: args.summary })),
+      tool('ignore', (args) => decide({ kind: 'ignore', summary: args.summary })),
+      ...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities)),
+    ];
+    await this.#runAgent(input.taskId, ownerSystemPrompt(input.owner, this.#options.ownerProfile ?? ''), ownerUserPrompt(input), tools, input.signal, () => decision !== null);
+    if (decision === null) throw new Error('brain made no decision');
+    return decision;
+  }
+
+  /** One agent run until a decision tool fires, the turn budget runs out, or time is up. */
+  async #runAgent(taskId: string, system: string, prompt: string, tools: AgentTool[], signal: AbortSignal, decided: () => boolean): Promise<void> {
     const maxTurns = this.#options.maxTurns ?? 6;
     let turns = 0;
     const agent = new Agent({
       initialState: {
-        systemPrompt: systemPrompt(input.owner, this.#options.ownerProfile ?? ''),
+        systemPrompt: system,
         model: this.#options.model,
         thinkingLevel: 'off',
         tools,
       },
       streamFn: this.#options.streamFn,
-      sessionId: input.taskId,
+      sessionId: taskId,
       identity: { attribution: null, userAgent: 'short' },
       toolExecution: 'sequential',
       finishTurn: async () => {
         turns += 1;
-        return decision !== null || turns >= maxTurns ? { action: 'end' } : undefined;
+        return decided() || turns >= maxTurns ? { action: 'end' } : undefined;
       },
     });
 
     const timeout = AbortSignal.timeout(this.#options.timeoutMs ?? 120_000);
     const stop = () => agent.abort();
-    input.signal.addEventListener('abort', stop, { once: true });
+    signal.addEventListener('abort', stop, { once: true });
     timeout.addEventListener('abort', stop, { once: true });
     try {
-      await agent.prompt(userPrompt(input));
+      await agent.prompt(prompt);
     } finally {
-      input.signal.removeEventListener('abort', stop);
+      signal.removeEventListener('abort', stop);
       timeout.removeEventListener('abort', stop);
     }
-    if (input.signal.aborted) throw new Error('brain run aborted');
-    if (decision === null) {
+    if (signal.aborted) throw new Error('brain run aborted');
+    if (!decided()) {
       const reason = timeout.aborted ? 'timeout' : agent.state.errorMessage ?? `no decision after ${turns} turns`;
       throw new Error(`brain made no decision: ${reason}`);
     }
-    return decision;
   }
 
   #decisionTool<K extends keyof typeof decisionTools>(

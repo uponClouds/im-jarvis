@@ -112,6 +112,17 @@ Jarvis 遇到需要看代码的问题时，可以把它交给 Codex 在沙箱里
 - 转为 Ready for review 总是需要你审批；合并永远由你在 GitHub 上完成。
 - `pnpm jarvis selftest` 同时检查修复模式用到的 npm / corepack 能否在沙箱内运行。
 
+## 私聊 Jarvis 下达任务（M3 P1）
+
+直接在飞书里给 Jarvis Bot 发消息，就是交给它的任务，例如「测试群今天在聊什么」「现在有哪些待审批」
+「example/app 最近有哪些 PR」。Jarvis 查完后在同一个私聊里回复你。
+
+- 只认你本人发的文字；Bot 自己的卡片和通知只作为上下文。你转发、引用、粘贴进来的内容仍当数据。
+- 能查看全部监听会话的记录、Jarvis 的运行状态，配置了 `github.repos` 时还能查 GitHub。查到的内容只回给你。
+- 现阶段只读：不会替你给别人发消息、不改配置、不审批。暂停时不处理，恢复后补上。
+- Jarvis 需要先知道这个私聊：你给 Bot 发第一条消息，或 Jarvis 给你发过任意一张卡片后即可。
+- 私聊按 Bot 身份每轮读取一次补漏，Bot 事件只用于提速；读取失败会出现在 `lark.poll_failed` 里。
+
 ## 修改配置（无需重启）
 
 `pnpm jarvis run` 运行期间，Jarvis 每 10 秒检查一次 `~/.config/im-jarvis/config.yaml`，内容变了就重新读取：
