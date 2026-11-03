@@ -3,7 +3,7 @@ import type { CardAction, Channel, ChannelEvent, Message, OwnerCard } from '@im-
 import { renderOwnerCard, renderReplyCard, parseButtonName } from './cards.ts';
 import { LarkApiError } from './cli.ts';
 import type { LarkCli } from './cli.ts';
-import { cardText, isPlaceholderOnly, parseHistoryPage } from './normalize.ts';
+import { cardText, isPlaceholderOnly, mergeForwardPlaceholder, normalizeMessage, parseHistoryPage } from './normalize.ts';
 
 function isCard(message: Message): boolean {
   return message.text === '[卡片消息]' || (message.text ?? '').startsWith('[卡片] ');
@@ -150,6 +150,8 @@ class EventQueue<T> {
 export class LarkChannel implements Channel {
   readonly #o: LarkChannelOptions;
   readonly #names = new Map<string, { name: string | null; at: number }>();
+  /** Message detail lookups for quotes and merged forwards; failures are retried after an hour. */
+  readonly #details = new Map<string, { value: { senderId: string; text: string } | null; at: number }>();
   readonly #watched: ReadonlySet<string>;
   readonly #unnamed: Set<string>;
   #lastAtMeSearch = Number.NEGATIVE_INFINITY;
@@ -411,6 +413,7 @@ export class LarkChannel implements Channel {
     }
     found.sort((a, b) => a.createdAt - b.createdAt);
     await this.#nameSenders(found, signal, shapes);
+    await this.#expand(found, signal);
     return found;
   }
 
@@ -488,7 +491,94 @@ export class LarkChannel implements Channel {
       if (pageToken === null) break;
     }
     await this.#nameSenders(all, signal, shapes);
+    await this.#expand(all, signal);
     return all;
+  }
+
+  /**
+   * Expands merged forwards into their child messages and appends the quoted
+   * message to replies (after the reply's own text, so truncation hits the
+   * quote first). Plain thread replies quote their root and are left alone.
+   */
+  async #expand(messages: Message[], signal: AbortSignal): Promise<void> {
+    for (const message of messages) {
+      if (message.text === mergeForwardPlaceholder) {
+        const rendered = await this.#renderedForward(message.id, signal);
+        const text = rendered === null ? (await this.#messageDetail(message.id, signal))?.text : `${mergeForwardPlaceholder}\n${rendered}`.slice(0, 16_000);
+        if (text !== undefined) message.text = text;
+      }
+      const threadReply = message.threadId !== null && message.parentId === message.rootId;
+      if (message.parentId === null || message.text === null || threadReply) continue;
+      const quoted = await this.#messageDetail(message.parentId, signal);
+      if (quoted === null) continue;
+      const name = await this.#displayName(quoted.senderId, signal);
+      message.text = `${message.text}\n[引用 ${name} 的消息] ${[...quoted.text].slice(0, 1_500).join('')}`;
+    }
+  }
+
+  async #displayName(senderId: string, signal: AbortSignal): Promise<string> {
+    return senderId === this.#o.ownerId ? '主人' : (await this.#senderName(senderId, signal)) ?? '成员';
+  }
+
+  /**
+   * lark-cli's rendering of a merged forward (`[time] name:` headers with
+   * indented bodies inside `<forwarded_messages>`), unwrapped; null if unavailable.
+   */
+  async #renderedForward(messageId: string, signal: AbortSignal): Promise<string | null> {
+    try {
+      const data = await this.#o.cli.call(
+        ['im', '+messages-mget', '--as', 'user', '--message-ids', messageId, '--no-reactions', '--format', 'json'],
+        signal,
+      );
+      const item = (Array.isArray(data.messages) ? data.messages : []).find((entry) => isRecord(entry) && entry.message_id === messageId);
+      if (!isRecord(item) || typeof item.content !== 'string') return null;
+      let lines = item.content.trim().split('\n');
+      if (lines[0]?.trim() === '<forwarded_messages>' && lines.at(-1)?.trim() === '</forwarded_messages>') lines = lines.slice(1, -1);
+      const text = lines.map((line) => line.replace(/^ {4}/u, '')).join('\n').trim();
+      return text.length === 0 ? null : text;
+    } catch {
+      return null;
+    }
+  }
+
+  /** One message as text from the detail API; a merged forward lists its children as `name：text`. */
+  async #messageDetail(messageId: string, signal: AbortSignal): Promise<{ senderId: string; text: string } | null> {
+    const now = this.#o.now();
+    const cached = this.#details.get(messageId);
+    if (cached !== undefined && (cached.value !== null || now - cached.at < 3_600_000)) return cached.value;
+    let value: { senderId: string; text: string } | null = null;
+    try {
+      const data = await this.#o.cli.call(
+        ['api', 'GET', `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, '--as', 'user', '--format', 'json'],
+        signal,
+      );
+      const items = Array.isArray(data.items) ? data.items.filter(isRecord) : [];
+      const top = items.find((item) => item.message_id === messageId);
+      const message = top === undefined ? undefined : normalizeMessage(top);
+      if (message !== undefined && message.text !== null) {
+        let text = message.text;
+        const rendered = text === mergeForwardPlaceholder ? await this.#renderedForward(messageId, signal) : null;
+        if (rendered !== null) {
+          text = `${mergeForwardPlaceholder}\n${rendered}`.slice(0, 16_000);
+        } else if (text === mergeForwardPlaceholder) {
+          // The contacts API often cannot name people from other chats; this is the fallback.
+          const lines = [mergeForwardPlaceholder];
+          for (const child of items.filter((item) => item.upper_message_id === messageId).slice(0, 100)) {
+            const normalized = normalizeMessage(child);
+            if (normalized === undefined || normalized.text === null) continue;
+            const name = normalized.senderIsBot ? '机器人' : await this.#displayName(normalized.senderId, signal);
+            lines.push(`${name}：${normalized.text}`);
+          }
+          text = lines.join('\n').slice(0, 16_000);
+        }
+        value = { senderId: message.senderId, text };
+      }
+    } catch {
+      value = null;
+    }
+    if (this.#details.size >= 500) this.#details.delete(this.#details.keys().next().value ?? '');
+    this.#details.set(messageId, { value, at: now });
+    return value;
   }
 
   async #senderName(openId: string, signal: AbortSignal): Promise<string | null> {

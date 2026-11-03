@@ -29,6 +29,9 @@ function decodedContent(raw: Record<string, unknown>): unknown {
 
 const maxText = 16_000;
 
+/** Text of a merged forward until its child messages are fetched. */
+export const mergeForwardPlaceholder = '[合并转发]';
+
 function postText(content: unknown): string | null {
   if (!isRecord(content)) return null;
   const locale = Array.isArray(content.content)
@@ -46,6 +49,23 @@ function postText(content: unknown): string | null {
     if (line.length > 0) lines.push(line);
   }
   return lines.join('\n').slice(0, maxText) || null;
+}
+
+const entities: Readonly<Record<string, string>> = { '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'", '&nbsp;': ' ', '&amp;': '&' };
+
+/**
+ * Some Lark clients send text messages as HTML paragraphs (`<p>…</p>`).
+ * Only text wrapped that way as a whole is converted; anything else is literal.
+ */
+function htmlParagraphs(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('<p>') || !trimmed.endsWith('</p>')) return text;
+  return trimmed
+    .slice(3, -4)
+    .split(/<\/p>\s*<p>/u)
+    .join('\n')
+    .replace(/<br\s*\/?>/gu, '\n')
+    .replace(/&(?:lt|gt|quot|#39|nbsp|amp);/gu, (entity) => entities[entity] ?? entity);
 }
 
 /** Replaces Lark's `@_user_1` placeholders with display names. */
@@ -157,8 +177,10 @@ function messageText(type: string, raw: Record<string, unknown>, mentions: { key
   if (type === 'post') return postText(content);
   if (type === 'text') {
     const text = isRecord(content) && typeof content.text === 'string' ? content.text : typeof content === 'string' ? content : null;
-    return text === null ? null : withMentionNames(text, mentions).slice(0, maxText);
+    return text === null ? null : withMentionNames(htmlParagraphs(text), mentions).slice(0, maxText);
   }
+  // The children only come from the message detail API; the channel expands this placeholder.
+  if (type === 'merge_forward') return mergeForwardPlaceholder;
   if (type === 'image') return '[图片]';
   if (type === 'file') return '[文件]';
   if (type === 'interactive') {

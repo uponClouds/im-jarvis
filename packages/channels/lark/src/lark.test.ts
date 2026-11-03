@@ -79,6 +79,13 @@ describe('normalize', () => {
     parent_id: 'om_0',
   };
 
+  it('turns text that Lark sends as HTML paragraphs back into plain lines', () => {
+    const html = (text: string) => normalizeMessage({ ...raw, mentions: [], body: { content: JSON.stringify({ text }) } })?.text;
+    expect(html('<p>你手里这个做完了后续可以继续看看这个。</p>')).toBe('你手里这个做完了后续可以继续看看这个。');
+    expect(html('<p>第一段</p><p>第二行<br/>第三行 &lt;b&gt; &amp; &quot;</p>')).toBe('第一段\n第二行\n第三行 <b> & "');
+    expect(html('用 <p> 标签包一下')).toBe('用 <p> 标签包一下');
+  });
+
   it('maps text, mentions and references', () => {
     expect(normalizeMessage(raw)).toEqual({
       id: 'om_1',
@@ -356,6 +363,59 @@ describe('LarkChannel', () => {
     await iterator.next();
     expect(cursors.get('lark.cursor.at_me')).toBe('9000000');
     expect(warnings.filter((event) => event === 'lark.at_me_search_failed')).toHaveLength(1);
+  });
+
+  it('expands merged forwards from lark-cli rendering, which names senders in other chats', async () => {
+    const merged = { message_id: 'om_merge', chat_id: 'oc_test_dm', msg_type: 'merge_forward', create_time: '1000', sender: { id: 'ou_test_a', sender_type: 'user' }, body: { content: 'Merged and Forwarded Message' } };
+    const t = channel((args) => {
+      if (args.includes('+messages-mget') && args.includes('om_merge')) {
+        return ok({ messages: [{ message_id: 'om_merge', msg_type: 'merge_forward', content: '<forwarded_messages>\n[2026-01-01T09:00:00+08:00] 同事乙:\n    # 标题\n\n    正文\n[2026-01-01T09:01:00+08:00] 同事乙:\n    后面有事情需要你弄\n</forwarded_messages>' }] });
+      }
+      if (args.includes('/open-apis/im/v1/messages')) return ok({ items: [merged], has_more: false });
+      return ok({ user: { name: '同事甲' } });
+    });
+    const [message] = await t.instance.history({ conversationId: 'oc_test_dm', sinceMs: 0, signal });
+    expect(message?.text).toBe('[合并转发]\n[2026-01-01T09:00:00+08:00] 同事乙:\n# 标题\n\n正文\n[2026-01-01T09:01:00+08:00] 同事乙:\n后面有事情需要你弄');
+  });
+
+  it('falls back to the child messages when lark-cli cannot render a merged forward', async () => {
+    const merged = { message_id: 'om_merge', chat_id: 'oc_test_dm', msg_type: 'merge_forward', create_time: '1000', sender: { id: 'ou_test_a', sender_type: 'user' }, body: { content: 'Merged and Forwarded Message' } };
+    const t = channel((args) => {
+      if (args.includes('/open-apis/im/v1/messages/om_merge')) {
+        return ok({ items: [
+          merged,
+          { message_id: 'om_c1', upper_message_id: 'om_merge', chat_id: 'oc_test_x', msg_type: 'text', create_time: '900', sender: { id: 'ou_test_b', sender_type: 'user' }, body: { content: '{"text":"压缩那个你先交给主人"}' } },
+          { message_id: 'om_c2', upper_message_id: 'om_merge', chat_id: 'oc_test_x', msg_type: 'post', create_time: '901', sender: { id: 'ou_test_b', sender_type: 'user' }, body: { content: '{"title":"","content":[[{"tag":"text","text":"后面有事情需要你弄"}]]}' } },
+        ] });
+      }
+      if (args.includes('/open-apis/im/v1/messages')) return ok({ items: [merged], has_more: false });
+      if (args.includes('/open-apis/contact/v3/users/ou_test_b')) return ok({ user: { name: '同事乙' } });
+      return ok({ user: { name: '同事甲' } });
+    });
+    const [message] = await t.instance.history({ conversationId: 'oc_test_dm', sinceMs: 0, signal });
+    expect(message?.text).toBe('[合并转发]\n同事乙：压缩那个你先交给主人\n同事乙：后面有事情需要你弄');
+  });
+
+  it('appends the quoted message to replies, once per parent, but not to plain thread replies', async () => {
+    const items = [
+      { message_id: 'om_reply', chat_id: 'oc_test_dm', msg_type: 'text', create_time: '1000', parent_id: 'om_parent', root_id: 'om_parent', sender: { id: 'ou_test_a', sender_type: 'user' }, body: { content: '{"text":"你看看这个"}' } },
+      { message_id: 'om_thread', chat_id: 'oc_test_dm', msg_type: 'text', create_time: '1001', parent_id: 'om_root', root_id: 'om_root', thread_id: 'omt_test_1', sender: { id: 'ou_test_a', sender_type: 'user' }, body: { content: '{"text":"话题里的回复"}' } },
+      { message_id: 'om_lost', chat_id: 'oc_test_dm', msg_type: 'text', create_time: '1002', parent_id: 'om_gone', sender: { id: 'ou_test_a', sender_type: 'user' }, body: { content: '{"text":"那条呢"}' } },
+    ];
+    const t = channel((args) => {
+      if (args.includes('/open-apis/im/v1/messages/om_parent')) {
+        return ok({ items: [{ message_id: 'om_parent', chat_id: 'oc_test_dm', msg_type: 'text', create_time: '500', sender: { id: owner, sender_type: 'user' }, body: { content: '{"text":"线上 500 的问题"}' } }] });
+      }
+      if (args.includes('/open-apis/im/v1/messages/om_gone')) return { stdout: JSON.stringify({ ok: false, error: { type: 'api_error', code: 230011, message: 'message recalled' } }), failed: true };
+      if (args.includes('/open-apis/im/v1/messages')) return ok({ items, has_more: false });
+      return ok({ user: { name: '同事甲' } });
+    });
+    const first = await t.instance.history({ conversationId: 'oc_test_dm', sinceMs: 0, signal });
+    expect(first.map((m) => m.text)).toEqual(['你看看这个\n[引用 主人 的消息] 线上 500 的问题', '话题里的回复', '那条呢']);
+    await t.instance.history({ conversationId: 'oc_test_dm', sinceMs: 0, signal });
+    expect(t.calls.filter((call) => call.includes('/open-apis/im/v1/messages/om_parent'))).toHaveLength(1);
+    expect(t.calls.filter((call) => call.includes('/open-apis/im/v1/messages/om_gone'))).toHaveLength(1);
+    expect(t.calls.some((call) => call.includes('/open-apis/im/v1/messages/om_root'))).toBe(false);
   });
 
   it('names senders from mentions and a batched mget, and takes rendered text for unreadable cards', async () => {
