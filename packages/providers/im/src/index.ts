@@ -1,4 +1,5 @@
-import type { Capability, ConversationKind, Message } from '@im-jarvis/kernel';
+import { findConversation } from '@im-jarvis/kernel';
+import type { Capability, Message, NamedConversation } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 
 export type HistorySource = (conversationId: string, sinceMs: number, limit: number) => Message[];
@@ -23,11 +24,7 @@ function toEntries(messages: readonly Message[], ownerId: string, maxChars: numb
 }
 
 /** A watched conversation as owner-task capabilities see it; the ID never leaves the provider. */
-export interface ConversationEntry {
-  id: string;
-  name: string;
-  kind: ConversationKind;
-}
+export type ConversationEntry = NamedConversation;
 
 const noParameters = Type.Object({}, { additionalProperties: false });
 
@@ -67,14 +64,9 @@ export function imConversationReadCapability(options: {
 }): Capability<typeof conversationReadParameters> {
   const maxChars = options.maxCharsPerMessage ?? 1_000;
   const resolve = (query: string): ConversationEntry => {
-    const all = options.conversations();
-    const wanted = query.trim().toLocaleLowerCase();
-    const exact = all.filter((entry) => entry.name.toLocaleLowerCase() === wanted);
-    const matches = exact.length > 0 ? exact : all.filter((entry) => entry.name.toLocaleLowerCase().includes(wanted));
-    const names = (entries: ConversationEntry[]) => entries.map((entry) => entry.name).join('、');
-    if (matches.length === 1 && matches[0] !== undefined) return matches[0];
-    if (matches.length === 0) throw new Error(`找不到会话「${query}」，可用的有：${names(all) || '（无）'}`);
-    throw new Error(`有多个会话匹配「${query}」：${names(matches)}，请写得更具体`);
+    const found = findConversation(options.conversations(), query);
+    if (!found.ok) throw new Error(found.reason);
+    return found.entry;
   };
   return {
     name: 'im.conversation.read',

@@ -53,11 +53,19 @@ const ownerDecisionTools = {
     text: Type.String({ minLength: 1, maxLength: 4_000, description: '发给主人的答复正文（纯文本）' }),
     summary,
   }, { additionalProperties: false }),
+  propose_message: Type.Object({
+    conversation: Type.String({ minLength: 1, maxLength: 100, description: '要发到的监听会话名称（可写能唯一确定的一部分）' }),
+    text: Type.String({ minLength: 1, maxLength: 4_000, description: '以主人口吻写的消息正文' }),
+    summary,
+  }, { additionalProperties: false }),
+  delegate: decisionTools.delegate,
   ignore: Type.Object({ summary }, { additionalProperties: false }),
 };
 
 const ownerDecisionDescriptions: Record<keyof typeof ownerDecisionTools, string> = {
   respond_to_owner: '在你与主人的私聊里答复主人。',
+  propose_message: '替主人起草一条发到某个监听会话的消息；一定会先发审批卡片，主人同意后才以主人身份发送。',
+  delegate: '把需要看代码或深入排查的任务委派给专业助手。助手完成后你会带着报告被再次唤醒，再答复主人。',
   ignore: '主人的消息不需要答复（例如只是道谢）。',
 };
 
@@ -141,6 +149,17 @@ export class PiBrain implements Brain {
     });
     const tools: AgentTool[] = [
       tool('respond_to_owner', (args) => decide({ kind: 'respond', text: args.text, summary: args.summary })),
+      tool('propose_message', (args) => decide({ kind: 'propose_message', conversation: args.conversation, text: args.text, summary: args.summary })),
+      ...(input.canDelegate
+        ? [tool('delegate', (args) => decide({
+          kind: 'delegate',
+          worker: args.worker,
+          mode: args.mode ?? 'investigate',
+          brief: args.brief,
+          repo: args.repo === undefined || args.repo.trim().length === 0 ? null : args.repo.trim(),
+          summary: args.summary,
+        }))]
+        : []),
       tool('ignore', (args) => decide({ kind: 'ignore', summary: args.summary })),
       ...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities)),
     ];

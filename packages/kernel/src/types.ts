@@ -270,6 +270,11 @@ export interface OwnerTaskInput {
   requests: ContextMessage[];
   /** The watched conversations the owner can ask about, by name. */
   conversations: { name: string; kind: ConversationKind }[];
+  /** Reports from workers this task delegated to (untrusted data). */
+  workerReports: { worker: string; brief: string; report: string }[];
+  workers: { name: string; description: string }[];
+  repos: string[];
+  canDelegate: boolean;
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;
@@ -277,6 +282,9 @@ export interface OwnerTaskInput {
 
 export type OwnerDecision =
   | { kind: 'respond'; text: string; summary: string }
+  /** A message for a watched conversation, sent as the owner only after the owner approves the card. */
+  | { kind: 'propose_message'; conversation: string; text: string; summary: string }
+  | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string }
   | { kind: 'ignore'; summary: string };
 
 export interface Brain {

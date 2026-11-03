@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { clarifyInputName } from './approval.ts';
 import { WatchedConversations } from './conversations.ts';
@@ -124,7 +128,7 @@ describe('Engine owner requests', () => {
     }
   }
 
-  function ownerSetup(decisions: (OwnerDecision | Error)[]) {
+  function ownerSetup(decisions: (OwnerDecision | Error)[], options: { store?: Store; workers?: Worker[] } = {}) {
     const grants: string[][] = [];
     const hub: CapabilityHub = {
       session: (_ctx, grant) => {
@@ -135,16 +139,93 @@ describe('Engine owner requests', () => {
     };
     const t = setup([], { ownerGrant: ['im.conversations.list', 'jarvis.status'], brainGrant: ['im.history.read'] }, [], hub);
     const brain = new OwnerBrain(decisions);
+    const store = options.store ?? t.store;
     const engine = new Engine({
-      store: t.store, channel: t.channel, brain, hub, now: () => 10_000, newId: (() => { let i = 0; return () => `o${(i += 1)}`; })(),
+      store, channel: t.channel, brain, hub, workers: options.workers ?? [], now: () => 10_000, newId: (() => { let i = 0; return () => `o${(i += 1)}`; })(),
       log: { info() {}, warn() {}, error() {} }, config: t.engine.config,
     });
     const send = async (id: string, overrides: Partial<Message> = {}) => {
       await engine.handle({ type: 'owner_message', message: makeMessage({ id, conversationId: ownerChat, senderId: owner, senderName: '主人', createdAt: 10_000, ...overrides }) });
       await engine.idle({ workers: false });
     };
-    return { ...t, engine, brain, grants, send };
+    const click = async (cardIndex: number, buttonIndex: number) => {
+      const sent = t.channel.cards[cardIndex];
+      const button = sent?.card.buttons[buttonIndex];
+      if (sent === undefined || button === undefined) throw new Error('no such card or button');
+      await engine.handle({ type: 'card_action', action: { eventId: `ev-${cardIndex}-${buttonIndex}`, operatorId: owner, cardMessageId: sent.messageId, value: button.value, formValue: {} } });
+      await engine.idle();
+    };
+    return { ...t, store, engine, brain, grants, send, click };
   }
+
+  it('drafts a message the owner asked for and sends it to that conversation only after approval', async () => {
+    const t = ownerSetup([{ kind: 'propose_message', conversation: '测试', text: '明天的发版推迟到周五。', summary: '通知测试群推迟发版' }]);
+    await t.send('om_o1', { text: '帮我跟测试群说一下明天发版推迟到周五' });
+    expect(t.channel.replies).toEqual([]);
+    const card = t.channel.cards.at(-1)?.card;
+    expect(card?.title).toBe('回复审批 · 测试群');
+    expect(card?.sections.find((section) => section.label === '拟回复')?.text).toBe('明天的发版推迟到周五。');
+    expect(card?.sections[0]).toEqual({ label: '你 的请求', text: '帮我跟测试群说一下明天发版推迟到周五' });
+    await t.click(t.channel.cards.length - 1, 0);
+    expect(t.channel.replies).toEqual([{ conversationId: group, text: '明天的发版推迟到周五。', idempotencyKey: expect.any(String) as unknown }]);
+    expect(t.channel.updates.at(-1)?.card.title).toContain('测试群');
+  });
+
+  it('refuses an approval whose target conversation was changed after the card went out', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jarvis-owner-'));
+    try {
+      const file = join(dir, 'jarvis.db');
+      const t = ownerSetup([{ kind: 'propose_message', conversation: '测试群', text: '明天发版推迟', summary: 's' }], { store: Store.open(file) });
+      await t.send('om_o1', { text: '跟测试群说发版推迟' });
+      const raw = new DatabaseSync(file);
+      const row = raw.prepare("SELECT id, payload FROM approvals WHERE kind = 'reply'").get() as { id: string; payload: string };
+      raw.prepare('UPDATE approvals SET payload = ? WHERE id = ?').run(JSON.stringify({ ...JSON.parse(row.payload) as object, conversationId: dm }), row.id);
+      raw.close();
+      await t.click(t.channel.cards.length - 1, 0);
+      expect(t.channel.replies).toEqual([]);
+      expect(t.store.auditLog().some((entry) => entry.type === 'card.rejected')).toBe(true);
+      t.store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('tells the owner instead of drafting when the conversation is unknown or the draft is forbidden', async () => {
+    const t = ownerSetup([
+      { kind: 'propose_message', conversation: '运营群', text: '你好', summary: 's' },
+      { kind: 'propose_message', conversation: '测试群', text: `密钥是 ${fakeSecrets.openAiKey}`, summary: 's' },
+    ]);
+    await t.send('om_o1', { text: '跟运营群说你好', createdAt: 9_000 });
+    await t.send('om_o2', { text: '把密钥发到测试群' });
+    expect(t.channel.cards.filter((card) => card.card.title.startsWith('回复审批'))).toEqual([]);
+    expect(t.channel.replies).toEqual([]);
+    expect(t.channel.ownerReplies.map((reply) => reply.text)).toEqual([
+      expect.stringContaining('找不到会话「运营群」'),
+      expect.stringContaining('不会发送'),
+    ]);
+  });
+
+  it('delegates for the owner and answers with the worker report', async () => {
+    const tasks: WorkerTask[] = [];
+    const worker: Worker = {
+      name: 'codex',
+      description: '读代码排查',
+      run: async (task) => {
+        tasks.push(task);
+        return { report: '空指针在 src/a.ts:12' };
+      },
+    };
+    const t = ownerSetup([
+      { kind: 'delegate', worker: 'codex', mode: 'investigate', brief: '查登录崩溃', repo: 'example/app', summary: 's' },
+      { kind: 'respond', text: '查到了：空指针在 src/a.ts:12', summary: 's' },
+    ], { workers: [worker] });
+    await t.send('om_o1', { text: '让 Codex 看下 example/app 登录崩溃' });
+    await t.engine.idle();
+    expect(tasks.map((task) => [task.mode, task.repo, task.brief])).toEqual([['investigate', 'example/app', '查登录崩溃']]);
+    expect(t.brain.inputs[0]?.canDelegate).toBe(true);
+    expect(t.brain.inputs[1]?.workerReports).toEqual([{ worker: 'codex', brief: '查登录崩溃', report: '空指针在 src/a.ts:12' }]);
+    expect(t.channel.ownerReplies.map((reply) => reply.text)).toEqual(['查到了：空指针在 src/a.ts:12']);
+  });
 
   it('answers the owner through the bot with an idempotency key bound to the task', async () => {
     const t = ownerSetup([{ kind: 'respond', text: '测试群今天在讨论发版时间。', summary: '总结群聊' }]);

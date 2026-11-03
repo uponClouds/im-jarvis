@@ -14,6 +14,7 @@ import {
 import type { ConversationLabel } from './approval.ts';
 import { hashOf } from './canonical.ts';
 import { buildContext } from './context.ts';
+import { findConversation } from './conversations.ts';
 import type { ConversationDirectory } from './conversations.ts';
 import { assessReply, decideReply, sanitizeDraft } from './policy.ts';
 import { KeyedRunner } from './queue.ts';
@@ -433,6 +434,11 @@ export class Engine {
     const now = this.#d.now();
     const fresh = store.unassignedOwnerRequests(chatId, config.owner.id);
     let task = store.activeTask(chatId);
+    if (task !== null && store.workerRuns(task.id).some((run) => run.status === 'running')) {
+      // As with colleagues: new messages wait with the task and are seen with the worker's report.
+      store.assignMessages(task.id, fresh.map((message) => message.id));
+      return;
+    }
     if (task === null) {
       if (fresh.length === 0) return;
       task = store.createTask(this.#d.newId(), chatId, now);
@@ -451,6 +457,7 @@ export class Engine {
     const signal = this.#abort.signal;
     // No approval hook: in this phase owner tasks only read, so L2 calls are refused.
     const capabilities = this.#d.hub.session({ taskId: task.id, conversationId: chatId, caller: 'brain', signal }, config.ownerGrant ?? []);
+    const runs = store.workerRuns(task.id);
     let decision: OwnerDecision;
     try {
       decision = await brain.runOwnerTask({
@@ -459,6 +466,12 @@ export class Engine {
         history: context.history,
         requests: context.requests,
         conversations: [...config.conversations.entries()].map(([, conversation]) => ({ name: conversation.name, kind: conversation.kind })),
+        workerReports: runs.flatMap((run) => (run.status === 'succeeded' && run.report !== null
+          ? [{ worker: run.worker, brief: run.brief ?? '', report: run.report }]
+          : [])),
+        workers: (this.#d.workers ?? []).map((worker) => ({ name: worker.name, description: worker.description })),
+        repos: [...config.repos],
+        canDelegate: runs.length < config.maxDelegations && (this.#d.workers ?? []).length > 0,
         contextIncomplete: context.contextIncomplete,
         capabilities,
         signal,
@@ -478,22 +491,78 @@ export class Engine {
       return;
     }
     store.audit('owner_task.decision', task.id, { kind: decision.kind, contextIncomplete: context.contextIncomplete }, this.#d.now());
-    if (decision.kind === 'ignore') {
-      store.updateTask(task.id, { state: 'done', outcome: 'owner_ignored' }, this.#d.now());
-      return;
+    const label = this.#labelFor(task, requests);
+    switch (decision.kind) {
+      case 'ignore':
+        store.updateTask(task.id, { state: 'done', outcome: 'owner_ignored' }, this.#d.now());
+        return;
+      case 'respond':
+        await this.#answerOwner(task, requests, decision.text, 'owner_answered');
+        return;
+      case 'delegate':
+        await this.#delegate(task, { kind: 'p2p', name: label.name }, label, decision);
+        return;
+      case 'propose_message':
+        await this.#proposeForOwner(task, requests, decision);
+        return;
     }
+  }
+
+  /** Answers in the owner's chat with the bot, as a reply to their latest message. */
+  async #answerOwner(task: TaskRecord, requests: readonly Message[], text: string, outcome: string): Promise<void> {
+    const { store } = this.#d;
     const last = requests.at(-1);
     if (last === undefined) return;
     try {
       // Bound to the task: a re-run after a restart sends the same key, so Lark drops the duplicate.
-      await this.#d.channel.replyToOwner({ text: decision.text, replyToMessageId: last.id, idempotencyKey: `owner-answer-${task.id}`, signal });
-      store.updateTask(task.id, { state: 'done', outcome: 'owner_answered' }, this.#d.now());
+      await this.#d.channel.replyToOwner({ text, replyToMessageId: last.id, idempotencyKey: `owner-answer-${task.id}`, signal: this.#abort.signal });
+      store.updateTask(task.id, { state: 'done', outcome }, this.#d.now());
       store.audit('owner_task.answered', task.id, {}, this.#d.now());
     } catch (error) {
       this.#d.log.error('owner_reply.failed', { taskId: task.id, error: String(error) });
       store.updateTask(task.id, { state: 'failed', outcome: 'owner_reply_failed' }, this.#d.now());
       store.audit('owner_task.reply_failed', task.id, {}, this.#d.now());
     }
+  }
+
+  /**
+   * A message the owner asked Jarvis to send. It always goes through a reply
+   * approval card (L2 for owner-initiated outbound speech), and the hash binds
+   * the target conversation, so an approval cannot be redirected.
+   */
+  async #proposeForOwner(task: TaskRecord, requests: readonly Message[], decision: Extract<OwnerDecision, { kind: 'propose_message' }>): Promise<void> {
+    const { store, config } = this.#d;
+    const entries = [...config.conversations.entries()].map(([id, conversation]) => ({ id, name: conversation.name, kind: conversation.kind }));
+    const found = findConversation(entries, decision.conversation);
+    if (!found.ok) {
+      await this.#answerOwner(task, requests, `没有起草：${found.reason}。`, 'owner_propose_unknown');
+      return;
+    }
+    const target = found.entry;
+    const draft = sanitizeDraft(decision.text, config.replyMark);
+    if (draft === null) {
+      await this.#answerOwner(task, requests, '没有起草：草稿为空。', 'owner_propose_empty');
+      return;
+    }
+    // The owner asked for it, so an unmentioned group is fine; the text itself is still assessed.
+    const assessment = assessReply({ text: draft, conversationKind: target.kind, mentionsOwner: true, riskHint: 1 });
+    store.audit('reply.assessed', task.id, { level: assessment.level, reasons: assessment.reasons, verdict: assessment.level >= 3 ? 'deny' : 'require_approval', mode: 'owner' }, this.#d.now());
+    if (assessment.level >= 3) {
+      await this.#answerOwner(task, requests, `这条消息不会发送：${describeReasons(assessment.reasons)}。触及禁止项的内容也不能审批放行。`, 'reply_denied');
+      return;
+    }
+    const payload: ReplyPayload = {
+      draft,
+      replyToMessageId: null,
+      inThread: false,
+      level: Math.max(assessment.level, 2),
+      reasons: assessment.reasons,
+      summary: decision.summary,
+      conversationId: target.id,
+    };
+    const hash = replyHash({ taskId: task.id, conversationId: target.id, draft, replyToMessageId: null, inThread: false });
+    await this.#requestApproval(task, 'reply', hash, payload, this.#labelFor(task, requests, target.id), false);
+    store.updateTask(task.id, { state: 'done', outcome: 'owner_proposed' }, this.#d.now());
   }
 
   async #think(taskId: string): Promise<void> {
@@ -901,7 +970,7 @@ export class Engine {
         const payload = approval.payload as ReplyPayload | null;
         const valid = payload !== null && replyHash({
           taskId: task.id,
-          conversationId: task.conversationId,
+          conversationId: this.#replyTarget(task, payload),
           draft: payload.draft,
           replyToMessageId: payload.replyToMessageId,
           inThread: payload.inThread === true,
@@ -996,18 +1065,19 @@ export class Engine {
         return '主人已介入，转为审批';
       }
     }
+    const target = this.#replyTarget(task, payload);
     const outboxId = this.#d.newId();
     store.insertOutbox({
       id: outboxId,
       taskId: task.id,
       approvalId: approval?.id ?? null,
-      conversationId: task.conversationId,
+      conversationId: target,
       idempotencyKey: outboxId,
       createdAt: this.#d.now(),
     });
     try {
       const sent = await channel.reply({
-        conversationId: task.conversationId,
+        conversationId: target,
         text: payload.draft,
         ...(payload.replyToMessageId === null ? {} : { replyToMessageId: payload.replyToMessageId }),
         ...(payload.inThread === true ? { inThread: true } : {}),
@@ -1028,8 +1098,8 @@ export class Engine {
       this.#d.log.error('reply.delivery', redact({ taskId: task.id, rejected, error: String(error) }) as Record<string, unknown>);
       await this.#notify(rejected ? '回复发送失败' : '回复结果不明', [
         { text: rejected
-          ? `回复未能发送（${this.#label(task.conversationId)}），请亲自处理。`
-          : `无法确认回复是否已送达（${this.#label(task.conversationId)}）。请到会话中确认，Jarvis 不会自动重发。` },
+          ? `回复未能发送（${this.#label(target)}），请亲自处理。`
+          : `无法确认回复是否已送达（${this.#label(target)}）。请到会话中确认，Jarvis 不会自动重发。` },
       ], 'danger');
       return rejected ? '发送失败' : '结果不明，请到会话确认';
     }
@@ -1038,10 +1108,15 @@ export class Engine {
   // -- cards & notices -------------------------------------------------------
 
   #label(conversationId: string): string {
+    if (conversationId === this.#d.store.getSetting(ownerChatKey)) return '你的请求';
     return this.#d.config.conversations.get(conversationId)?.name ?? '未知会话';
   }
 
-  #labelFor(task: TaskRecord, requests: readonly Message[]): ConversationLabel {
+  /** `target`: where a reply goes when it is not the task's own conversation (owner-requested messages). */
+  #labelFor(task: TaskRecord, requests: readonly Message[], target?: string): ConversationLabel {
+    if (task.conversationId === this.#d.store.getSetting(ownerChatKey)) {
+      return { name: target === undefined ? '你的请求' : this.#label(target), requester: '你', requestPreview: preview(requests) };
+    }
     const names = [...new Set(requests.map((message) => message.senderName ?? '未知成员'))];
     return {
       name: this.#label(task.conversationId),
@@ -1050,13 +1125,18 @@ export class Engine {
     };
   }
 
+  /** The conversation a reply payload is bound to. */
+  #replyTarget(task: TaskRecord, payload: ReplyPayload): string {
+    return payload.conversationId ?? task.conversationId;
+  }
+
   async #syncCard(approval: ApprovalRecord, detail?: string): Promise<void> {
     const { store } = this.#d;
     if (approval.status === 'pending' || approval.cardMessageId === null) return;
     const task = store.getTask(approval.taskId);
     const label = task === null
       ? { name: '未知会话', requester: '对方', requestPreview: '（已过保留期）' }
-      : this.#labelFor(task, store.taskMessages(task.id));
+      : this.#labelFor(task, store.taskMessages(task.id), approval.kind === 'reply' ? (approval.payload as ReplyPayload | null)?.conversationId : undefined);
     const original: OwnerCard = approval.payload === null
       ? buildNoticeCard(label.name, [{ text: '（内容已过保留期）' }])
       : approval.kind === 'reply'

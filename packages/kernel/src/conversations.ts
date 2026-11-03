@@ -1,5 +1,5 @@
 import type { WatchedConversation } from './engine.ts';
-import type { Mode } from './types.ts';
+import type { ConversationKind, Mode } from './types.ts';
 
 /** What the engine needs to know about which conversations it may process. */
 export interface ConversationDirectory {
@@ -96,3 +96,26 @@ export class WatchedConversations implements ConversationDirectory {
     return this.#excluded.has(conversationId);
   }
 }
+
+/** A watched conversation picked by name; the ID stays on the trusted side. */
+export interface NamedConversation {
+  id: string;
+  name: string;
+  kind: ConversationKind;
+}
+
+/** Exact name first, then a unique partial match (case and surrounding spaces ignored). */
+export function findConversation(
+  entries: readonly NamedConversation[],
+  query: string,
+): { ok: true; entry: NamedConversation } | { ok: false; reason: string } {
+  const wanted = query.trim().toLocaleLowerCase();
+  const exact = entries.filter((entry) => entry.name.toLocaleLowerCase() === wanted);
+  const matches = exact.length > 0 ? exact : entries.filter((entry) => wanted.length > 0 && entry.name.toLocaleLowerCase().includes(wanted));
+  const names = (list: readonly NamedConversation[]) => list.map((entry) => entry.name).join('、');
+  const [only] = matches;
+  if (matches.length === 1 && only !== undefined) return { ok: true, entry: only };
+  if (matches.length === 0) return { ok: false, reason: `找不到会话「${query.trim()}」，可用的有：${names(entries) || '（无）'}` };
+  return { ok: false, reason: `有多个会话匹配「${query.trim()}」：${names(matches)}，请写得更具体` };
+}
+

@@ -24,6 +24,8 @@ export interface ReplyPayload {
   replyToMessageId: string | null;
   /** Absent on payloads written before thread support (treated as false). */
   inThread?: boolean;
+  /** Where to send, when not the task's own conversation (a message the owner asked for); bound by the hash. */
+  conversationId?: string;
   level: number;
   reasons: string[];
   summary: string;

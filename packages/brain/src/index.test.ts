@@ -37,6 +37,10 @@ function ownerInput(): OwnerTaskInput {
     history: [{ ref: 'm1', role: 'bot', senderName: 'Jarvis', text: '上次的答复', at: 0, mentionsOwner: false }],
     requests: [{ ref: 'm2', role: 'owner', senderName: '主人', text: '测试群今天在聊什么？', at: 1, mentionsOwner: false }],
     conversations: [{ name: '测试群', kind: 'group' }],
+    workerReports: [],
+    workers: [],
+    repos: [],
+    canDelegate: false,
     contextIncomplete: false,
     capabilities: { capabilities: [], invoke: async () => ({ status: 'denied', reason: 'x' }) },
     signal: new AbortController().signal,
@@ -44,6 +48,24 @@ function ownerInput(): OwnerTaskInput {
 }
 
 describe('PiBrain owner mode', () => {
+  it('drafts messages for colleagues and delegates when allowed, passing reports along', async () => {
+    const { faux, brain } = harness();
+    let request = '';
+    faux.setResponses([
+      (context) => {
+        request = JSON.stringify(context);
+        return fauxAssistantMessage([fauxToolCall('propose_message', { conversation: '测试群', text: '发版推迟到周五', summary: '通知推迟' })], { stopReason: 'toolUse' });
+      },
+      fauxAssistantMessage([fauxToolCall('delegate', { worker: 'codex', brief: '查登录崩溃', repo: 'example/app', summary: 's' })], { stopReason: 'toolUse' }),
+    ]);
+    const withWorkers = { ...ownerInput(), workers: [{ name: 'codex', description: '读代码' }], repos: ['example/app'], canDelegate: true, workerReports: [{ worker: 'codex', brief: '旧任务', report: '旧报告内容' }] };
+    await expect(brain.runOwnerTask(withWorkers)).resolves.toEqual({ kind: 'propose_message', conversation: '测试群', text: '发版推迟到周五', summary: '通知推迟' });
+    expect(request).toContain('delegate');
+    expect(request).toContain('旧报告内容');
+    expect(request).toContain('一定会先发审批卡片');
+    await expect(brain.runOwnerTask(withWorkers)).resolves.toEqual({ kind: 'delegate', worker: 'codex', mode: 'investigate', brief: '查登录崩溃', repo: 'example/app', summary: 's' });
+  });
+
   it('answers the owner with respond_to_owner, using the owner-mode prompt', async () => {
     const { faux, brain } = harness();
     let request = '';

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { WatchedConversations } from './conversations.ts';
+import { findConversation, WatchedConversations } from './conversations.ts';
 
 const listed = new Map([['oc_test_dm', { kind: 'p2p' as const, name: '与同事甲的私聊', mode: 'auto' as const }]]);
 
@@ -68,3 +68,22 @@ describe('WatchedConversations', () => {
     expect(noWildcard.has('oc_test_new')).toBe(false);
   });
 });
+
+describe('findConversation', () => {
+  const entries = [
+    { id: 'oc_test_a', name: '后端测试群', kind: 'group' as const },
+    { id: 'oc_test_b', name: '前端测试群', kind: 'group' as const },
+    { id: 'oc_test_c', name: '测试', kind: 'group' as const },
+  ];
+
+  it('prefers an exact name, then a unique partial match, ignoring case and spaces', () => {
+    expect(findConversation(entries, ' 测试 ')).toEqual({ ok: true, entry: entries[2] });
+    expect(findConversation(entries, '后端')).toEqual({ ok: true, entry: entries[0] });
+  });
+
+  it('explains unknown and ambiguous names with the candidates', () => {
+    expect(findConversation(entries, '运营群')).toEqual({ ok: false, reason: '找不到会话「运营群」，可用的有：后端测试群、前端测试群、测试' });
+    expect(findConversation(entries, '测试群')).toEqual({ ok: false, reason: '有多个会话匹配「测试群」：后端测试群、前端测试群，请写得更具体' });
+  });
+});
+
