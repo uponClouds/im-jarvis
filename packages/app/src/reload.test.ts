@@ -40,7 +40,7 @@ mode: auto
 reply: { mark: 助理代回 }
 groups: { debounce_seconds: 10 }
 log: { retention_days: 3 }
-lark: { poll_interval_seconds: 30 }
+lark: { poll_interval_seconds: 45 }
 github: { repos: [example/app] }
 conversations:
   - { id: oc_test_group, kind: group, name: 测试群 }
@@ -64,11 +64,11 @@ describe('ConfigReloader', () => {
 
   it('applies live changes, keeps restart-only settings, and says which need a restart', async () => {
     const t = reloader(base);
-    t.write(`${base}\nlark: { poll_interval_seconds: 30 }\n`.replace('mode: ask', 'mode: auto'));
+    t.write(`${base}\nlark: { poll_interval_seconds: 45 }\n`.replace('mode: ask', 'mode: auto'));
     await t.instance.check();
     expect(t.applied).toHaveLength(1);
     expect(t.running().mode).toBe('auto');
-    expect(t.running().lark.pollIntervalMs).toBe(15_000);
+    expect(t.running().lark.pollIntervalMs).toBe(30_000);
     expect(t.audits).toEqual([{ type: 'config.reloaded', data: { live: ['mode'], restart: ['lark'] } }]);
     expect(t.notices).toEqual([{ title: '配置已更新', lines: ['已生效：mode', '需重启 Jarvis 才生效：lark'], tone: 'warning' }]);
   });

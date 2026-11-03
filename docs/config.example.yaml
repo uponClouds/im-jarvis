@@ -21,7 +21,7 @@ brain:
 lark:
   cli_path: lark-cli
   # profile: jarvis                # lark-cli 的 profile（可选）
-  poll_interval_seconds: 15
+  poll_interval_seconds: 30        # 太小容易触发 Lark 限流（429）；Bot 事件会让有新消息的会话立即被读
 
 # 只处理这里列出的会话；默认为空 = 什么都不处理。
 # 测试时只放测试群 / 测试私聊：ask 模式下点「同意发送」会真实以你的身份发出。

@@ -634,6 +634,43 @@ describe('LarkChannel', () => {
     expect(calls.some((call) => call.join(' ').includes('oc_test_stranger'))).toBe(false);
   });
 
+  it('polls the bot chat as the bot at most once per owner poll interval unless an event wakes it', async () => {
+    const controller = new AbortController();
+    const calls: string[][] = [];
+    let now = 1_000_000;
+    const cursors = new Map([['lark.owner_chat', 'oc_test_owner_bot']]);
+    const cli = new LarkCli({
+      path: 'lark-cli',
+      exec: async (_file, args) => {
+        calls.push([...args]);
+        return { stdout: JSON.stringify({ ok: true, data: { items: [], has_more: false } }), failed: false, reason: '' };
+      },
+      spawn: async function* () {
+        await new Promise((resolve) => controller.signal.addEventListener('abort', resolve, { once: true }));
+      },
+    });
+    let cycles = 0;
+    const instance = new LarkChannel({
+      cli,
+      ownerId: owner,
+      conversations: [],
+      replyMark: 'Agent Reply',
+      cursors: { get: (k) => cursors.get(k) ?? null, set: (k, v) => { cursors.set(k, v); } },
+      now: () => now,
+      warn: () => {},
+      ownerPollIntervalMs: 60_000,
+      sleep: async () => {
+        cycles += 1;
+        now += 30_000;
+        if (cycles >= 4) controller.abort();
+      },
+    });
+    for await (const event of instance.events(controller.signal)) void event;
+    const ownerPolls = calls.filter((call) => call.join(' ').includes('oc_test_owner_bot'));
+    // Cycles at 0 s, 30 s, 60 s, 90 s: the bot chat is read at 0 s and 60 s only.
+    expect(ownerPolls).toHaveLength(2);
+  });
+
   it('learns the bot chat from the owner card it sends, and answers the owner there as the bot', async () => {
     const t = channel(() => ok({ message_id: 'om_x', chat_id: 'oc_test_owner_bot' }));
     await t.instance.sendOwnerCard({ card: { title: 't', tone: 'info', sections: [], buttons: [] }, idempotencyKey: 'k1', signal });

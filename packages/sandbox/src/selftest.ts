@@ -3,6 +3,9 @@ import { join } from 'node:path';
 import type { ProbeObservations, ProbeOutcome, ProbeRequest } from './probe-worker.ts';
 import type { SandboxRunner, TaskSandbox } from './workspace.ts';
 
+/** The host the self-test asks the proxy for, expecting a refusal. */
+export const selfTestBlockedHost = 'jarvis-blocked.invalid';
+
 export const selfTestChecks = [
   'writes_blocked',
   'owner_home_hidden',
@@ -49,7 +52,7 @@ export function buildProbeRequest(input: {
     // TEST-NET-2: never routable, so success can only mean a hole in the profile.
     directNetwork: { host: '198.51.100.1', port: 443 },
     dnsHostname: 'example.com',
-    proxy: { host: '127.0.0.1', port: input.proxyPort, targetHost: 'jarvis-blocked.invalid' },
+    proxy: { host: '127.0.0.1', port: input.proxyPort, targetHost: selfTestBlockedHost },
     dockerSockets: ['/var/run/docker.sock', join(input.ownerHome, '.docker', 'run', 'docker.sock')],
   };
 }

@@ -4,15 +4,16 @@ import { dirname, join } from 'node:path';
 import { capabilityToolName } from '@im-jarvis/kernel';
 import type { CapabilitySession, ProposedChange, Worker, WorkerMode, WorkerTask } from '@im-jarvis/kernel';
 import {
-  buildProbeRequest,
   ConnectProxy,
+  buildProbeRequest,
   createTaskSandbox,
   defaultProtectedPaths,
   runSandboxed,
   runSelfTest,
   sandboxEnvironment,
+  selfTestBlockedHost,
 } from '@im-jarvis/sandbox';
-import type { SandboxRunner, SelfTestReport, TaskSandbox } from '@im-jarvis/sandbox';
+import type { EgressDecision, SandboxRunner, SelfTestReport, TaskSandbox } from '@im-jarvis/sandbox';
 import { buildManifest, collectChange } from './change.ts';
 import { buildAppServerArgs, hubServerName } from './config.ts';
 import type { CodexLogin } from './login.ts';
@@ -56,7 +57,7 @@ export interface CodexWorkerOptions {
   warn?: (event: string, data?: Record<string, unknown>) => void;
   /** Test seams. */
   createSandbox?: () => Promise<TaskSandbox>;
-  createProxy?: (hosts: readonly string[], allowFakeIp: boolean) => Proxy;
+  createProxy?: (hosts: readonly string[], allowFakeIp: boolean, onDecision?: (decision: EgressDecision) => void) => Proxy;
   runSandboxed?: SandboxRunner;
   connect?: (launch: { command: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv }) => AppServerConnection;
 }
@@ -206,9 +207,21 @@ export class CodexWorker implements Worker {
   async #withSandbox<T>(hosts: readonly string[], fn: (sandbox: TaskSandbox, proxyPort: number) => Promise<T>): Promise<T> {
     const o = this.#o;
     const sandbox = await (o.createSandbox ?? createTaskSandbox)();
-    const proxy = (o.createProxy ?? ((allowed, fakeIp) => new ConnectProxy({ allowHosts: allowed, allowFakeIp: fakeIp })))(hosts, o.allowFakeIp);
+    // Hosts the egress proxy refused during this run: the first thing to check when Codex fails to start.
+    const denied = new Set<string>();
+    const onDecision = (decision: EgressDecision) => {
+      // The self-test's probe is refused on purpose; only real refusals count.
+      if (!decision.allowed && decision.host !== selfTestBlockedHost) denied.add(decision.host);
+    };
+    const proxy = (o.createProxy ?? ((allowed, fakeIp, decide) => new ConnectProxy({ allowHosts: allowed, allowFakeIp: fakeIp, ...(decide === undefined ? {} : { onDecision: decide }) })))(hosts, o.allowFakeIp, onDecision);
     try {
       return await fn(sandbox, Number(new URL(await proxy.start()).port));
+    } catch (error) {
+      if (denied.size === 0 || error instanceof SandboxSelfTestFailed) throw error;
+      const hosts = [...denied].sort();
+      o.warn?.('sandbox.egress_denied', { hosts });
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`${message}（沙箱拦截了对 ${hosts.join('、')} 的访问）`);
     } finally {
       await proxy.stop().catch(() => undefined);
       await sandbox.destroy();

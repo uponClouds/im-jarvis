@@ -42,6 +42,12 @@ export interface LarkChannelOptions {
   now: () => number;
   warn: (event: string, data?: Record<string, unknown>) => void;
   pollIntervalMs?: number;
+  /**
+   * The owner's chat with the bot is read as the bot, and every bot call fetches
+   * a tenant token Lark rate-limits; bot events wake it at once, so this
+   * backstop read runs at most this often (default 60 s).
+   */
+  ownerPollIntervalMs?: number;
   overlapMs?: number;
   initialLookbackMs?: number;
   /** First delay before re-opening an event stream that ended; doubles up to `maxReconnectMs`. */
@@ -161,6 +167,7 @@ export class LarkChannel implements Channel {
   #watched: ReadonlySet<string>;
   #unnamed: Set<string>;
   #lastAtMeSearch = Number.NEGATIVE_INFINITY;
+  #lastOwnerPoll = Number.NEGATIVE_INFINITY;
   #lastAtMeError: string | null = null;
 
   constructor(options: LarkChannelOptions) {
@@ -195,7 +202,9 @@ export class LarkChannel implements Channel {
     const pollLoop = async () => {
       while (!signal.aborted) {
         const woken = wake.size > 0 || ownerWake;
-        const pollOwner = (!woken || ownerWake) && this.#o.cursors.get(ownerChatKey) !== null;
+        const ownerDue = this.#o.now() - this.#lastOwnerPoll >= (this.#o.ownerPollIntervalMs ?? 60_000);
+        const pollOwner = (ownerWake || (!woken && ownerDue)) && this.#o.cursors.get(ownerChatKey) !== null;
+        if (pollOwner) this.#lastOwnerPoll = this.#o.now();
         ownerWake = false;
         const targets = woken ? [...wake] : [...this.#watched];
         wake.clear();

@@ -63,6 +63,10 @@ conversations:
     expect(() => parseConfig(`${minimal}\nlog: { retention_days: 0 }\n`)).toThrow(/log.retention_days/);
   });
 
+  it('polls Lark every 30 seconds by default', () => {
+    expect(parseConfig(minimal).lark.pollIntervalMs).toBe(30_000);
+  });
+
   it('keeps Codex and GitHub off unless configured', () => {
     const config = parseConfig(minimal);
     expect(config.codex).toMatchObject({ enabled: false, binary: 'codex', authFile: null, allowFakeIp: false, egressHosts: null });

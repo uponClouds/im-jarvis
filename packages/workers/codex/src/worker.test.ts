@@ -122,7 +122,7 @@ describe('CodexWorker', () => {
     };
   }
 
-  function worker(overrides: { observations?: (r: ProbeRequest) => ProbeObservations; reply?: string; edit?: (cwd: string) => void; toolsFail?: boolean; turnError?: JsonObject } = {}) {
+  function worker(overrides: { observations?: (r: ProbeRequest) => ProbeObservations; reply?: string; edit?: (cwd: string) => void; toolsFail?: boolean; turnError?: JsonObject; deniedHosts?: string[] } = {}) {
     const warnings: [string, Record<string, unknown> | undefined][] = [];
     const fakeBinary = join(dir, 'codex');
     writeFileSync(fakeBinary, '#!/bin/sh\n');
@@ -150,9 +150,16 @@ describe('CodexWorker', () => {
       probeScript: fakeBinary,
       snapshot,
       timeoutMs: 2_000,
-      createProxy: (hosts) => {
+      createProxy: (hosts, _fakeIp, onDecision) => {
         proxyHosts.push([...hosts]);
-        return { start: async () => 'http://127.0.0.1:40001', stop: async () => {} };
+        return {
+          start: async () => {
+            for (const host of overrides.deniedHosts ?? []) onDecision?.({ host, allowed: false });
+            onDecision?.({ host: 'chatgpt.com', allowed: true });
+            return 'http://127.0.0.1:40001';
+          },
+          stop: async () => {},
+        };
       },
       packageRegistries: ['registry.npmjs.org'],
       nodeModulesDir: modules,
@@ -171,6 +178,14 @@ describe('CodexWorker', () => {
     });
     return { instance, revoke, launches, snapshot, proxyHosts, warnings };
   }
+
+  it('names the hosts the sandbox blocked when a run fails, in the error and the log', async () => {
+    // The self-test's own probe of a blocked host is expected and must not show up.
+    const t = worker({ turnError: { message: 'workspace routing discovery failed', codexErrorInfo: 'other' }, deniedHosts: ['jarvis-blocked.invalid', 'auth.openai.com', 'auth.openai.com'] });
+    await expect(t.instance.run({ taskId: 't1', mode: 'investigate', brief: '排查', repo: 'example/app', capabilities, signal: new AbortController().signal }))
+      .rejects.toThrow(/^Codex turn did not complete: other（沙箱拦截了对 auth\.openai\.com 的访问）$/u);
+    expect(t.warnings).toContainEqual(['sandbox.egress_denied', { hosts: ['auth.openai.com'] }]);
+  });
 
   it('logs the kind and detail of a failed Codex turn, and still fails with the kind only', async () => {
     const t = worker({ turnError: { message: 'synthetic odd failure', codexErrorInfo: 'other' } });

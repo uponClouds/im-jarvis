@@ -129,7 +129,8 @@ Jarvis 遇到需要看代码的问题时，可以把它交给 Codex 在沙箱里
   暂停期间不提醒，恢复后补发。
 - 不改配置、不替你审批。暂停时不处理，恢复后补上。
 - Jarvis 需要先知道这个私聊：你给 Bot 发第一条消息，或 Jarvis 给你发过任意一张卡片后即可。
-- 私聊按 Bot 身份每轮读取一次补漏，Bot 事件只用于提速；读取失败会出现在 `lark.poll_failed` 里。
+- 你发消息时 Bot 事件会让 Jarvis 立即读取；另外按 Bot 身份每分钟最多补读一次，防漏（Bot 身份每次调用都要取
+  租户令牌，Lark 对此限流，太频繁会出现 `lark api 429: TAT endpoint rate limited`）。读取失败会出现在 `lark.poll_failed` 里。
 
 ## 日志
 
@@ -159,6 +160,13 @@ Jarvis 遇到需要看代码的问题时，可以把它交给 Codex 在沙箱里
 Jarvis 启动后会通过 Bot 私聊发一张「Jarvis 控制面板」卡片，按钮在「暂停 Jarvis」和「恢复」之间切换。
 只有你本人点击有效；用命令行暂停时卡片也会在几秒内同步状态。找不到这张卡片时运行
 `pnpm jarvis control`，运行中的 Jarvis 会发一张新的，旧的随即失效。
+
+## Codex 沙箱的网络
+
+Codex 在沙箱里只能经出站代理访问白名单主机：`chatgpt.com`、`ab.chatgpt.com`、`auth.openai.com`（登录令牌
+刷新与 Codex 0.162 起的工作区路由）、几个 `oaiusercontent.com`，修复模式另加 `package_registries`。可用
+`workers.codex.egress_hosts` 整体替换。委派失败时，卡片原因会写出被拦截的主机，例如
+「（沙箱拦截了对 example.com 的访问）」，日志里是 `sandbox.egress_denied`。
 
 ## 已知限制
 

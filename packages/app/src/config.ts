@@ -207,7 +207,7 @@ export function parseConfig(text: string): JarvisConfig {
     lark: {
       cliPath: r.string(lark, 'cli_path', 'lark.cli_path', 'lark-cli'),
       ...(typeof larkProfile === 'string' && larkProfile.length > 0 ? { profile: larkProfile } : {}),
-      pollIntervalMs: r.number(lark, 'poll_interval_seconds', 'lark.poll_interval_seconds', 15, 5, 600) * 1_000,
+      pollIntervalMs: r.number(lark, 'poll_interval_seconds', 'lark.poll_interval_seconds', 30, 5, 600) * 1_000,
     },
     conversations: new WatchedConversations(conversations, allP2p, unnamed),
     reply: {

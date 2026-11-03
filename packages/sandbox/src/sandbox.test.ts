@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
+import { codexEgressHosts } from './index.ts';
 import { secretEnvKeys } from './probe-worker.ts';
 import type { ProbeObservations } from './probe-worker.ts';
 import { buildSeatbeltProfile } from './profile.ts';
@@ -16,6 +17,14 @@ const base = {
   protectedPaths: defaultProtectedPaths(home),
   loopbackPorts: [40001, 40002],
 };
+
+describe('codexEgressHosts', () => {
+  it('lets Codex reach the ChatGPT backend and OpenAI sign-in (token refresh, workspace routing), nothing broader', () => {
+    expect(codexEgressHosts).toContain('chatgpt.com');
+    expect(codexEgressHosts).toContain('auth.openai.com');
+    expect(codexEgressHosts.every((host) => !host.startsWith('*') && host.includes('.'))).toBe(true);
+  });
+});
 
 describe('buildSeatbeltProfile', () => {
   it('denies by default and opens only our roots, executables and loopback ports', () => {
