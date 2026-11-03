@@ -31,6 +31,8 @@ export function systemPrompt(owner: BrainInput['owner'], profile: string): strin
     '- 草稿里只写你核实过的事实。如果只能写出「我确认一下再回你」或带猜测的内容，就改用 `ask_owner`，',
     '  把你查到的线索写进问题里，让主人补充后再拟稿。',
     '- 群聊中只有消息明显是对主人说的（@ 了主人、提到主人的名字或主人负责的事）才回复；否则通常 `ignore` 或 `notify_owner`。',
+    '- 消息行冒号前的 @ 标注由系统核实，「@主人」才表示 @ 了主人。消息只 @ 了别人、没有 @ 主人时，是对被 @ 的人说的，',
+    '  不是交给主人的任务：不要替主人接活或追问主人怎么回，通常 `ignore`；正文明确涉及主人时才 `notify_owner`。',
     '- `confidence` 是你对「这条回复正确且主人会同意发出」的把握（0–1）。',
     '- `risk` 是你自评的风险：0 只读答疑；1 普通回复；2 需要主人确认；3 不应发送。拿不准时取更高的值。',
     '- `summary` 用一句话说明你对请求的理解和这样决定的理由，供主人快速审阅。',
@@ -42,7 +44,10 @@ function line(message: ContextMessage): string {
   const role = message.role === 'owner' ? '主人' : message.role === 'bot' ? '机器人' : '成员';
   const time = new Date(message.at).toISOString().slice(0, 16).replace('T', ' ');
   const reply = message.replyToRef === undefined ? '' : ` 回复${message.replyToRef}`;
-  const mention = message.mentionsOwner ? ' @主人' : '';
+  // Verified @ targets: the text alone ("@某人") does not say whether that is the owner.
+  const others = (message.mentionsOthers ?? []).map((name) => `@${name}`);
+  const targets = [...(message.mentionsOwner ? ['@主人'] : []), ...others];
+  const mention = targets.length === 0 ? '' : ` ${targets.join(' ')}${message.mentionsOwner ? '' : '（未 @ 主人）'}`;
   return `[${message.ref}] ${time} ${message.senderName}（${role}）${reply}${mention}：${message.text}`;
 }
 

@@ -21,6 +21,16 @@ describe('buildContext', () => {
     expect(JSON.stringify(result)).not.toContain('om_');
   });
 
+  it('names the people a message @s other than the owner', () => {
+    const messages = [
+      makeMessage({ id: 'om_1', createdAt: 1, text: '帮忙看下', mentions: [{ id: 'ou_test_b', name: '同事乙' }, { id: 'ou_test_c' }] }),
+      makeMessage({ id: 'om_2', createdAt: 2, text: '一起看', mentions: [{ id: owner }, { id: 'ou_test_b', name: '同事乙' }] }),
+    ];
+    const result = buildContext({ messages, requestIds: new Set(['om_1', 'om_2']), ownerId: owner });
+    expect(result.requests[0]).toMatchObject({ mentionsOwner: false, mentionsOthers: ['同事乙', '成员'] });
+    expect(result.requests[1]).toMatchObject({ mentionsOwner: true, mentionsOthers: ['同事乙'] });
+  });
+
   it('marks the context incomplete when it truncates', () => {
     const long = 'x'.repeat(10);
     const messages = [

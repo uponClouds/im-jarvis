@@ -222,6 +222,8 @@ export interface ContextMessage {
   at: number;
   replyToRef?: string;
   mentionsOwner: boolean;
+  /** Names of the other people this message @s; absent when there are none. */
+  mentionsOthers?: string[];
 }
 
 export interface BrainInput {

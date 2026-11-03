@@ -82,6 +82,7 @@ export function buildContext(input: {
   ordered.forEach(({ message }, index) => refs.set(message.id, `m${index + 1}`));
   const toContext = ({ message, text }: { message: Message; text: string }): ContextMessage => {
     const replyToRef = message.parentId === null ? undefined : refs.get(message.parentId);
+    const others = message.mentions.filter((mention) => mention.id !== input.ownerId).map((mention) => mention.name ?? '成员');
     return {
       ref: refs.get(message.id) ?? '',
       role: message.senderId === input.ownerId ? 'owner' : message.senderIsBot ? 'bot' : 'member',
@@ -90,6 +91,7 @@ export function buildContext(input: {
       at: message.createdAt,
       ...(replyToRef === undefined ? {} : { replyToRef }),
       mentionsOwner: message.mentions.some((mention) => mention.id === input.ownerId),
+      ...(others.length === 0 ? {} : { mentionsOthers: others }),
     };
   };
   return {
