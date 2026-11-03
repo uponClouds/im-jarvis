@@ -52,7 +52,21 @@ export interface LarkChannelOptions {
    * up the chat's real name until found. API refusals are not retried.
    */
   unnamed?: { conversationIds: readonly string[]; onNamed(conversationId: string, name: string): void };
+  /**
+   * Group chats to search for messages that @ the owner. Replies inside a
+   * topic never reach the chat timeline, so a topic Jarvis does not already
+   * follow (opened on an older message, or quiet for hours) is found this way.
+   */
+  atMeSearch?: { conversationIds: readonly string[]; intervalMs?: number };
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+}
+
+/** ISO 8601 with the local offset (`2026-03-24T09:00:00+08:00`), as lark-cli search expects. */
+function isoWithOffset(ms: number): string {
+  const offset = -new Date(ms).getTimezoneOffset();
+  const pad = (value: number) => String(Math.floor(value)).padStart(2, '0');
+  const local = new Date(ms + offset * 60_000).toISOString().slice(0, 19);
+  return `${local}${offset >= 0 ? '+' : '-'}${pad(Math.abs(offset) / 60)}:${pad(Math.abs(offset) % 60)}`;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -138,6 +152,8 @@ export class LarkChannel implements Channel {
   readonly #names = new Map<string, { name: string | null; at: number }>();
   readonly #watched: ReadonlySet<string>;
   readonly #unnamed: Set<string>;
+  #lastAtMeSearch = Number.NEGATIVE_INFINITY;
+  #lastAtMeError: string | null = null;
 
   constructor(options: LarkChannelOptions) {
     this.#o = options;
@@ -157,6 +173,7 @@ export class LarkChannel implements Channel {
         const targets = woken ? [...wake] : [...this.#watched];
         wake.clear();
         if (!woken) await this.#lookUpNames(signal);
+        if (!woken) await this.#searchAtMe(signal);
         if (!woken && this.#o.allP2p !== undefined) {
           try {
             for (const conversationId of await this.#activeP2p(signal)) if (!targets.includes(conversationId)) targets.push(conversationId);
@@ -257,6 +274,46 @@ export class LarkChannel implements Channel {
       messages.push(...replies);
     }
     return messages;
+  }
+
+  /**
+   * Searches the watched groups for messages that @ the owner since the last
+   * search and starts following their topics, reading back to the search start.
+   */
+  async #searchAtMe(signal: AbortSignal): Promise<void> {
+    const options = this.#o.atMeSearch;
+    if (options === undefined || options.conversationIds.length === 0) return;
+    const now = this.#o.now();
+    if (now - this.#lastAtMeSearch < (options.intervalMs ?? 60_000)) return;
+    this.#lastAtMeSearch = now;
+    const cursorKey = 'lark.cursor.at_me';
+    const stored = this.#o.cursors.get(cursorKey);
+    const start = (stored === null ? now - (this.#o.initialLookbackMs ?? 10 * 60_000) : Number(stored)) - (this.#o.overlapMs ?? 2 * 60_000);
+    const watched = new Set(options.conversationIds);
+    try {
+      const data = await this.#o.cli.call(
+        ['im', '+messages-search', '--as', 'user', '--is-at-me', '--chat-id', options.conversationIds.join(','),
+          '--start', isoWithOffset(start), '--page-size', '50', '--page-limit', '5', '--no-reactions', '--format', 'json'],
+        signal,
+      );
+      const items = Array.isArray(data.messages) ? data.messages : Array.isArray(data.items) ? data.items : [];
+      for (const item of items) {
+        if (!isRecord(item) || typeof item.chat_id !== 'string' || !watched.has(item.chat_id)) continue;
+        // Top-level messages are on the chat timeline already; only topics need following.
+        if (typeof item.thread_id !== 'string' || item.thread_id.length === 0) continue;
+        const threadKey = `lark.cursor.thread.${item.thread_id}`;
+        const threadCursor = this.#o.cursors.get(threadKey);
+        // `#poll` subtracts the overlap again; that only widens the read.
+        if (threadCursor === null || Number(threadCursor) > start) this.#o.cursors.set(threadKey, String(start));
+        this.#touchThreads(item.chat_id, [[item.thread_id, now]]);
+      }
+      this.#o.cursors.set(cursorKey, String(now));
+      this.#lastAtMeError = null;
+    } catch (error) {
+      const message = String(error instanceof Error ? error.message : error);
+      if (message !== this.#lastAtMeError) this.#o.warn('lark.at_me_search_failed', { error: message });
+      this.#lastAtMeError = message;
+    }
   }
 
   /** Fetches the real names of unnamed conversations; network failures are retried next cycle. */

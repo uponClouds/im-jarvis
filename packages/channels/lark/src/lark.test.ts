@@ -279,6 +279,85 @@ describe('LarkChannel', () => {
     expect(t.calls.filter((call) => call.join(' ').includes('"container_id_type":"thread"'))).toHaveLength(1);
   });
 
+  it('finds @me replies in topics it does not follow by searching, at most once per interval', async () => {
+    const now = 10_000_000;
+    const inThread = { message_id: 'om_at_me', chat_id: 'oc_test_group', msg_type: 'text', create_time: '9500000', thread_id: 'omt_test_9', sender: { id: 'ou_test_a' }, body: { content: '{"text":"@_user_1 看下"}' }, mentions: [{ key: '@_user_1', id: owner, name: '主人' }] };
+    const { cli, calls } = fakeCli((args) => {
+      if (args.includes('+messages-search')) {
+        return ok({ messages: [
+          { message_id: 'om_at_me', chat_id: 'oc_test_group', thread_id: 'omt_test_9', create_time: '2026-01-01 10:00' },
+          { message_id: 'om_elsewhere', chat_id: 'oc_test_other', thread_id: 'omt_test_other' },
+          { message_id: 'om_top_level', chat_id: 'oc_test_group' },
+        ], has_more: false });
+      }
+      const params = args.includes('--params') ? JSON.parse(args[args.indexOf('--params') + 1] ?? '{}') as Record<string, string> : {};
+      if (params.container_id === 'omt_test_9') return ok({ items: [inThread], has_more: false });
+      return ok({ items: [], has_more: false });
+    });
+    const cursors = new Map([['lark.cursor.at_me', '9000000']]);
+    const controller = new AbortController();
+    let cycles = 0;
+    const instance = new LarkChannel({
+      cli,
+      ownerId: owner,
+      conversations: ['oc_test_group'],
+      replyMark: 'Agent Reply',
+      cursors: { get: (k) => cursors.get(k) ?? null, set: (k, v) => { cursors.set(k, v); } },
+      now: () => now,
+      warn: () => {},
+      initialLookbackMs: 60_000,
+      atMeSearch: { conversationIds: ['oc_test_group'], intervalMs: 60_000 },
+      sleep: async () => {
+        cycles += 1;
+        if (cycles >= 3) controller.abort();
+      },
+    });
+    const first = await instance.events(controller.signal)[Symbol.asyncIterator]().next();
+    expect((first.value as { message: { id: string } }).message.id).toBe('om_at_me');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const searches = calls.filter((call) => call.includes('+messages-search'));
+    expect(searches).toHaveLength(1);
+    const search = searches[0] ?? [];
+    expect(search.slice(0, 4)).toEqual(['im', '+messages-search', '--as', 'user']);
+    expect(search).toContain('--is-at-me');
+    expect(search[search.indexOf('--chat-id') + 1]).toBe('oc_test_group');
+    const start = search[search.indexOf('--start') + 1] ?? '';
+    expect(start).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$/u);
+    expect(Date.parse(start)).toBe(9_000_000 - 120_000);
+    expect(calls.some((call) => call.join(' ').includes('omt_test_other'))).toBe(false);
+    expect(cursors.get('lark.cursor.at_me')).toBe(String(now));
+  });
+
+  it('keeps the search cursor when the search fails, and warns once per distinct error', async () => {
+    const { cli } = fakeCli((args) => (args.includes('+messages-search')
+      ? { stdout: JSON.stringify({ ok: false, error: { type: 'api_error', code: 99991672, message: 'no permission' } }), failed: true }
+      : ok({ items: [], has_more: false })));
+    const cursors = new Map([['lark.cursor.at_me', '9000000']]);
+    const warnings: string[] = [];
+    const controller = new AbortController();
+    let now = 10_000_000;
+    let cycles = 0;
+    const instance = new LarkChannel({
+      cli,
+      ownerId: owner,
+      conversations: ['oc_test_group'],
+      replyMark: 'Agent Reply',
+      cursors: { get: (k) => cursors.get(k) ?? null, set: (k, v) => { cursors.set(k, v); } },
+      now: () => now,
+      warn: (event) => warnings.push(event),
+      atMeSearch: { conversationIds: ['oc_test_group'], intervalMs: 60_000 },
+      sleep: async () => {
+        cycles += 1;
+        now += 60_000;
+        if (cycles >= 3) controller.abort();
+      },
+    });
+    const iterator = instance.events(controller.signal)[Symbol.asyncIterator]();
+    await iterator.next();
+    expect(cursors.get('lark.cursor.at_me')).toBe('9000000');
+    expect(warnings.filter((event) => event === 'lark.at_me_search_failed')).toHaveLength(1);
+  });
+
   it('names senders from mentions and a batched mget, and takes rendered text for unreadable cards', async () => {
     const t = channel((args) => {
       if (args.includes('/open-apis/im/v1/messages')) {

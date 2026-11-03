@@ -137,6 +137,8 @@ export function createLarkChannel(config: JarvisConfig, store: Store, log: Logge
     ...(config.conversations.unnamed().length === 0
       ? {}
       : { unnamed: { conversationIds: config.conversations.unnamed(), onNamed: (conversationId: string, name: string) => config.conversations.name(conversationId, name) } }),
+    // Topic replies that @ the owner are found by search; groups only, private chats have no topics to miss.
+    atMeSearch: { conversationIds: [...config.conversations.listed].filter(([, entry]) => entry.kind === 'group').map(([conversationId]) => conversationId) },
     replyMark: config.reply.mark,
     cursors: { get: (key) => store.getSetting(key), set: (key, value) => store.setSetting(key, value) },
     now: Date.now,
