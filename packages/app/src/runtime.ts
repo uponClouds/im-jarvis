@@ -166,6 +166,7 @@ export function createCodexWorker(config: JarvisConfig, hub: { port: number; ser
     snapshot: async (repo, dir, signal) => await snapshotRepo({ gh, repos, repo, dir, signal }),
     timeoutMs: config.codex.timeoutMs,
     packageRegistries: config.codex.packageRegistries,
+    warn: (event, data) => log.warn(event, data),
     onSelfTest: (report) => {
       store.audit('sandbox.selftest', null, { passed: report.passed, failed: report.checks.filter((c) => !c.ok).map((c) => c.id) }, Date.now());
       if (!report.passed) log.warn('sandbox.selftest_failed', { failed: report.checks.filter((c) => !c.ok).map((c) => c.id) });

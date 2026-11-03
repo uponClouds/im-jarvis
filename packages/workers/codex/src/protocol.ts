@@ -20,6 +20,8 @@ export interface CodexTurnCompletion {
   status: string;
   agentMessage: string | null;
   errorKind: string | null;
+  /** The failure's own words, single-line, URLs removed, at most 300 characters; for the local log only. */
+  errorDetail?: string;
   events: SafeCodexEvent[];
 }
 
@@ -124,6 +126,16 @@ function safeTurnErrorKind(turn: JsonObject): string | null {
     return key ?? fallback;
   }
   return fallback;
+}
+
+function turnErrorDetail(turn: JsonObject): string | null {
+  if (!isObject(turn.error)) return null;
+  const parts = [turn.error.message, turn.error.additionalDetails]
+    .filter((part): part is string => typeof part === 'string')
+    .map((part) => part.replace(/"?https?:\/\/[^\s"]+"?/gu, '<url>').replace(/\s+/gu, ' ').trim())
+    .filter((part) => part.length > 0);
+  if (parts.length === 0) return null;
+  return [...parts.join(' · ')].slice(0, 300).join('');
 }
 
 export class AppServerProtocolClient {
@@ -455,6 +467,8 @@ export class AppServerProtocolClient {
       errorKind: safeTurnErrorKind(turn),
       events,
     };
+    const detail = turnErrorDetail(turn);
+    if (detail !== null) completion.errorDetail = detail;
     this.completions.set(key, completion);
     const waiter = this.waiters.get(key);
     if (waiter !== undefined) {

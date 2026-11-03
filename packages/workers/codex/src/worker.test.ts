@@ -76,9 +76,11 @@ class FakeAppServer implements AppServerConnection {
   readonly sent: JsonObject[] = [];
   #onMessage: (message: unknown) => void = () => {};
   readonly #reply: string;
+  readonly #error: JsonObject | undefined;
 
-  constructor(reply: string) {
+  constructor(reply: string, error?: JsonObject) {
     this.#reply = reply;
+    this.#error = error;
   }
 
   send(message: JsonObject): void {
@@ -90,7 +92,12 @@ class FakeAppServer implements AppServerConnection {
       respond({ turn: { id: 'tu' } });
       setTimeout(() => this.#onMessage({
         method: 'turn/completed',
-        params: { threadId: 'th', turn: { id: 'tu', status: 'completed', items: [{ id: 'm', type: 'agentMessage', text: this.#reply }] } },
+        params: {
+          threadId: 'th',
+          turn: this.#error === undefined
+            ? { id: 'tu', status: 'completed', items: [{ id: 'm', type: 'agentMessage', text: this.#reply }] }
+            : { id: 'tu', status: 'failed', items: [], error: this.#error },
+        },
       }), 5);
     }
   }
@@ -115,7 +122,8 @@ describe('CodexWorker', () => {
     };
   }
 
-  function worker(overrides: { observations?: (r: ProbeRequest) => ProbeObservations; reply?: string; edit?: (cwd: string) => void; toolsFail?: boolean } = {}) {
+  function worker(overrides: { observations?: (r: ProbeRequest) => ProbeObservations; reply?: string; edit?: (cwd: string) => void; toolsFail?: boolean; turnError?: JsonObject } = {}) {
+    const warnings: [string, Record<string, unknown> | undefined][] = [];
     const fakeBinary = join(dir, 'codex');
     writeFileSync(fakeBinary, '#!/bin/sh\n');
     writeFileSync(join(dir, 'auth.json'), 'synthetic-login');
@@ -157,11 +165,19 @@ describe('CodexWorker', () => {
       connect: (launch) => {
         launches.push(launch);
         overrides.edit?.(launch.cwd);
-        return new FakeAppServer(overrides.reply ?? JSON.stringify({ summary: '空指针在 src/a.ts:12' }));
+        return new FakeAppServer(overrides.reply ?? JSON.stringify({ summary: '空指针在 src/a.ts:12' }), overrides.turnError);
       },
+      warn: (event, data) => warnings.push([event, data]),
     });
-    return { instance, revoke, launches, snapshot, proxyHosts };
+    return { instance, revoke, launches, snapshot, proxyHosts, warnings };
   }
+
+  it('logs the kind and detail of a failed Codex turn, and still fails with the kind only', async () => {
+    const t = worker({ turnError: { message: 'synthetic odd failure', codexErrorInfo: 'other' } });
+    await expect(t.instance.run({ taskId: 't1', mode: 'investigate', brief: '排查', repo: 'example/app', capabilities, signal: new AbortController().signal }))
+      .rejects.toThrow(/^Codex turn did not complete: other$/u);
+    expect(t.warnings).toContainEqual(['codex.turn_failed', { status: 'failed', kind: 'other', detail: 'synthetic odd failure' }]);
+  });
 
   it('self-tests, snapshots the repo, runs Codex under sandbox-exec and returns its summary', async () => {
     const t = worker();

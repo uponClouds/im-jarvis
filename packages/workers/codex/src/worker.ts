@@ -52,6 +52,8 @@ export interface CodexWorkerOptions {
   /** Node's lib/node_modules holding npm and corepack; derived from the node binary by default. */
   nodeModulesDir?: string;
   onSelfTest?: (report: SelfTestReport) => void;
+  /** Local log; payloads go through the app logger's `redact()`. */
+  warn?: (event: string, data?: Record<string, unknown>) => void;
   /** Test seams. */
   createSandbox?: () => Promise<TaskSandbox>;
   createProxy?: (hosts: readonly string[], allowFakeIp: boolean) => Proxy;
@@ -342,6 +344,12 @@ export class CodexWorker implements Worker {
       const completion = await client.waitForTurn(threadId, turnId, timeout);
       if (signal.aborted) throw new Error('worker run cancelled');
       if (completion.status !== 'completed' || completion.agentMessage === null) {
+        // The detail stays in the local log; the task's audit and card carry the kind only.
+        this.#o.warn?.('codex.turn_failed', {
+          status: completion.status,
+          kind: completion.errorKind,
+          ...(completion.errorDetail === undefined ? {} : { detail: completion.errorDetail }),
+        });
         throw new Error(`Codex turn did not complete: ${completion.errorKind ?? completion.status}`);
       }
       let parsed: unknown;

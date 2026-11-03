@@ -207,7 +207,7 @@ describe('AppServerProtocolClient event contract', () => {
     expect(JSON.stringify(await completed)).not.toContain('must not be retained');
   });
 
-  it('retains only a fixed error category for failed turns', async () => {
+  it('keeps the error category and a bounded, URL-free detail for failed turns', async () => {
     const state = client();
     const completed = state.client.waitForTurn('thread-1', 'turn-1', 1_000);
     state.connection.emit({
@@ -219,11 +219,11 @@ describe('AppServerProtocolClient event contract', () => {
           status: 'failed',
           items: [],
           error: {
-            message: 'synthetic private upstream detail',
+            message: 'synthetic upstream failure at https://api.example.com/v1/responses?id=1',
             codexErrorInfo: {
               httpConnectionFailed: { httpStatusCode: 599 },
             },
-            additionalDetails: 'synthetic private detail',
+            additionalDetails: `synthetic\n  extra ${'x'.repeat(400)}`,
           },
         },
       },
@@ -232,14 +232,16 @@ describe('AppServerProtocolClient event contract', () => {
     await expect(completed).resolves.toEqual({
       agentMessage: null,
       errorKind: 'httpConnectionFailed',
+      errorDetail: expect.stringMatching(/^synthetic upstream failure at <url> · synthetic extra x+$/u) as unknown,
       events: [{ method: 'turn/completed', status: 'failed' }],
       status: 'failed',
     });
-    expect(JSON.stringify(await completed)).not.toContain('private');
-    expect(JSON.stringify(await completed)).not.toContain('599');
+    const { errorDetail } = await completed;
+    expect([...(errorDetail ?? '')].length).toBeLessThanOrEqual(300);
+    expect(errorDetail).not.toContain('example.com');
   });
 
-  it('classifies an unstructured failure without retaining its text', async () => {
+  it('classifies an unstructured failure and keeps its text as detail', async () => {
     const state = client();
     const completed = state.client.waitForTurn('thread-1', 'turn-1', 1_000);
     state.connection.emit({
@@ -260,9 +262,9 @@ describe('AppServerProtocolClient event contract', () => {
 
     await expect(completed).resolves.toMatchObject({
       errorKind: 'mcpFailure',
+      errorDetail: 'MCP server synthetic private failure detail',
       status: 'failed',
     });
-    expect(JSON.stringify(await completed)).not.toContain('private');
   });
 
   it('records sandboxed shell and patch items without their payloads', async () => {
