@@ -131,7 +131,7 @@ Jarvis 遇到需要看代码的问题时，可以把它交给 Codex 在沙箱里
 
 `pnpm jarvis run` 运行期间，Jarvis 每 10 秒检查一次 `~/.config/im-jarvis/config.yaml`，内容变了就重新读取：
 
-- **立即生效**：`mode`、`conversations`、`report_all_decisions`、`reply.*`、`retention_days`、
+- **立即生效**：`mode`、`conversations`、`report_all_decisions`、`reply.*`、`groups.*`、`retention_days`、
   `owner.name`、`owner.aliases`。已经在处理中的请求按旧配置走完，之后的按新配置。
 - **需重启才生效**：`owner.open_id`、`owner.profile`、`brain.*`、`lark.*`、`workers.*`、`github.*`。
   改了这些时 Jarvis 继续用旧值，并在通知里列出需要重启的项。
@@ -151,6 +151,9 @@ Jarvis 启动后会通过 Bot 私聊发一张「Jarvis 控制面板」卡片，�
   靠每分钟一次的消息搜索（`im +messages-search --is-at-me`，仅限监听的群）发现，会有约一分钟加上
   搜索索引的延迟；没有 @ 你的话题回复仍可能漏读。搜索失败时日志出现 `lark.at_me_search_failed`，
   通常是用户身份缺少消息搜索权限。
+- 群聊里没点到你的消息只存不处理，例如「大家看下」或别人之间的讨论；它们仍作为上下文给大脑看。
+  找你的人紧接着的补充、回复找你那条的消息会一起处理（`groups.follow_up_minutes`）。群里找你的消息
+  会等会话安静 `groups.debounce_seconds`（默认 30 秒）再处理。想让 Jarvis 留意某个叫法，加进 `owner.aliases`。
 - 机器人消息只有在 `test_bots` 白名单内且 @ 你时才会被处理。
 - 发送者姓名通过通讯录接口解析，无权限时显示为「未知成员」。
 - 审批或补充信息卡片发送失败时，该请求直接取消，并另发一张通知请你亲自处理。

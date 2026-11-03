@@ -12,6 +12,8 @@ export interface JarvisConfig {
   conversations: WatchedConversations;
   reply: { mark: string; approvalTtlMs: number; autoConfidenceThreshold: number; ownerActiveWindowMs: number };
   retentionMs: number;
+  /** Group handling: follow-ups after someone addresses the owner, and the quiet period before handling. */
+  groups: { followUpMs: number; debounceMs: number };
   codex: { enabled: boolean; binary: string; authFile: string | null; timeoutMs: number; allowFakeIp: boolean; egressHosts: string[] | null; packageRegistries: string[] };
   github: { ghPath: string; repos: string[]; autoDraftRepos: string[] };
 }
@@ -112,6 +114,7 @@ export function parseConfig(text: string): JarvisConfig {
   if (authFile !== undefined && (typeof authFile !== 'string' || !authFile.startsWith('/'))) r.errors.push('workers.codex.auth_file 必须是绝对路径');
   const lark = r.section(raw, 'lark');
   const reply = r.section(raw, 'reply');
+  const groups = r.section(raw, 'groups');
 
   const conversations = new Map<string, WatchedConversation>();
   const unnamed = new Set<string>();
@@ -196,6 +199,10 @@ export function parseConfig(text: string): JarvisConfig {
       ownerActiveWindowMs: r.number(reply, 'owner_active_minutes', 'reply.owner_active_minutes', 15, 0, 24 * 60) * minute,
     },
     retentionMs: r.number(raw, 'retention_days', 'retention_days', 7, 1, 90) * 24 * 60 * minute,
+    groups: {
+      followUpMs: r.number(groups, 'follow_up_minutes', 'groups.follow_up_minutes', 15, 1, 120) * minute,
+      debounceMs: r.number(groups, 'debounce_seconds', 'groups.debounce_seconds', 30, 0, 600) * 1_000,
+    },
     codex: {
       enabled: r.boolean(codex, 'enabled', 'workers.codex.enabled', false),
       binary: r.string(codex, 'binary', 'workers.codex.binary', 'codex'),

@@ -45,6 +45,12 @@ export function buildContext(input: {
     history = history.slice(-limits.maxHistory);
     incomplete = true;
   }
+  // What others (or the owner) said after the first request stays in the timeline as an aside.
+  let asides = readable.filter((message) => !input.requestIds.has(message.id) && message.createdAt > firstRequestAt);
+  if (asides.length > limits.maxHistory) {
+    asides = asides.slice(-limits.maxHistory);
+    incomplete = true;
+  }
 
   const clip = (text: string): string => {
     const chars = [...text];
@@ -60,27 +66,34 @@ export function buildContext(input: {
     budget -= [...text].length;
     return text;
   });
-  const keptHistory: { message: Message; text: string }[] = [];
-  for (let index = history.length - 1; index >= 0; index -= 1) {
-    const message = history[index];
-    if (message === undefined) continue;
-    const text = clip(message.text ?? '');
-    const size = [...text].length;
-    if (size > budget) {
-      incomplete = true;
-      break;
+  // Then on asides, then on history, newest first, until the budget runs out.
+  const keepNewest = (list: readonly Message[]): { message: Message; text: string }[] => {
+    const kept: { message: Message; text: string }[] = [];
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      const message = list[index];
+      if (message === undefined) continue;
+      const text = clip(message.text ?? '');
+      const size = [...text].length;
+      if (size > budget) {
+        incomplete = true;
+        break;
+      }
+      budget -= size;
+      kept.unshift({ message, text });
     }
-    budget -= size;
-    keptHistory.unshift({ message, text });
-  }
+    return kept;
+  };
+  const keptAsides = keepNewest(asides);
+  const keptHistory = keepNewest(history);
 
-  const ordered = [
-    ...keptHistory,
-    ...requests.map((message, index) => ({ message, text: requestTexts[index] ?? '' })),
-  ];
+  const timeline = [
+    ...requests.map((message, index) => ({ message, text: requestTexts[index] ?? '', aside: false })),
+    ...keptAsides.map((entry) => ({ ...entry, aside: true })),
+  ].sort((a, b) => a.message.createdAt - b.message.createdAt || (a.message.id < b.message.id ? -1 : 1));
+  const ordered = [...keptHistory.map((entry) => ({ ...entry, aside: false })), ...timeline];
   const refs = new Map<string, string>();
   ordered.forEach(({ message }, index) => refs.set(message.id, `m${index + 1}`));
-  const toContext = ({ message, text }: { message: Message; text: string }): ContextMessage => {
+  const toContext = ({ message, text, aside }: { message: Message; text: string; aside: boolean }): ContextMessage => {
     const replyToRef = message.parentId === null ? undefined : refs.get(message.parentId);
     const others = message.mentions.filter((mention) => mention.id !== input.ownerId).map((mention) => mention.name ?? '成员');
     return {
@@ -92,10 +105,11 @@ export function buildContext(input: {
       ...(replyToRef === undefined ? {} : { replyToRef }),
       mentionsOwner: message.mentions.some((mention) => mention.id === input.ownerId),
       ...(others.length === 0 ? {} : { mentionsOthers: others }),
+      ...(aside ? { aside: true } : {}),
     };
   };
   return {
-    history: keptHistory.map(toContext),
+    history: ordered.slice(0, keptHistory.length).map(toContext),
     requests: ordered.slice(keptHistory.length).map(toContext),
     contextIncomplete: incomplete,
   };

@@ -70,6 +70,13 @@ export interface EngineConfig {
   maxClarifyRounds: number;
   replyMark: string;
   brainGrant: readonly string[];
+  /**
+   * After someone addresses the owner in a group, their next messages count too
+   * until they are quiet this long (default 15 min) or @ someone else.
+   */
+  groupFollowUpMs?: number;
+  /** A group conversation is handled once its newest request is this old (default 0: at once). */
+  groupDebounceMs?: number;
   /** Capabilities for owner tasks (the owner's private chat with the bot); never granted to colleague tasks. */
   ownerGrant?: readonly string[];
   concurrency: number;
@@ -362,13 +369,47 @@ export class Engine {
     if (!isPaused(store)) this.#runner.request(message.conversationId);
   }
 
-  /** People's messages are requests; bots only when allowlisted and addressing the owner. */
+  /**
+   * Private-chat messages from people are requests. In groups only messages
+   * that address the owner are (the rest stays as history); bots only when
+   * allowlisted and @ing the owner.
+   */
   #isRequest(message: Message, conversation: WatchedConversation): boolean {
     const ownerId = this.#d.config.owner.id;
     if (message.senderId === ownerId) return false;
-    if (!message.senderIsBot) return true;
-    return (conversation.testBots ?? []).includes(message.senderId)
-      && message.mentions.some((mention) => mention.id === ownerId);
+    if (message.senderIsBot) {
+      return (conversation.testBots ?? []).includes(message.senderId)
+        && message.mentions.some((mention) => mention.id === ownerId);
+    }
+    return conversation.kind === 'p2p' || this.#addressesOwner(message);
+  }
+
+  /**
+   * A group message addresses the owner when it @s the owner or everyone,
+   * names the owner (name or alias) in its own text, replies to the owner's
+   * message, or sits in a topic the owner has written in. Decided here, not by
+   * the brain: a conversation among others must not wake it at all.
+   */
+  #addressesOwner(message: Message): boolean {
+    const { store, config } = this.#d;
+    const ownerId = config.owner.id;
+    if (message.mentions.some((mention) => mention.id === ownerId)) return true;
+    // Only the message's own words: a quote appended by the channel does not count.
+    const own = (message.text ?? '').split('\n[引用 ')[0]?.toLocaleLowerCase() ?? '';
+    if (/@_all\b|@所有人/u.test(own)) return true;
+    const names = [config.owner.name, ...config.owner.aliases].map((name) => name.trim().toLocaleLowerCase()).filter((name) => [...name].length >= 2);
+    if (names.some((name) => own.includes(name))) return true;
+    if (message.parentId !== null) {
+      const parent = store.getMessage(message.parentId);
+      // Replying to the owner, or to a message that addressed the owner, keeps the exchange going.
+      if (parent !== null && (parent.senderId === ownerId || store.isRequestMessage(parent.id))) return true;
+    }
+    if (message.threadId !== null && store.ownerWroteInThread(message.threadId, ownerId)) return true;
+    // A follow-up in the same topic from someone who just addressed the owner, unless they now @ someone else.
+    if (message.mentions.length > 0) return false;
+    const followUpMs = config.groupFollowUpMs ?? 15 * 60_000;
+    const last = store.lastRequestAt(message.conversationId, message.threadId, message.senderId, message.createdAt);
+    return last !== null && message.createdAt - last <= followUpMs;
   }
 
   /** True while replies to bots in this conversation are suspended; trips the breaker if needed. */
@@ -397,6 +438,12 @@ export class Engine {
     if (isPaused(store) || !config.conversations.has(conversationId)) return;
     const now = this.#d.now();
     let fresh = store.unassignedRequests(conversationId, config.owner.id);
+    const debounceMs = config.groupDebounceMs ?? 0;
+    const newest = fresh.at(-1);
+    if (debounceMs > 0 && config.conversations.get(conversationId)?.kind === 'group' && newest !== undefined && now - newest.createdAt < debounceMs) {
+      // Let a burst of messages settle; the tick's schedule() comes back for it.
+      return;
+    }
     const fromBots = fresh.filter((message) => message.senderIsBot);
     if (fromBots.length > 0 && await this.#loopBroken(conversationId, now)) {
       // Dropped, not deferred: a backlog replayed after the pause would restart the loop.

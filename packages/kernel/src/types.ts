@@ -233,6 +233,8 @@ export interface ContextMessage {
   mentionsOwner: boolean;
   /** Names of the other people this message @s; absent when there are none. */
   mentionsOthers?: string[];
+  /** In the request timeline but not itself a request (someone else, or the owner, speaking meanwhile). */
+  aside?: boolean;
 }
 
 export interface BrainInput {

@@ -64,6 +64,8 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     ownerActiveWindowMs: config.reply.ownerActiveWindowMs,
     historyWindowMs: 24 * 3_600_000,
     retentionMs: config.retentionMs,
+    groupFollowUpMs: config.groups.followUpMs,
+    groupDebounceMs: config.groups.debounceMs,
     maxClarifyRounds: 3,
     replyMark: config.reply.mark,
     brainGrant: brainGrant(config),

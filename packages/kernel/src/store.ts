@@ -499,6 +499,27 @@ export class Store {
     ).map((row) => str(row, 'conversation_id'));
   }
 
+  isRequestMessage(id: string): boolean {
+    return this.#get('SELECT 1 AS hit FROM messages WHERE id = ? AND is_request = 1', id) !== undefined;
+  }
+
+  /** When `senderId` last sent a request in the same topic (null: the main timeline), at or before `beforeMs`. */
+  lastRequestAt(conversationId: string, threadId: string | null, senderId: string, beforeMs: number): number | null {
+    const row = this.#get(
+      'SELECT MAX(created_at) AS at FROM messages WHERE conversation_id = ? AND thread_id IS ? AND sender_id = ? AND is_request = 1 AND created_at <= ?',
+      conversationId,
+      threadId,
+      senderId,
+      beforeMs,
+    );
+    const at = row?.at;
+    return typeof at === 'number' ? at : null;
+  }
+
+  ownerWroteInThread(threadId: string, ownerId: string): boolean {
+    return this.#get('SELECT 1 AS hit FROM messages WHERE thread_id = ? AND sender_id = ? LIMIT 1', threadId, ownerId) !== undefined;
+  }
+
   lastOwnerMessageAt(conversationId: string, ownerId: string): number | null {
     const row = this.#get('SELECT MAX(created_at) AS at FROM messages WHERE conversation_id = ? AND sender_id = ?', conversationId, ownerId);
     return row === undefined ? null : numOrNull(row, 'at');

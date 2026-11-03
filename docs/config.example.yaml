@@ -32,6 +32,8 @@ conversations:
     kind: p2p                      # p2p | group
     name: 与测试同事的私聊
     # mode: ask                    # 可按会话覆盖全局模式
+  # 群聊只处理找你的消息：@ 你或所有人、提到你的名字或别名（owner.aliases）、回复你或回复找你的那条、
+  # 在你发过言的话题里、或找你的人紧接着的补充（见 groups）。
   - id: oc_example_group
     kind: group
     # name 可省略：启动后从飞书读取真实群名（读取前显示「群聊」）；填写则以你写的为准。
@@ -47,6 +49,10 @@ reply:
   auto_confidence_threshold: 0.85  # auto 下大脑把握低于此值时转审批
 
 retention_days: 7
+
+groups:
+  follow_up_minutes: 15            # 有人找过你后，他在同一话题里这么久内的补充（未 @ 别人）也算找你
+  debounce_seconds: 30             # 群里最后一条找你的消息过去这么久才开始处理，连发的几条一起看
 
 # 委派 Codex 只读排查（M2b）。启用前先运行 `pnpm jarvis selftest`。
 workers:

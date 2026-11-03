@@ -44,6 +44,12 @@ conversations:
     expect(() => parseConfig(`${minimal}\nconversations:\n  - { id: oc_test_group, kind: group, name: '' }\n`)).toThrow(/name/);
   });
 
+  it('reads group follow-up and debounce settings, with defaults', () => {
+    expect(parseConfig(minimal).groups).toEqual({ followUpMs: 15 * 60_000, debounceMs: 30_000 });
+    expect(parseConfig(`${minimal}\ngroups: { follow_up_minutes: 5, debounce_seconds: 0 }\n`).groups).toEqual({ followUpMs: 5 * 60_000, debounceMs: 0 });
+    expect(() => parseConfig(`${minimal}\ngroups: { debounce_seconds: 9999 }\n`)).toThrow(/groups.debounce_seconds/);
+  });
+
   it('keeps Codex and GitHub off unless configured', () => {
     const config = parseConfig(minimal);
     expect(config.codex).toMatchObject({ enabled: false, binary: 'codex', authFile: null, allowFakeIp: false, egressHosts: null });

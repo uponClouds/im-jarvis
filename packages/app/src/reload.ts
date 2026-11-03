@@ -31,6 +31,7 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
     ['reply.auto_confidence_threshold', running.reply.autoConfidenceThreshold, next.reply.autoConfidenceThreshold],
     ['reply.owner_active_minutes', running.reply.ownerActiveWindowMs, next.reply.ownerActiveWindowMs],
     ['retention_days', running.retentionMs, next.retentionMs],
+    ['groups', running.groups, next.groups],
   ];
   const restart: [string, unknown, unknown][] = [
     ['owner.open_id', running.owner.openId, next.owner.openId],

@@ -31,6 +31,21 @@ describe('buildContext', () => {
     expect(result.requests[1]).toMatchObject({ mentionsOwner: true, mentionsOthers: ['同事乙'] });
   });
 
+  it('keeps messages that came after the first request in the timeline, marked as asides', () => {
+    const messages = [
+      makeMessage({ id: 'om_1', createdAt: 1, text: '早' }),
+      makeMessage({ id: 'om_2', createdAt: 2, text: '请求一' }),
+      makeMessage({ id: 'om_3', createdAt: 3, text: '旁人插话', senderId: 'ou_test_b', senderName: '同事乙' }),
+      makeMessage({ id: 'om_4', createdAt: 4, text: '请求二' }),
+      makeMessage({ id: 'om_5', createdAt: 5, text: '我来看', senderId: owner, senderName: '主人' }),
+    ];
+    const result = buildContext({ messages, requestIds: new Set(['om_2', 'om_4']), ownerId: owner });
+    expect(result.history.map((m) => m.text)).toEqual(['早']);
+    expect(result.requests.map((m) => [m.ref, m.text, m.aside === true])).toEqual([
+      ['m2', '请求一', false], ['m3', '旁人插话', true], ['m4', '请求二', false], ['m5', '我来看', true],
+    ]);
+  });
+
   it('marks the context incomplete when it truncates', () => {
     const long = 'x'.repeat(10);
     const messages = [

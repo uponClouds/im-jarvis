@@ -109,6 +109,93 @@ function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfi
   return { store, channel, brain, engine, advance, receive, click };
 }
 
+describe('Engine group addressing', () => {
+  const inGroup = (overrides: Partial<Message> = {}) => ({ conversationId: group, ...overrides });
+
+  it('leaves group messages that do not address the owner to history', async () => {
+    const t = setup([]);
+    await t.receive('om_1', inGroup({ text: '@同事乙 CI 是不是被禁用了', mentions: [{ id: 'ou_test_b', name: '同事乙' }] }));
+    await t.receive('om_2', inGroup({ text: '然后你之前说的 ci 迁移 pr 是哪个？' }));
+    await t.receive('om_3', inGroup({ text: '回复同事乙\n[引用 同事乙 的消息] 主人负责的仓库也挂了', parentId: 'om_1' }));
+    expect(t.brain.inputs).toEqual([]);
+    expect(t.store.getMessage('om_2')?.text).toContain('ci 迁移');
+  });
+
+  it('takes group messages that @ the owner or everyone, or name the owner', async () => {
+    const t = setup([reply('a'), reply('b'), reply('c'), reply('d')]);
+    await t.receive('om_1', inGroup({ text: '@主人 看下', mentions: [{ id: owner, name: '主人' }] }));
+    t.advance(1_000);
+    await t.receive('om_2', inGroup({ text: '@_all 今晚发版' }));
+    t.advance(1_000);
+    await t.receive('om_3', inGroup({ text: '这个得问老板' }));
+    t.advance(1_000);
+    await t.receive('om_4', inGroup({ text: '主人 你看下' }));
+    // Later messages join the pending task, so the last run sees every request.
+    expect(t.brain.inputs.at(-1)?.requests.map((m) => m.text)).toEqual(['@主人 看下', '@_all 今晚发版', '这个得问老板', '主人 你看下']);
+  });
+
+  it('takes replies to the owner\'s messages and messages in topics the owner joined', async () => {
+    const t = setup([reply('a'), reply('b')]);
+    await t.engine.handle({ type: 'message', message: makeMessage({ id: 'om_own', conversationId: group, senderId: owner, senderName: '主人', text: '今天发版', createdAt: 9_000 }) });
+    await t.engine.handle({ type: 'message', message: makeMessage({ id: 'om_own2', conversationId: group, senderId: owner, senderName: '主人', text: '我来看', threadId: 'omt_test_1', rootId: 'om_root', parentId: 'om_root', createdAt: 9_500 }) });
+    await t.receive('om_1', inGroup({ text: '几点？', parentId: 'om_own' }));
+    t.advance(1_000);
+    await t.receive('om_2', inGroup({ text: '补充一下日志', threadId: 'omt_test_1', rootId: 'om_root', parentId: 'om_root' }));
+    t.advance(1_000);
+    await t.receive('om_3', inGroup({ text: '别的话题', threadId: 'omt_test_2', rootId: 'om_root2', parentId: 'om_root2' }));
+    expect(t.brain.inputs).toHaveLength(2);
+    expect(t.brain.inputs.at(-1)?.requests.map((m) => m.text)).toEqual(['几点？', '补充一下日志']);
+  });
+
+  it('lets the person who addressed the owner follow up without @, until they turn to someone else or go quiet', async () => {
+    const t = setup([reply('a'), reply('b'), reply('c')]);
+    await t.receive('om_a', inGroup({ text: '@主人 CI 挂了', mentions: [{ id: owner }], createdAt: 10_000 }));
+    await t.receive('om_b', inGroup({ text: '补一个，时间节点 16:28', createdAt: 70_000 }));
+    await t.receive('om_c', inGroup({ text: '@同事乙 你也看下', mentions: [{ id: 'ou_test_b', name: '同事乙' }], createdAt: 80_000 }));
+    await t.receive('om_d', inGroup({ text: '过了很久的一句', createdAt: 70_000 + 16 * 60_000 }));
+    expect(t.brain.inputs.at(-1)?.requests.map((m) => m.text)).toEqual(['@主人 CI 挂了', '补一个，时间节点 16:28']);
+    expect(t.store.getMessage('om_d')?.text).toBe('过了很久的一句');
+  });
+
+  it('takes replies to a message that addressed the owner, from anyone', async () => {
+    const t = setup([reply('a'), reply('b')]);
+    await t.receive('om_a', inGroup({ text: '@主人 CI 挂了', mentions: [{ id: owner }] }));
+    await t.receive('om_r', inGroup({ text: '我这边也挂了', senderId: 'ou_test_b', senderName: '同事乙', parentId: 'om_a' }));
+    expect(t.brain.inputs.at(-1)?.requests.map((m) => m.text)).toEqual(['@主人 CI 挂了', '我这边也挂了']);
+  });
+
+  it('waits until a group conversation has been quiet for the debounce period', async () => {
+    const t = setup([reply('一次看完')], { groupDebounceMs: 30_000 });
+    await t.receive('om_a', inGroup({ text: '@主人 CI 挂了', mentions: [{ id: owner }] }));
+    t.advance(10_000);
+    await t.receive('om_b', inGroup({ text: '补一个，时间节点 16:28' }));
+    await t.engine.tick();
+    await t.engine.idle();
+    expect(t.brain.inputs).toEqual([]);
+    t.advance(30_000);
+    await t.engine.tick();
+    await t.engine.idle();
+    expect(t.brain.inputs.map((input) => input.requests.map((m) => m.text))).toEqual([['@主人 CI 挂了', '补一个，时间节点 16:28']]);
+  });
+
+  it('shows what others said after the request, in order, as context only', async () => {
+    const t = setup([reply('好')], { groupDebounceMs: 30_000 });
+    await t.receive('om_a', inGroup({ text: '@主人 CI 挂了', mentions: [{ id: owner }] }));
+    t.advance(5_000);
+    await t.receive('om_x', inGroup({ text: '@同事丙 你那边呢', senderId: 'ou_test_b', senderName: '同事乙', mentions: [{ id: 'ou_test_c', name: '同事丙' }] }));
+    t.advance(40_000);
+    await t.engine.tick();
+    await t.engine.idle();
+    expect(t.brain.inputs[0]?.requests.map((m) => [m.text, m.aside === true])).toEqual([['@主人 CI 挂了', false], ['@同事丙 你那边呢', true]]);
+  });
+
+  it('still takes every private-chat message', async () => {
+    const t = setup([reply('好的')]);
+    await t.receive('om_1', { text: '在吗' });
+    expect(t.brain.inputs).toHaveLength(1);
+  });
+});
+
 describe('Engine owner requests', () => {
   const ownerChat = 'oc_test_owner_bot';
 
@@ -284,7 +371,7 @@ describe('Engine reconfigure', () => {
     expect(t.brain.inputs).toHaveLength(0);
     t.engine.reconfigure({ ...t.engine.config, conversations: new Map([[group, { kind: 'group', name: '测试群' }]]), mode: 'auto' });
     expect(t.engine.config.mode).toBe('auto');
-    await t.receive('om_g2', { conversationId: group });
+    await t.receive('om_g2', { conversationId: group, mentions: [{ id: owner }] });
     expect(t.brain.inputs).toHaveLength(1);
     expect(t.brain.inputs[0]?.conversation.name).toBe('测试群');
     await t.engine.notice('配置已更新', ['mode：ask → auto'], 'success');
@@ -484,7 +571,8 @@ describe('Engine in auto mode', () => {
 
   it('asks for approval on public replies in groups where nobody mentioned the owner', async () => {
     const t = setup([reply('我来处理')], { mode: 'auto' });
-    await t.receive('om_1', { conversationId: group });
+    // Named by alias, not @: it reaches the brain, but a public reply still needs approval.
+    await t.receive('om_1', { conversationId: group, text: '这个问老板' });
     expect(t.channel.replies).toEqual([]);
     expect(t.channel.cards[0]?.card.sections.find((s) => s.label === '风险')?.text).toContain('未被 @');
   });

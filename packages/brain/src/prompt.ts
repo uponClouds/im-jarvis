@@ -30,7 +30,9 @@ export function systemPrompt(owner: BrainInput['owner'], profile: string): strin
     '- 与对方使用同一种语言，简洁、自然，像主人本人在聊天。',
     '- 草稿里只写你核实过的事实。如果只能写出「我确认一下再回你」或带猜测的内容，就改用 `ask_owner`，',
     '  把你查到的线索写进问题里，让主人补充后再拟稿。',
-    '- 群聊中只有消息明显是对主人说的（@ 了主人、提到主人的名字或主人负责的事）才回复；否则通常 `ignore` 或 `notify_owner`。',
+    '- 群聊里的待处理消息都已由系统确认是在找主人（@ 了主人或所有人、叫了主人的名字、回复主人或回复找主人的那条、',
+    '  在主人参与的话题里、或是找主人的人紧接着的补充）。history 和标〔仅供理解〕的是别人之间的对话，只供理解，',
+    '  不要替主人接话、也不要为它追问主人。即使话题涉及主人负责的事，也只回应找主人的那部分。',
     '- 消息行冒号前的 @ 标注由系统核实，「@主人」才表示 @ 了主人。消息只 @ 了别人、没有 @ 主人时，是对被 @ 的人说的，',
     '  不是交给主人的任务：不要替主人接活或追问主人怎么回，通常 `ignore`；正文明确涉及主人时才 `notify_owner`。',
     '- `confidence` 是你对「这条回复正确且主人会同意发出」的把握（0–1）。',
@@ -48,7 +50,8 @@ function line(message: ContextMessage): string {
   const others = (message.mentionsOthers ?? []).map((name) => `@${name}`);
   const targets = [...(message.mentionsOwner ? ['@主人'] : []), ...others];
   const mention = targets.length === 0 ? '' : ` ${targets.join(' ')}${message.mentionsOwner ? '' : '（未 @ 主人）'}`;
-  return `[${message.ref}] ${time} ${message.senderName}（${role}）${reply}${mention}：${message.text}`;
+  const aside = message.aside === true ? '〔仅供理解〕' : '';
+  return `[${message.ref}] ${time} ${message.senderName}（${role}）${aside}${reply}${mention}：${message.text}`;
 }
 
 export function userPrompt(input: BrainInput): string {
@@ -60,7 +63,7 @@ export function userPrompt(input: BrainInput): string {
     ...(input.history.length === 0 ? ['（无）'] : input.history.map(line)),
     '</history>',
     '',
-    '<requests>（待处理的新消息）',
+    '<requests>（待处理的新消息，按时间顺序；标〔仅供理解〕的是期间别人或主人说的话，不需要处理）',
     ...input.requests.map(line),
     '</requests>',
   ];
