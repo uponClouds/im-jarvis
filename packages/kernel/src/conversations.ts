@@ -67,6 +67,20 @@ export class WatchedConversations implements ConversationDirectory {
     if (this.#unnamed.has(conversationId) && name.trim().length > 0) this.#unnamed.set(conversationId, name.trim());
   }
 
+  /**
+   * Carries runtime state over from the directory this one replaces on a
+   * config reload: discovered private chats this one still allows, and real
+   * names already looked up for entries that are still unnamed here.
+   */
+  inherit(previous: WatchedConversations): void {
+    for (const [conversationId, name] of previous.#discovered) {
+      if (this.allP2p !== null && !this.#excluded.has(conversationId) && !this.listed.has(conversationId)) this.#discovered.set(conversationId, name);
+    }
+    for (const [conversationId, name] of previous.#unnamed) {
+      if (name !== null && this.#unnamed.get(conversationId) === null) this.#unnamed.set(conversationId, name);
+    }
+  }
+
   isExcluded(conversationId: string): boolean {
     return this.#excluded.has(conversationId);
   }

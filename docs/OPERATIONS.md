@@ -112,6 +112,18 @@ Jarvis 遇到需要看代码的问题时，可以把它交给 Codex 在沙箱里
 - 转为 Ready for review 总是需要你审批；合并永远由你在 GitHub 上完成。
 - `pnpm jarvis selftest` 同时检查修复模式用到的 npm / corepack 能否在沙箱内运行。
 
+## 修改配置（无需重启）
+
+`pnpm jarvis run` 运行期间，Jarvis 每 10 秒检查一次 `~/.config/im-jarvis/config.yaml`，内容变了就重新读取：
+
+- **立即生效**：`mode`、`conversations`、`report_all_decisions`、`reply.*`、`retention_days`、
+  `owner.name`、`owner.aliases`。已经在处理中的请求按旧配置走完，之后的按新配置。
+- **需重启才生效**：`owner.open_id`、`owner.profile`、`brain.*`、`lark.*`、`workers.*`、`github.*`。
+  改了这些时 Jarvis 继续用旧值，并在通知里列出需要重启的项。
+- **文件有误**：Jarvis 继续用当前配置，Bot 私聊你一张「配置未生效」卡片，附上错误。同一版错误只提醒一次，
+  改对之后自动生效。
+- 每次生效或拒绝都会写入审计（`config.reloaded` / `config.rejected`），并通过 Bot 告诉你结果。
+
 ## 手机上暂停 / 恢复
 
 Jarvis 启动后会通过 Bot 私聊发一张「Jarvis 控制面板」卡片，按钮在「暂停 Jarvis」和「恢复」之间切换。

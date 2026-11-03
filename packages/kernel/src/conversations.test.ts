@@ -44,4 +44,27 @@ describe('WatchedConversations', () => {
     expect(watched.has('oc_test_unknown')).toBe(false);
     expect(watched.unnamed()).toEqual([]);
   });
+
+  it('inherits discovered private chats and looked-up names from the config it replaces', () => {
+    const before = new WatchedConversations(new Map([['oc_test_group', { kind: 'group' as const, name: '群聊' }]]), { exclude: [] }, new Set(['oc_test_group']));
+    before.discover('oc_test_new', '与同事乙的私聊');
+    before.discover('oc_test_family', '家人');
+    before.name('oc_test_group', '测试群');
+    const after = new WatchedConversations(
+      new Map([['oc_test_group', { kind: 'group' as const, name: '群聊' }], ['oc_test_other', { kind: 'group' as const, name: '群聊' }]]),
+      { exclude: ['oc_test_family'] },
+      new Set(['oc_test_group', 'oc_test_other']),
+    );
+    after.inherit(before);
+    expect(after.get('oc_test_group')?.name).toBe('测试群');
+    expect(after.unnamed()).toEqual(['oc_test_other']);
+    expect(after.get('oc_test_new')?.name).toBe('与同事乙的私聊');
+    expect(after.has('oc_test_family')).toBe(false);
+    const named = new WatchedConversations(new Map([['oc_test_group', { kind: 'group' as const, name: '手写的名字' }]]));
+    named.inherit(before);
+    expect(named.get('oc_test_group')?.name).toBe('手写的名字');
+    const noWildcard = new WatchedConversations(new Map());
+    noWildcard.inherit(before);
+    expect(noWildcard.has('oc_test_new')).toBe(false);
+  });
 });

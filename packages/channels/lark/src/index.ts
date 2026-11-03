@@ -1,5 +1,5 @@
 export { LarkChannel, parseCardAction } from './channel.ts';
-export type { CursorStore, LarkChannelOptions } from './channel.ts';
+export type { CursorStore, LarkChannelOptions, LarkChannelSettings } from './channel.ts';
 export { LarkApiError, LarkCli, LarkTransportError } from './cli.ts';
 export type { Exec, LarkCliOptions, Spawn } from './cli.ts';
 export { escapeMarkdown, renderOwnerCard, renderReplyCard } from './cards.ts';

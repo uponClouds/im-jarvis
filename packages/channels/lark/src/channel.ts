@@ -27,6 +27,9 @@ export interface CursorStore {
   set(key: string, value: string): void;
 }
 
+/** The options a config reload may change while the channel runs. */
+export type LarkChannelSettings = Pick<LarkChannelOptions, 'conversations' | 'replyMark' | 'allP2p' | 'unnamed' | 'atMeSearch'>;
+
 export interface LarkChannelOptions {
   cli: LarkCli;
   ownerId: string;
@@ -148,12 +151,12 @@ class EventQueue<T> {
  * cards to the owner come from the bot.
  */
 export class LarkChannel implements Channel {
-  readonly #o: LarkChannelOptions;
+  #o: LarkChannelOptions;
   readonly #names = new Map<string, { name: string | null; at: number }>();
   /** Message detail lookups for quotes and merged forwards; failures are retried after an hour. */
   readonly #details = new Map<string, { value: { senderId: string; text: string } | null; at: number }>();
-  readonly #watched: ReadonlySet<string>;
-  readonly #unnamed: Set<string>;
+  #watched: ReadonlySet<string>;
+  #unnamed: Set<string>;
   #lastAtMeSearch = Number.NEGATIVE_INFINITY;
   #lastAtMeError: string | null = null;
 
@@ -161,6 +164,22 @@ export class LarkChannel implements Channel {
     this.#o = options;
     this.#watched = new Set(options.conversations);
     this.#unnamed = new Set(options.unnamed?.conversationIds ?? []);
+  }
+
+  /** Applies reloaded settings; the running poll loop picks them up from its next cycle. */
+  reconfigure(settings: LarkChannelSettings): void {
+    const next: LarkChannelOptions = { ...this.#o, conversations: settings.conversations, replyMark: settings.replyMark };
+    delete next.allP2p;
+    delete next.unnamed;
+    delete next.atMeSearch;
+    this.#o = {
+      ...next,
+      ...(settings.allP2p === undefined ? {} : { allP2p: settings.allP2p }),
+      ...(settings.unnamed === undefined ? {} : { unnamed: settings.unnamed }),
+      ...(settings.atMeSearch === undefined ? {} : { atMeSearch: settings.atMeSearch }),
+    };
+    this.#watched = new Set(settings.conversations);
+    this.#unnamed = new Set(settings.unnamed?.conversationIds ?? []);
   }
 
   events(signal: AbortSignal): AsyncIterable<ChannelEvent> {

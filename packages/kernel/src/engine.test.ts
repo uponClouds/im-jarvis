@@ -105,6 +105,21 @@ function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfi
   return { store, channel, brain, engine, advance, receive, click };
 }
 
+describe('Engine reconfigure', () => {
+  it('applies a new config to later messages and can notify the owner', async () => {
+    const t = setup([reply('好的')], { conversations: new Map([[dm, { kind: 'p2p', name: '与同事甲的私聊' }]]) });
+    await t.receive('om_g1', { conversationId: group });
+    expect(t.brain.inputs).toHaveLength(0);
+    t.engine.reconfigure({ ...t.engine.config, conversations: new Map([[group, { kind: 'group', name: '测试群' }]]), mode: 'auto' });
+    expect(t.engine.config.mode).toBe('auto');
+    await t.receive('om_g2', { conversationId: group });
+    expect(t.brain.inputs).toHaveLength(1);
+    expect(t.brain.inputs[0]?.conversation.name).toBe('测试群');
+    await t.engine.notice('配置已更新', ['mode：ask → auto'], 'success');
+    expect(t.channel.cards.at(-1)?.card).toMatchObject({ title: '配置已更新', tone: 'success' });
+  });
+});
+
 describe('Engine in ask mode', () => {
   it('sends a reply only after the owner approves the bound card', async () => {
     const t = setup([reply('下午三点发版。 Agent Reply')]);

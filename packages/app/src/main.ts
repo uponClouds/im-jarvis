@@ -1,9 +1,11 @@
+import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { controlCommand, doctorCommand, loadConfig, openStore, pauseCommand, resolveCommand, resumeCommand, selftestCommand, statusCommand } from './commands.ts';
+import { controlCommand, doctorCommand, loadConfig, openStore, readConfigText, pauseCommand, resolveCommand, resumeCommand, selftestCommand, statusCommand } from './commands.ts';
 import type { Output } from './commands.ts';
 import { createLogger } from './log.ts';
 import { resolvePaths } from './paths.ts';
-import { createBrain, createLarkChannel, runJarvis } from './runtime.ts';
+import { parseConfig } from './config.ts';
+import { createBrain, createLarkChannel, larkChannelSettings, runJarvis } from './runtime.ts';
 
 const usage = `用法：jarvis <命令>
 
@@ -21,7 +23,8 @@ export async function main(argv: string[], output: Output): Promise<number> {
   const paths = resolvePaths();
   switch (command) {
     case 'run': {
-      const config = loadConfig(paths);
+      const text = readConfigText(paths);
+      const config = parseConfig(text);
       const store = openStore(paths);
       const log = createLogger();
       const controller = new AbortController();
@@ -29,7 +32,16 @@ export async function main(argv: string[], output: Output): Promise<number> {
       process.once('SIGINT', stop);
       process.once('SIGTERM', stop);
       try {
-        await runJarvis({ config, store, log, channel: createLarkChannel(config, store, log), brain: createBrain(config), signal: controller.signal });
+        const channel = createLarkChannel(config, store, log);
+        await runJarvis({
+          config,
+          store,
+          log,
+          channel,
+          brain: createBrain(config),
+          signal: controller.signal,
+          reload: { text, read: () => readFileSync(paths.configFile, 'utf8'), reconfigureChannel: (next) => channel.reconfigure(larkChannelSettings(next)) },
+        });
       } finally {
         store.close();
       }

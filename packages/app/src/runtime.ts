@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { resolveModel, PiBrain } from '@im-jarvis/brain';
 import { LarkChannel, LarkCli } from '@im-jarvis/channel-lark';
+import type { LarkChannelSettings } from '@im-jarvis/channel-lark';
 import { Hub, HubMcpServer, mcpBridgePath } from '@im-jarvis/hub';
 import { eraseCapability, Engine } from '@im-jarvis/kernel';
 import type { Brain, Capability, Channel, EngineConfig, Logger, ProposedChange, Store, Worker } from '@im-jarvis/kernel';
@@ -21,6 +22,7 @@ import { imHistoryCapability } from '@im-jarvis/provider-im';
 import { codexEgressHosts, probeWorkerPath } from '@im-jarvis/sandbox';
 import { CodexLogin, CodexWorker } from '@im-jarvis/worker-codex';
 import type { JarvisConfig } from './config.ts';
+import { ConfigReloader } from './reload.ts';
 
 /** Capabilities the brain may use; github only when repositories are configured. */
 const githubReadCapabilities = ['github.issue.read', 'github.branches.list', 'github.pr.list'];
@@ -76,6 +78,8 @@ export interface Components {
   gh?: GhCli;
   now?: () => number;
   newId?: () => string;
+  /** The config in force after reloads; defaults to the config the engine was created with. */
+  currentConfig?: () => JarvisConfig;
 }
 
 /** Wires the kernel to its plugins. The only place that knows every package. */
@@ -110,7 +114,10 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
   }
   const hub = new Hub({
     capabilities,
-    mode: (ctx) => config.conversations.get(ctx.conversationId)?.mode ?? config.mode,
+    mode: (ctx) => {
+      const current = components.currentConfig?.() ?? config;
+      return current.conversations.get(ctx.conversationId)?.mode ?? current.mode;
+    },
     audit: (type, taskId, data) => store.audit(type, taskId, data, now()),
   });
   return new Engine({
@@ -126,11 +133,11 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
   });
 }
 
-export function createLarkChannel(config: JarvisConfig, store: Store, log: Logger): LarkChannel {
-  return new LarkChannel({
-    cli: new LarkCli({ path: config.lark.cliPath, ...(config.lark.profile === undefined ? {} : { profile: config.lark.profile }) }),
-    ownerId: config.owner.openId,
+/** The Lark channel settings that follow config reloads. */
+export function larkChannelSettings(config: JarvisConfig): LarkChannelSettings {
+  return {
     conversations: [...config.conversations.listed.keys()],
+    replyMark: config.reply.mark,
     ...(config.conversations.allP2p === null
       ? {}
       : { allP2p: { onDiscovered: (conversationId: string, name: string) => config.conversations.discover(conversationId, name) } }),
@@ -139,7 +146,14 @@ export function createLarkChannel(config: JarvisConfig, store: Store, log: Logge
       : { unnamed: { conversationIds: config.conversations.unnamed(), onNamed: (conversationId: string, name: string) => config.conversations.name(conversationId, name) } }),
     // Topic replies that @ the owner are found by search; groups only, private chats have no topics to miss.
     atMeSearch: { conversationIds: [...config.conversations.listed].filter(([, entry]) => entry.kind === 'group').map(([conversationId]) => conversationId) },
-    replyMark: config.reply.mark,
+  };
+}
+
+export function createLarkChannel(config: JarvisConfig, store: Store, log: Logger): LarkChannel {
+  return new LarkChannel({
+    cli: new LarkCli({ path: config.lark.cliPath, ...(config.lark.profile === undefined ? {} : { profile: config.lark.profile }) }),
+    ownerId: config.owner.openId,
+    ...larkChannelSettings(config),
     cursors: { get: (key) => store.getSetting(key), set: (key, value) => store.setSetting(key, value) },
     now: Date.now,
     pollIntervalMs: config.lark.pollIntervalMs,
@@ -195,6 +209,8 @@ export async function runJarvis(input: {
   signal: AbortSignal;
   tickMs?: number;
   leaseTtlMs?: number;
+  /** Watches the config file: `text` is what `config` was parsed from, `read` re-reads it each tick. */
+  reload?: { text: string; read: () => string; reconfigureChannel?: (config: JarvisConfig) => void };
 }): Promise<void> {
   const { store, log, signal } = input;
   const holder = `${process.pid}-${randomUUID()}`;
@@ -207,7 +223,23 @@ export async function runJarvis(input: {
     const port = await hubServer.start();
     workers.push(createCodexWorker(input.config, { port, server: hubServer }, log, store));
   }
-  const engine = createEngine(input.config, { store, channel: input.channel, brain: input.brain, log, workers });
+  let current = input.config;
+  const engine = createEngine(input.config, { store, channel: input.channel, brain: input.brain, log, workers, currentConfig: () => current });
+  const reload = input.reload;
+  const reloader = reload === undefined ? null : new ConfigReloader({
+    text: reload.text,
+    read: reload.read,
+    running: () => current,
+    apply: (next) => {
+      current = next;
+      engine.reconfigure(engineConfig(next));
+      reload.reconfigureChannel?.(next);
+    },
+    notify: async (title, lines, tone) => await engine.notice(title, lines, tone),
+    audit: (type, data) => store.audit(type, null, data, Date.now()),
+    log,
+  });
+  let checking = false;
   const stop = () => engine.stop();
   signal.addEventListener('abort', stop, { once: true });
   const timer = setInterval(() => {
@@ -217,6 +249,12 @@ export async function runJarvis(input: {
       return;
     }
     void engine.tick().catch((error: unknown) => log.error('tick.failed', { error: String(error) }));
+    if (reloader !== null && !checking) {
+      checking = true;
+      void reloader.check()
+        .catch((error: unknown) => log.error('config.reload_failed', { error: String(error) }))
+        .finally(() => { checking = false; });
+    }
   }, input.tickMs ?? 10_000);
   try {
     await engine.recover();

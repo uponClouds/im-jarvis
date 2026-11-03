@@ -17,14 +17,16 @@ export interface Output {
   err(line: string): void;
 }
 
-export function loadConfig(paths: Paths): JarvisConfig {
-  let text: string;
+export function readConfigText(paths: Paths): string {
   try {
-    text = readFileSync(paths.configFile, 'utf8');
+    return readFileSync(paths.configFile, 'utf8');
   } catch {
     throw new Error(`找不到配置文件 ${paths.configFile}（可参考 docs/config.example.yaml）`);
   }
-  return parseConfig(text);
+}
+
+export function loadConfig(paths: Paths): JarvisConfig {
+  return parseConfig(readConfigText(paths));
 }
 
 export function openStore(paths: Paths): Store {

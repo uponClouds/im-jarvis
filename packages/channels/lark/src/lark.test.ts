@@ -553,6 +553,34 @@ describe('LarkChannel', () => {
     expect(warnings.filter((event) => event === 'lark.chat_name_failed')).toHaveLength(2);
   });
 
+  it('polls conversations added by reconfigure from the next cycle and uses the new reply mark', async () => {
+    const { cli, calls } = fakeCli(() => ok({ items: [], has_more: false, message_id: 'om_r' }));
+    const controller = new AbortController();
+    let cycles = 0;
+    const instance = new LarkChannel({
+      cli,
+      ownerId: owner,
+      conversations: ['oc_test_dm'],
+      replyMark: 'Agent Reply',
+      cursors: { get: () => null, set: () => {} },
+      now: () => 1_000_000,
+      warn: () => {},
+      sleep: async () => {
+        cycles += 1;
+        if (cycles === 1) instance.reconfigure({ conversations: ['oc_test_group'], replyMark: '助理代回', atMeSearch: { conversationIds: ['oc_test_group'] } });
+        if (cycles >= 2) controller.abort();
+      },
+    });
+    await instance.events(controller.signal)[Symbol.asyncIterator]().next();
+    const polled = calls
+      .filter((call) => call.includes('/open-apis/im/v1/messages'))
+      .map((call) => (JSON.parse(call[call.indexOf('--params') + 1] ?? '{}') as { container_id?: string }).container_id);
+    expect(polled).toEqual(['oc_test_dm', 'oc_test_group']);
+    expect(calls.some((call) => call.includes('+messages-search'))).toBe(true);
+    await instance.reply({ conversationId: 'oc_test_group', text: '好的', idempotencyKey: 'k', signal });
+    expect(calls.at(-1)?.join(' ')).toContain('助理代回');
+  });
+
   it('backs off reconnecting a failing event stream and logs the reason with the next delay', async () => {
     const delays: number[] = [];
     const warnings: Record<string, unknown>[] = [];

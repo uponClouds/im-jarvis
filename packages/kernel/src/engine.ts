@@ -142,7 +142,7 @@ function preview(messages: readonly Message[]): string {
  * decides what is sent, asked or dropped (R1).
  */
 export class Engine {
-  readonly #d: EngineDeps;
+  #d: EngineDeps;
   readonly #runner: KeyedRunner;
   readonly #abort = new AbortController();
   readonly #workerRuns = new Map<string, { controller: AbortController; done: Promise<void> }>();
@@ -154,6 +154,24 @@ export class Engine {
       (conversationId) => this.#runConversation(conversationId),
       (conversationId, error) => deps.log.error('conversation.failed', { conversationId, error: String(error) }),
     );
+  }
+
+  get config(): EngineConfig {
+    return this.#d.config;
+  }
+
+  /**
+   * Swaps in a reloaded config. Work already running keeps the config it
+   * started with; everything after uses the new one.
+   */
+  reconfigure(config: EngineConfig): void {
+    this.#d = { ...this.#d, config };
+    this.schedule();
+  }
+
+  /** Sends the owner a plain notice card (one section per line). */
+  async notice(title: string, lines: readonly string[], tone: OwnerCard['tone'] = 'info'): Promise<void> {
+    await this.#notify(title, lines.map((text) => ({ text })), tone);
   }
 
   get signal(): AbortSignal {
