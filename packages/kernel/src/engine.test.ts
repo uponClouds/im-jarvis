@@ -391,6 +391,15 @@ describe('Engine owner requests', () => {
 });
 
 describe('Engine follow-up reminders', () => {
+  it('sends reminders for real-length IDs within the channel key limit', async () => {
+    const t = setup([]);
+    t.store.insertFollowUp({ id: '9a1148c7-0000-4000-8000-000000000000', taskId: null, what: '下班', dueAt: 1_793_710_800_000, nonce: 'n1', createdAt: 1 });
+    t.advance(1_793_710_800_000);
+    await t.engine.tick();
+    expect(t.channel.cards.map((c) => c.card.title)).toContain('提醒 · 下班');
+    expect(t.store.getFollowUp('9a1148c7-0000-4000-8000-000000000000')?.remindedAt).not.toBeNull();
+  });
+
   it('reminds once when due, not while paused, and handles done, snooze and dismiss', async () => {
     const t = setup([]);
     t.store.insertFollowUp({ id: 'f1', taskId: null, what: '跟进 CI 迁移', dueAt: 20_000, nonce: 'n1', createdAt: 1 });

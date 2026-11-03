@@ -598,7 +598,8 @@ export class Engine {
       try {
         const sent = await this.#d.channel.sendOwnerCard({
           card: buildFollowUpCard({ what: followUp.what ?? '（内容已过保留期）', dueAt: followUp.dueAt, nonce: followUp.nonce }, this.#timeZone),
-          idempotencyKey: `follow-up-${followUp.id}-${followUp.dueAt}`,
+          // Same key for retries of this reminder, a new one after a snooze; Lark allows at most 50 characters.
+          idempotencyKey: `fu-${hashOf({ followUp: followUp.id, dueAt: followUp.dueAt }).slice(0, 40)}`,
           signal: this.#abort.signal,
         });
         store.markFollowUpReminded(followUp.id, sent.messageId, this.#d.now());

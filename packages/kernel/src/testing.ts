@@ -28,6 +28,13 @@ export interface SentReply {
 }
 
 /** In-memory channel that records everything Jarvis sends. */
+/** Lark (lark-cli) refuses idempotency keys longer than this; the fake enforces it so tests catch it. */
+export const maxIdempotencyKeyLength = 50;
+
+function checkKey(key: string): void {
+  if (key.length > maxIdempotencyKeyLength) throw new Error(`idempotency key exceeds ${maxIdempotencyKeyLength} characters (got ${key.length})`);
+}
+
 export class FakeChannel implements Channel {
   readonly replies: SentReply[] = [];
   readonly cards: { messageId: string; card: OwnerCard }[] = [];
@@ -42,6 +49,7 @@ export class FakeChannel implements Channel {
   }
 
   async reply(input: { conversationId: string; text: string; replyToMessageId?: string; inThread?: boolean; idempotencyKey: string }) {
+    checkKey(input.idempotencyKey);
     if (this.replyError !== null) throw this.replyError;
     this.replies.push({
       conversationId: input.conversationId,
@@ -54,11 +62,13 @@ export class FakeChannel implements Channel {
   }
 
   async replyToOwner(input: { text: string; replyToMessageId: string; idempotencyKey: string }) {
+    checkKey(input.idempotencyKey);
     this.ownerReplies.push({ text: input.text, replyToMessageId: input.replyToMessageId, idempotencyKey: input.idempotencyKey });
     return { messageId: `om_owner_reply_${this.ownerReplies.length}` };
   }
 
-  async sendOwnerCard(input: { card: OwnerCard }) {
+  async sendOwnerCard(input: { card: OwnerCard; idempotencyKey: string }) {
+    checkKey(input.idempotencyKey);
     this.#counter += 1;
     const messageId = `om_card_${this.#counter}`;
     this.cards.push({ messageId, card: input.card });
