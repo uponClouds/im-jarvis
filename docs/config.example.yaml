@@ -51,6 +51,11 @@ reply:
 
 retention_days: 7
 
+# 本地日志：每天一个文件 jarvis-YYYY-MM-DD.log（JSON 行，已去掉消息正文和令牌），终端照常输出。
+log:
+  # dir: /Users/example/Library/Logs/im-jarvis   # 可选，绝对路径；默认 ~/.local/state/im-jarvis/logs
+  retention_days: 7                # 超过这么多天的日志文件自动删除（启动时和每天第一次写入时）
+
 groups:
   follow_up_minutes: 15            # 有人找过你后，他在同一话题里这么久内的补充（未 @ 别人）也算找你
   debounce_seconds: 30             # 群里最后一条找你的消息过去这么久才开始处理，连发的几条一起看

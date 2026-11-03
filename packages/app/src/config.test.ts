@@ -56,6 +56,13 @@ conversations:
     expect(() => parseConfig(minimal.replace('name: 主人', 'name: 主人\n  time_zone: Mars/Olympus'))).toThrow(/owner.time_zone/);
   });
 
+  it('reads the log directory and retention, defaulting to the state directory', () => {
+    expect(parseConfig(minimal).log).toEqual({ dir: null, retentionDays: 7 });
+    expect(parseConfig(`${minimal}\nlog: { dir: /var/tmp/jarvis-logs, retention_days: 3 }\n`).log).toEqual({ dir: '/var/tmp/jarvis-logs', retentionDays: 3 });
+    expect(() => parseConfig(`${minimal}\nlog: { dir: relative/logs }\n`)).toThrow(/log.dir/);
+    expect(() => parseConfig(`${minimal}\nlog: { retention_days: 0 }\n`)).toThrow(/log.retention_days/);
+  });
+
   it('keeps Codex and GitHub off unless configured', () => {
     const config = parseConfig(minimal);
     expect(config.codex).toMatchObject({ enabled: false, binary: 'codex', authFile: null, allowFakeIp: false, egressHosts: null });

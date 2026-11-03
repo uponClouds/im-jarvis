@@ -41,6 +41,7 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
     ['lark', running.lark, next.lark],
     ['workers.codex', running.codex, next.codex],
     ['github', running.github, next.github],
+    ['log', running.log, next.log],
   ];
   const changed = (entries: [string, unknown, unknown][]) => entries.filter(([, a, b]) => !same(a, b)).map(([path]) => path);
   return { live: changed(live), restart: changed(restart) };
@@ -55,6 +56,7 @@ function withRunningRestartSettings(running: JarvisConfig, next: JarvisConfig): 
     lark: running.lark,
     codex: running.codex,
     github: running.github,
+    log: running.log,
   };
 }
 

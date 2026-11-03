@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { controlCommand, doctorCommand, loadConfig, openStore, readConfigText, pauseCommand, resolveCommand, resumeCommand, selftestCommand, statusCommand } from './commands.ts';
 import type { Output } from './commands.ts';
-import { createLogger } from './log.ts';
+import { createFileLogSink, createLogger } from './log.ts';
 import { resolvePaths } from './paths.ts';
 import { parseConfig } from './config.ts';
 import { createBrain, createLarkChannel, larkChannelSettings, runJarvis } from './runtime.ts';
@@ -26,7 +27,12 @@ export async function main(argv: string[], output: Output): Promise<number> {
       const text = readConfigText(paths);
       const config = parseConfig(text);
       const store = openStore(paths);
-      const log = createLogger();
+      // Terminal and daily files alike; both get the same redacted lines.
+      const files = createFileLogSink({ dir: config.log.dir ?? join(paths.stateDir, 'logs'), retentionDays: config.log.retentionDays });
+      const log = createLogger((line) => {
+        process.stderr.write(`${line}\n`);
+        files.write(line);
+      });
       const controller = new AbortController();
       const stop = () => controller.abort();
       process.once('SIGINT', stop);

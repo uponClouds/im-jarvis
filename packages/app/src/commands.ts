@@ -151,6 +151,7 @@ export async function doctorCommand(paths: Paths, output: Output): Promise<numbe
       check(false, `大脑模型 ${config.brain.model}`, String(error instanceof Error ? error.message : error));
     }
     check(await commandWorks(config.lark.cliPath, ['--version']), `lark-cli（${config.lark.cliPath}）`, '找不到 lark-cli');
+    check(true, `日志 ${config.log.dir ?? join(paths.stateDir, 'logs')}（保留 ${config.log.retentionDays} 天）`);
     if (config.codex.enabled) {
       const codex = findExecutable(config.codex.binary);
       const version = codex === null ? null : await commandOutput(codex, ['--version']);

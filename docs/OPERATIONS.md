@@ -131,13 +131,24 @@ Jarvis 遇到需要看代码的问题时，可以把它交给 Codex 在沙箱里
 - Jarvis 需要先知道这个私聊：你给 Bot 发第一条消息，或 Jarvis 给你发过任意一张卡片后即可。
 - 私聊按 Bot 身份每轮读取一次补漏，Bot 事件只用于提速；读取失败会出现在 `lark.poll_failed` 里。
 
+## 日志
+
+`pnpm jarvis run` 的日志同时写到终端和本地文件，每天一个：`jarvis-YYYY-MM-DD.log`，默认在
+`~/.local/state/im-jarvis/logs`，可用 `log.dir`（绝对路径）改位置；`pnpm jarvis doctor` 会显示实际位置。
+
+- 内容与终端相同：JSON 行，经 `redact()` 去掉消息正文与令牌。目录 0700，文件 0600。
+- 超过 `log.retention_days`（默认 7 天）的文件在启动时和每天第一次写入时删除；只删 `jarvis-<日期>.log`，
+  目录里的其他文件不动。
+- 写文件失败（磁盘满、目录不可写）时在终端提示一次，Jarvis 照常运行。
+- 找问题时常用：`grep codex.turn_failed ~/.local/state/im-jarvis/logs/jarvis-*.log`。
+
 ## 修改配置（无需重启）
 
 `pnpm jarvis run` 运行期间，Jarvis 每 10 秒检查一次 `~/.config/im-jarvis/config.yaml`，内容变了就重新读取：
 
 - **立即生效**：`mode`、`conversations`、`report_all_decisions`、`reply.*`、`groups.*`、`retention_days`、
   `owner.name`、`owner.aliases`、`owner.time_zone`。已经在处理中的请求按旧配置走完，之后的按新配置。
-- **需重启才生效**：`owner.open_id`、`owner.profile`、`brain.*`、`lark.*`、`workers.*`、`github.*`。
+- **需重启才生效**：`owner.open_id`、`owner.profile`、`brain.*`、`lark.*`、`workers.*`、`github.*`、`log.*`。
   改了这些时 Jarvis 继续用旧值，并在通知里列出需要重启的项。
 - **文件有误**：Jarvis 继续用当前配置，Bot 私聊你一张「配置未生效」卡片，附上错误。同一版错误只提醒一次，
   改对之后自动生效。
