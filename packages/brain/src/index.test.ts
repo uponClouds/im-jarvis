@@ -41,6 +41,8 @@ function ownerInput(): OwnerTaskInput {
     workers: [],
     repos: [],
     canDelegate: false,
+    now: '2026-11-03 14:00 周二（Asia/Shanghai，GMT+08:00）',
+    followUps: [{ id: 'f1', what: '跟进 CI 迁移', due: '11月4日 周三 15:00' }],
     contextIncomplete: false,
     capabilities: { capabilities: [], invoke: async () => ({ status: 'denied', reason: 'x' }) },
     signal: new AbortController().signal,
@@ -48,6 +50,22 @@ function ownerInput(): OwnerTaskInput {
 }
 
 describe('PiBrain owner mode', () => {
+  it('records and cancels follow-ups, seeing the current time and the open ones', async () => {
+    const { faux, brain } = harness();
+    let request = '';
+    faux.setResponses([
+      (context) => {
+        request = JSON.stringify(context);
+        return fauxAssistantMessage([fauxToolCall('add_follow_up', { what: '跟进 CI 迁移', due_at: '2026-11-04T15:00:00+08:00', summary: 's' })], { stopReason: 'toolUse' });
+      },
+      fauxAssistantMessage([fauxToolCall('cancel_follow_up', { follow_up_id: 'f1', summary: 's' })], { stopReason: 'toolUse' }),
+    ]);
+    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'add_follow_up', what: '跟进 CI 迁移', dueAt: '2026-11-04T15:00:00+08:00', summary: 's' });
+    expect(request).toContain('2026-11-03 14:00 周二');
+    expect(request).toContain('[f1] 11月4日 周三 15:00 跟进 CI 迁移');
+    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'cancel_follow_up', followUpId: 'f1', summary: 's' });
+  });
+
   it('drafts messages for colleagues and delegates when allowed, passing reports along', async () => {
     const { faux, brain } = harness();
     let request = '';

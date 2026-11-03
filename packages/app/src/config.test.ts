@@ -50,6 +50,12 @@ conversations:
     expect(() => parseConfig(`${minimal}\ngroups: { debounce_seconds: 9999 }\n`)).toThrow(/groups.debounce_seconds/);
   });
 
+  it('reads the owner time zone, leaving it unset to use this machine\'s', () => {
+    expect(parseConfig(minimal).owner.timeZone).toBeNull();
+    expect(parseConfig(minimal.replace('name: 主人', 'name: 主人\n  time_zone: Asia/Shanghai')).owner.timeZone).toBe('Asia/Shanghai');
+    expect(() => parseConfig(minimal.replace('name: 主人', 'name: 主人\n  time_zone: Mars/Olympus'))).toThrow(/owner.time_zone/);
+  });
+
   it('keeps Codex and GitHub off unless configured', () => {
     const config = parseConfig(minimal);
     expect(config.codex).toMatchObject({ enabled: false, binary: 'codex', authFile: null, allowFakeIp: false, egressHosts: null });

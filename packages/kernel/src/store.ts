@@ -183,7 +183,56 @@ const migrations: readonly string[] = [
     created_at INTEGER NOT NULL
   );
   `,
+  `
+  CREATE TABLE follow_ups (
+    id TEXT PRIMARY KEY,
+    task_id TEXT REFERENCES tasks (id),
+    what TEXT,
+    due_at INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    nonce TEXT NOT NULL,
+    card_message_id TEXT,
+    reminded_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX follow_ups_due ON follow_ups (state, due_at);
+  CREATE INDEX follow_ups_card ON follow_ups (card_message_id);
+  `,
 ];
+
+export type FollowUpState = 'open' | 'done' | 'cancelled';
+
+export interface FollowUpRecord {
+  id: string;
+  taskId: string | null;
+  /** Null once purged by retention. */
+  what: string | null;
+  dueAt: number;
+  state: FollowUpState;
+  /** Bound to the current reminder card; replaced on snooze so older cards stop working. */
+  nonce: string;
+  cardMessageId: string | null;
+  remindedAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+function toFollowUp(row: Row): FollowUpRecord {
+  const remindedAt = row.reminded_at;
+  return {
+    id: str(row, 'id'),
+    taskId: strOrNull(row, 'task_id'),
+    what: strOrNull(row, 'what'),
+    dueAt: num(row, 'due_at'),
+    state: str(row, 'state') as FollowUpState,
+    nonce: str(row, 'nonce'),
+    cardMessageId: strOrNull(row, 'card_message_id'),
+    remindedAt: typeof remindedAt === 'number' ? remindedAt : null,
+    createdAt: num(row, 'created_at'),
+    updatedAt: num(row, 'updated_at'),
+  };
+}
 
 export type WorkerRunStatus = 'running' | 'succeeded' | 'failed';
 
@@ -499,6 +548,60 @@ export class Store {
     ).map((row) => str(row, 'conversation_id'));
   }
 
+  // -- follow-ups ------------------------------------------------------------
+
+  insertFollowUp(record: { id: string; taskId: string | null; what: string; dueAt: number; nonce: string; createdAt: number }): void {
+    this.#run(
+      "INSERT INTO follow_ups (id, task_id, what, due_at, state, nonce, created_at, updated_at) VALUES (?, ?, ?, ?, 'open', ?, ?, ?)",
+      record.id,
+      record.taskId,
+      record.what,
+      record.dueAt,
+      record.nonce,
+      record.createdAt,
+      record.createdAt,
+    );
+  }
+
+  getFollowUp(id: string): FollowUpRecord | null {
+    const row = this.#get('SELECT * FROM follow_ups WHERE id = ?', id);
+    return row === undefined ? null : toFollowUp(row);
+  }
+
+  followUpByCard(cardMessageId: string): FollowUpRecord | null {
+    const row = this.#get('SELECT * FROM follow_ups WHERE card_message_id = ?', cardMessageId);
+    return row === undefined ? null : toFollowUp(row);
+  }
+
+  openFollowUps(): FollowUpRecord[] {
+    return this.#all("SELECT * FROM follow_ups WHERE state = 'open' ORDER BY due_at ASC, id ASC").map(toFollowUp);
+  }
+
+  /** Open follow-ups that are due and have no reminder card out yet. */
+  dueFollowUps(now: number): FollowUpRecord[] {
+    return this.#all("SELECT * FROM follow_ups WHERE state = 'open' AND reminded_at IS NULL AND due_at <= ? ORDER BY due_at ASC, id ASC", now).map(toFollowUp);
+  }
+
+  markFollowUpReminded(id: string, cardMessageId: string, now: number): void {
+    this.#run('UPDATE follow_ups SET card_message_id = ?, reminded_at = ?, updated_at = ? WHERE id = ?', cardMessageId, now, now, id);
+  }
+
+  /** Closes an open follow-up; false if it was not open. */
+  resolveFollowUp(id: string, state: Exclude<FollowUpState, 'open'>, now: number): boolean {
+    return this.#run("UPDATE follow_ups SET state = ?, updated_at = ? WHERE id = ? AND state = 'open'", state, now, id) === 1;
+  }
+
+  /** Moves an open follow-up to a new time with a new nonce, so the old card stops working. */
+  snoozeFollowUp(id: string, dueAt: number, nonce: string, now: number): boolean {
+    return this.#run(
+      "UPDATE follow_ups SET due_at = ?, nonce = ?, reminded_at = NULL, updated_at = ? WHERE id = ? AND state = 'open'",
+      dueAt,
+      nonce,
+      now,
+      id,
+    ) === 1;
+  }
+
   isRequestMessage(id: string): boolean {
     return this.#get('SELECT 1 AS hit FROM messages WHERE id = ? AND is_request = 1', id) !== undefined;
   }
@@ -746,6 +849,7 @@ export class Store {
       this.#run("UPDATE tasks SET owner_notes = '[]' WHERE updated_at < ? AND state IN ('done', 'failed')", cutoff);
       this.#run("UPDATE worker_runs SET brief = NULL, report = NULL, error = NULL WHERE created_at < ? AND status != 'running'", cutoff);
       this.#run('UPDATE changes SET payload = NULL WHERE created_at < ?', cutoff);
+      this.#run("UPDATE follow_ups SET what = NULL WHERE updated_at < ? AND state != 'open'", cutoff);
       this.#run('DELETE FROM processed_events WHERE at < ?', cutoff);
     });
   }

@@ -277,6 +277,10 @@ export interface OwnerTaskInput {
   workers: { name: string; description: string }[];
   repos: string[];
   canDelegate: boolean;
+  /** The owner's local time and zone, for writing due times. */
+  now: string;
+  /** Open follow-ups, so the owner can ask about or cancel them. */
+  followUps: { id: string; what: string; due: string }[];
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;
@@ -287,6 +291,9 @@ export type OwnerDecision =
   /** A message for a watched conversation, sent as the owner only after the owner approves the card. */
   | { kind: 'propose_message'; conversation: string; text: string; summary: string }
   | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string }
+  /** `dueAt`: ISO 8601 with offset, as the brain wrote it; the kernel validates it. */
+  | { kind: 'add_follow_up'; what: string; dueAt: string; summary: string }
+  | { kind: 'cancel_follow_up'; followUpId: string; summary: string }
   | { kind: 'ignore'; summary: string };
 
 export interface Brain {

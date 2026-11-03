@@ -121,6 +121,11 @@ workers: { codex: { enabled: true } }
     expect(engineConfig(config).workerGrants).toEqual({ codex: [] });
   });
 
+  it('passes the configured time zone to the engine, and none when unset', () => {
+    expect(engineConfig(config)).not.toHaveProperty('timeZone');
+    expect(engineConfig(parseConfig('owner: { open_id: ou_test_owner, name: 主人, time_zone: Asia/Tokyo }')).timeZone).toBe('Asia/Tokyo');
+  });
+
   it('finds executables on PATH', () => {
     expect(findExecutable('sh', { PATH: '/usr/bin:/bin' })).toMatch(/\/sh$/u);
     expect(findExecutable('jarvis-no-such-binary', { PATH: '/usr/bin' })).toBeNull();

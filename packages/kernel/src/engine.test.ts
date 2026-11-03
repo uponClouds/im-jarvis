@@ -314,6 +314,32 @@ describe('Engine owner requests', () => {
     expect(t.channel.ownerReplies.map((reply) => reply.text)).toEqual(['查到了：空指针在 src/a.ts:12']);
   });
 
+  it('records a follow-up the owner asked for and confirms the stored time', async () => {
+    const t = ownerSetup([
+      { kind: 'add_follow_up', what: '跟进测试群的 CI 迁移', dueAt: new Date(10_000 + 3_600_000).toISOString(), summary: 's' },
+      { kind: 'add_follow_up', what: '太早了', dueAt: new Date(10_000).toISOString(), summary: 's' },
+    ]);
+    await t.send('om_o1', { text: '一小时后提醒我跟进 CI 迁移', createdAt: 9_000 });
+    await t.send('om_o2', { text: '现在就提醒我' });
+    expect(t.store.openFollowUps().map((f) => [f.what, f.dueAt])).toEqual([['跟进测试群的 CI 迁移', 3_610_000]]);
+    expect(t.channel.ownerReplies.map((reply) => reply.text)).toEqual([
+      expect.stringMatching(/^已记下，.+ 提醒你：跟进测试群的 CI 迁移$/u),
+      '没有记下提醒：时间已过或离现在不到 1 分钟。',
+    ]);
+    expect(t.brain.inputs[1]?.followUps).toEqual([{ id: expect.any(String) as unknown, what: '跟进测试群的 CI 迁移', due: expect.any(String) as unknown }]);
+    expect(t.brain.inputs[0]?.now).toMatch(/^\d{4}-\d\d-\d\d \d\d:\d\d /u);
+  });
+
+  it('cancels a follow-up by id, and says so when there is none', async () => {
+    const t = ownerSetup([]);
+    t.store.insertFollowUp({ id: 'f1', taskId: null, what: '跟进 CI', dueAt: 99_000_000, nonce: 'n1', createdAt: 1 });
+    t.brain.decisions.push({ kind: 'cancel_follow_up', followUpId: 'f1', summary: 's' }, { kind: 'cancel_follow_up', followUpId: 'f1', summary: 's' });
+    await t.send('om_o1', { text: '那个 CI 的提醒取消吧', createdAt: 9_000 });
+    await t.send('om_o2', { text: '再取消一次' });
+    expect(t.store.getFollowUp('f1')?.state).toBe('cancelled');
+    expect(t.channel.ownerReplies.map((reply) => reply.text)).toEqual(['已取消提醒：跟进 CI', '没有找到这条待办，可能已经完成或取消了。']);
+  });
+
   it('answers the owner through the bot with an idempotency key bound to the task', async () => {
     const t = ownerSetup([{ kind: 'respond', text: '测试群今天在讨论发版时间。', summary: '总结群聊' }]);
     await t.send('om_o1', { text: '测试群今天在聊什么？' });
@@ -361,6 +387,43 @@ describe('Engine owner requests', () => {
     expect(t.channel.ownerReplies).toEqual([]);
     expect(t.channel.cards.at(-1)?.card).toMatchObject({ title: 'Jarvis 处理失败 · 你的请求', tone: 'danger' });
     expect(t.store.getTask('o1')).toMatchObject({ state: 'failed', outcome: 'brain_failed' });
+  });
+});
+
+describe('Engine follow-up reminders', () => {
+  it('reminds once when due, not while paused, and handles done, snooze and dismiss', async () => {
+    const t = setup([]);
+    t.store.insertFollowUp({ id: 'f1', taskId: null, what: '跟进 CI 迁移', dueAt: 20_000, nonce: 'n1', createdAt: 1 });
+    t.store.insertFollowUp({ id: 'f2', taskId: null, what: '回复同事乙', dueAt: 20_000, nonce: 'n2', createdAt: 1 });
+    await t.engine.tick();
+    expect(t.channel.cards.filter((c) => c.card.title.startsWith('提醒'))).toEqual([]);
+    t.advance(10_000);
+    pause(t.store, 20_000);
+    await t.engine.tick();
+    expect(t.channel.cards.filter((c) => c.card.title.startsWith('提醒'))).toEqual([]);
+    resume(t.store, 20_000);
+    await t.engine.tick();
+    await t.engine.tick();
+    const reminders = t.channel.cards.filter((c) => c.card.title.startsWith('提醒'));
+    expect(reminders.map((c) => c.card.title)).toEqual(['提醒 · 跟进 CI 迁移', '提醒 · 回复同事乙']);
+
+    const cardIndex = (title: string) => t.channel.cards.findIndex((c) => c.card.title === title);
+    await t.click(cardIndex('提醒 · 跟进 CI 迁移'), 1);
+    expect(t.store.getFollowUp('f1')).toMatchObject({ state: 'open', dueAt: 20_000 + 3_600_000 });
+    expect(t.channel.updates.at(-1)?.card.footnote).toContain('延后到');
+    await t.click(cardIndex('提醒 · 跟进 CI 迁移'), 0);
+    expect(t.store.getFollowUp('f1')?.state).toBe('open');
+    t.advance(3_600_000);
+    await t.engine.tick();
+    expect(t.channel.cards.filter((c) => c.card.title === '提醒 · 跟进 CI 迁移')).toHaveLength(2);
+    await t.click(t.channel.cards.length - 1, 0);
+    expect(t.store.getFollowUp('f1')?.state).toBe('done');
+
+    await t.click(cardIndex('提醒 · 回复同事乙'), 2, { operatorId: 'ou_test_colleague' });
+    expect(t.store.getFollowUp('f2')?.state).toBe('open');
+    await t.click(cardIndex('提醒 · 回复同事乙'), 2);
+    expect(t.store.getFollowUp('f2')?.state).toBe('cancelled');
+    expect(t.store.auditLog().map((entry) => entry.type)).toEqual(expect.arrayContaining(['follow_up.reminded', 'follow_up.snoozed', 'follow_up.done', 'follow_up.dismissed', 'card.rejected']));
   });
 });
 

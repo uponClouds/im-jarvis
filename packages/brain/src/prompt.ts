@@ -102,6 +102,9 @@ export function ownerSystemPrompt(owner: OwnerTaskInput['owner'], profile: strin
     '  起草后不用再另外答复。只能发到监听会话，按会话名称指定。',
     '- `delegate`（仅在可用时出现）：需要看代码、查 issue 或深入排查时，委派给专业助手；它完成后你会带着报告被再次唤醒，',
     '  再用 `respond_to_owner` 把结论告诉主人。主人明确要求修复且给了仓库时可用 fix 模式（会开 Draft PR）。',
+    '- `add_follow_up`：主人要你到时提醒他时，记下待办。按 <now> 换算出具体时间，写成带时区偏移的 ISO 8601；',
+    '  「明天下午」这类说法没有具体钟点时取常见时间（下午 15:00、上午 10:00、晚上 20:00）。系统会按存下的时间向主人确认，不用再答复。',
+    '- `cancel_follow_up`：主人要取消某条待办时，按 <follow_ups> 里的编号取消。问「有哪些待办」时用 `respond_to_owner` 列出来。',
     '- `ignore`：不需要答复（例如主人只是道谢、说「好的」）。',
     '需要事实时先用只读工具查证：`im_conversations_list` 看有哪些监听会话，`im_conversation_read` 按会话名读记录，',
     '`jarvis_status` 看 Jarvis 自己的状态（是否暂停、待审批、结果不明的任务），有 GitHub 工具时用它查仓库、分支、PR、issue。',
@@ -134,6 +137,12 @@ function ownerLine(message: ContextMessage): string {
 export function ownerUserPrompt(input: OwnerTaskInput): string {
   const kind = (value: 'p2p' | 'group') => (value === 'p2p' ? '私聊' : '群聊');
   const parts = [
+    `<now>${input.now}</now>`,
+    '',
+    '<follow_ups>（还没完成的待办）',
+    ...(input.followUps.length === 0 ? ['（无）'] : input.followUps.map((followUp) => `[${followUp.id}] ${followUp.due} ${followUp.what}`)),
+    '</follow_ups>',
+    '',
     '<conversations>（你能查看的监听会话）',
     ...(input.conversations.length === 0 ? ['（无）'] : input.conversations.map((conversation) => `- ${conversation.name}（${kind(conversation.kind)}）`)),
     '</conversations>',

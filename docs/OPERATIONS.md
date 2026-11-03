@@ -123,6 +123,10 @@ Jarvis 遇到需要看代码的问题时，可以把它交给 Codex 在沙箱里
   发出，`auto` 模式也一样。只能发到监听的会话；卡片批准后不能被改投到别的会话。含密钥等禁止项的草稿直接拦截。
 - 让它委派 Codex（「让 Codex 看下 example/app 的登录崩溃」）：和同事触发的委派一样先通知「已委派」，
   报告回来后在私聊里告诉你结论；修复模式照常开 Draft PR，转 Ready 仍需你审批。
+- 让它提醒你（「明天下午 3 点提醒我跟进 CI 迁移」）：Jarvis 回复「已记下，11月4日 周三 15:00 提醒你：…」，
+  以这里写的时间为准。到点 Bot 发提醒卡片，可点「已完成」「延后 1 小时」「不再提醒」；也可以在私聊里问
+  「我有哪些待办」或让它取消某条。最长 30 天。时区取配置里的 `owner.time_zone`，没写就用本机时区。
+  暂停期间不提醒，恢复后补发。
 - 不改配置、不替你审批。暂停时不处理，恢复后补上。
 - Jarvis 需要先知道这个私聊：你给 Bot 发第一条消息，或 Jarvis 给你发过任意一张卡片后即可。
 - 私聊按 Bot 身份每轮读取一次补漏，Bot 事件只用于提速；读取失败会出现在 `lark.poll_failed` 里。
@@ -132,7 +136,7 @@ Jarvis 遇到需要看代码的问题时，可以把它交给 Codex 在沙箱里
 `pnpm jarvis run` 运行期间，Jarvis 每 10 秒检查一次 `~/.config/im-jarvis/config.yaml`，内容变了就重新读取：
 
 - **立即生效**：`mode`、`conversations`、`report_all_decisions`、`reply.*`、`groups.*`、`retention_days`、
-  `owner.name`、`owner.aliases`。已经在处理中的请求按旧配置走完，之后的按新配置。
+  `owner.name`、`owner.aliases`、`owner.time_zone`。已经在处理中的请求按旧配置走完，之后的按新配置。
 - **需重启才生效**：`owner.open_id`、`owner.profile`、`brain.*`、`lark.*`、`workers.*`、`github.*`。
   改了这些时 Jarvis 继续用旧值，并在通知里列出需要重启的项。
 - **文件有误**：Jarvis 继续用当前配置，Bot 私聊你一张「配置未生效」卡片，附上错误。同一版错误只提醒一次，

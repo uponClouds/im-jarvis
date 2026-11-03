@@ -178,7 +178,8 @@ Agent，把需要主人判断的事交给主人，并在授权范围内以主人
 - **主人模式**：处理主人任务（见第 4 节）时换一套提示与工具。主人的话是指令，其中转发、
   引用、粘贴的内容仍是数据。决策工具为 `respond_to_owner(text)`（经 Bot 回复主人）、
   `propose_message(conversation, text)`（起草发往某个监听会话的消息，见第 4 节）、`delegate`
-  （与回复同事时相同，报告回来后再答复主人）与 `ignore`；只读能力额外包括 `im.conversations.list`、`im.conversation.read`（按会话名读
+  （与回复同事时相同，报告回来后再答复主人）、`add_follow_up(what, due_at)` / `cancel_follow_up(id)`
+  （待办提醒，见下）与 `ignore`；只读能力额外包括 `im.conversations.list`、`im.conversation.read`（按会话名读
   任一监听会话）与 `jarvis.status`（运行状态、待审批、结果不明的任务）。读到的跨会话内容
   只回给主人本人。
 
@@ -353,6 +354,9 @@ packages/
   运行状态与 GitHub 只读能力后，经 Bot 答复。主人私聊按 Bot 身份轮询补漏，事件只做唤醒。
 - **P2**（已完成）：以主人身份起草发给监听会话的消息（回复审批卡片，哈希绑定目标会话）、
   委派 Codex（排查或修复，报告回来后经 Bot 答复主人）。
-- **P3**：提醒与待办（follow-up）。
+- **P3**（已完成）：提醒与待办。主人在私聊里交代的事记入 `follow_ups` 表；Kernel 校验时间
+  （1 分钟后至 30 天内）并按存下的时间回复确认；时区取 `owner.time_zone`，未配置时用本机时区。`tick()` 到点经 Bot 发提醒卡片（「已完成 / 延后 1 小时
+  / 不再提醒」），按钮只认主人本人且绑定当前 nonce，延后会换 nonce 使旧卡片失效；`paused` 时不发，
+  恢复后补发；重发用同一幂等键。从同事消息自动识别待办留待之后。
 
 **之后**：更多 IM、更多 Worker、知识库、定期摘要、评测集与回放。

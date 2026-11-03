@@ -5,6 +5,7 @@ owner:
   open_id: ou_example_owner        # 你的 Lark open_id
   name: 主人
   aliases: [老板]                  # 同事对你的其他称呼，帮助判断「是不是在说我」
+  # time_zone: Asia/Shanghai       # 可选：提醒时间用的时区（IANA 名称）；不写就用本机时区
   profile: |                       # 可选：你的团队、负责的事、说话风格，供大脑参考
     负责支付后端与发布流程。回复简短直接。
 

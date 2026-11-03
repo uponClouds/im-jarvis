@@ -35,7 +35,7 @@ describe('configChanges', () => {
   it('separates settings that apply live from those that need a restart', () => {
     const before = parseConfig(base);
     const after = parseConfig(`
-owner: { open_id: ou_test_owner, name: 主人, aliases: [老板], profile: 后端负责人 }
+owner: { open_id: ou_test_owner, name: 主人, aliases: [老板], profile: 后端负责人, time_zone: Asia/Tokyo }
 mode: auto
 reply: { mark: 助理代回 }
 groups: { debounce_seconds: 10 }
@@ -46,7 +46,7 @@ conversations:
   - { id: oc_test_dm, kind: p2p, name: 与同事甲的私聊 }
 `);
     expect(configChanges(before, after)).toEqual({
-      live: ['owner.aliases', 'mode', 'conversations', 'reply.mark', 'groups'],
+      live: ['owner.aliases', 'owner.time_zone', 'mode', 'conversations', 'reply.mark', 'groups'],
       restart: ['owner.profile', 'lark', 'github'],
     });
     expect(configChanges(before, parseConfig(base))).toEqual({ live: [], restart: [] });

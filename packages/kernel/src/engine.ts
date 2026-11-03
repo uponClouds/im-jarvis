@@ -15,11 +15,12 @@ import type { ConversationLabel } from './approval.ts';
 import { hashOf } from './canonical.ts';
 import { buildContext } from './context.ts';
 import { findConversation } from './conversations.ts';
+import { buildFollowUpCard, formatLocalTime, localNow, parseDueAt, snoozeMs } from './followups.ts';
 import type { ConversationDirectory } from './conversations.ts';
 import { assessReply, decideReply, sanitizeDraft } from './policy.ts';
 import { KeyedRunner } from './queue.ts';
 import { redact } from './redact.ts';
-import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, ReplyPayload, Store, TaskRecord } from './store.ts';
+import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, FollowUpRecord, ReplyPayload, Store, TaskRecord } from './store.ts';
 import {
   DeliveryRejectedError,
 } from './types.ts';
@@ -77,6 +78,8 @@ export interface EngineConfig {
   groupFollowUpMs?: number;
   /** A group conversation is handled once its newest request is this old (default 0: at once). */
   groupDebounceMs?: number;
+  /** The owner's time zone for follow-up times (default: this machine's). */
+  timeZone?: string;
   /** Capabilities for owner tasks (the owner's private chat with the bot); never granted to colleague tasks. */
   ownerGrant?: readonly string[];
   concurrency: number;
@@ -337,6 +340,7 @@ export class Engine {
       }
     }
     for (const approval of store.unsyncedApprovals()) await this.#syncCard(approval);
+    await this.#remindFollowUps(now);
     // The kill switch may have been flipped from the CLI: stop running workers too.
     if (isPaused(store)) for (const run of this.#workerRuns.values()) run.controller.abort();
     await this.syncControlCard();
@@ -519,6 +523,8 @@ export class Engine {
         workers: (this.#d.workers ?? []).map((worker) => ({ name: worker.name, description: worker.description })),
         repos: [...config.repos],
         canDelegate: runs.length < config.maxDelegations && (this.#d.workers ?? []).length > 0,
+        now: localNow(now, this.#timeZone),
+        followUps: store.openFollowUps().map((followUp) => ({ id: followUp.id, what: followUp.what ?? '', due: formatLocalTime(followUp.dueAt, this.#timeZone) })),
         contextIncomplete: context.contextIncomplete,
         capabilities,
         signal,
@@ -552,6 +558,95 @@ export class Engine {
       case 'propose_message':
         await this.#proposeForOwner(task, requests, decision);
         return;
+      case 'add_follow_up': {
+        const what = decision.what.trim();
+        const due = parseDueAt(decision.dueAt, this.#d.now());
+        const reason = what.length === 0 || [...what].length > 500 ? '待办内容为空或太长' : due.ok ? null : due.reason;
+        if (reason !== null || !due.ok) {
+          await this.#answerOwner(task, requests, `没有记下提醒：${reason ?? '时间不对'}。`, 'follow_up_refused');
+          return;
+        }
+        store.insertFollowUp({ id: this.#d.newId(), taskId: task.id, what, dueAt: due.dueAt, nonce: this.#d.newId(), createdAt: this.#d.now() });
+        store.audit('follow_up.created', task.id, { dueAt: due.dueAt }, this.#d.now());
+        // The confirmation states the stored time, not the brain's reading of it.
+        await this.#answerOwner(task, requests, `已记下，${formatLocalTime(due.dueAt, this.#timeZone)} 提醒你：${what}`, 'follow_up_added');
+        return;
+      }
+      case 'cancel_follow_up': {
+        const followUp = store.getFollowUp(decision.followUpId);
+        if (followUp === null || !store.resolveFollowUp(followUp.id, 'cancelled', this.#d.now())) {
+          await this.#answerOwner(task, requests, '没有找到这条待办，可能已经完成或取消了。', 'follow_up_missing');
+          return;
+        }
+        store.audit('follow_up.cancelled', task.id, {}, this.#d.now());
+        if (followUp.cardMessageId !== null) await this.#closeFollowUpCard(followUp, '已在私聊里取消');
+        await this.#answerOwner(task, requests, `已取消提醒：${followUp.what ?? ''}`, 'follow_up_cancelled');
+        return;
+      }
+    }
+  }
+
+  get #timeZone(): string {
+    return this.#d.config.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  }
+
+  /** Sends a reminder card for each due follow-up. Not while paused (R1); the same key on retry. */
+  async #remindFollowUps(now: number): Promise<void> {
+    const { store } = this.#d;
+    if (isPaused(store)) return;
+    for (const followUp of store.dueFollowUps(now)) {
+      try {
+        const sent = await this.#d.channel.sendOwnerCard({
+          card: buildFollowUpCard({ what: followUp.what ?? '（内容已过保留期）', dueAt: followUp.dueAt, nonce: followUp.nonce }, this.#timeZone),
+          idempotencyKey: `follow-up-${followUp.id}-${followUp.dueAt}`,
+          signal: this.#abort.signal,
+        });
+        store.markFollowUpReminded(followUp.id, sent.messageId, this.#d.now());
+        store.audit('follow_up.reminded', followUp.taskId, {}, this.#d.now());
+      } catch (error) {
+        this.#d.log.error('follow_up.remind_failed', { error: String(error) });
+      }
+    }
+  }
+
+  /** Owner clicks on a reminder card: only the owner, only with the card's current nonce (R2). */
+  async #handleFollowUpAction(action: CardAction, followUp: FollowUpRecord): Promise<void> {
+    const { store, config } = this.#d;
+    const now = this.#d.now();
+    const verb = action.value.verb;
+    const reason = action.operatorId !== config.owner.id ? 'not_owner'
+      : action.value.nonce !== followUp.nonce ? 'binding_mismatch'
+        : followUp.state !== 'open' ? 'already_resolved'
+          : verb !== 'done' && verb !== 'snooze' && verb !== 'dismiss' ? 'unknown_verb'
+            : null;
+    if (reason !== null) {
+      store.audit('card.rejected', followUp.taskId, { reason, card: 'follow_up' }, now);
+      return;
+    }
+    if (verb === 'snooze') {
+      const dueAt = now + snoozeMs;
+      if (!store.snoozeFollowUp(followUp.id, dueAt, this.#d.newId(), now)) return;
+      store.audit('follow_up.snoozed', followUp.taskId, { dueAt }, now);
+      await this.#closeFollowUpCard(followUp, `已延后到 ${formatLocalTime(dueAt, this.#timeZone)}`);
+      return;
+    }
+    const state = verb === 'done' ? 'done' : 'cancelled';
+    if (!store.resolveFollowUp(followUp.id, state, now)) return;
+    store.audit(verb === 'done' ? 'follow_up.done' : 'follow_up.dismissed', followUp.taskId, {}, now);
+    await this.#closeFollowUpCard(followUp, verb === 'done' ? '已完成' : '不再提醒');
+  }
+
+  async #closeFollowUpCard(followUp: FollowUpRecord, footnote: string): Promise<void> {
+    if (followUp.cardMessageId === null) return;
+    const original = buildFollowUpCard({ what: followUp.what ?? '（内容已过保留期）', dueAt: followUp.dueAt, nonce: followUp.nonce }, this.#timeZone);
+    try {
+      await this.#d.channel.updateOwnerCard({
+        messageId: followUp.cardMessageId,
+        card: { ...original, tone: footnote === '已完成' ? 'success' : 'neutral', buttons: [], footnote },
+        signal: this.#abort.signal,
+      });
+    } catch (error) {
+      this.#d.log.error('follow_up.card_update_failed', { error: String(error) });
     }
   }
 
@@ -985,6 +1080,11 @@ export class Engine {
     if (!store.claimEvent(action.eventId, now)) return;
     if (action.cardMessageId === store.getSetting(controlCardKey)) {
       await this.#handleControlAction(action);
+      return;
+    }
+    const followUp = store.followUpByCard(action.cardMessageId);
+    if (followUp !== null) {
+      await this.#handleFollowUpAction(action, followUp);
       return;
     }
     const approval = store.approvalByCard(action.cardMessageId);

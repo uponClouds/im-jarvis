@@ -3,7 +3,8 @@ import { WatchedConversations } from '@im-jarvis/kernel';
 import type { AllP2pRule, Mode, WatchedConversation } from '@im-jarvis/kernel';
 
 export interface JarvisConfig {
-  owner: { openId: string; name: string; aliases: string[]; profile: string };
+  /** `timeZone`: IANA name for follow-up times; null means this machine's zone. */
+  owner: { openId: string; name: string; aliases: string[]; profile: string; timeZone: string | null };
   mode: Mode;
   reportAllDecisions: boolean;
   brain: { model: string; maxTurns: number; timeoutMs: number };
@@ -97,6 +98,17 @@ export function parseConfig(text: string): JarvisConfig {
     : (r.errors.push('owner.aliases 必须是字符串列表'), []);
   const profile = owner.profile ?? '';
   if (typeof profile !== 'string') r.errors.push('owner.profile 必须是字符串');
+  const timeZoneRaw = owner.time_zone;
+  let timeZone: string | null = null;
+  if (timeZoneRaw !== undefined) {
+    try {
+      if (typeof timeZoneRaw !== 'string' || timeZoneRaw.trim().length === 0) throw new RangeError('empty');
+      // Intl throws on names it does not know, so only real IANA zones pass.
+      timeZone = new Intl.DateTimeFormat('en-US', { timeZone: timeZoneRaw.trim() }).resolvedOptions().timeZone;
+    } catch {
+      r.errors.push('owner.time_zone 必须是 IANA 时区名，例如 Asia/Shanghai');
+    }
+  }
 
   const brain = r.section(raw, 'brain');
   const codex = r.section(r.section(raw, 'workers'), 'codex');
@@ -178,6 +190,7 @@ export function parseConfig(text: string): JarvisConfig {
       name: r.string(owner, 'name', 'owner.name'),
       aliases,
       profile: typeof profile === 'string' ? profile : '',
+      timeZone,
     },
     mode: r.mode(raw.mode ?? 'ask', 'mode') ?? 'ask',
     reportAllDecisions: r.boolean(raw, 'report_all_decisions', 'report_all_decisions', false),

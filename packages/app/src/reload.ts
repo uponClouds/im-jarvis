@@ -23,6 +23,7 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
   const live: [string, unknown, unknown][] = [
     ['owner.name', running.owner.name, next.owner.name],
     ['owner.aliases', running.owner.aliases, next.owner.aliases],
+    ['owner.time_zone', running.owner.timeZone, next.owner.timeZone],
     ['mode', running.mode, next.mode],
     ['report_all_decisions', running.reportAllDecisions, next.reportAllDecisions],
     ['conversations', conversationsShape(running), conversationsShape(next)],
