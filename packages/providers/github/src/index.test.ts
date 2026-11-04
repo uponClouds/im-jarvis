@@ -1,11 +1,12 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { CapabilityContext } from '@im-jarvis/kernel';
 import { describe, expect, it } from 'vitest';
 import { GhCli } from './gh.ts';
 import type { GhExec } from './gh.ts';
-import { githubBranchesCapability, githubIssueCapability, githubPrCapability, RepoAllowlist, sanitizeSearch, snapshotRepo } from './index.ts';
+import { githubBranchesCapability, githubIssueCapability, githubPrCapability, localRepoSnapshot, RepoAllowlist, sanitizeSearch, snapshotRepo } from './index.ts';
 
 const ctx: CapabilityContext = { taskId: 't1', conversationId: 'oc_test_dm', caller: 'worker', signal: new AbortController().signal };
 
@@ -120,3 +121,35 @@ describe('snapshotRepo', () => {
     expect(calls).toEqual([]);
   });
 });
+
+describe('localRepoSnapshot', () => {
+  it('clones committed history and branches of a local checkout, without its files, config or remotes', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'jarvis-local-repo-'));
+    try {
+      const source = join(root, 'source');
+      const git = (...args: string[]) => execFileSync('git', ['-C', source, ...args], { encoding: 'utf8' }).trim();
+      execFileSync('git', ['init', '-q', '-b', 'main', source]);
+      git('-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'first');
+      git('branch', 'feature');
+      const head = git('rev-parse', 'HEAD');
+      git('update-ref', 'refs/remotes/origin/main', head);
+      git('update-ref', 'refs/remotes/origin/pr-7', head);
+      git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+      git('remote', 'add', 'origin', 'https://github.example/synthetic-credential-path/example/app.git');
+      writeFileSync(join(source, '.env'), 'SECRET=synthetic');
+
+      const dir = join(root, 'snapshot');
+      const result = await localRepoSnapshot({ gh: new GhCli(), repos: new RepoAllowlist(['example/app']), repo: 'example/app', source, dir });
+      expect(result).toEqual({ repo: 'example/app', dir, head, branch: 'main' });
+      const refs = execFileSync('git', ['-C', dir, 'for-each-ref', '--format=%(refname)'], { encoding: 'utf8' }).trim().split('\n').sort();
+      expect(refs).toEqual(expect.arrayContaining(['refs/heads/main', 'refs/remotes/local/feature', 'refs/remotes/local/main', 'refs/remotes/origin/main', 'refs/remotes/origin/pr-7']));
+      expect(execFileSync('git', ['-C', dir, 'remote'], { encoding: 'utf8' }).trim()).toBe('');
+      expect(readFileSync(join(dir, '.git', 'config'), 'utf8')).not.toContain('synthetic-credential-path');
+      expect(existsSync(join(dir, '.env'))).toBe(false);
+      await expect(localRepoSnapshot({ gh: new GhCli(), repos: new RepoAllowlist(['example/app']), repo: 'example/other', source, dir: join(root, 'x') })).rejects.toThrow(/not allowed/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+

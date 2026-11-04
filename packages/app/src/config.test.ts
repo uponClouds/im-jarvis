@@ -67,6 +67,26 @@ conversations:
     expect(parseConfig(minimal).lark.pollIntervalMs).toBe(30_000);
   });
 
+  it('reads the owner-trusted Codex setup, empty by default', () => {
+    expect(parseConfig(minimal).codex.ownerTrusted).toEqual({ toolPaths: [], egressHosts: [], localRepos: {} });
+    const config = parseConfig(`${minimal}
+github: { repos: [example/app] }
+workers:
+  codex:
+    owner_trusted:
+      tool_paths: [/opt/homebrew]
+      egress_hosts: [github.com, proxy.golang.org]
+      local_repos: { example/app: /Volumes/code/app }
+`, { home: '/Users/example' });
+    expect(config.codex.ownerTrusted).toEqual({ toolPaths: ['/opt/homebrew'], egressHosts: ['github.com', 'proxy.golang.org'], localRepos: { 'example/app': '/Volumes/code/app' } });
+    const bad = (body: string) => () => parseConfig(`${minimal}\ngithub: { repos: [example/app] }\nworkers: { codex: { owner_trusted: ${body} } }\n`, { home: '/Users/example' });
+    expect(bad('{ tool_paths: [/Users/example/.nvm] }')).toThrow(/owner_trusted.tool_paths.*家目录/u);
+    expect(bad('{ tool_paths: [relative] }')).toThrow(/owner_trusted.tool_paths/u);
+    expect(bad('{ egress_hosts: ["*.example.com"] }')).toThrow(/owner_trusted.egress_hosts/u);
+    expect(bad('{ local_repos: { example/other: /Volumes/code/other } }')).toThrow(/不在 github.repos/u);
+    expect(bad('{ local_repos: { example/app: relative } }')).toThrow(/owner_trusted.local_repos/u);
+  });
+
   it('keeps Codex and GitHub off unless configured', () => {
     const config = parseConfig(minimal);
     expect(config.codex).toMatchObject({ enabled: false, binary: 'codex', authFile: null, allowFakeIp: false, egressHosts: null });

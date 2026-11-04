@@ -17,9 +17,16 @@ export interface ConnectTarget {
   port: 443;
 }
 
+/** Why the proxy refused a CONNECT. */
+export type EgressRefusal = 'not_allowlisted' | 'dns_failed' | 'private_address' | 'fake_ip';
+
 export interface EgressDecision {
   host: string;
   allowed: boolean;
+  /** Set on refusals. */
+  reason?: EgressRefusal;
+  /** The address that was refused, for `private_address` and `fake_ip`. */
+  address?: string;
 }
 
 export type LookupAll = (
@@ -131,6 +138,58 @@ function privateAddressBlockList(): BlockList {
 const privateAddresses = privateAddressBlockList();
 const fakeIpAddresses = new BlockList();
 fakeIpAddresses.addSubnet('198.18.0.0', 15, 'ipv4');
+
+/** A refused host in words the owner can act on (failure cards, doctor). */
+export function describeEgressRefusal(refusal: { host: string; reason?: EgressRefusal; address?: string }): string {
+  switch (refusal.reason) {
+    case 'fake_ip':
+      return `${refusal.host} 解析到 fake-IP ${refusal.address ?? ''}，需在配置里开启 workers.codex.allow_fake_ip`;
+    case 'private_address':
+      return `${refusal.host} 解析到内网地址 ${refusal.address ?? ''}`;
+    case 'dns_failed':
+      return `${refusal.host} 无法解析`;
+    case 'not_allowlisted':
+      return `${refusal.host} 不在出站白名单`;
+    default:
+      return refusal.host;
+  }
+}
+
+/** Why none of the resolved addresses may be used: fake-IP (when not allowed) wins over private. */
+function refusalFor(
+  addresses: ReadonlyArray<{ address: string; family: number }>,
+  allowFakeIp: boolean,
+): { reason: EgressRefusal; address?: string } {
+  const fake = addresses.find((entry) => entry.family === 4 && fakeIpAddresses.check(entry.address, 'ipv4'));
+  if (fake !== undefined && !allowFakeIp) return { reason: 'fake_ip', address: fake.address };
+  const first = addresses[0];
+  return first === undefined ? { reason: 'dns_failed' } : { reason: 'private_address', address: first.address };
+}
+
+/**
+ * Resolves each allowlisted host as the proxy would and reports the ones it
+ * would refuse, so `doctor` can explain a sandbox that cannot reach its model.
+ */
+export async function diagnoseEgress(input: {
+  hosts: readonly string[];
+  allowFakeIp: boolean;
+  lookup?: LookupAll;
+}): Promise<Array<{ host: string; reason: EgressRefusal; address?: string }>> {
+  const lookup = input.lookup ?? (async (host: string) => await dnsLookup(host, { all: true, verbatim: true }));
+  const problems: Array<{ host: string; reason: EgressRefusal; address?: string }> = [];
+  for (const host of input.hosts) {
+    let addresses: Array<{ address: string; family: number }>;
+    try {
+      addresses = await lookup(host);
+    } catch {
+      problems.push({ host, reason: 'dns_failed' });
+      continue;
+    }
+    const usable = addresses.some((entry) => (entry.family === 4 || entry.family === 6) && resolvedAddressAllowed(entry.address, entry.family, input.allowFakeIp));
+    if (!usable) problems.push({ host, ...refusalFor(addresses, input.allowFakeIp) });
+  }
+  return problems;
+}
 
 export function resolvedAddressAllowed(
   address: string,
@@ -250,7 +309,7 @@ export class ConnectProxy {
       return;
     }
     if (!this.policy.allows(target.host)) {
-      this.options.onDecision?.({ host: target.host, allowed: false });
+      this.options.onDecision?.({ host: target.host, allowed: false, reason: 'not_allowlisted' });
       this.deny(client);
       return;
     }
@@ -260,7 +319,7 @@ export class ConnectProxy {
     try {
       addresses = await lookup(target.host);
     } catch {
-      this.options.onDecision?.({ host: target.host, allowed: false });
+      this.options.onDecision?.({ host: target.host, allowed: false, reason: 'dns_failed' });
       this.deny(client);
       return;
     }
@@ -274,7 +333,7 @@ export class ConnectProxy {
         ),
     );
     if (selected === undefined || (selected.family !== 4 && selected.family !== 6)) {
-      this.options.onDecision?.({ host: target.host, allowed: false });
+      this.options.onDecision?.({ host: target.host, allowed: false, ...refusalFor(addresses, this.options.allowFakeIp === true) });
       this.deny(client);
       return;
     }

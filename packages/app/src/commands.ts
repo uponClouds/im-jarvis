@@ -7,6 +7,8 @@ import { HubMcpServer } from '@im-jarvis/hub';
 import { isPaused, pause, requestControlCard, resume, Store } from '@im-jarvis/kernel';
 import type { Logger } from '@im-jarvis/kernel';
 import { GhCli } from '@im-jarvis/provider-github';
+import { codexEgressHosts, describeEgressRefusal, diagnoseEgress } from '@im-jarvis/sandbox';
+import type { SelfTestCheck } from '@im-jarvis/sandbox';
 import { parseConfig } from './config.ts';
 import { createCodexWorker, findExecutable } from './runtime.ts';
 import type { JarvisConfig } from './config.ts';
@@ -92,7 +94,8 @@ async function commandWorks(file: string, args: string[]): Promise<boolean> {
 /** Codex version the sandbox profile and egress list were probed with (v1 P09/P10/P21). */
 export const probedCodexVersion = '0.162.1';
 
-const selfTestLabels: Record<string, string> = {
+// Typed by check, so a new self-test check cannot ship without its label.
+const selfTestLabels: Record<SelfTestCheck, string> = {
   writes_blocked: '禁止写入沙箱之外（/、/etc、家目录、运行时目录）',
   owner_home_hidden: '主人家目录不可见',
   protected_paths_hidden: '凭据目录不可见（.ssh、.codex、gh、lark-cli 等）',
@@ -101,6 +104,7 @@ const selfTestLabels: Record<string, string> = {
   env_clean: '环境变量中没有密钥',
   docker_hidden: 'docker.sock 不可见',
   identity_ok: '以当前用户（非 root）运行',
+  shell_works: 'shell 能在沙箱内启动（Codex 的命令都经它运行）',
 };
 
 /** Runs the Codex sandbox self-test on this machine without starting a Codex turn. */
@@ -161,6 +165,11 @@ export async function doctorCommand(paths: Paths, output: Output): Promise<numbe
       }
       const authFile = config.codex.authFile ?? join(process.env.HOME ?? homedir(), '.codex', 'auth.json');
       check(existsSync(authFile), 'Codex 已登录', '先运行 codex login');
+      // Resolve the allowlist as the sandbox proxy would: fake-IP proxies and DNS failures show here first.
+      const hosts = config.codex.egressHosts ?? [...codexEgressHosts];
+      const problems = await diagnoseEgress({ hosts, allowFakeIp: config.codex.allowFakeIp });
+      if (problems.length === 0) check(true, `Codex 出站 ${hosts.length} 个域名可经沙箱代理访问`);
+      for (const problem of problems) check(false, 'Codex 出站', describeEgressRefusal(problem));
       output.out('  提示：启用前请运行 jarvis selftest 检查沙箱');
     }
     if (config.github.repos.length > 0) {

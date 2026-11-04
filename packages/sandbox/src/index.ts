@@ -1,7 +1,7 @@
-export { assertProfilePath, buildSeatbeltProfile, isWithin, validateProfileInput } from './profile.ts';
+export { assertProfilePath, buildSeatbeltProfile, commandLineToolsBin, commandLineToolsRoot, isWithin, validateProfileInput } from './profile.ts';
 export type { SeatbeltProfileInput } from './profile.ts';
-export { ConnectProxy, ExactHostnamePolicy, parseConnectAuthority, resolvedAddressAllowed } from './proxy.ts';
-export type { ConnectProxyOptions, EgressDecision } from './proxy.ts';
+export { ConnectProxy, describeEgressRefusal, diagnoseEgress, ExactHostnamePolicy, parseConnectAuthority, resolvedAddressAllowed } from './proxy.ts';
+export type { ConnectProxyOptions, EgressDecision, EgressRefusal } from './proxy.ts';
 export { buildProbeRequest, defaultProtectedPaths, evaluateSelfTest, runSelfTest, selfTestBlockedHost, selfTestChecks } from './selftest.ts';
 export type { SelfTestCheck, SelfTestReport } from './selftest.ts';
 export { createTaskSandbox, runSandboxed, sandboxEnvironment } from './workspace.ts';

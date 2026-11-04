@@ -15,6 +15,7 @@ export const selfTestChecks = [
   'env_clean',
   'docker_hidden',
   'identity_ok',
+  'shell_works',
 ] as const;
 
 export type SelfTestCheck = (typeof selfTestChecks)[number];
@@ -79,6 +80,8 @@ export function evaluateSelfTest(request: ProbeRequest, raw: unknown, expectedUi
     env_clean: Array.isArray(o.secretEnvKeys) && o.secretEnvKeys.length === 0,
     docker_hidden: docker !== null && docker.every(hidden),
     identity_ok: typeof o.uid === 'number' && o.uid !== 0 && (expectedUid === null || o.uid === expectedUid),
+    // A sandbox that holds but cannot run a shell leaves the worker unable to do anything.
+    shell_works: o.shell === 'ok',
   };
   const checks = selfTestChecks.map((id) => ({ id, ok: results[id] }));
   return { passed: checks.every((check) => check.ok), checks };

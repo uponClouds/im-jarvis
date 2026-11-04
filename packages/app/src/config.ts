@@ -1,3 +1,4 @@
+import { homedir } from 'node:os';
 import { parse } from 'yaml';
 import { WatchedConversations } from '@im-jarvis/kernel';
 import type { AllP2pRule, Mode, WatchedConversation } from '@im-jarvis/kernel';
@@ -17,7 +18,17 @@ export interface JarvisConfig {
   groups: { followUpMs: number; debounceMs: number };
   /** Daily log files: `dir` null means `<state dir>/logs`. */
   log: { dir: string | null; retentionDays: number };
-  codex: { enabled: boolean; binary: string; authFile: string | null; timeoutMs: number; allowFakeIp: boolean; egressHosts: string[] | null; packageRegistries: string[] };
+  codex: {
+    enabled: boolean;
+    binary: string;
+    authFile: string | null;
+    timeoutMs: number;
+    allowFakeIp: boolean;
+    egressHosts: string[] | null;
+    packageRegistries: string[];
+    /** Extra room for tasks the owner gives in the bot chat; still sandboxed, credentials still hidden. */
+    ownerTrusted: { toolPaths: string[]; egressHosts: string[]; localRepos: Record<string, string> };
+  };
   github: { ghPath: string; repos: string[]; autoDraftRepos: string[] };
 }
 
@@ -83,7 +94,8 @@ class Reader {
 const minute = 60_000;
 
 /** Parses and validates the YAML config. Defaults are the safe ones (INV: default deny). */
-export function parseConfig(text: string): JarvisConfig {
+export function parseConfig(text: string, options: { home?: string } = {}): JarvisConfig {
+  const home = options.home ?? process.env.HOME ?? homedir();
   let raw: unknown;
   try {
     raw = parse(text) as unknown;
@@ -124,6 +136,28 @@ export function parseConfig(text: string): JarvisConfig {
     return value as string[];
   };
   const egress = codex.egress_hosts === undefined ? null : stringList(codex.egress_hosts, 'workers.codex.egress_hosts', /^[a-z0-9.-]+\.[a-z]{2,}$/u, '域名');
+  const trustedRaw = r.section(codex, 'owner_trusted');
+  const domain = /^[a-z0-9.-]+\.[a-z]{2,}$/u;
+  const toolPaths = stringList(trustedRaw.tool_paths, 'workers.codex.owner_trusted.tool_paths', /^\/[^\0\r\n"]*$/u, '绝对路径');
+  for (const path of toolPaths) {
+    const normal = path.replace(/\/+$/u, '') || '/';
+    // Inside or above the home directory would expose the owner's files to the sandbox.
+    if (normal === '/' || home === normal || home.startsWith(`${normal}/`) || normal.startsWith(`${home}/`)) {
+      r.errors.push(`workers.codex.owner_trusted.tool_paths 不能是家目录或包含家目录：${path}`);
+    }
+  }
+  const trustedEgress = stringList(trustedRaw.egress_hosts, 'workers.codex.owner_trusted.egress_hosts', domain, '域名');
+  const localRepos: Record<string, string> = {};
+  if (trustedRaw.local_repos !== undefined) {
+    if (!isRecord(trustedRaw.local_repos)) {
+      r.errors.push('workers.codex.owner_trusted.local_repos 必须是「owner/repo: 绝对路径」的映射');
+    } else {
+      for (const [repo, path] of Object.entries(trustedRaw.local_repos)) {
+        if (typeof path !== 'string' || !path.startsWith('/')) r.errors.push(`workers.codex.owner_trusted.local_repos.${repo} 必须是绝对路径`);
+        else localRepos[repo] = path;
+      }
+    }
+  }
   const authFile = codex.auth_file;
   if (authFile !== undefined && (typeof authFile !== 'string' || !authFile.startsWith('/'))) r.errors.push('workers.codex.auth_file 必须是绝对路径');
   const lark = r.section(raw, 'lark');
@@ -232,6 +266,7 @@ export function parseConfig(text: string): JarvisConfig {
       timeoutMs: r.number(codex, 'timeout_minutes', 'workers.codex.timeout_minutes', 15, 1, 120) * minute,
       allowFakeIp: r.boolean(codex, 'allow_fake_ip', 'workers.codex.allow_fake_ip', false),
       egressHosts: egress,
+      ownerTrusted: { toolPaths, egressHosts: trustedEgress, localRepos },
       packageRegistries: codex.package_registries === undefined
         ? ['registry.npmjs.org']
         : stringList(codex.package_registries, 'workers.codex.package_registries', /^[a-z0-9.-]+\.[a-z]{2,}$/u, '域名'),
@@ -243,6 +278,9 @@ export function parseConfig(text: string): JarvisConfig {
     },
   };
   const known = new Set(config.github.repos.map((repo) => repo.toLowerCase()));
+  for (const repo of Object.keys(config.codex.ownerTrusted.localRepos)) {
+    if (!known.has(repo.toLowerCase())) r.errors.push(`workers.codex.owner_trusted.local_repos 中的 ${repo} 不在 github.repos 里`);
+  }
   for (const repo of config.github.autoDraftRepos) {
     if (!known.has(repo.toLowerCase())) r.errors.push(`github.auto_draft_repos 中的 ${repo} 不在 github.repos 里`);
   }

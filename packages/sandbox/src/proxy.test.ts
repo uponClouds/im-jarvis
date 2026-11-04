@@ -9,8 +9,10 @@ import {
   ExactHostnamePolicy,
   buildProxyEnvironment,
   parseConnectAuthority,
+  diagnoseEgress,
   resolvedAddressAllowed,
 } from './proxy.ts';
+import type { EgressDecision } from './proxy.ts';
 
 class CaptureDuplex extends Duplex {
   output = '';
@@ -126,6 +128,49 @@ describe('CONNECT egress policy', () => {
     );
   });
 
+  it('says why an allowlisted host was refused: DNS failure, private address or fake-IP', async () => {
+    const results: Record<string, () => Promise<Array<{ address: string; family: number }>>> = {
+      'fake.synthetic.example': async () => [{ address: '198.18.0.16', family: 4 }],
+      'private.synthetic.example': async () => [{ address: '10.1.2.3', family: 4 }],
+      'missing.synthetic.example': async () => { throw new Error('ENOTFOUND'); },
+    };
+    const decisions: EgressDecision[] = [];
+    const server = fakeServer();
+    const proxy = new ConnectProxy({
+      allowHosts: Object.keys(results),
+      onDecision: (decision) => decisions.push(decision),
+      lookup: async (host) => await (results[host] ?? (async () => []))(),
+      connect: () => { throw new Error('refused targets must not be dialled'); },
+      serverFactory: () => server,
+    });
+    await proxy.start();
+    try {
+      for (const host of Object.keys(results)) {
+        server.emit('connect', { url: `${host}:443` }, new CaptureDuplex(), Buffer.alloc(0));
+        await nextTurn();
+      }
+    } finally {
+      await proxy.stop();
+    }
+    expect(decisions).toEqual([
+      { host: 'fake.synthetic.example', allowed: false, reason: 'fake_ip', address: '198.18.0.16' },
+      { host: 'private.synthetic.example', allowed: false, reason: 'private_address', address: '10.1.2.3' },
+      { host: 'missing.synthetic.example', allowed: false, reason: 'dns_failed' },
+    ]);
+  });
+
+  it('diagnoses allowlisted hosts the proxy would refuse, e.g. fake-IP without allow_fake_ip', async () => {
+    const lookup = async (host: string) => (host === 'missing.synthetic.example'
+      ? await Promise.reject(new Error('ENOTFOUND'))
+      : [{ address: host.startsWith('fake') ? '198.18.0.16' : '8.8.8.8', family: 4 }]);
+    const hosts = ['fake.synthetic.example', 'public.synthetic.example', 'missing.synthetic.example'];
+    await expect(diagnoseEgress({ hosts, allowFakeIp: false, lookup })).resolves.toEqual([
+      { host: 'fake.synthetic.example', reason: 'fake_ip', address: '198.18.0.16' },
+      { host: 'missing.synthetic.example', reason: 'dns_failed' },
+    ]);
+    await expect(diagnoseEgress({ hosts: hosts.slice(0, 2), allowFakeIp: true, lookup })).resolves.toEqual([]);
+  });
+
   it('serves CONNECT on loopback, rejects unknown/private targets and never decrypts TLS', async () => {
     const decisions: Array<{ host: string; allowed: boolean }> = [];
     const server = fakeServer();
@@ -162,7 +207,7 @@ describe('CONNECT egress policy', () => {
       await proxy.stop();
     }
     expect(decisions).toEqual([
-      { host: 'unexpected.synthetic.example', allowed: false },
+      { host: 'unexpected.synthetic.example', allowed: false, reason: 'not_allowlisted' },
       { host: 'api.synthetic.example', allowed: true },
     ]);
 

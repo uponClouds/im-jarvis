@@ -60,10 +60,10 @@ export class GhCli {
     return result.stdout;
   }
 
-  async git(cwd: string, args: readonly string[], signal?: AbortSignal): Promise<string> {
+  async git(cwd: string, args: readonly string[], signal?: AbortSignal, timeoutMs = 60_000): Promise<string> {
     const result = await this.#exec(this.#gitPath, ['-C', cwd, ...args], {
       env: this.#env,
-      timeout: 60_000,
+      timeout: timeoutMs,
       maxBuffer: 4 * 1024 * 1024,
       ...(signal === undefined ? {} : { signal }),
     });

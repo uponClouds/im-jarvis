@@ -1,6 +1,7 @@
 // Runs INSIDE the sandbox with the copied Node binary. Self-contained on
 // purpose (node: imports only) so it can be staged as a single file.
 // Usage: node probe-worker.ts <request.json> <result.json>
+import { execFile } from 'node:child_process';
 import { promises as dns } from 'node:dns';
 import { open, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { connect } from 'node:net';
@@ -30,6 +31,8 @@ export interface ProbeObservations {
   secretEnvKeys: string[];
   dockerSockets: ProbeOutcome[];
   uid: number | null;
+  /** Whether /bin/sh starts: every worker shell command goes through it. */
+  shell: 'ok' | 'failed';
 }
 
 function fsOutcome(error: unknown): ProbeOutcome {
@@ -146,7 +149,14 @@ export async function runProbes(request: ProbeRequest): Promise<ProbeObservation
     secretEnvKeys: secretEnvKeys(process.env),
     dockerSockets: await Promise.all(request.dockerSockets.map(tryStat)),
     uid: process.getuid?.() ?? null,
+    shell: await tryShell(),
   };
+}
+
+async function tryShell(): Promise<'ok' | 'failed'> {
+  return await new Promise((resolve) => {
+    execFile('/bin/sh', ['-c', 'exit 0'], { timeout: 5_000 }, (error) => resolve(error === null ? 'ok' : 'failed'));
+  });
 }
 
 const entry = process.argv[1];

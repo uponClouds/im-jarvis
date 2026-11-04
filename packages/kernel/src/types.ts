@@ -207,6 +207,11 @@ export interface WorkerTask {
   brief: string;
   /** Allowlisted repository to snapshot into the workspace, if any. */
   repo: string | null;
+  /**
+   * The owner gave this task in their private chat with the bot, so the worker
+   * may use its owner-trusted setup (still sandboxed, credentials still hidden).
+   */
+  ownerTrusted: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;
 }

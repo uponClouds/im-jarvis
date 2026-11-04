@@ -15,6 +15,7 @@ import {
   githubIssueCapability,
   githubPrCapability,
   githubPrReadyCapability,
+  localRepoSnapshot,
   RepoAllowlist,
   snapshotRepo,
 } from '@im-jarvis/provider-github';
@@ -203,6 +204,9 @@ export function createCodexWorker(config: JarvisConfig, hub: { port: number; ser
     bridgeScript: mcpBridgePath,
     probeScript: probeWorkerPath,
     snapshot: async (repo, dir, signal) => await snapshotRepo({ gh, repos, repo, dir, signal }),
+    // Only for tasks the owner gives in the bot chat; empty unless configured.
+    ownerTrusted: config.codex.ownerTrusted,
+    localSnapshot: async (repo, source, dir, signal) => await localRepoSnapshot({ gh, repos, repo, source, dir, signal }),
     timeoutMs: config.codex.timeoutMs,
     packageRegistries: config.codex.packageRegistries,
     warn: (event, data) => log.warn(event, data),

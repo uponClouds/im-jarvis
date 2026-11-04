@@ -308,7 +308,7 @@ describe('Engine owner requests', () => {
     ], { workers: [worker] });
     await t.send('om_o1', { text: '让 Codex 看下 example/app 登录崩溃' });
     await t.engine.idle();
-    expect(tasks.map((task) => [task.mode, task.repo, task.brief])).toEqual([['investigate', 'example/app', '查登录崩溃']]);
+    expect(tasks.map((task) => [task.mode, task.repo, task.brief, task.ownerTrusted])).toEqual([['investigate', 'example/app', '查登录崩溃', true]]);
     expect(t.brain.inputs[0]?.canDelegate).toBe(true);
     expect(t.brain.inputs[1]?.workerReports).toEqual([{ worker: 'codex', brief: '查登录崩溃', report: '空指针在 src/a.ts:12' }]);
     expect(t.channel.ownerReplies.map((reply) => reply.text)).toEqual(['查到了：空指针在 src/a.ts:12']);
@@ -808,7 +808,7 @@ describe('Engine delegation', () => {
     const t = setup([delegate({ repo: 'Example/App' }), reply('是空指针，已经在修')], {}, [worker]);
     await t.receive('om_1', { text: '登录接口 500 了' });
     expect(t.brain.inputs[0]).toMatchObject({ canDelegate: true, workers: [{ name: 'codex' }], repos: ['example/app'] });
-    expect(worker.tasks[0]).toMatchObject({ brief: '查一下登录接口为什么 500', repo: 'example/app' });
+    expect(worker.tasks[0]).toMatchObject({ brief: '查一下登录接口为什么 500', repo: 'example/app', ownerTrusted: false });
     expect(t.channel.cards[0]?.card.title).toContain('已委派 codex');
     expect(t.store.activeTask(dm)?.state).toBe('working');
 

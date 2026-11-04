@@ -165,8 +165,27 @@ Jarvis 启动后会通过 Bot 私聊发一张「Jarvis 控制面板」卡片，�
 
 Codex 在沙箱里只能经出站代理访问白名单主机：`chatgpt.com`、`ab.chatgpt.com`、`auth.openai.com`（登录令牌
 刷新与 Codex 0.162 起的工作区路由）、几个 `oaiusercontent.com`，修复模式另加 `package_registries`。可用
-`workers.codex.egress_hosts` 整体替换。委派失败时，卡片原因会写出被拦截的主机，例如
-「（沙箱拦截了对 example.com 的访问）」，日志里是 `sandbox.egress_denied`。
+`workers.codex.egress_hosts` 整体替换。委派失败时，卡片原因会写出被拦截的主机和原因，例如
+「（沙箱拦截了：chatgpt.com 解析到 fake-IP 198.18.0.16，需在配置里开启 workers.codex.allow_fake_ip）」，
+日志里是 `sandbox.egress_denied`（主机与原因）。原因有：不在出站白名单、无法解析、解析到内网地址、解析到 fake-IP。
+
+系统代理（Clash、Surge 等）开着 fake-IP 模式时，域名都会解析到 `198.18.0.0/15`，沙箱代理默认当作内网拒绝；
+设 `workers.codex.allow_fake_ip: true` 只放行这一段，白名单与 443 端口限制不变。`pnpm jarvis doctor` 会按沙箱
+代理的规则解析白名单里的每个域名，有问题时直接指出。
+
+### 沙箱里能用的工具
+
+每次委派都能用系统工具与 Apple 的 Command Line Tools（git、python3、make、clang），以及 Jarvis 带进去的
+Node、npm、pnpm。同事触发的委派只拿到默认分支最近 50 个提交的浅克隆，没有其他分支。
+
+你在 Bot 私聊里下达的委派可以额外使用 `workers.codex.owner_trusted`（默认全空，需要你自己配置）：
+
+- `tool_paths`：额外可执行的工具目录，例如 `/opt/homebrew`（Go、rg、Homebrew 的 Python）。只读，不能在家目录里。
+- `egress_hosts`：额外出口域名，例如 `github.com`、`proxy.golang.org`、`pypi.org`。
+- `local_repos`：仓库到本机检出目录的映射。Jarvis 在沙箱外把已提交的历史复制进去：你的本地分支在 `local/*`，
+  远端分支在 `origin/*`（以你上次 `git fetch` 为准）。未提交的文件、`.env`、`.git/config` 都不会带进去。
+
+无论哪种委派，家目录与凭据都不可读，宿主机不可写，网络只经白名单代理。
 
 ## 已知限制
 

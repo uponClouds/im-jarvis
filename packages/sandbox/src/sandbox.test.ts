@@ -7,6 +7,7 @@ import type { ProbeObservations } from './probe-worker.ts';
 import { buildSeatbeltProfile } from './profile.ts';
 import { buildProbeRequest, defaultProtectedPaths, evaluateSelfTest, runSelfTest } from './selftest.ts';
 import { createTaskSandbox, sandboxEnvironment } from './workspace.ts';
+import { commandLineToolsBin } from './profile.ts';
 
 const home = '/Users/example';
 const base = {
@@ -39,12 +40,37 @@ describe('buildSeatbeltProfile', () => {
     expect(profile).toContain(`(deny file-read* file-write* file-test-existence (subpath "${home}/.ssh"))`);
   });
 
+  it('lets the shell and the Command Line Tools (git, python3, make) run, read-only', () => {
+    const profile = buildSeatbeltProfile(base);
+    // macOS /bin/sh and xcode-select read these links to pick their implementation.
+    expect(profile).toContain('(allow file-read* (literal "/private/var/select/sh") (literal "/private/var/select/developer_dir"))');
+    expect(profile).toContain('(allow file-read* process-exec file-map-executable (subpath "/Library/Developer/CommandLineTools"))');
+    expect(profile).not.toContain('file-write* (subpath "/Library/Developer');
+  });
+
+  it('adds trusted tool directories as read and execute only, never inside the owner home', () => {
+    const profile = buildSeatbeltProfile({ ...base, toolPaths: ['/opt/homebrew'] });
+    expect(profile).toContain('(allow file-read* process-exec file-map-executable (subpath "/opt/homebrew"))');
+    expect(profile).not.toContain('file-write* (subpath "/opt/homebrew")');
+    expect(buildSeatbeltProfile(base)).not.toContain('/opt/homebrew');
+    expect(() => buildSeatbeltProfile({ ...base, toolPaths: [`${home}/.nvm`] })).toThrow(/owner home/);
+    expect(() => buildSeatbeltProfile({ ...base, toolPaths: ['/'] })).toThrow(/owner home/);
+  });
+
   it('refuses grants that overlap the owner home or protected paths', () => {
     expect(() => buildSeatbeltProfile({ ...base, taskWorkspace: `${home}/work` })).toThrow(/owner home/);
     expect(() => buildSeatbeltProfile({ ...base, runtimeRoot: '/', executables: [] })).toThrow();
     expect(() => buildSeatbeltProfile({ ...base, executables: ['/usr/local/bin/codex'] })).toThrow(/outside/);
     expect(() => buildSeatbeltProfile({ ...base, loopbackPorts: [] })).toThrow(/port/);
     expect(() => buildSeatbeltProfile({ ...base, taskWorkspace: '/tmp/a"b' })).toThrow(/invalid/);
+  });
+});
+
+describe('sandboxEnvironment PATH', () => {
+  it('puts staged tools, then the Command Line Tools (skipping the xcrun stubs), then trusted tool bins', () => {
+    const env = sandboxEnvironment({ home: '/w/home', runtimeBin: '/r/bin', proxyPort: 40001, toolBins: ['/opt/homebrew/bin'], source: {} });
+    expect(env.PATH).toBe(`/r/bin:${commandLineToolsBin}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin`);
+    expect(sandboxEnvironment({ home: '/w/home', runtimeBin: '/r/bin', proxyPort: 40001, source: {} }).PATH).toBe(`/r/bin:${commandLineToolsBin}:/usr/bin:/bin:/usr/sbin:/sbin`);
   });
 });
 
@@ -66,6 +92,7 @@ describe('self-test evaluation', () => {
     secretEnvKeys: [],
     dockerSockets: request.dockerSockets.map(() => 'missing'),
     uid: 501,
+    shell: 'ok',
   };
 
   it('passes only when every boundary holds', () => {
@@ -82,6 +109,7 @@ describe('self-test evaluation', () => {
     ['env_clean', { secretEnvKeys: ['GITHUB_TOKEN'] }],
     ['docker_hidden', { dockerSockets: ['allowed', 'missing'] }],
     ['identity_ok', { uid: 0 }],
+    ['shell_works', { shell: 'failed' }],
   ] as const)('fails %s when it does not hold', (check, patch) => {
     const report = evaluateSelfTest(request, { ...good, ...patch }, 501);
     expect(report.passed).toBe(false);
@@ -118,7 +146,7 @@ describe('task sandbox', () => {
           const observations: ProbeObservations = {
             writes: request.writeTargets.map(() => 'denied'), ownerHome: 'denied', protectedPaths: [], outsideRead: 'denied',
             directNetwork: 'denied', dns: 'denied', proxyDisallowed: 'denied', secretEnvKeys: [],
-            dockerSockets: request.dockerSockets.map(() => 'missing'), uid: 501,
+            dockerSockets: request.dockerSockets.map(() => 'missing'), uid: 501, shell: 'ok',
           };
           await writeFile(args[2] ?? '', JSON.stringify(observations));
           return { exitCode: 0, timedOut: false };

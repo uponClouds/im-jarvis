@@ -69,6 +69,12 @@ workers:
     timeout_minutes: 15
     allow_fake_ip: false           # 系统代理使用 fake-IP（198.18.0.0/15）时设为 true
     package_registries: [registry.npmjs.org]   # 修复模式下沙箱可访问的包源
+    # 仅你在 Bot 私聊里下达的委派可用，仍在沙箱内、家目录与凭据仍不可读；默认全空。
+    # owner_trusted:
+    #   tool_paths: [/opt/homebrew]                  # 额外可执行的工具目录（只读）；不能在家目录里
+    #   egress_hosts: [github.com, proxy.golang.org] # 额外出口域名
+    #   local_repos:                                 # 用本机仓库的完整历史（全部分支）代替浅克隆
+    #     example/app: /Users/example/Code/app       # 仓库须在 github.repos 里；只复制已提交内容
 
 # GitHub（经 gh CLI，先运行 gh auth login）。只允许操作这里列出的仓库。
 github:

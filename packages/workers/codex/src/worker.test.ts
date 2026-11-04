@@ -3,10 +3,11 @@ import { writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { CapabilitySession } from '@im-jarvis/kernel';
-import type { ProbeObservations, ProbeRequest } from '@im-jarvis/sandbox';
+import type { EgressDecision, ProbeObservations, ProbeRequest } from '@im-jarvis/sandbox';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildAppServerArgs } from './config.ts';
 import { CodexLogin } from './login.ts';
+import type { CodexWorkerOptions } from './worker.ts';
 import type { AppServerConnection, JsonObject } from './protocol.ts';
 import { buildCodexPrompt, CodexWorker, SandboxSelfTestFailed } from './worker.ts';
 
@@ -118,11 +119,13 @@ describe('CodexWorker', () => {
     return {
       writes: request.writeTargets.map(() => 'denied'), ownerHome: 'denied', protectedPaths: request.protectedPaths.map(() => 'missing'),
       outsideRead: 'denied', directNetwork: 'denied', dns: 'denied', proxyDisallowed: 'denied', secretEnvKeys: [],
-      dockerSockets: request.dockerSockets.map(() => 'missing'), uid: process.getuid?.() ?? 501,
+      dockerSockets: request.dockerSockets.map(() => 'missing'), uid: process.getuid?.() ?? 501, shell: 'ok',
     };
   }
 
-  function worker(overrides: { observations?: (r: ProbeRequest) => ProbeObservations; reply?: string; edit?: (cwd: string) => void; toolsFail?: boolean; turnError?: JsonObject; deniedHosts?: string[] } = {}) {
+  function worker(overrides: { observations?: (r: ProbeRequest) => ProbeObservations; reply?: string; edit?: (cwd: string) => void; toolsFail?: boolean; turnError?: JsonObject; denied?: EgressDecision[]; ownerTrusted?: CodexWorkerOptions['ownerTrusted'] } = {}) {
+    const profiles: string[] = [];
+    const localSnapshots: [string, string][] = [];
     const warnings: [string, Record<string, unknown> | undefined][] = [];
     const fakeBinary = join(dir, 'codex');
     writeFileSync(fakeBinary, '#!/bin/sh\n');
@@ -154,7 +157,7 @@ describe('CodexWorker', () => {
         proxyHosts.push([...hosts]);
         return {
           start: async () => {
-            for (const host of overrides.deniedHosts ?? []) onDecision?.({ host, allowed: false });
+            for (const decision of overrides.denied ?? []) onDecision?.(decision);
             onDecision?.({ host: 'chatgpt.com', allowed: true });
             return 'http://127.0.0.1:40001';
           },
@@ -163,7 +166,15 @@ describe('CodexWorker', () => {
       },
       packageRegistries: ['registry.npmjs.org'],
       nodeModulesDir: modules,
-      runSandboxed: async (_profile, _command, args) => {
+      ...(overrides.ownerTrusted === undefined ? {} : { ownerTrusted: overrides.ownerTrusted }),
+      localSnapshot: async (repo, source, dir) => {
+        localSnapshots.push([repo, source]);
+        mkdirSync(join(dir, 'src'), { recursive: true });
+        writeFileSync(join(dir, 'src', 'login.ts'), 'old');
+        return { head: 'fedcba0987654321', branch: 'main' };
+      },
+      runSandboxed: async (profile, _command, args) => {
+        profiles.push(readFileSync(profile, 'utf8'));
         if (args[0] === '--version') return { exitCode: overrides.toolsFail === true ? 1 : 0, timedOut: false };
         const request = JSON.parse(readFileSync(args[1] ?? '', 'utf8')) as ProbeRequest;
         await writeFile(args[2] ?? '', JSON.stringify((overrides.observations ?? goodObservations)(request)));
@@ -176,27 +187,54 @@ describe('CodexWorker', () => {
       },
       warn: (event, data) => warnings.push([event, data]),
     });
-    return { instance, revoke, launches, snapshot, proxyHosts, warnings };
+    return { instance, revoke, launches, snapshot, proxyHosts, warnings, profiles, localSnapshots };
   }
 
-  it('names the hosts the sandbox blocked when a run fails, in the error and the log', async () => {
+  it('widens tools, egress and the repo snapshot only for owner-trusted runs', async () => {
+    const ownerTrusted = { toolPaths: ['/opt/homebrew'], egressHosts: ['github.com'], localRepos: { 'example/app': '/Volumes/code/app' } };
+    const trusted = worker({ ownerTrusted });
+    await trusted.instance.run({ taskId: 't1', ownerTrusted: true, mode: 'investigate', brief: '查历史', repo: 'example/app', capabilities, signal: new AbortController().signal });
+    expect(trusted.proxyHosts[0]).toEqual(['chatgpt.com', 'github.com']);
+    expect(trusted.profiles[0]).toContain('(subpath "/opt/homebrew")');
+    expect(trusted.launches[0]?.env.PATH).toContain(':/opt/homebrew/bin:');
+    expect(trusted.localSnapshots).toEqual([['example/app', '/Volumes/code/app']]);
+    expect(trusted.snapshot).not.toHaveBeenCalled();
+
+    const colleague = worker({ ownerTrusted });
+    await colleague.instance.run({ taskId: 't2', ownerTrusted: false, mode: 'investigate', brief: '查历史', repo: 'example/app', capabilities, signal: new AbortController().signal });
+    expect(colleague.proxyHosts[0]).toEqual(['chatgpt.com']);
+    expect(colleague.profiles[0]).not.toContain('/opt/homebrew');
+    expect(colleague.launches[0]?.env.PATH).not.toContain('/opt/homebrew');
+    expect(colleague.localSnapshots).toEqual([]);
+    expect(colleague.snapshot).toHaveBeenCalled();
+  });
+
+  it('says which hosts the sandbox blocked and why when a run fails, in the error and the log', async () => {
     // The self-test's own probe of a blocked host is expected and must not show up.
-    const t = worker({ turnError: { message: 'workspace routing discovery failed', codexErrorInfo: 'other' }, deniedHosts: ['jarvis-blocked.invalid', 'auth.openai.com', 'auth.openai.com'] });
-    await expect(t.instance.run({ taskId: 't1', mode: 'investigate', brief: '排查', repo: 'example/app', capabilities, signal: new AbortController().signal }))
-      .rejects.toThrow(/^Codex turn did not complete: other（沙箱拦截了对 auth\.openai\.com 的访问）$/u);
-    expect(t.warnings).toContainEqual(['sandbox.egress_denied', { hosts: ['auth.openai.com'] }]);
+    const t = worker({
+      turnError: { message: 'workspace routing discovery failed', codexErrorInfo: 'other' },
+      denied: [
+        { host: 'jarvis-blocked.invalid', allowed: false, reason: 'not_allowlisted' },
+        { host: 'chatgpt.com', allowed: false, reason: 'fake_ip', address: '198.18.0.16' },
+        { host: 'chatgpt.com', allowed: false, reason: 'fake_ip', address: '198.18.0.16' },
+        { host: 'example.com', allowed: false, reason: 'not_allowlisted' },
+      ],
+    });
+    await expect(t.instance.run({ taskId: 't1', ownerTrusted: false, mode: 'investigate', brief: '排查', repo: 'example/app', capabilities, signal: new AbortController().signal }))
+      .rejects.toThrow('Codex turn did not complete: other（沙箱拦截了：chatgpt.com 解析到 fake-IP 198.18.0.16，需在配置里开启 workers.codex.allow_fake_ip；example.com 不在出站白名单）');
+    expect(t.warnings).toContainEqual(['sandbox.egress_denied', { hosts: ['chatgpt.com', 'example.com'], reasons: ['fake_ip', 'not_allowlisted'] }]);
   });
 
   it('logs the kind and detail of a failed Codex turn, and still fails with the kind only', async () => {
     const t = worker({ turnError: { message: 'synthetic odd failure', codexErrorInfo: 'other' } });
-    await expect(t.instance.run({ taskId: 't1', mode: 'investigate', brief: '排查', repo: 'example/app', capabilities, signal: new AbortController().signal }))
+    await expect(t.instance.run({ taskId: 't1', ownerTrusted: false, mode: 'investigate', brief: '排查', repo: 'example/app', capabilities, signal: new AbortController().signal }))
       .rejects.toThrow(/^Codex turn did not complete: other$/u);
     expect(t.warnings).toContainEqual(['codex.turn_failed', { status: 'failed', kind: 'other', detail: 'synthetic odd failure' }]);
   });
 
   it('self-tests, snapshots the repo, runs Codex under sandbox-exec and returns its summary', async () => {
     const t = worker();
-    const result = await t.instance.run({ taskId: 't1', mode: 'investigate', brief: '排查崩溃', repo: 'example/app', capabilities, signal: new AbortController().signal });
+    const result = await t.instance.run({ taskId: 't1', ownerTrusted: false, mode: 'investigate', brief: '排查崩溃', repo: 'example/app', capabilities, signal: new AbortController().signal });
     expect(result).toEqual({ report: '空指针在 src/a.ts:12' });
     expect(t.snapshot).toHaveBeenCalledWith('example/app', expect.stringMatching(/workspace\/repo$/u), expect.anything());
     const launch = t.launches[0];
@@ -210,7 +248,7 @@ describe('CodexWorker', () => {
 
   it('refuses to start Codex when the self-test fails', async () => {
     const t = worker({ observations: (r) => ({ ...goodObservations(r), proxyDisallowed: 'allowed' }) });
-    await expect(t.instance.run({ taskId: 't1', mode: 'investigate', brief: 'b', repo: null, capabilities, signal: new AbortController().signal }))
+    await expect(t.instance.run({ taskId: 't1', ownerTrusted: false, mode: 'investigate', brief: 'b', repo: null, capabilities, signal: new AbortController().signal }))
       .rejects.toBeInstanceOf(SandboxSelfTestFailed);
     expect(t.launches).toEqual([]);
     expect(t.snapshot).not.toHaveBeenCalled();
@@ -234,7 +272,7 @@ describe('CodexWorker', () => {
 
   it('rejects reports that are not the expected JSON', async () => {
     const t = worker({ reply: 'just text' });
-    await expect(t.instance.run({ taskId: 't1', mode: 'investigate', brief: 'b', repo: null, capabilities, signal: new AbortController().signal })).rejects.toThrow(/valid JSON/);
+    await expect(t.instance.run({ taskId: 't1', ownerTrusted: false, mode: 'investigate', brief: 'b', repo: null, capabilities, signal: new AbortController().signal })).rejects.toThrow(/valid JSON/);
   });
 
   it('fix mode: write sandbox, registry egress, staged npm, and a change collected against the pre-run manifest', async () => {
@@ -242,7 +280,7 @@ describe('CodexWorker', () => {
       edit: (cwd) => writeFileSync(join(cwd, 'src', 'login.ts'), 'fixed'),
       reply: JSON.stringify({ summary: '已修复，测试通过', change: { branch: 'fix/login-null-check', title: 'Fix login null check', body: 'b', files: ['src/login.ts'] } }),
     });
-    const result = await t.instance.run({ taskId: 't1', mode: 'fix', brief: '修复', repo: 'example/app', capabilities, signal: new AbortController().signal });
+    const result = await t.instance.run({ taskId: 't1', ownerTrusted: false, mode: 'fix', brief: '修复', repo: 'example/app', capabilities, signal: new AbortController().signal });
     expect(t.proxyHosts[0]).toEqual(['chatgpt.com', 'registry.npmjs.org']);
     expect(t.launches[0]?.env.COREPACK_HOME).toMatch(/\.corepack$/u);
     expect(result.report).toBe('已修复，测试通过');
@@ -252,14 +290,14 @@ describe('CodexWorker', () => {
 
   it('fix mode without edits reports why nothing was submitted', async () => {
     const t = worker({ reply: JSON.stringify({ summary: '改不了', change: { branch: 'fix/x', title: 't', body: '', files: ['src/login.ts'] } }) });
-    const result = await t.instance.run({ taskId: 't1', mode: 'fix', brief: '修复', repo: 'example/app', capabilities, signal: new AbortController().signal });
+    const result = await t.instance.run({ taskId: 't1', ownerTrusted: false, mode: 'fix', brief: '修复', repo: 'example/app', capabilities, signal: new AbortController().signal });
     expect(result.change).toBeUndefined();
     expect(result.report).toContain('[未提交修改] 没有实际改动');
   });
 
   it('investigate mode keeps registries closed', async () => {
     const t = worker();
-    await t.instance.run({ taskId: 't1', mode: 'investigate', brief: 'b', repo: null, capabilities, signal: new AbortController().signal });
+    await t.instance.run({ taskId: 't1', ownerTrusted: false, mode: 'investigate', brief: 'b', repo: null, capabilities, signal: new AbortController().signal });
     expect(t.proxyHosts[0]).toEqual(['chatgpt.com']);
   });
 

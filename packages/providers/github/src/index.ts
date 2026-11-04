@@ -213,5 +213,37 @@ export async function snapshotRepo(input: {
   return { repo, dir: input.dir, head, branch };
 }
 
+/**
+ * Owner-trusted runs: copies the committed history of the owner's local
+ * checkout into `dir` on the trusted side. Local branches land in local/*, the
+ * checkout's remote branches in origin/* (as of the owner's last fetch). The
+ * working files, .git/config (remote URLs, credential helpers) and hooks of the
+ * source are never copied, and the copy has no remotes.
+ */
+export async function localRepoSnapshot(input: {
+  gh: GhCli;
+  repos: RepoAllowlist;
+  repo: string;
+  source: string;
+  dir: string;
+  signal?: AbortSignal;
+}): Promise<RepoSnapshot> {
+  const repo = input.repos.resolve(input.repo);
+  if (repo === null) throw new Error('repository not allowed');
+  if (!input.source.startsWith('/')) throw new Error('local repository path must be absolute');
+  await mkdir(input.dir, { recursive: true, mode: 0o700 });
+  if ((await readdir(input.dir)).length > 0) throw new Error('snapshot directory must be empty');
+  const git = async (cwd: string, args: string[], timeoutMs?: number) => (await input.gh.git(cwd, args, input.signal, timeoutMs)).trim();
+  await git(input.dir, ['init', '-q']);
+  await git(input.dir, ['fetch', '--quiet', '--no-tags', input.source, '+refs/heads/*:refs/remotes/local/*', '+refs/remotes/origin/*:refs/remotes/origin/*'], 10 * 60_000);
+  // The upstream default branch if the checkout knows it, else whatever the owner has checked out.
+  const upstream = await git(input.source, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']).catch(() => '');
+  const base = upstream.startsWith('origin/') ? upstream : `local/${await git(input.source, ['rev-parse', '--abbrev-ref', 'HEAD'])}`;
+  const branch = base.slice(base.indexOf('/') + 1);
+  await git(input.dir, ['checkout', '-q', '-B', branch, `refs/remotes/${base}`]);
+  const head = await git(input.dir, ['rev-parse', 'HEAD']);
+  return { repo, dir: input.dir, head, branch };
+}
+
 export { githubDraftPrCapability, githubPrReadyCapability, normalizeBranchName } from './pr.ts';
 export type { ChangeSource } from './pr.ts';

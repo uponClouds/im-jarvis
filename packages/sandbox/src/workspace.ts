@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { chmod, copyFile, cp, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { buildSeatbeltProfile } from './profile.ts';
+import { buildSeatbeltProfile, commandLineToolsBin } from './profile.ts';
 import type { SeatbeltProfileInput } from './profile.ts';
 
 export interface TaskSandbox {
@@ -115,6 +115,8 @@ export function sandboxEnvironment(input: {
   home: string;
   runtimeBin: string;
   proxyPort: number;
+  /** Owner-trusted runs: bin directories of the extra tool paths. */
+  toolBins?: readonly string[];
   extra?: Record<string, string>;
   source?: NodeJS.ProcessEnv;
 }): NodeJS.ProcessEnv {
@@ -124,7 +126,7 @@ export function sandboxEnvironment(input: {
     TMPDIR: input.home,
     TMP: input.home,
     TEMP: input.home,
-    PATH: `${input.runtimeBin}:/usr/bin:/bin:/usr/sbin:/sbin`,
+    PATH: [input.runtimeBin, commandLineToolsBin, ...(input.toolBins ?? []), '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(':'),
     HTTP_PROXY: proxy,
     HTTPS_PROXY: proxy,
     ALL_PROXY: proxy,

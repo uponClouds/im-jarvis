@@ -919,7 +919,8 @@ export class Engine {
     );
     const done = (async () => {
       try {
-        const result = await worker.run({ taskId: task.id, mode: decision.mode, brief: decision.brief, repo, capabilities, signal });
+        const ownerTrusted = task.conversationId === store.getSetting(ownerChatKey);
+        const result = await worker.run({ taskId: task.id, mode: decision.mode, brief: decision.brief, repo, ownerTrusted, capabilities, signal });
         const report = [...result.report].slice(0, 8_000).join('');
         store.finishWorkerRun(runId, { status: 'succeeded', report }, this.#d.now());
         store.audit('worker.succeeded', task.id, { worker: worker.name, report, change: result.change === undefined ? 0 : result.change.files.length }, this.#d.now());
