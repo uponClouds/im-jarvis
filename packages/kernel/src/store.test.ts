@@ -79,6 +79,46 @@ describe('Store', () => {
     }
   });
 
+  it('keeps tickets with their basis, subscriptions and tasks', () => {
+    const store = Store.open(':memory:');
+    const basis = { source: 'lark' as const, thread: 'lark:oc_test_dm', requesterId: 'ou_test_a', strength: 'explicit' as const, requestedAt: 1 };
+    store.createTicket({ id: 'k1', title: '登录接口 500', topicId: null, basis, createdAt: 1 });
+    expect(store.getTicket('k1')).toEqual({ id: 'k1', title: '登录接口 500', topicId: null, state: 'open', basis, notes: null, createdAt: 1, updatedAt: 1, endedAt: null });
+    store.subscribe('k1', 'lark:oc_test_dm', 2);
+    store.subscribe('k1', 'lark:oc_test_dm', 3);
+    store.subscribe('k1', 'lark:oc_test_group#omt_1', 3);
+    expect(store.ticketSubscriptions('k1')).toEqual(['lark:oc_test_dm', 'lark:oc_test_group#omt_1']);
+    store.createTicket({ id: 'k2', title: '另一件事', topicId: null, basis, createdAt: 5 });
+    store.subscribe('k2', 'lark:oc_test_dm', 5);
+    expect(store.ticketsForThread('lark:oc_test_dm').map((t) => t.id)).toEqual(['k2', 'k1']);
+
+    const task = store.createTask('t1', 'oc_test_dm', 6, 'k1');
+    expect(task.ticketId).toBe('k1');
+    expect(store.createTask('t2', 'oc_test_dm', 6).ticketId).toBeNull();
+    expect(store.ticketTasks('k1').map((t) => t.id)).toEqual(['t1']);
+
+    store.updateTicket('k1', { notes: '已定位到 src/a.ts', title: '登录接口 500（已定位）' }, 7);
+    store.updateTicket('k1', { state: 'ended' }, 8);
+    expect(store.getTicket('k1')).toMatchObject({ state: 'ended', notes: '已定位到 src/a.ts', title: '登录接口 500（已定位）', updatedAt: 8, endedAt: 8 });
+    store.updateTicket('k1', { state: 'open' }, 9);
+    expect(store.getTicket('k1')).toMatchObject({ state: 'open', endedAt: null });
+    expect(store.openTickets().map((t) => t.id)).toEqual(['k1', 'k2']);
+    store.unsubscribe('k1', 'lark:oc_test_dm');
+    expect(store.ticketSubscriptions('k1')).toEqual(['lark:oc_test_group#omt_1']);
+  });
+
+  it('keeps open tickets through retention and clears notes of long-ended ones', () => {
+    const store = Store.open(':memory:');
+    const basis = { source: 'owner' as const, thread: 'lark:oc_test_owner', requesterId: owner, strength: 'explicit' as const, requestedAt: 1 };
+    store.createTicket({ id: 'open', title: 'a', topicId: null, basis, createdAt: 1 });
+    store.createTicket({ id: 'old', title: 'b', topicId: null, basis, createdAt: 1 });
+    store.updateTicket('open', { notes: '仍在进行' }, 2);
+    store.updateTicket('old', { notes: '早已结束', state: 'ended' }, 2);
+    store.purgeBefore(10);
+    expect(store.getTicket('open')?.notes).toBe('仍在进行');
+    expect(store.getTicket('old')?.notes).toBeNull();
+  });
+
   it('purges message bodies past retention', () => {
     const store = Store.open(':memory:');
     store.upsertMessage(makeMessage({ id: 'old', createdAt: 5 }), 0);

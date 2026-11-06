@@ -14,6 +14,8 @@ export interface TaskRecord {
   clarifyRounds: number;
   ownerNotes: { question: string; answer: string }[];
   outcome: string | null;
+  /** The ticket this task is a round of; null for tasks from before tickets. */
+  ticketId: string | null;
 }
 
 export type ApprovalKind = 'reply' | 'clarify' | 'action';
@@ -199,7 +201,70 @@ const migrations: readonly string[] = [
   CREATE INDEX follow_ups_due ON follow_ups (state, due_at);
   CREATE INDEX follow_ups_card ON follow_ups (card_message_id);
   `,
+  `
+  CREATE TABLE tickets (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    topic_id TEXT,
+    state TEXT NOT NULL,
+    basis TEXT NOT NULL,
+    notes TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    ended_at INTEGER
+  );
+  CREATE INDEX tickets_state ON tickets (state, updated_at);
+  CREATE TABLE subscriptions (
+    ticket_id TEXT NOT NULL REFERENCES tickets (id),
+    thread_key TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (ticket_id, thread_key)
+  );
+  CREATE INDEX subscriptions_thread ON subscriptions (thread_key);
+  ALTER TABLE tasks ADD COLUMN ticket_id TEXT REFERENCES tickets (id);
+  `,
 ];
+
+export type TicketState = 'open' | 'ended' | 'stopped';
+
+/** Why a ticket may exist: where the request came from and how strongly it was made. */
+export interface TicketBasis {
+  source: 'lark' | 'owner';
+  /** The thread the request arrived on, e.g. `lark:<chat>` or `lark:<chat>#<thread>`. */
+  thread: string;
+  requesterId: string;
+  /** `explicit`: a request (or the owner's task); `followup`: reached the ticket through a subscription. */
+  strength: 'explicit' | 'followup';
+  requestedAt: number;
+}
+
+export interface TicketRecord {
+  id: string;
+  title: string;
+  topicId: string | null;
+  state: TicketState;
+  basis: TicketBasis;
+  /** The brain's running summary; null once purged by retention after the ticket ended. */
+  notes: string | null;
+  createdAt: number;
+  updatedAt: number;
+  endedAt: number | null;
+}
+
+function toTicket(row: Row): TicketRecord {
+  const endedAt = row.ended_at;
+  return {
+    id: str(row, 'id'),
+    title: str(row, 'title'),
+    topicId: strOrNull(row, 'topic_id'),
+    state: str(row, 'state') as TicketState,
+    basis: JSON.parse(str(row, 'basis')) as TicketBasis,
+    notes: strOrNull(row, 'notes'),
+    createdAt: num(row, 'created_at'),
+    updatedAt: num(row, 'updated_at'),
+    endedAt: typeof endedAt === 'number' ? endedAt : null,
+  };
+}
 
 export type FollowUpState = 'open' | 'done' | 'cancelled';
 
@@ -318,6 +383,7 @@ function toTask(row: Row): TaskRecord {
     clarifyRounds: num(row, 'clarify_rounds'),
     ownerNotes: JSON.parse(str(row, 'owner_notes')) as TaskRecord['ownerNotes'],
     outcome: strOrNull(row, 'outcome'),
+    ticketId: strOrNull(row, 'ticket_id'),
   };
 }
 
@@ -548,6 +614,75 @@ export class Store {
     ).map((row) => str(row, 'conversation_id'));
   }
 
+  // -- tickets ---------------------------------------------------------------
+
+  createTicket(record: { id: string; title: string; topicId: string | null; basis: TicketBasis; createdAt: number }): TicketRecord {
+    this.#run(
+      "INSERT INTO tickets (id, title, topic_id, state, basis, created_at, updated_at) VALUES (?, ?, ?, 'open', ?, ?, ?)",
+      record.id,
+      record.title,
+      record.topicId,
+      JSON.stringify(record.basis),
+      record.createdAt,
+      record.createdAt,
+    );
+    const ticket = this.getTicket(record.id);
+    if (ticket === null) throw new Error('ticket insert failed');
+    return ticket;
+  }
+
+  getTicket(id: string): TicketRecord | null {
+    const row = this.#get('SELECT * FROM tickets WHERE id = ?', id);
+    return row === undefined ? null : toTicket(row);
+  }
+
+  openTickets(): TicketRecord[] {
+    return this.#all("SELECT * FROM tickets WHERE state = 'open' ORDER BY created_at ASC, id ASC").map(toTicket);
+  }
+
+  /** Ending stamps `ended_at`; reopening clears it. */
+  updateTicket(id: string, patch: { title?: string; notes?: string; topicId?: string | null; state?: TicketState }, now: number): void {
+    const current = this.getTicket(id);
+    if (current === null) return;
+    const state = patch.state ?? current.state;
+    const endedAt = state === 'open' ? null : current.state === 'open' ? now : current.endedAt;
+    this.#run(
+      'UPDATE tickets SET title = ?, notes = ?, topic_id = ?, state = ?, ended_at = ?, updated_at = ? WHERE id = ?',
+      patch.title ?? current.title,
+      patch.notes ?? current.notes,
+      patch.topicId === undefined ? current.topicId : patch.topicId,
+      state,
+      endedAt,
+      now,
+      id,
+    );
+  }
+
+  subscribe(ticketId: string, threadKey: string, now: number): void {
+    this.#run('INSERT OR IGNORE INTO subscriptions (ticket_id, thread_key, created_at) VALUES (?, ?, ?)', ticketId, threadKey, now);
+  }
+
+  unsubscribe(ticketId: string, threadKey: string): void {
+    this.#run('DELETE FROM subscriptions WHERE ticket_id = ? AND thread_key = ?', ticketId, threadKey);
+  }
+
+  ticketSubscriptions(ticketId: string): string[] {
+    return this.#all('SELECT thread_key FROM subscriptions WHERE ticket_id = ? ORDER BY created_at ASC, thread_key ASC', ticketId)
+      .map((row) => str(row, 'thread_key'));
+  }
+
+  /** Tickets subscribed to a thread, most recently active first. */
+  ticketsForThread(threadKey: string): TicketRecord[] {
+    return this.#all(
+      'SELECT t.* FROM tickets t JOIN subscriptions s ON s.ticket_id = t.id WHERE s.thread_key = ? ORDER BY t.updated_at DESC, t.id DESC',
+      threadKey,
+    ).map(toTicket);
+  }
+
+  ticketTasks(ticketId: string): TaskRecord[] {
+    return this.#all('SELECT * FROM tasks WHERE ticket_id = ? ORDER BY created_at ASC, id ASC', ticketId).map(toTask);
+  }
+
   // -- follow-ups ------------------------------------------------------------
 
   insertFollowUp(record: { id: string; taskId: string | null; what: string; dueAt: number; nonce: string; createdAt: number }): void {
@@ -630,13 +765,14 @@ export class Store {
 
   // -- tasks -----------------------------------------------------------------
 
-  createTask(id: string, conversationId: string, now: number): TaskRecord {
+  createTask(id: string, conversationId: string, now: number, ticketId: string | null = null): TaskRecord {
     this.#run(
-      "INSERT INTO tasks (id, conversation_id, state, created_at, updated_at) VALUES (?, ?, 'open', ?, ?)",
+      "INSERT INTO tasks (id, conversation_id, state, created_at, updated_at, ticket_id) VALUES (?, ?, 'open', ?, ?, ?)",
       id,
       conversationId,
       now,
       now,
+      ticketId,
     );
     const task = this.getTask(id);
     if (task === null) throw new Error('task insert failed');
@@ -850,6 +986,7 @@ export class Store {
       this.#run("UPDATE worker_runs SET brief = NULL, report = NULL, error = NULL WHERE created_at < ? AND status != 'running'", cutoff);
       this.#run('UPDATE changes SET payload = NULL WHERE created_at < ?', cutoff);
       this.#run("UPDATE follow_ups SET what = NULL WHERE updated_at < ? AND state != 'open'", cutoff);
+      this.#run("UPDATE tickets SET notes = NULL WHERE state != 'open' AND updated_at < ?", cutoff);
       this.#run('DELETE FROM processed_events WHERE at < ?', cutoff);
     });
   }
