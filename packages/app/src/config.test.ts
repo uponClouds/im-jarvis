@@ -63,6 +63,12 @@ conversations:
     expect(() => parseConfig(`${minimal}\nlog: { retention_days: 0 }\n`)).toThrow(/log.retention_days/);
   });
 
+  it('turns the ack reaction on only when asked, with Get as the default emoji', () => {
+    expect(parseConfig(minimal).reply.ackEmoji).toBeNull();
+    expect(parseConfig(`${minimal}\nreply: { ack_reaction: true }\n`).reply.ackEmoji).toBe('Get');
+    expect(parseConfig(`${minimal}\nreply: { ack_reaction: true, ack_emoji: OK }\n`).reply.ackEmoji).toBe('OK');
+  });
+
   it('polls Lark every 30 seconds by default', () => {
     expect(parseConfig(minimal).lark.pollIntervalMs).toBe(30_000);
     expect(parseConfig(minimal).lark.reactions).toBe(false);

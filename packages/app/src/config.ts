@@ -13,7 +13,8 @@ export interface JarvisConfig {
   lark: { cliPath: string; profile?: string; pollIntervalMs: number; reactions: boolean };
   /** Listed conversations, plus every private chat when a `'*'` p2p entry is present. */
   conversations: WatchedConversations;
-  reply: { mark: string; approvalTtlMs: number; autoConfidenceThreshold: number; ownerActiveWindowMs: number };
+  /** `ackEmoji`: a «got it» reaction on colleagues' requests until answered; null means off. */
+  reply: { mark: string; approvalTtlMs: number; autoConfidenceThreshold: number; ownerActiveWindowMs: number; ackEmoji: string | null };
   retentionMs: number;
   /** Group handling: follow-ups after someone addresses the owner, and the quiet period before handling. */
   groups: { followUpMs: number; debounceMs: number };
@@ -278,6 +279,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       approvalTtlMs: r.number(reply, 'approval_ttl_minutes', 'reply.approval_ttl_minutes', 60, 1, 24 * 60) * minute,
       autoConfidenceThreshold: r.number(reply, 'auto_confidence_threshold', 'reply.auto_confidence_threshold', 0.85, 0.5, 1),
       ownerActiveWindowMs: r.number(reply, 'owner_active_minutes', 'reply.owner_active_minutes', 15, 0, 24 * 60) * minute,
+      ackEmoji: r.boolean(reply, 'ack_reaction', 'reply.ack_reaction', false) ? r.string(reply, 'ack_emoji', 'reply.ack_emoji', 'Get') : null,
     },
     retentionMs: r.number(raw, 'retention_days', 'retention_days', 7, 1, 90) * 24 * 60 * minute,
     topics,

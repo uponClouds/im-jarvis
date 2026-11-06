@@ -31,6 +31,7 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
     ['reply.approval_ttl_minutes', running.reply.approvalTtlMs, next.reply.approvalTtlMs],
     ['reply.auto_confidence_threshold', running.reply.autoConfidenceThreshold, next.reply.autoConfidenceThreshold],
     ['reply.owner_active_minutes', running.reply.ownerActiveWindowMs, next.reply.ownerActiveWindowMs],
+    ['reply.ack_reaction', running.reply.ackEmoji, next.reply.ackEmoji],
     ['retention_days', running.retentionMs, next.retentionMs],
     ['groups', running.groups, next.groups],
   ];

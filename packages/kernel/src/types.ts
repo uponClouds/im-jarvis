@@ -78,6 +78,9 @@ export interface Channel {
     idempotencyKey: string;
     signal: AbortSignal;
   }): Promise<{ messageId: string }>;
+  /** Add an emoji reaction to a message as the owner; returns its ID for removal. */
+  addReaction(input: { messageId: string; emoji: string; signal: AbortSignal }): Promise<{ reactionId: string }>;
+  removeReaction(input: { messageId: string; reactionId: string; signal: AbortSignal }): Promise<void>;
   /** Answer the owner as the bot in their private chat, as a reply to their message. Plain text. */
   replyToOwner(input: {
     text: string;

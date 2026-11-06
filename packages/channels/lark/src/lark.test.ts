@@ -273,6 +273,14 @@ describe('LarkChannel', () => {
     expect(t.calls[0]).toContain('k1');
   });
 
+  it('adds and removes a reaction as the owner', async () => {
+    const t = channel(() => ok({ reaction_id: 'rx1' }));
+    await expect(t.instance.addReaction({ messageId: 'om_1', emoji: 'Get', signal })).resolves.toEqual({ reactionId: 'rx1' });
+    expect(t.calls[0]).toEqual(['api', 'POST', '/open-apis/im/v1/messages/om_1/reactions', '--as', 'user', '--data', JSON.stringify({ reaction_type: { emoji_type: 'Get' } }), '--format', 'json']);
+    await t.instance.removeReaction({ messageId: 'om_1', reactionId: 'rx1', signal });
+    expect(t.calls[1]).toEqual(['api', 'DELETE', '/open-apis/im/v1/messages/om_1/reactions/rx1', '--as', 'user', '--format', 'json']);
+  });
+
   it('adds --reply-in-thread for thread replies', async () => {
     const t = channel(() => ok({ message_id: 'om_r' }));
     await t.instance.reply({ conversationId: 'oc_test_dm', text: '好的', replyToMessageId: 'om_1', inThread: true, idempotencyKey: 'k', signal });

@@ -65,6 +65,7 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     ownerActiveWindowMs: config.reply.ownerActiveWindowMs,
     historyWindowMs: 24 * 3_600_000,
     retentionMs: config.retentionMs,
+    ...(config.reply.ackEmoji === null ? {} : { ackEmoji: config.reply.ackEmoji }),
     groupFollowUpMs: config.groups.followUpMs,
     groupDebounceMs: config.groups.debounceMs,
     ...(config.owner.timeZone === null ? {} : { timeZone: config.owner.timeZone }),

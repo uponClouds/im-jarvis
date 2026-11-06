@@ -625,6 +625,25 @@ describe('Engine owner requests', () => {
   });
 });
 
+describe('Engine ack reaction', () => {
+  it('acknowledges a request with a reaction when enabled and removes it once replied or ignored', async () => {
+    const t = setup([reply('下午三点'), ignoreDecision()], { ackEmoji: 'Get' });
+    await t.receive('om_1', { text: '几点发版？' });
+    expect(t.channel.reactions).toEqual([{ op: 'add', messageId: 'om_1', emoji: 'Get' }]);
+    await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('回复审批')), 0);
+    expect(t.channel.reactions.at(-1)).toEqual({ op: 'remove', messageId: 'om_1', reactionId: 'r_1' });
+    t.advance(2 * 86_400_000);
+    await t.receive('om_2', { text: '好的谢谢' });
+    expect(t.channel.reactions.slice(2)).toEqual([{ op: 'add', messageId: 'om_2', emoji: 'Get' }, { op: 'remove', messageId: 'om_2', reactionId: 'r_3' }]);
+  });
+
+  it('adds no reaction unless enabled', async () => {
+    const t = setup([ignoreDecision()]);
+    await t.receive('om_1', { text: '几点发版？' });
+    expect(t.channel.reactions).toEqual([]);
+  });
+});
+
 describe('Engine board', () => {
   const board = (t: ReturnType<typeof setup>) => t.channel.cards.filter((c) => c.card.title === 'Jarvis 看板');
 

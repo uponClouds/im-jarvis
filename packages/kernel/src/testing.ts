@@ -40,6 +40,7 @@ export class FakeChannel implements Channel {
   readonly cards: { messageId: string; card: OwnerCard }[] = [];
   readonly updates: { messageId: string; card: OwnerCard }[] = [];
   readonly ownerReplies: { text: string; replyToMessageId: string; idempotencyKey: string }[] = [];
+  readonly reactions: { op: 'add' | 'remove'; messageId: string; emoji?: string; reactionId?: string }[] = [];
   historyMessages: Message[] = [];
   replyError: Error | null = null;
   #counter = 0;
@@ -59,6 +60,15 @@ export class FakeChannel implements Channel {
       ...(input.inThread === true ? { inThread: true } : {}),
     });
     return { messageId: `om_reply_${this.replies.length}` };
+  }
+
+  async addReaction(input: { messageId: string; emoji: string }) {
+    this.reactions.push({ op: 'add', messageId: input.messageId, emoji: input.emoji });
+    return { reactionId: `r_${this.reactions.length}` };
+  }
+
+  async removeReaction(input: { messageId: string; reactionId: string }) {
+    this.reactions.push({ op: 'remove', messageId: input.messageId, reactionId: input.reactionId });
   }
 
   async replyToOwner(input: { text: string; replyToMessageId: string; idempotencyKey: string }) {

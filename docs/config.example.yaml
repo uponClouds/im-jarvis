@@ -50,6 +50,8 @@ reply:
   approval_ttl_minutes: 60
   owner_active_minutes: 15         # 你在会话里发言后这段时间内，auto 不自动发送
   auto_confidence_threshold: 0.85  # auto 下大脑把握低于此值时转审批
+  ack_reaction: false              # 设为 true：同事的请求被接下时，以你的身份加一个「Get」表情，回复后移除
+  # ack_emoji: Get                 # 表情类型（飞书 emoji_type）
 
 retention_days: 7
 

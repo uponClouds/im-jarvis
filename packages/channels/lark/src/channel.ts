@@ -714,6 +714,24 @@ export class LarkChannel implements Channel {
     return { messageId: messageIdOf(data) };
   }
 
+  async addReaction(input: { messageId: string; emoji: string; signal: AbortSignal }) {
+    const data = await this.#o.cli.call(
+      ['api', 'POST', `/open-apis/im/v1/messages/${encodeURIComponent(input.messageId)}/reactions`, '--as', 'user',
+        '--data', JSON.stringify({ reaction_type: { emoji_type: input.emoji } }), '--format', 'json'],
+      input.signal,
+    );
+    const reactionId = data.reaction_id;
+    if (typeof reactionId !== 'string' || reactionId.length === 0) throw new Error('lark reaction response has no reaction_id');
+    return { reactionId };
+  }
+
+  async removeReaction(input: { messageId: string; reactionId: string; signal: AbortSignal }) {
+    await this.#o.cli.call(
+      ['api', 'DELETE', `/open-apis/im/v1/messages/${encodeURIComponent(input.messageId)}/reactions/${encodeURIComponent(input.reactionId)}`, '--as', 'user', '--format', 'json'],
+      input.signal,
+    );
+  }
+
   /**
    * Plain text through `--content`: the `--text` and `--markdown` flags would
    * read a local file for values starting with `@`, and `--markdown` fetches image URLs.

@@ -79,6 +79,8 @@ export interface EngineConfig {
   groupFollowUpMs?: number;
   /** A group conversation is handled once its newest request is this old (default 0: at once). */
   groupDebounceMs?: number;
+  /** When set, a colleague's request gets this reaction (as the owner) until it is answered (off by default). */
+  ackEmoji?: string;
   /** The owner's time zone for follow-up times (default: this machine's). */
   timeZone?: string;
   /** An ended ticket on a private chat or a group's main timeline resumes within this window (default 24 h). */
@@ -540,6 +542,7 @@ export class Engine {
       const ticket = this.#ticketFor(first, config.conversations.get(conversationId)?.kind ?? 'p2p', now);
       task = store.createTask(taskId, conversationId, now, ticket.id);
       store.audit('task.created', task.id, { requests: fresh.length, ticket: ticket.id }, now);
+      await this.#ack(task.id, first.id);
     }
     if (task.ticketId !== null) {
       const kind = config.conversations.get(conversationId)?.kind ?? 'p2p';
@@ -1134,11 +1137,13 @@ export class Engine {
       }
       case 'ignore': {
         store.updateTask(task.id, { state: 'done', outcome: 'ignored' }, now);
+        await this.#unack(task.id);
         await this.#report(label, '忽略', decision.summary);
         return;
       }
       case 'notify_owner': {
         store.updateTask(task.id, { state: 'done', outcome: 'notified' }, now);
+        await this.#unack(task.id);
         await this.#reportOnTicket(task.ticketId, `需要你知道 · ${conversation.name}`, [
           { label: `${label.requester} 的消息`, text: label.requestPreview },
           { label: 'Jarvis', text: decision.notice },
@@ -1490,6 +1495,7 @@ export class Engine {
       case 'cancel': {
         if (!store.resolveApproval(approval.id, 'rejected', now)) return;
         store.updateTask(task.id, { state: 'done', outcome: 'owner_rejected' }, now);
+        await this.#unack(task.id);
         store.audit('approval.rejected', task.id, { kind: approval.kind }, now);
         await this.#syncCard(store.getApproval(approval.id) ?? approval);
         return;
@@ -1614,6 +1620,7 @@ export class Engine {
       const now = this.#d.now();
       store.finishOutbox(outboxId, 'sent', sent.messageId, now);
       store.updateTask(task.id, { state: 'done', outcome: 'replied' }, now);
+      await this.#unack(task.id);
       if (task.ticketId !== null && store.getSetting(`ticket.close_after.${task.ticketId}`) === task.id) {
         store.setSetting(`ticket.close_after.${task.ticketId}`, '');
         this.#endTicket(task.ticketId, 'done');
@@ -1684,6 +1691,32 @@ export class Engine {
       store.markApprovalSynced(approval.id);
     } catch (error) {
       this.#d.log.warn('approval.card_update_failed', { approvalId: approval.id, error: String(error) });
+    }
+  }
+
+  /** «Got it» on a colleague's request, as the owner. Best effort: a failure only logs. */
+  async #ack(taskId: string, messageId: string): Promise<void> {
+    const emoji = this.#d.config.ackEmoji;
+    if (emoji === undefined || emoji === '') return;
+    try {
+      const { reactionId } = await this.#d.channel.addReaction({ messageId, emoji, signal: this.#abort.signal });
+      this.#d.store.setSetting(`ack.${taskId}`, JSON.stringify({ messageId, reactionId }));
+    } catch (error) {
+      this.#d.log.warn('ack.add_failed', { error: String(error) });
+    }
+  }
+
+  /** Takes the «got it» back once the request was answered or needs nothing more. */
+  async #unack(taskId: string): Promise<void> {
+    const { store } = this.#d;
+    const saved = store.getSetting(`ack.${taskId}`);
+    if (saved === null || saved === '') return;
+    store.setSetting(`ack.${taskId}`, '');
+    try {
+      const { messageId, reactionId } = JSON.parse(saved) as { messageId: string; reactionId: string };
+      await this.#d.channel.removeReaction({ messageId, reactionId, signal: this.#abort.signal });
+    } catch (error) {
+      this.#d.log.warn('ack.remove_failed', { error: String(error) });
     }
   }
 
