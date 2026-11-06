@@ -80,6 +80,8 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     workerGrants: { codex: config.github.repos.length > 0 ? githubReadCapabilities : [] },
     repos: config.github.repos,
     ...(config.github.watchMs > 0 ? { githubPollMs: config.github.watchMs } : {}),
+    probeIntervalMs: config.probes.intervalMs,
+    probeUrls: config.probes.httpUrls,
     maxDelegations: 2,
     workerTimeoutMs: config.codex.timeoutMs,
   };
@@ -130,8 +132,8 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
   if (config.github.repos.length > 0) {
     const gh = components.gh ?? new GhCli({ path: config.github.ghPath });
     const repos = new RepoAllowlist(config.github.repos);
-    // Read-only GitHub source (M7), polled only when github.watch_minutes is set.
-    if (config.github.watchMs > 0) github = new GhWatch({ gh, repos });
+    // Read-only GitHub reads (M7): polled as a source only with github.watch_minutes; condition waits use it too.
+    github = new GhWatch({ gh, repos });
     capabilities.push(
       eraseCapability(githubIssueCapability({ gh, repos })),
       eraseCapability(githubBranchesCapability({ gh, repos })),
@@ -160,6 +162,7 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
     hub,
     ...(components.workers === undefined ? {} : { workers: components.workers }),
     ...(github === undefined ? {} : { github }),
+    ...(config.probes.httpUrls.length === 0 ? {} : { http: { status: async (url: string, signal: AbortSignal) => await httpStatus(url, signal) } }),
     config: engineConfig(config),
     now,
     newId: components.newId ?? randomUUID,
@@ -181,6 +184,20 @@ export function larkChannelSettings(config: JarvisConfig): LarkChannelSettings {
     // Topic replies that @ the owner are found by search; groups only, private chats have no topics to miss.
     atMeSearch: { conversationIds: [...config.conversations.listed].filter(([, entry]) => entry.kind === 'group').map(([conversationId]) => conversationId) },
   };
+}
+
+/**
+ * One GET for a condition wait, on a URL the owner allowlisted: the status
+ * code only (redirects not followed, body discarded), or null when unreachable.
+ */
+export async function httpStatus(url: string, signal: AbortSignal, fetcher: typeof fetch = fetch): Promise<number | null> {
+  try {
+    const response = await fetcher(url, { method: 'GET', redirect: 'manual', signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) });
+    await response.body?.cancel().catch(() => undefined);
+    return response.status;
+  } catch {
+    return null;
+  }
 }
 
 export function createLarkChannel(config: JarvisConfig, store: Store, log: Logger): LarkChannel {

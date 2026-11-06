@@ -1,4 +1,5 @@
 import type { Static, TSchema } from 'typebox';
+import type { WaitSpec } from './waits.ts';
 
 /** L0 read-only, L1 low-risk write, L2 needs owner approval, L3 forbidden. */
 export type RiskLevel = 0 | 1 | 2 | 3;
@@ -286,6 +287,8 @@ export interface TicketUpdate {
   done?: boolean;
   /** One fact worth keeping in the ticket's topic memory. */
   remember?: string;
+  /** A condition to wait for; the kernel checks it without the model and wakes the ticket (M7). */
+  wait?: WaitSpec;
 }
 
 export type BrainDecision = (

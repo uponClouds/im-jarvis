@@ -46,6 +46,8 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
     ['log', running.log, next.log],
     // Seeds load at start only; topics themselves are confirmed through cards.
     ['topics', running.topics, next.topics],
+    // The HTTP check is wired in at start.
+    ['probes', running.probes, next.probes],
   ];
   const changed = (entries: [string, unknown, unknown][]) => entries.filter(([, a, b]) => !same(a, b)).map(([path]) => path);
   return { live: changed(live), restart: changed(restart) };
@@ -62,6 +64,7 @@ function withRunningRestartSettings(running: JarvisConfig, next: JarvisConfig): 
     github: running.github,
     log: running.log,
     topics: running.topics,
+    probes: running.probes,
   };
 }
 

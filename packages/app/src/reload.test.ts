@@ -42,6 +42,7 @@ digest: { interval_minutes: 30 }
 groups: { debounce_seconds: 10 }
 log: { retention_days: 3 }
 topics: [{ name: 发布 }]
+probes: { interval_minutes: 5 }
 lark: { poll_interval_seconds: 45 }
 github: { repos: [example/app] }
 conversations:
@@ -50,7 +51,7 @@ conversations:
 `);
     expect(configChanges(before, after)).toEqual({
       live: ['owner.aliases', 'owner.time_zone', 'mode', 'conversations', 'reply.mark', 'reply.ack_reaction', 'groups', 'digest'],
-      restart: ['owner.profile', 'lark', 'github', 'log', 'topics'],
+      restart: ['owner.profile', 'lark', 'github', 'log', 'topics', 'probes'],
     });
     expect(configChanges(before, parseConfig(base))).toEqual({ live: [], restart: [] });
   });

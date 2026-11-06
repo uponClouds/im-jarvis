@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
 import { redact } from './redact.ts';
 import type { Message } from './types.ts';
+import type { WaitSpec } from './waits.ts';
 
 export type TaskState = 'open' | 'working' | 'waiting_owner' | 'done' | 'failed' | 'uncertain';
 
@@ -268,7 +269,43 @@ const migrations: readonly string[] = [
   `
   ALTER TABLE tasks ADD COLUMN events TEXT;
   `,
+  `
+  CREATE TABLE waits (
+    id TEXT PRIMARY KEY,
+    ticket_id TEXT NOT NULL REFERENCES tickets (id),
+    spec TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    deadline_at INTEGER NOT NULL,
+    checked_at INTEGER,
+    resolved_at INTEGER
+  );
+  CREATE INDEX waits_open ON waits (state, deadline_at);
+  `,
 ];
+
+/** A condition a ticket waits for (M7), checked by the kernel without the model. */
+export interface WaitRecord {
+  id: string;
+  ticketId: string;
+  spec: WaitSpec;
+  state: 'open' | 'met' | 'expired' | 'cancelled';
+  createdAt: number;
+  deadlineAt: number;
+  checkedAt: number | null;
+}
+
+function toWait(row: Row): WaitRecord {
+  return {
+    id: str(row, 'id'),
+    ticketId: str(row, 'ticket_id'),
+    spec: JSON.parse(str(row, 'spec')) as WaitSpec,
+    state: str(row, 'state') as WaitRecord['state'],
+    createdAt: num(row, 'created_at'),
+    deadlineAt: num(row, 'deadline_at'),
+    checkedAt: numOrNull(row, 'checked_at'),
+  };
+}
 
 /** A long-running area of the owner's work (6.2): what it covers, by conversation ID, repo and keyword. */
 export interface TopicRecord {
@@ -756,6 +793,30 @@ export class Store {
     return this.#all('SELECT * FROM tickets WHERE created_at >= ? ORDER BY created_at ASC, id ASC', sinceMs).map(toTicket);
   }
 
+  // -- condition waits ------------------------------------------------------
+
+  addWait(record: { id: string; ticketId: string; spec: WaitSpec; createdAt: number; deadlineAt: number }): void {
+    this.#run(
+      "INSERT INTO waits (id, ticket_id, spec, state, created_at, deadline_at) VALUES (?, ?, ?, 'open', ?, ?)",
+      record.id, record.ticketId, JSON.stringify(record.spec), record.createdAt, record.deadlineAt,
+    );
+  }
+
+  openWaits(ticketId?: string): WaitRecord[] {
+    return (ticketId === undefined
+      ? this.#all("SELECT * FROM waits WHERE state = 'open' ORDER BY created_at ASC, id ASC")
+      : this.#all("SELECT * FROM waits WHERE state = 'open' AND ticket_id = ? ORDER BY created_at ASC, id ASC", ticketId)).map(toWait);
+  }
+
+  markWaitChecked(id: string, now: number): void {
+    this.#run('UPDATE waits SET checked_at = ? WHERE id = ?', now, id);
+  }
+
+  /** True if this call closed the wait. */
+  resolveWait(id: string, state: 'met' | 'expired' | 'cancelled', now: number): boolean {
+    return this.#run("UPDATE waits SET state = ?, resolved_at = ? WHERE id = ? AND state = 'open'", state, now, id) > 0;
+  }
+
   ticketTasks(ticketId: string): TaskRecord[] {
     return this.#all('SELECT * FROM tasks WHERE ticket_id = ? ORDER BY created_at ASC, id ASC', ticketId).map(toTask);
   }
@@ -1147,6 +1208,7 @@ export class Store {
       this.#run("UPDATE follow_ups SET what = NULL WHERE updated_at < ? AND state != 'open'", cutoff);
       this.#run("UPDATE tickets SET notes = NULL WHERE state != 'open' AND updated_at < ?", cutoff);
       this.#run('DELETE FROM inbox WHERE created_at < ?', cutoff);
+      this.#run("DELETE FROM waits WHERE state != 'open' AND resolved_at < ?", cutoff);
       this.#run('DELETE FROM processed_events WHERE at < ?', cutoff);
     });
   }

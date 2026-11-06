@@ -2,7 +2,7 @@ import { Agent } from '@earendil-works/pi-agent-core';
 import type { AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
 import type { Api, Model } from '@earendil-works/pi-ai';
 import { capabilityToolName } from '@im-jarvis/kernel';
-import type { Brain, BrainDecision, BrainInput, CapabilityDescriptor, CapabilitySession, OwnerDecision, OwnerTaskInput, RiskLevel, RouteDecision, RouteInput, TicketUpdate } from '@im-jarvis/kernel';
+import type { Brain, BrainDecision, BrainInput, CapabilityDescriptor, CapabilitySession, OwnerDecision, OwnerTaskInput, RiskLevel, RouteDecision, RouteInput, TicketUpdate, WaitSpec } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 import type { Static } from 'typebox';
 import { ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
@@ -27,6 +27,20 @@ const ticketNote = Type.Optional(Type.String({ maxLength: 2_000, description: '�
 const ticketDone = Type.Optional(Type.Boolean({ description: '这件事已经结束（问题解决、对方确认、无需再跟）时为 true' }));
 const remember = Type.Optional(Type.String({ maxLength: 500, description: '值得长期记住的一条事实（约定、负责人、决定），会写进这件事所属主题的记忆；没有就不写' }));
 
+const waitFor = Type.Optional(Type.Union([
+  Type.Object({
+    kind: Type.Union([Type.Literal('pr_merged'), Type.Literal('checks_done')], { description: 'pr_merged：等 PR 合并；checks_done：等 PR 的 CI 跑完' }),
+    repo: Type.String({ maxLength: 201, description: '仓库 owner/repo，须在可读仓库里' }),
+    number: Type.Integer({ minimum: 1, description: 'PR 编号' }),
+    hours: Type.Optional(Type.Integer({ minimum: 1, maximum: 72, description: '最多等多少小时，默认 24' })),
+  }, { additionalProperties: false }),
+  Type.Object({
+    kind: Type.Literal('http_ok'),
+    url: Type.String({ maxLength: 500, description: '要等到返回 2xx 的地址；只能是主人配置允许的地址' }),
+    hours: Type.Optional(Type.Integer({ minimum: 1, maximum: 72 })),
+  }, { additionalProperties: false }),
+], { description: '需要等某个外部条件（PR 合并、CI 跑完、服务恢复）再继续时填写；Jarvis 会自己检查，满足或超时后带着结果再叫你处理一轮。等待期间工单不会结束' }));
+
 const decisionTools = {
   reply: Type.Object({
     draft: Type.String({ minLength: 1, maxLength: 4_000, description: '以主人口吻写的回复正文' }),
@@ -37,6 +51,7 @@ const decisionTools = {
     ticket_note: ticketNote,
     ticket_done: ticketDone,
     remember,
+    wait_for: waitFor,
   }, { additionalProperties: false }),
   ask_owner: Type.Object({
     question: Type.String({ minLength: 1, maxLength: 1_000, description: '要私下问主人的具体问题' }),
@@ -53,8 +68,9 @@ const decisionTools = {
     ticket_note: ticketNote,
     ticket_done: ticketDone,
     remember,
+    wait_for: waitFor,
   }, { additionalProperties: false }),
-  ignore: Type.Object({ summary, ticket_note: ticketNote, ticket_done: ticketDone, remember }, { additionalProperties: false }),
+  ignore: Type.Object({ summary, ticket_note: ticketNote, ticket_done: ticketDone, remember, wait_for: waitFor }, { additionalProperties: false }),
   delegate: Type.Object({
     worker: Type.String({ minLength: 1, maxLength: 64, description: '要委派的助手名称' }),
     mode: Type.Optional(Type.Union([Type.Literal('investigate'), Type.Literal('fix')], {
@@ -164,13 +180,20 @@ function workingLog(messages: readonly unknown[], decisionNames: ReadonlySet<str
 }
 
 /** The optional ticket fields of a decision tool call, only when the model set them. */
-function ticketUpdate(args: { ticket_note?: string; ticket_done?: boolean; remember?: string }): { ticket?: TicketUpdate } {
+function ticketUpdate(args: { ticket_note?: string; ticket_done?: boolean; remember?: string; wait_for?: Static<typeof waitFor> }): { ticket?: TicketUpdate } {
   const note = args.ticket_note?.trim();
   const fact = args.remember?.trim();
+  const wanted = args.wait_for;
+  const wait: WaitSpec | undefined = wanted === undefined
+    ? undefined
+    : wanted.kind === 'http_ok'
+      ? { kind: 'http_ok', url: wanted.url.trim(), hours: wanted.hours ?? 24 }
+      : { kind: wanted.kind, repo: wanted.repo.trim(), number: wanted.number, hours: wanted.hours ?? 24 };
   const update: TicketUpdate = {
     ...(note === undefined || note.length === 0 ? {} : { note }),
     ...(args.ticket_done === true ? { done: true } : {}),
     ...(fact === undefined || fact.length === 0 ? {} : { remember: fact }),
+    ...(wait === undefined ? {} : { wait }),
   };
   return Object.keys(update).length === 0 ? {} : { ticket: update };
 }

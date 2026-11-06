@@ -82,6 +82,13 @@ conversations:
     expect(() => parseConfig(`${minimal}\ngithub: { repos: [example/app], watch_minutes: 1 }\n`)).toThrow(/github.watch_minutes/u);
   });
 
+  it('checks no URLs for waits unless listed, every 2 minutes by default', () => {
+    expect(parseConfig(minimal).probes).toEqual({ httpUrls: [], intervalMs: 2 * 60_000 });
+    expect(parseConfig(`${minimal}\nprobes: { http_urls: ['https://status.example.com/'], interval_minutes: 5 }\n`).probes)
+      .toEqual({ httpUrls: ['https://status.example.com/'], intervalMs: 5 * 60_000 });
+    expect(() => parseConfig(`${minimal}\nprobes: { http_urls: ['ftp://example.com/'] }\n`)).toThrow(/probes.http_urls/u);
+  });
+
   it('turns the router on only with a router model', () => {
     expect(parseConfig(minimal).brain.routerModel).toBeNull();
     expect(parseConfig(`${minimal}\nbrain: { router_model: deepseek/deepseek-flash }\n`).brain.routerModel).toBe('deepseek/deepseek-flash');

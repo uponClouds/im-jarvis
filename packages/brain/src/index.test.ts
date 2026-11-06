@@ -191,6 +191,16 @@ describe('PiBrain', () => {
     expect(request).toContain('ticket_done');
   });
 
+  it('passes a condition to wait for through, for PRs, CI and URLs', async () => {
+    const { faux, brain } = harness();
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall('reply', { draft: '合并了告诉你', confidence: 0.9, risk: 1, summary: 's', wait_for: { kind: 'pr_merged', repo: 'example/app', number: 12, hours: 24 } })], { stopReason: 'toolUse' }),
+      fauxAssistantMessage([fauxToolCall('ignore', { summary: 's', wait_for: { kind: 'http_ok', url: 'https://status.example.com/health' } })], { stopReason: 'toolUse' }),
+    ]);
+    await expect(brain.run(input())).resolves.toMatchObject({ ticket: { wait: { kind: 'pr_merged', repo: 'example/app', number: 12, hours: 24 } } });
+    await expect(brain.run(input())).resolves.toMatchObject({ ticket: { wait: { kind: 'http_ok', url: 'https://status.example.com/health', hours: 24 } } });
+  });
+
   it('shows outside events as data in the prompt', async () => {
     const { faux, brain } = harness();
     let request = '';

@@ -23,6 +23,8 @@ export interface JarvisConfig {
   topics: { name: string; conversations: string[]; repos: string[]; keywords: string[] }[];
   /** Unaddressed group messages that touch a topic, reported together; 0 means off. */
   digest: { intervalMs: number };
+  /** Condition waits (M7): URLs a wait may check (exact, or prefixes ending in `/`), and how often. */
+  probes: { httpUrls: string[]; intervalMs: number };
   /** Daily log files: `dir` null means `<state dir>/logs`. */
   log: { dir: string | null; retentionDays: number };
   codex: {
@@ -197,6 +199,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
     }
   }
   const digest = r.section(raw, 'digest');
+  const probes = r.section(raw, 'probes');
   const log = r.section(raw, 'log');
   const logDir = log.dir;
   if (logDir !== undefined && (typeof logDir !== 'string' || !logDir.startsWith('/'))) r.errors.push('log.dir 必须是绝对路径');
@@ -290,6 +293,10 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
     retentionMs: r.number(raw, 'retention_days', 'retention_days', 7, 1, 90) * 24 * 60 * minute,
     topics,
     digest: { intervalMs: r.number(digest, 'interval_minutes', 'digest.interval_minutes', 120, 0, 24 * 60) * minute },
+    probes: {
+      httpUrls: stringList(probes.http_urls, 'probes.http_urls', /^https?:\/\/[^\s@]+$/u, ' http(s) 地址（不含账号密码）'),
+      intervalMs: r.number(probes, 'interval_minutes', 'probes.interval_minutes', 2, 1, 60) * minute,
+    },
     log: {
       dir: typeof logDir === 'string' && logDir.startsWith('/') ? logDir : null,
       retentionDays: r.number(log, 'retention_days', 'log.retention_days', 7, 1, 90),

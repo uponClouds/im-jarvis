@@ -8,6 +8,7 @@ import { WatchedConversations } from './conversations.ts';
 import { Engine, isPaused, pause, requestControlCard, resume } from './engine.ts';
 import { githubKey } from './github.ts';
 import type { GitHubNotice, GitHubWatch, PullState } from './github.ts';
+import type { HttpProbe } from './waits.ts';
 import type { EngineConfig } from './engine.ts';
 import { Store } from './store.ts';
 import { FakeChannel, emptyHub, fakeSecrets, makeMessage } from './testing.ts';
@@ -62,7 +63,7 @@ const reply = (draft: string, extra: Partial<Extract<BrainDecision, { kind: 'rep
   ...extra,
 });
 
-function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfig> = {}, workers: Worker[] = [], hub: CapabilityHub = emptyHub, givenStore?: Store, github?: GitHubWatch) {
+function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfig> = {}, workers: Worker[] = [], hub: CapabilityHub = emptyHub, givenStore?: Store, github?: GitHubWatch, http?: HttpProbe) {
   let clock = 10_000;
   let ids = 0;
   const store = givenStore ?? Store.open(':memory:');
@@ -75,6 +76,7 @@ function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfi
     hub,
     workers,
     ...(github === undefined ? {} : { github }),
+    ...(http === undefined ? {} : { http }),
     now: () => clock,
     newId: () => `id${(ids += 1)}`,
     log: { info() {}, warn() {}, error() {} },
@@ -885,6 +887,73 @@ describe('Engine GitHub source', () => {
     on.advance(30_000);
     await on.engine.tick();
     expect(github.sinces).toHaveLength(1);
+  });
+});
+
+describe('Engine condition waits', () => {
+  const key = 'github:example/app#12';
+  const pr = (extra: Partial<PullState> = {}): PullState => ({ state: 'open', title: '修复登录', url: 'https://github.com/example/app/pull/12', checks: 'pending', review: 'none', ...extra });
+  const minute = 60_000;
+
+  it('waits for a pull request to merge without the model, then wakes the ticket once', async () => {
+    const github = new FakeGitHub();
+    const t = setup([
+      reply('合并了我告诉你', { ticket: { wait: { kind: 'pr_merged', repo: 'Example/App', number: 12, hours: 24 } } }),
+      reply('已经合并了'),
+    ], { probeIntervalMs: 2 * minute }, [], emptyHub, undefined, github);
+    github.pulls.set(key, pr());
+    await t.receive('om_1', { text: '登录的修复什么时候合？' });
+    await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('回复审批')), 0);
+    const ticketId = t.store.getTask('id1')?.ticketId ?? '';
+    expect(t.store.openWaits().map((wait) => [wait.ticketId, wait.spec])).toEqual([[ticketId, { kind: 'pr_merged', repo: 'example/app', number: 12, hours: 24 }]]);
+    await t.engine.tick();
+    expect(t.brain.inputs).toHaveLength(1);
+    github.pulls.set(key, pr({ state: 'merged' }));
+    t.advance(minute);
+    await t.engine.tick();
+    expect(t.brain.inputs).toHaveLength(1);
+    t.advance(minute);
+    await t.engine.tick();
+    await t.engine.idle();
+    expect(t.brain.inputs[1]?.events).toEqual(['条件满足：example/app#12 已合并']);
+    expect(t.store.openWaits()).toEqual([]);
+    t.advance(2 * minute);
+    await t.engine.tick();
+    expect(t.brain.inputs).toHaveLength(2);
+  });
+
+  it('checks allowlisted URLs only, and says so when a wait runs out', async () => {
+    const statuses: string[] = [];
+    let status = 503;
+    const http: HttpProbe = { status: async (url) => { statuses.push(url); return status; } };
+    const t = setup([
+      { kind: 'ignore', summary: 's', ticket: { wait: { kind: 'http_ok', url: 'https://status.example.com/health', hours: 1 } } },
+      { kind: 'ignore', summary: 's', ticket: { wait: { kind: 'http_ok', url: 'https://evil.example.net/x', hours: 1 } } },
+      { kind: 'ignore', summary: '超时了' },
+    ], { probeIntervalMs: minute, probeUrls: ['https://status.example.com/'] }, [], emptyHub, undefined, undefined, http);
+    await t.receive('om_1', { text: '服务恢复了吗' });
+    t.advance(1_000);
+    await t.receive('om_2', { text: '另一个也看下' });
+    expect(t.store.openWaits()).toHaveLength(1);
+    expect(t.store.auditLog().filter((a) => a.type === 'wait.refused')).toHaveLength(1);
+    await t.engine.tick();
+    expect(statuses).toEqual(['https://status.example.com/health']);
+    expect(t.brain.inputs).toHaveLength(2);
+    t.advance(61 * minute);
+    await t.engine.tick();
+    await t.engine.idle();
+    expect(t.brain.inputs[2]?.events).toEqual(['等待超时：https://status.example.com/health 返回 2xx（等了 1 小时）']);
+    expect(t.store.openWaits()).toEqual([]);
+    status = 200;
+  });
+
+  it('keeps the ticket waiting while a condition is open', async () => {
+    const t = setup([reply('等 CI 跑完', { ticket: { wait: { kind: 'checks_done', repo: 'example/app', number: 12, hours: 2 }, done: true } })], {}, [], emptyHub, undefined, new FakeGitHub());
+    await t.receive('om_1', { text: 'CI 过了吗' });
+    await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('回复审批')), 0);
+    const [ticket] = t.store.openTickets();
+    expect(ticket).toBeDefined();
+    expect(t.brain.inputs).toHaveLength(1);
   });
 });
 

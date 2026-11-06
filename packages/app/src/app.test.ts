@@ -11,7 +11,7 @@ import { parseConfig } from './config.ts';
 import { createLogger } from './log.ts';
 import { main } from './main.ts';
 import { resolvePaths } from './paths.ts';
-import { brainGrant, createEngine, engineConfig, findExecutable } from './runtime.ts';
+import { brainGrant, createEngine, engineConfig, findExecutable, httpStatus } from './runtime.ts';
 
 const config = parseConfig(`
 owner: { open_id: ou_test_owner, name: 主人 }
@@ -124,6 +124,7 @@ workers: { codex: { enabled: true } }
   it('passes the configured time zone to the engine, and none when unset', () => {
     expect(engineConfig(config)).not.toHaveProperty('timeZone');
     expect(engineConfig(config)).not.toHaveProperty('githubPollMs');
+    expect(engineConfig(config)).toMatchObject({ probeIntervalMs: 2 * 60_000, probeUrls: [] });
     expect(engineConfig(parseConfig('owner: { open_id: ou_test_owner, name: 主人 }\ngithub: { repos: [example/app], watch_minutes: 5 }')).githubPollMs).toBe(5 * 60_000);
     expect(engineConfig(parseConfig('owner: { open_id: ou_test_owner, name: 主人, time_zone: Asia/Tokyo }')).timeZone).toBe('Asia/Tokyo');
   });
@@ -149,5 +150,19 @@ describe('paths and logging', () => {
     const lines: string[] = [];
     createLogger((line) => lines.push(line)).info('x', { text: '机密', count: 1 });
     expect(JSON.parse(lines[0] ?? '{}')).toMatchObject({ event: 'x', text: '[2 chars]', count: 1 });
+  });
+});
+
+describe('httpStatus', () => {
+  it('gets the status without following redirects, and null when unreachable', async () => {
+    const seen: RequestInit[] = [];
+    const fetcher = async (_url: string | URL | Request, init?: RequestInit) => {
+      seen.push(init ?? {});
+      return new Response(null, { status: 302 });
+    };
+    expect(await httpStatus('https://status.example.com/health', new AbortController().signal, fetcher as typeof fetch)).toBe(302);
+    expect(seen[0]).toMatchObject({ method: 'GET', redirect: 'manual' });
+    const failing = async () => { throw new Error('offline'); };
+    expect(await httpStatus('https://status.example.com/health', new AbortController().signal, failing as typeof fetch)).toBeNull();
   });
 });

@@ -90,3 +90,8 @@ github:
   repos: []                        # 例如 [example-org/example-app]
   auto_draft_repos: []             # 确认 Draft PR 不跑带 secrets 的 CI 的仓库：无审查标记时自动开 Draft PR
   watch_minutes: 0                 # 每隔几分钟看一次 GitHub（只读）：你的通知与工单关注的 PR；0 为关闭，最少 2
+
+# 条件等待：大脑可以让 Jarvis 盯着 PR 合并、CI 跑完或某个地址恢复，不调用模型，满足或超时后再处理一轮。
+probes:
+  http_urls: []                    # 允许检查的地址（精确地址，或以 / 结尾的前缀）；默认不检查任何地址
+  interval_minutes: 2              # 每个等待条件多久检查一次

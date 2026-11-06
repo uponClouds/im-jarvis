@@ -19,6 +19,8 @@ import { buildFollowUpCard, formatLocalTime, localNow, parseDueAt, snoozeMs } fr
 import { describeTicketReport, ticketReport } from './tickets.ts';
 import { githubKey, larkConversationOf, noticeLabels, parseGithubKey, pullChanges, pullLinks } from './github.ts';
 import type { GitHubNotice, GitHubWatch, PullState } from './github.ts';
+import { describeWait, normalizeWait } from './waits.ts';
+import type { HttpProbe, WaitSpec } from './waits.ts';
 import type { ConversationDirectory } from './conversations.ts';
 import { assessReply, decideReply, sanitizeDraft } from './policy.ts';
 import { KeyedRunner } from './queue.ts';
@@ -95,6 +97,10 @@ export interface EngineConfig {
   ticketIdleMs?: number;
   /** How often GitHub is polled (notifications and followed pull requests); absent: never (M7). */
   githubPollMs?: number;
+  /** How often each open condition wait is checked (default 2 min). */
+  probeIntervalMs?: number;
+  /** URLs a wait may check for 2xx: exact, or prefixes ending in `/`; none by default (M7). */
+  probeUrls?: readonly string[];
   /** Capabilities for owner tasks (the owner's private chat with the bot); never granted to colleague tasks. */
   ownerGrant?: readonly string[];
   concurrency: number;
@@ -122,6 +128,8 @@ export interface EngineDeps {
   workers?: readonly Worker[];
   /** Read-only GitHub source; used only when `config.githubPollMs` is set. */
   github?: GitHubWatch;
+  /** HTTP checks for condition waits on allowlisted URLs. */
+  http?: HttpProbe;
   config: EngineConfig;
   now: () => number;
   newId: () => string;
@@ -399,9 +407,10 @@ export class Engine {
     if (!isPaused(store)) await this.#remindOwedAnswers(now);
     if (!isPaused(store)) await this.#digest(now);
     if (!isPaused(store)) await this.#pollGitHub(now);
+    if (!isPaused(store)) await this.#checkWaits(now);
     const idleMs = this.#d.config.ticketIdleMs ?? 3 * 86_400_000;
     for (const ticket of store.openTickets()) {
-      if (ticket.updatedAt >= now - idleMs || store.activeTask(ticket.basis.thread) !== null) continue;
+      if (ticket.updatedAt >= now - idleMs || store.activeTask(ticket.basis.thread) !== null || store.openWaits(ticket.id).length > 0) continue;
       store.updateTicket(ticket.id, { state: 'ended' }, now);
       store.audit('ticket.ended', null, { ticket: ticket.id, reason: 'idle' }, now);
     }
@@ -1208,6 +1217,7 @@ export class Engine {
       store.addTopicFact(topic.id, [...fact].slice(0, 500).join(''), this.#d.now());
       store.audit('topic.remembered', task.id, { topic: topic.id }, this.#d.now());
     }
+    if (ticket !== null && decision.ticket?.wait !== undefined) this.#addWait(ticket.id, task.id, decision.ticket.wait);
     await this.#apply(task, conversation, requests, decision);
     // A reply that only promises a later answer never finishes the ticket.
     const deferred = decision.kind === 'reply' && decision.deferMinutes !== undefined;
@@ -1221,6 +1231,10 @@ export class Engine {
   #ticketDone(ticketId: string, taskId: string, kind: BrainDecision['kind']): void {
     const { store } = this.#d;
     if (kind === 'ask_owner' || kind === 'delegate') return;
+    if (store.openWaits(ticketId).length > 0) {
+      store.audit('ticket.done_refused', taskId, { ticket: ticketId, status: 'waiting' }, this.#d.now());
+      return;
+    }
     const task = store.getTask(taskId);
     if (kind === 'reply' && task?.state !== 'done') {
       store.setSetting(`ticket.close_after.${ticketId}`, taskId);
@@ -1934,6 +1948,70 @@ export class Engine {
       await this.#d.channel.removeReaction({ messageId, reactionId, signal: this.#abort.signal });
     } catch (error) {
       this.#d.log.warn('ack.remove_failed', { error: String(error) });
+    }
+  }
+
+  /** Records a condition the brain wants to wait for, if it can be checked and its target is allowed. */
+  #addWait(ticketId: string, taskId: string, requested: WaitSpec): void {
+    const { store, config } = this.#d;
+    const now = this.#d.now();
+    const checked = normalizeWait(requested, config.repos, config.probeUrls ?? []);
+    const probe = requested.kind === 'http_ok' ? this.#d.http : this.#d.github;
+    const reason = !checked.ok ? checked.reason : probe === undefined ? 'no_probe' : store.openWaits(ticketId).length >= 3 ? 'too_many' : null;
+    if (!checked.ok || reason !== null) {
+      store.audit('wait.refused', taskId, { ticket: ticketId, kind: requested.kind, reason }, now);
+      return;
+    }
+    store.addWait({ id: this.#d.newId(), ticketId, spec: checked.spec, createdAt: now, deadlineAt: now + checked.spec.hours * 3_600_000 });
+    store.audit('wait.added', taskId, { ticket: ticketId, kind: checked.spec.kind }, now);
+  }
+
+  /** Zero-token checks of open waits: each at most every `probeIntervalMs`; a met or expired wait wakes its ticket once. */
+  async #checkWaits(now: number): Promise<void> {
+    const { store, config } = this.#d;
+    const every = config.probeIntervalMs ?? 2 * 60_000;
+    for (const wait of store.openWaits()) {
+      const ticket = store.getTicket(wait.ticketId);
+      if (ticket === null || ticket.state !== 'open') {
+        store.resolveWait(wait.id, 'cancelled', now);
+        continue;
+      }
+      const url = wait.spec.kind === 'http_ok' ? wait.spec.url : `https://github.com/${wait.spec.repo}/pull/${wait.spec.number}`;
+      if (now >= wait.deadlineAt) {
+        if (!store.resolveWait(wait.id, 'expired', now)) continue;
+        store.audit('wait.expired', null, { ticket: ticket.id, kind: wait.spec.kind }, now);
+        await this.#ticketEvent(ticket, `等待超时：${describeWait(wait.spec)}（等了 ${wait.spec.hours} 小时）`, url, false);
+        continue;
+      }
+      if (wait.checkedAt !== null && now - wait.checkedAt < every) continue;
+      store.markWaitChecked(wait.id, now);
+      const met = await this.#probe(wait.spec);
+      if (met === null || !store.resolveWait(wait.id, 'met', now)) continue;
+      store.audit('wait.met', null, { ticket: ticket.id, kind: wait.spec.kind }, now);
+      await this.#ticketEvent(ticket, `条件满足：${met}`, url, false);
+    }
+  }
+
+  /** What happened, in words, once the condition holds (or can no longer hold); null while it does not. */
+  async #probe(spec: WaitSpec): Promise<string | null> {
+    const signal = this.#abort.signal;
+    try {
+      if (spec.kind === 'http_ok') {
+        const status = await this.#d.http?.status(spec.url, signal) ?? null;
+        return status !== null && status >= 200 && status < 300 ? `${spec.url} 已返回 ${status}` : null;
+      }
+      const pull = await this.#d.github?.pull(spec.repo, spec.number, signal) ?? null;
+      if (pull === null) return null;
+      const name = `${spec.repo}#${spec.number}`;
+      if (spec.kind === 'pr_merged') {
+        if (pull.state === 'merged') return `${name} 已合并`;
+        return pull.state === 'closed' ? `${name} 已关闭（未合并）` : null;
+      }
+      if (pull.checks === 'success') return `${name} 的 CI 通过`;
+      return pull.checks === 'failure' ? `${name} 的 CI 失败` : null;
+    } catch (error) {
+      this.#d.log.warn('wait.probe_failed', { kind: spec.kind, error: String(error) });
+      return null;
     }
   }
 
