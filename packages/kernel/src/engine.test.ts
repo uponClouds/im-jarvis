@@ -34,6 +34,8 @@ class ScriptedBrain implements Brain {
   }
 }
 
+const ignoreDecision = (): BrainDecision => ({ kind: 'ignore', summary: '无需处理' });
+
 const reply = (draft: string, extra: Partial<Extract<BrainDecision, { kind: 'reply' }>> = {}): BrainDecision => ({
   kind: 'reply',
   draft,
@@ -109,6 +111,77 @@ function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfi
   return { store, channel, brain, engine, advance, receive, click };
 }
 
+describe('Engine tickets', () => {
+  const day = 86_400_000;
+
+  it('opens a ticket for a private-chat request and resumes it within a day, then opens a new one', async () => {
+    const t = setup([ignoreDecision(), ignoreDecision(), ignoreDecision()]);
+    await t.receive('om_1', { text: '登录接口 500 了' });
+    const first = t.store.getTask('id1');
+    expect(first?.ticketId).not.toBeNull();
+    const ticket = t.store.getTicket(first?.ticketId ?? '');
+    expect(ticket).toMatchObject({ state: 'open', title: '登录接口 500 了', basis: { source: 'lark', thread: `lark:${dm}`, strength: 'explicit' } });
+    expect(t.store.ticketSubscriptions(ticket?.id ?? '')).toEqual([`lark:${dm}`]);
+
+    t.store.updateTicket(ticket?.id ?? '', { state: 'ended' }, 10_000);
+    t.advance(day - 1_000);
+    await t.receive('om_2', { text: '修好了吗' });
+    expect(t.store.getTicket(ticket?.id ?? '')?.state).toBe('open');
+    expect(t.store.ticketTasks(ticket?.id ?? '')).toHaveLength(2);
+
+    t.store.updateTicket(ticket?.id ?? '', { state: 'ended' }, 10_000 + day - 1_000);
+    t.advance(2 * day);
+    await t.receive('om_3', { text: '另一个问题' });
+    expect(t.store.openTickets().map((k) => k.title)).toEqual(['另一个问题']);
+  });
+
+  it('keeps a group requester\'s later messages on their open ticket without a new @', async () => {
+    const t = setup([ignoreDecision(), ignoreDecision()]);
+    await t.receive('om_1', { conversationId: group, text: '@主人 CI 挂了', mentions: [{ id: owner }] });
+    t.advance(2 * 3_600_000);
+    await t.receive('om_2', { conversationId: group, text: '日志在这里', createdAt: 10_000 + 2 * 3_600_000 });
+    await t.receive('om_3', { conversationId: group, senderId: 'ou_test_b', senderName: '同事乙', text: '午饭吃什么', createdAt: 10_000 + 2 * 3_600_000 });
+    const [ticket] = t.store.openTickets();
+    expect(t.store.openTickets()).toHaveLength(1);
+    expect(t.store.ticketSubscriptions(ticket?.id ?? '')).toEqual([`lark:${group}@ou_test_colleague`]);
+    expect(t.brain.inputs.map((input) => input.requests.filter((m) => m.aside !== true).map((m) => m.text))).toEqual([['@主人 CI 挂了'], ['日志在这里']]);
+    expect(t.store.ticketTasks(ticket?.id ?? '')).toHaveLength(2);
+  });
+
+  it('takes anyone\'s message in a topic its ticket follows, and never a stopped ticket\'s', async () => {
+    const t = setup([ignoreDecision(), ignoreDecision(), ignoreDecision()]);
+    const topic = { conversationId: group, threadId: 'omt_test_9', rootId: 'om_root', parentId: 'om_root' };
+    await t.receive('om_1', { ...topic, text: '@主人 看下这个', mentions: [{ id: owner }] });
+    const [ticket] = t.store.openTickets();
+    expect(t.store.ticketSubscriptions(ticket?.id ?? '')).toEqual([`lark:${group}#omt_test_9`]);
+    await t.receive('om_2', { ...topic, senderId: 'ou_test_b', senderName: '同事乙', text: '我这边也复现了' });
+    expect(t.brain.inputs).toHaveLength(2);
+    t.store.updateTicket(ticket?.id ?? '', { state: 'stopped' }, 10_000);
+    await t.receive('om_3', { ...topic, senderId: 'ou_test_b', senderName: '同事乙', text: '还在吗' });
+    expect(t.brain.inputs).toHaveLength(2);
+  });
+
+  it('opens a new ticket for a new request on a group\'s main timeline instead of reopening an ended one', async () => {
+    const t = setup([ignoreDecision(), ignoreDecision()]);
+    await t.receive('om_1', { conversationId: group, text: '@主人 CI 挂了', mentions: [{ id: owner }] });
+    const [first] = t.store.openTickets();
+    t.store.updateTicket(first?.id ?? '', { state: 'ended' }, 10_000);
+    t.advance(3_600_000);
+    await t.receive('om_2', { conversationId: group, text: '@主人 另一件事', mentions: [{ id: owner }] });
+    expect(t.store.openTickets().map((k) => k.title)).toEqual(['@主人 另一件事']);
+    expect(t.store.getTicket(first?.id ?? '')?.state).toBe('ended');
+  });
+
+  it('ends tickets idle for three days', async () => {
+    const t = setup([ignoreDecision()]);
+    await t.receive('om_1', { text: '在吗' });
+    const [ticket] = t.store.openTickets();
+    t.advance(3 * day + 1);
+    await t.engine.tick();
+    expect(t.store.getTicket(ticket?.id ?? '')?.state).toBe('ended');
+  });
+});
+
 describe('Engine group addressing', () => {
   const inGroup = (overrides: Partial<Message> = {}) => ({ conversationId: group, ...overrides });
 
@@ -147,13 +220,17 @@ describe('Engine group addressing', () => {
     expect(t.brain.inputs.at(-1)?.requests.map((m) => m.text)).toEqual(['几点？', '补充一下日志']);
   });
 
-  it('lets the person who addressed the owner follow up without @, until they turn to someone else or go quiet', async () => {
+  it('lets the person who addressed the owner follow up without @, until they turn to someone else or the ticket ends', async () => {
     const t = setup([reply('a'), reply('b'), reply('c')]);
     await t.receive('om_a', inGroup({ text: '@主人 CI 挂了', mentions: [{ id: owner }], createdAt: 10_000 }));
     await t.receive('om_b', inGroup({ text: '补一个，时间节点 16:28', createdAt: 70_000 }));
     await t.receive('om_c', inGroup({ text: '@同事乙 你也看下', mentions: [{ id: 'ou_test_b', name: '同事乙' }], createdAt: 80_000 }));
+    expect(t.brain.inputs.at(-1)?.requests.filter((m) => m.aside !== true).map((m) => m.text)).toEqual(['@主人 CI 挂了', '补一个，时间节点 16:28']);
+    const [ticket] = t.store.openTickets();
+    t.store.updateTicket(ticket?.id ?? '', { state: 'ended' }, 80_000);
+    const runs = t.brain.inputs.length;
     await t.receive('om_d', inGroup({ text: '过了很久的一句', createdAt: 70_000 + 16 * 60_000 }));
-    expect(t.brain.inputs.at(-1)?.requests.map((m) => m.text)).toEqual(['@主人 CI 挂了', '补一个，时间节点 16:28']);
+    expect(t.brain.inputs).toHaveLength(runs);
     expect(t.store.getMessage('om_d')?.text).toBe('过了很久的一句');
   });
 

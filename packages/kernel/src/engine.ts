@@ -20,7 +20,7 @@ import type { ConversationDirectory } from './conversations.ts';
 import { assessReply, decideReply, sanitizeDraft } from './policy.ts';
 import { KeyedRunner } from './queue.ts';
 import { redact } from './redact.ts';
-import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, FollowUpRecord, ReplyPayload, Store, TaskRecord } from './store.ts';
+import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, FollowUpRecord, ReplyPayload, Store, TaskRecord, TicketRecord } from './store.ts';
 import {
   DeliveryRejectedError,
 } from './types.ts';
@@ -80,6 +80,10 @@ export interface EngineConfig {
   groupDebounceMs?: number;
   /** The owner's time zone for follow-up times (default: this machine's). */
   timeZone?: string;
+  /** An ended ticket on a private chat or a group's main timeline resumes within this window (default 24 h). */
+  ticketResumeMs?: number;
+  /** Open tickets with no activity this long end on their own (default 3 days). */
+  ticketIdleMs?: number;
   /** Capabilities for owner tasks (the owner's private chat with the bot); never granted to colleague tasks. */
   ownerGrant?: readonly string[];
   concurrency: number;
@@ -122,6 +126,16 @@ const controlRequestKey = 'jarvis.control.request';
 /** Asks the running Jarvis (via the shared database) to send a fresh control card. */
 export function requestControlCard(store: Store): void {
   store.setSetting(controlRequestKey, '1');
+}
+
+/**
+ * The thread a message belongs to (6.1): a private chat as a whole, a group
+ * topic, or on a group's main timeline the sender in that group.
+ */
+export function threadKey(message: Pick<Message, 'conversationId' | 'threadId' | 'senderId'>, kind: ConversationKind): string {
+  if (kind === 'p2p') return `lark:${message.conversationId}`;
+  if (message.threadId !== null) return `lark:${message.conversationId}#${message.threadId}`;
+  return `lark:${message.conversationId}@${message.senderId}`;
 }
 
 export function isPaused(store: Store): boolean {
@@ -341,6 +355,12 @@ export class Engine {
     }
     for (const approval of store.unsyncedApprovals()) await this.#syncCard(approval);
     await this.#remindFollowUps(now);
+    const idleMs = this.#d.config.ticketIdleMs ?? 3 * 86_400_000;
+    for (const ticket of store.openTickets()) {
+      if (ticket.updatedAt >= now - idleMs || store.activeTask(ticket.basis.thread) !== null) continue;
+      store.updateTicket(ticket.id, { state: 'ended' }, now);
+      store.audit('ticket.ended', null, { ticket: ticket.id, reason: 'idle' }, now);
+    }
     // The kill switch may have been flipped from the CLI: stop running workers too.
     if (isPaused(store)) for (const run of this.#workerRuns.values()) run.controller.abort();
     await this.syncControlCard();
@@ -397,6 +417,15 @@ export class Engine {
   #addressesOwner(message: Message): boolean {
     const { store, config } = this.#d;
     const ownerId = config.owner.id;
+    // A thread a live ticket follows belongs to that ticket: follow-ups need no new @ (subscriptions, 6.1).
+    // On the main timeline the thread is the requester: only an open ticket, and not once they @ someone else.
+    const key = threadKey(message, 'group');
+    const onMainTimeline = message.threadId === null;
+    const live = this.#liveTicket(key, this.#d.now());
+    const turnedAway = message.mentions.length > 0 && !message.mentions.some((mention) => mention.id === ownerId);
+    if (live !== null && (onMainTimeline ? live.state === 'open' && !turnedAway : true)) return true;
+    // A thread whose latest ticket the owner stopped takes nothing on follow-up grounds.
+    const stopped = store.ticketsForThread(key)[0]?.state === 'stopped';
     if (message.mentions.some((mention) => mention.id === ownerId)) return true;
     // Only the message's own words: a quote appended by the channel does not count.
     const own = (message.text ?? '').split('\n[引用 ')[0]?.toLocaleLowerCase() ?? '';
@@ -410,7 +439,7 @@ export class Engine {
     }
     if (message.threadId !== null && store.ownerWroteInThread(message.threadId, ownerId)) return true;
     // A follow-up in the same topic from someone who just addressed the owner, unless they now @ someone else.
-    if (message.mentions.length > 0) return false;
+    if (message.mentions.length > 0 || stopped) return false;
     const followUpMs = config.groupFollowUpMs ?? 15 * 60_000;
     const last = store.lastRequestAt(message.conversationId, message.threadId, message.senderId, message.createdAt);
     return last !== null && message.createdAt - last <= followUpMs;
@@ -469,13 +498,59 @@ export class Engine {
       }
     }
     if (task === null) {
-      if (fresh.length === 0) return;
-      task = store.createTask(this.#d.newId(), conversationId, now);
-      store.audit('task.created', task.id, { requests: fresh.length }, now);
+      const first = fresh[0];
+      if (first === undefined) return;
+      const taskId = this.#d.newId();
+      const ticket = this.#ticketFor(first, config.conversations.get(conversationId)?.kind ?? 'p2p', now);
+      task = store.createTask(taskId, conversationId, now, ticket.id);
+      store.audit('task.created', task.id, { requests: fresh.length, ticket: ticket.id }, now);
+    }
+    if (task.ticketId !== null) {
+      const kind = config.conversations.get(conversationId)?.kind ?? 'p2p';
+      for (const message of fresh) store.subscribe(task.ticketId, threadKey(message, kind), now);
+      store.updateTicket(task.ticketId, {}, now);
     }
     store.assignMessages(task.id, fresh.map((message) => message.id));
     for (const approval of store.unsyncedApprovals()) await this.#syncCard(approval);
     await this.#think(task.id);
+  }
+
+  /**
+   * The ticket a thread belongs to: an open one, or an ended (not stopped) one
+   * that may resume — always on a group topic, within the resume window elsewhere.
+   */
+  #liveTicket(key: string, now: number): TicketRecord | null {
+    const resumeMs = this.#d.config.ticketResumeMs ?? 24 * 3_600_000;
+    for (const ticket of this.#d.store.ticketsForThread(key)) {
+      if (ticket.state === 'open') return ticket;
+      if (ticket.state === 'ended' && (key.includes('#') || (ticket.endedAt ?? 0) >= now - resumeMs)) return ticket;
+    }
+    return null;
+  }
+
+  /** The ticket a new request starts or continues; a resumed ticket is reopened. */
+  #ticketFor(request: Message, kind: ConversationKind, now: number): TicketRecord {
+    const { store } = this.#d;
+    const key = threadKey(request, kind);
+    const live = this.#liveTicket(key, now);
+    // On a group's main timeline a new request is new work unless a ticket is still open there.
+    if (live !== null && (live.state === 'open' || !key.includes('@'))) {
+      if (live.state !== 'open') {
+        store.updateTicket(live.id, { state: 'open' }, now);
+        store.audit('ticket.resumed', null, { ticket: live.id }, now);
+      }
+      return store.getTicket(live.id) ?? live;
+    }
+    const ticket = store.createTicket({
+      id: this.#d.newId(),
+      title: [...(request.text ?? '').replace(/\s+/gu, ' ').trim()].slice(0, 40).join('') || '（无标题）',
+      topicId: null,
+      basis: { source: 'lark', thread: key, requesterId: request.senderId, strength: 'explicit', requestedAt: request.createdAt },
+      createdAt: now,
+    });
+    store.subscribe(ticket.id, key, now);
+    store.audit('ticket.created', null, { ticket: ticket.id }, now);
+    return ticket;
   }
 
   /** One owner task: the owner's new messages in their chat with the bot, answered there by the bot. */
