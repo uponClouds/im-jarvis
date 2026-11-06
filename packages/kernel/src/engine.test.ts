@@ -674,6 +674,38 @@ describe('Engine ack reaction', () => {
   });
 });
 
+describe('Engine inbox digest', () => {
+  it('keeps unaddressed group messages that touch a topic and reports them in one digest per interval', async () => {
+    const t = setup([ignoreDecision()], { digestIntervalMs: 3_600_000 });
+    t.store.upsertTopic({ id: 'p1', name: '发布', conversations: [], repos: ['example/app'], keywords: ['发版'] }, 1);
+    await t.receive('om_1', { conversationId: group, senderId: 'ou_test_b', senderName: '同事乙', text: '今晚发版的窗口挪到十点了' });
+    await t.receive('om_2', { conversationId: group, senderId: 'ou_test_b', senderName: '同事乙', text: '午饭吃什么' });
+    await t.receive('om_3', { conversationId: group, text: '@主人 发版前看下', mentions: [{ id: owner }] });
+    await t.receive('om_4', { conversationId: group, senderId: 'ou_test_c', senderName: '同事丙', text: 'example/app 的 CI 又红了' });
+    expect(t.brain.inputs).toHaveLength(1);
+    await t.engine.tick();
+    const digests = () => t.channel.cards.filter((c) => c.card.title.startsWith('收件箱摘要'));
+    expect(digests()).toEqual([]);
+    t.advance(3_600_000);
+    await t.engine.tick();
+    expect(digests()).toHaveLength(1);
+    expect(digests()[0]?.card.title).toBe('收件箱摘要 · 2 条');
+    expect(digests()[0]?.card.sections).toEqual([{ label: '发布', text: '测试群 · 同事乙：今晚发版的窗口挪到十点了\n测试群 · 同事丙：example/app 的 CI 又红了' }]);
+    t.advance(3_600_000);
+    await t.engine.tick();
+    expect(digests()).toHaveLength(1);
+  });
+
+  it('keeps nothing when the digest is off', async () => {
+    const t = setup([]);
+    t.store.upsertTopic({ id: 'p1', name: '发布', conversations: [], repos: [], keywords: ['发版'] }, 1);
+    await t.receive('om_1', { conversationId: group, senderId: 'ou_test_b', senderName: '同事乙', text: '今晚发版' });
+    t.advance(86_400_000);
+    await t.engine.tick();
+    expect(t.channel.cards.filter((c) => c.card.title.startsWith('收件箱摘要'))).toEqual([]);
+  });
+});
+
 describe('Engine board', () => {
   const board = (t: ReturnType<typeof setup>) => t.channel.cards.filter((c) => c.card.title === 'Jarvis 看板');
 

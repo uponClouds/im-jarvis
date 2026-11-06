@@ -250,6 +250,14 @@ const migrations: readonly string[] = [
   );
   CREATE INDEX topic_facts_topic ON topic_facts (topic_id, seq);
   `,
+  `
+  CREATE TABLE inbox (
+    message_id TEXT PRIMARY KEY,
+    topic_id TEXT NOT NULL REFERENCES topics (id),
+    created_at INTEGER NOT NULL,
+    digested_at INTEGER
+  );
+  `,
 ];
 
 /** A long-running area of the owner's work (6.2): what it covers, by conversation ID, repo and keyword. */
@@ -771,6 +779,23 @@ export class Store {
     return row === undefined ? null : toTopic(row);
   }
 
+  /** Holds an unaddressed message that touches a topic for the next digest. */
+  addToInbox(messageId: string, topicId: string, now: number): void {
+    this.#run('INSERT OR IGNORE INTO inbox (message_id, topic_id, created_at) VALUES (?, ?, ?)', messageId, topicId, now);
+  }
+
+  /** Held messages not yet digested whose text is still kept, oldest first. */
+  undigestedInbox(): { messageId: string; topicId: string; message: Message }[] {
+    return this.#all(
+      `SELECT i.message_id AS inbox_message_id, i.topic_id, m.* FROM inbox i JOIN messages m ON m.id = i.message_id
+         WHERE i.digested_at IS NULL AND m.text IS NOT NULL AND m.recalled = 0 ORDER BY m.created_at ASC, m.id ASC`,
+    ).map((row) => ({ messageId: str(row, 'inbox_message_id'), topicId: str(row, 'topic_id'), message: toMessage(row) }));
+  }
+
+  markDigested(messageIds: readonly string[], now: number): void {
+    for (const id of messageIds) this.#run('UPDATE inbox SET digested_at = ? WHERE message_id = ?', now, id);
+  }
+
   addTopicFact(topicId: string, text: string, now: number): void {
     this.#run('INSERT INTO topic_facts (topic_id, text, created_at) VALUES (?, ?, ?)', topicId, text, now);
   }
@@ -1106,6 +1131,7 @@ export class Store {
       this.#run('UPDATE changes SET payload = NULL WHERE created_at < ?', cutoff);
       this.#run("UPDATE follow_ups SET what = NULL WHERE updated_at < ? AND state != 'open'", cutoff);
       this.#run("UPDATE tickets SET notes = NULL WHERE state != 'open' AND updated_at < ?", cutoff);
+      this.#run('DELETE FROM inbox WHERE created_at < ?', cutoff);
       this.#run('DELETE FROM processed_events WHERE at < ?', cutoff);
     });
   }

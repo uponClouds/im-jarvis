@@ -60,6 +60,10 @@ log:
   # dir: /Users/example/Library/Logs/im-jarvis   # 可选，绝对路径；默认 ~/.local/state/im-jarvis/logs
   retention_days: 7                # 超过这么多天的日志文件自动删除（启动时和每天第一次写入时）
 
+# 群里没找你、但提到主题关键词或仓库的消息先存进收件箱，按这个间隔汇总成一张卡片发你；0 关闭。
+digest:
+  interval_minutes: 120
+
 groups:
   follow_up_minutes: 15            # 有人找过你后，他在同一话题里这么久内的补充（未 @ 别人）也算找你
   debounce_seconds: 30             # 群里最后一条找你的消息过去这么久才开始处理，连发的几条一起看

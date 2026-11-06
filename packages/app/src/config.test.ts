@@ -69,6 +69,12 @@ conversations:
     expect(parseConfig(`${minimal}\nreply: { ack_reaction: true, ack_emoji: OK }\n`).reply.ackEmoji).toBe('OK');
   });
 
+  it('digests held topic messages every 120 minutes by default, 0 turning it off', () => {
+    expect(parseConfig(minimal).digest.intervalMs).toBe(120 * 60_000);
+    expect(parseConfig(`${minimal}\ndigest: { interval_minutes: 0 }\n`).digest.intervalMs).toBe(0);
+    expect(() => parseConfig(`${minimal}\ndigest: { interval_minutes: 99999 }\n`)).toThrow(/digest.interval_minutes/u);
+  });
+
   it('polls Lark every 30 seconds by default', () => {
     expect(parseConfig(minimal).lark.pollIntervalMs).toBe(30_000);
     expect(parseConfig(minimal).lark.reactions).toBe(false);

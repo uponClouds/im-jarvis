@@ -34,6 +34,7 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
     ['reply.ack_reaction', running.reply.ackEmoji, next.reply.ackEmoji],
     ['retention_days', running.retentionMs, next.retentionMs],
     ['groups', running.groups, next.groups],
+    ['digest', running.digest, next.digest],
   ];
   const restart: [string, unknown, unknown][] = [
     ['owner.open_id', running.owner.openId, next.owner.openId],

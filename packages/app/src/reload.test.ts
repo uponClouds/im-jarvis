@@ -38,6 +38,7 @@ describe('configChanges', () => {
 owner: { open_id: ou_test_owner, name: 主人, aliases: [老板], profile: 后端负责人, time_zone: Asia/Tokyo }
 mode: auto
 reply: { mark: 助理代回, ack_reaction: true }
+digest: { interval_minutes: 30 }
 groups: { debounce_seconds: 10 }
 log: { retention_days: 3 }
 topics: [{ name: 发布 }]
@@ -48,7 +49,7 @@ conversations:
   - { id: oc_test_dm, kind: p2p, name: 与同事甲的私聊 }
 `);
     expect(configChanges(before, after)).toEqual({
-      live: ['owner.aliases', 'owner.time_zone', 'mode', 'conversations', 'reply.mark', 'reply.ack_reaction', 'groups'],
+      live: ['owner.aliases', 'owner.time_zone', 'mode', 'conversations', 'reply.mark', 'reply.ack_reaction', 'groups', 'digest'],
       restart: ['owner.profile', 'lark', 'github', 'log', 'topics'],
     });
     expect(configChanges(before, parseConfig(base))).toEqual({ live: [], restart: [] });

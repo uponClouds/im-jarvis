@@ -79,6 +79,8 @@ export interface EngineConfig {
   groupFollowUpMs?: number;
   /** A group conversation is handled once its newest request is this old (default 0: at once). */
   groupDebounceMs?: number;
+  /** How often held topic messages are reported as one digest; 0 or absent: no inbox at all. */
+  digestIntervalMs?: number;
   /** When set, a colleague's request gets this reaction (as the owner) until it is answered (off by default). */
   ackEmoji?: string;
   /** The owner's time zone for follow-up times (default: this machine's). */
@@ -381,6 +383,7 @@ export class Engine {
     await this.#remindFollowUps(now);
     if (!isPaused(store)) await this.#proposeTopics(now);
     if (!isPaused(store)) await this.#remindOwedAnswers(now);
+    if (!isPaused(store)) await this.#digest(now);
     const idleMs = this.#d.config.ticketIdleMs ?? 3 * 86_400_000;
     for (const ticket of store.openTickets()) {
       if (ticket.updatedAt >= now - idleMs || store.activeTask(ticket.basis.thread) !== null) continue;
@@ -403,6 +406,7 @@ export class Engine {
     if (conversation === undefined) return;
     const request = this.#isRequest(message, conversation);
     const result = store.upsertMessage(message, this.#d.now(), request);
+    if (result === 'inserted' && !request && conversation.kind === 'group') this.#hold(message);
     if (result === 'unchanged' || !request || message.recalled) return;
     if (!isPaused(store)) this.#runner.request(message.conversationId);
   }
@@ -1707,6 +1711,58 @@ export class Engine {
     } catch (error) {
       this.#d.log.warn('approval.card_update_failed', { approvalId: approval.id, error: String(error) });
     }
+  }
+
+  /**
+   * An unaddressed group message from a person that mentions a topic's keyword
+   * or repo waits in the inbox for the next digest; it wakes nothing.
+   */
+  #hold(message: Message): void {
+    const { store, config } = this.#d;
+    if ((config.digestIntervalMs ?? 0) <= 0 || message.senderIsBot || message.senderId === config.owner.id || message.recalled) return;
+    const text = (message.text ?? '').toLocaleLowerCase();
+    if (text.length === 0) return;
+    const topic = store.topics().find((candidate) => [...candidate.keywords, ...candidate.repos]
+      .some((word) => word.trim().length > 0 && text.includes(word.toLocaleLowerCase())));
+    if (topic !== undefined) store.addToInbox(message.id, topic.id, this.#d.now());
+  }
+
+  /** One report card per interval with what the inbox held, grouped by topic. */
+  async #digest(now: number): Promise<void> {
+    const { store, config } = this.#d;
+    const interval = config.digestIntervalMs ?? 0;
+    if (interval <= 0) return;
+    const last = store.getSetting('digest.last');
+    if (last === null) {
+      store.setSetting('digest.last', String(now));
+      return;
+    }
+    if (now - Number(last) < interval) return;
+    const held = store.undigestedInbox();
+    store.setSetting('digest.last', String(now));
+    if (held.length === 0) return;
+    const names = new Map(store.topics().map((topic) => [topic.id, topic.name]));
+    const sections: { label: string; text: string }[] = [];
+    for (const [topicId, name] of names) {
+      const items = held.filter((item) => item.topicId === topicId);
+      if (items.length === 0) continue;
+      const lines: string[] = [];
+      const perConversation = new Map<string, number>();
+      for (const { message } of items) {
+        const seen = (perConversation.get(message.conversationId) ?? 0) + 1;
+        perConversation.set(message.conversationId, seen);
+        if (seen > 5) continue;
+        const text = [...(message.text ?? '').replace(/\s+/gu, ' ').trim()];
+        lines.push(`${this.#label(message.conversationId)} · ${message.senderName ?? '成员'}：${text.slice(0, 60).join('')}${text.length > 60 ? '…' : ''}`);
+      }
+      for (const [conversationId, count] of perConversation) {
+        if (count > 5) lines.push(`${this.#label(conversationId)} 另有 ${count - 5} 条`);
+      }
+      sections.push({ label: name, text: lines.join('\n') });
+    }
+    await this.#notify(`收件箱摘要 · ${held.length} 条`, sections);
+    store.markDigested(held.map((item) => item.messageId), now);
+    store.audit('digest.sent', null, { messages: held.length }, now);
   }
 
   /** Promised later answers that came due with nothing sent since: one report per promise. */

@@ -20,6 +20,8 @@ export interface JarvisConfig {
   groups: { followUpMs: number; debounceMs: number };
   /** Topic seeds, loaded into the state store at start when a topic of that name is missing. */
   topics: { name: string; conversations: string[]; repos: string[]; keywords: string[] }[];
+  /** Unaddressed group messages that touch a topic, reported together; 0 means off. */
+  digest: { intervalMs: number };
   /** Daily log files: `dir` null means `<state dir>/logs`. */
   log: { dir: string | null; retentionDays: number };
   codex: {
@@ -192,6 +194,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       });
     }
   }
+  const digest = r.section(raw, 'digest');
   const log = r.section(raw, 'log');
   const logDir = log.dir;
   if (logDir !== undefined && (typeof logDir !== 'string' || !logDir.startsWith('/'))) r.errors.push('log.dir 必须是绝对路径');
@@ -283,6 +286,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
     },
     retentionMs: r.number(raw, 'retention_days', 'retention_days', 7, 1, 90) * 24 * 60 * minute,
     topics,
+    digest: { intervalMs: r.number(digest, 'interval_minutes', 'digest.interval_minutes', 120, 0, 24 * 60) * minute },
     log: {
       dir: typeof logDir === 'string' && logDir.startsWith('/') ? logDir : null,
       retentionDays: r.number(log, 'retention_days', 'log.retention_days', 7, 1, 90),
