@@ -120,6 +120,23 @@ describe('PiBrain', () => {
     expect(faux.state.callCount).toBe(1);
   });
 
+  it('carries ticket notes and done on decisions and shows the ticket in the prompt', async () => {
+    const { faux, brain } = harness();
+    let request = '';
+    faux.setResponses([
+      (context) => {
+        request = JSON.stringify(context);
+        return fauxAssistantMessage([fauxToolCall('ignore', { summary: '已解决', ticket_note: '已确认修复', ticket_done: true })], { stopReason: 'toolUse' });
+      },
+    ]);
+    const withTicket = { ...input(), ticket: { title: '登录接口 500', requester: '同事甲', openedAt: 0, notes: '等日志', earlier: [{ at: 0, outcome: 'ignored', summary: '先等日志' }] } };
+    await expect(brain.run(withTicket)).resolves.toEqual({ kind: 'ignore', summary: '已解决', ticket: { note: '已确认修复', done: true } });
+    expect(request).toContain('<ticket>');
+    expect(request).toContain('登录接口 500');
+    expect(request).toContain('等日志');
+    expect(request).toContain('ticket_done');
+  });
+
   it('puts the conversation in the prompt as data with ephemeral refs', async () => {
     const { faux, brain } = harness();
     let seen = '';

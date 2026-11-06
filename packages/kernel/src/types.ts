@@ -256,17 +256,36 @@ export interface BrainInput {
   repos: string[];
   /** False once the task has used up its delegations. */
   canDelegate: boolean;
+  /** The ticket this task belongs to, when it has one. */
+  ticket?: TicketContext;
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;
 }
 
-export type BrainDecision =
+/** What a decision says about its ticket: a new running summary, and whether the matter is finished. */
+export interface TicketUpdate {
+  note?: string;
+  done?: boolean;
+}
+
+export type BrainDecision = (
   | { kind: 'reply'; draft: string; confidence: number; riskHint: RiskLevel; summary: string }
   | { kind: 'ask_owner'; question: string; summary: string }
   | { kind: 'notify_owner'; notice: string; summary: string }
   | { kind: 'ignore'; summary: string }
-  | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string };
+  | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string }
+) & { ticket?: TicketUpdate };
+
+/** The ticket a colleague task is a round of, as the brain sees it. */
+export interface TicketContext {
+  title: string;
+  requester: string;
+  openedAt: number;
+  notes: string | null;
+  /** Earlier rounds on this ticket, oldest first. */
+  earlier: { at: number; outcome: string; summary: string }[];
+}
 
 /** A task the owner gave Jarvis in their private chat with the bot (R2, third kind). */
 export interface OwnerTaskInput {

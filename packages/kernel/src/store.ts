@@ -16,6 +16,8 @@ export interface TaskRecord {
   outcome: string | null;
   /** The ticket this task is a round of; null for tasks from before tickets. */
   ticketId: string | null;
+  /** The brain's one-line account of this round; null until decided or once purged. */
+  summary: string | null;
 }
 
 export type ApprovalKind = 'reply' | 'clarify' | 'action';
@@ -223,6 +225,9 @@ const migrations: readonly string[] = [
   CREATE INDEX subscriptions_thread ON subscriptions (thread_key);
   ALTER TABLE tasks ADD COLUMN ticket_id TEXT REFERENCES tickets (id);
   `,
+  `
+  ALTER TABLE tasks ADD COLUMN summary TEXT;
+  `,
 ];
 
 export type TicketState = 'open' | 'ended' | 'stopped';
@@ -384,6 +389,7 @@ function toTask(row: Row): TaskRecord {
     ownerNotes: JSON.parse(str(row, 'owner_notes')) as TaskRecord['ownerNotes'],
     outcome: strOrNull(row, 'outcome'),
     ticketId: strOrNull(row, 'ticket_id'),
+    summary: strOrNull(row, 'summary'),
   };
 }
 
@@ -799,18 +805,19 @@ export class Store {
 
   updateTask(
     id: string,
-    patch: Partial<Pick<TaskRecord, 'state' | 'clarifyRounds' | 'ownerNotes' | 'outcome'>>,
+    patch: Partial<Pick<TaskRecord, 'state' | 'clarifyRounds' | 'ownerNotes' | 'outcome' | 'summary'>>,
     now: number,
   ): void {
     const current = this.getTask(id);
     if (current === null) throw new Error('unknown task');
     const next = { ...current, ...patch };
     this.#run(
-      'UPDATE tasks SET state = ?, clarify_rounds = ?, owner_notes = ?, outcome = ?, updated_at = ? WHERE id = ?',
+      'UPDATE tasks SET state = ?, clarify_rounds = ?, owner_notes = ?, outcome = ?, summary = ?, updated_at = ? WHERE id = ?',
       next.state,
       next.clarifyRounds,
       JSON.stringify(next.ownerNotes),
       next.outcome,
+      next.summary,
       now,
       id,
     );
@@ -982,7 +989,7 @@ export class Store {
     this.transaction(() => {
       this.#run('DELETE FROM messages WHERE created_at < ?', cutoff);
       this.#run("UPDATE approvals SET payload = NULL WHERE created_at < ? AND status != 'pending'", cutoff);
-      this.#run("UPDATE tasks SET owner_notes = '[]' WHERE updated_at < ? AND state IN ('done', 'failed')", cutoff);
+      this.#run("UPDATE tasks SET owner_notes = '[]', summary = NULL WHERE updated_at < ? AND state IN ('done', 'failed')", cutoff);
       this.#run("UPDATE worker_runs SET brief = NULL, report = NULL, error = NULL WHERE created_at < ? AND status != 'running'", cutoff);
       this.#run('UPDATE changes SET payload = NULL WHERE created_at < ?', cutoff);
       this.#run("UPDATE follow_ups SET what = NULL WHERE updated_at < ? AND state != 'open'", cutoff);

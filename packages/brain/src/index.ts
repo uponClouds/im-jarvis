@@ -2,7 +2,7 @@ import { Agent } from '@earendil-works/pi-agent-core';
 import type { AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
 import type { Api, Model } from '@earendil-works/pi-ai';
 import { capabilityToolName } from '@im-jarvis/kernel';
-import type { Brain, BrainDecision, BrainInput, CapabilityDescriptor, CapabilitySession, OwnerDecision, OwnerTaskInput, RiskLevel } from '@im-jarvis/kernel';
+import type { Brain, BrainDecision, BrainInput, CapabilityDescriptor, CapabilitySession, OwnerDecision, OwnerTaskInput, RiskLevel, TicketUpdate } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 import type { Static } from 'typebox';
 import { ownerSystemPrompt, ownerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
@@ -21,12 +21,17 @@ export interface PiBrainOptions {
 
 const summary = Type.String({ minLength: 1, maxLength: 500, description: '一句话：你对请求的理解与决定理由' });
 
+const ticketNote = Type.Optional(Type.String({ maxLength: 2_000, description: '更新这张工单的摘要笔记：这件事是什么、进展到哪、还差什么（不写则不变）' }));
+const ticketDone = Type.Optional(Type.Boolean({ description: '这件事已经结束（问题解决、对方确认、无需再跟）时为 true' }));
+
 const decisionTools = {
   reply: Type.Object({
     draft: Type.String({ minLength: 1, maxLength: 4_000, description: '以主人口吻写的回复正文' }),
     confidence: Type.Number({ minimum: 0, maximum: 1 }),
     risk: Type.Integer({ minimum: 0, maximum: 3 }),
     summary,
+    ticket_note: ticketNote,
+    ticket_done: ticketDone,
   }, { additionalProperties: false }),
   ask_owner: Type.Object({
     question: Type.String({ minLength: 1, maxLength: 1_000, description: '要私下问主人的具体问题' }),
@@ -35,8 +40,10 @@ const decisionTools = {
   notify_owner: Type.Object({
     notice: Type.String({ minLength: 1, maxLength: 1_000, description: '要告诉主人的内容' }),
     summary,
+    ticket_note: ticketNote,
+    ticket_done: ticketDone,
   }, { additionalProperties: false }),
-  ignore: Type.Object({ summary }, { additionalProperties: false }),
+  ignore: Type.Object({ summary, ticket_note: ticketNote, ticket_done: ticketDone }, { additionalProperties: false }),
   delegate: Type.Object({
     worker: Type.String({ minLength: 1, maxLength: 64, description: '要委派的助手名称' }),
     mode: Type.Optional(Type.Union([Type.Literal('investigate'), Type.Literal('fix')], {
@@ -95,6 +102,16 @@ function text(value: string) {
 }
 
 /** The central brain: one stateless Pi agent run per wake-up. */
+/** The optional ticket fields of a decision tool call, only when the model set them. */
+function ticketUpdate(args: { ticket_note?: string; ticket_done?: boolean }): { ticket?: TicketUpdate } {
+  const note = args.ticket_note?.trim();
+  const update: TicketUpdate = {
+    ...(note === undefined || note.length === 0 ? {} : { note }),
+    ...(args.ticket_done === true ? { done: true } : {}),
+  };
+  return Object.keys(update).length === 0 ? {} : { ticket: update };
+}
+
 export class PiBrain implements Brain {
   readonly #options: PiBrainOptions;
 
@@ -117,10 +134,11 @@ export class PiBrain implements Brain {
         confidence: args.confidence,
         riskHint: args.risk as RiskLevel,
         summary: args.summary,
+        ...ticketUpdate(args),
       })),
       this.#decisionTool('ask_owner', async (args) => decide({ kind: 'ask_owner', question: args.question, summary: args.summary })),
-      this.#decisionTool('notify_owner', async (args) => decide({ kind: 'notify_owner', notice: args.notice, summary: args.summary })),
-      this.#decisionTool('ignore', async (args) => decide({ kind: 'ignore', summary: args.summary })),
+      this.#decisionTool('notify_owner', async (args) => decide({ kind: 'notify_owner', notice: args.notice, summary: args.summary, ...ticketUpdate(args) })),
+      this.#decisionTool('ignore', async (args) => decide({ kind: 'ignore', summary: args.summary, ...ticketUpdate(args) })),
       ...(input.canDelegate
         ? [this.#decisionTool('delegate', async (args) => decide({
           kind: 'delegate',

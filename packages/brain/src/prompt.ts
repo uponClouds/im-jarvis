@@ -38,6 +38,11 @@ export function systemPrompt(owner: BrainInput['owner'], profile: string): strin
     '- `confidence` 是你对「这条回复正确且主人会同意发出」的把握（0–1）。',
     '- `risk` 是你自评的风险：0 只读答疑；1 普通回复；2 需要主人确认；3 不应发送。拿不准时取更高的值。',
     '- `summary` 用一句话说明你对请求的理解和这样决定的理由，供主人快速审阅。',
+    '',
+    '## 工单',
+    '- 有 <ticket> 时，这些消息属于一张跨越多轮的工单：先读摘要笔记和此前的处理，别重复问已经问过的事。',
+    '- 有新进展时用 `ticket_note` 写一段简短的摘要（这件事是什么、进展到哪、还差什么），下一轮的你只看得到它。',
+    '- 这件事结束了（问题解决、对方确认、无需再跟）时设 `ticket_done: true`；只是暂时等待对方时不要设。',
     profile.trim().length === 0 ? '' : `\n## 关于主人\n${profile.trim()}`,
   ].join('\n');
 }
@@ -54,11 +59,25 @@ function line(message: ContextMessage): string {
   return `[${message.ref}] ${time} ${message.senderName}（${role}）${aside}${reply}${mention}：${message.text}`;
 }
 
+function ticketSection(ticket: NonNullable<BrainInput['ticket']>): string[] {
+  const time = (at: number) => new Date(at).toISOString().slice(0, 16).replace('T', ' ');
+  return [
+    '<ticket>（这些消息所属的工单）',
+    `标题：${ticket.title}`,
+    `请求者：${ticket.requester}，开于 ${time(ticket.openedAt)}`,
+    `摘要笔记：${ticket.notes ?? '（无）'}`,
+    ...(ticket.earlier.length === 0 ? [] : ['此前的处理：', ...ticket.earlier.map((round) => `- ${time(round.at)} ${round.outcome}：${round.summary}`)]),
+    '</ticket>',
+    '',
+  ];
+}
+
 export function userPrompt(input: BrainInput): string {
   const kind = input.conversation.kind === 'p2p' ? '私聊' : '群聊';
   const parts = [
     `会话：${input.conversation.name}（${kind}）`,
     '',
+    ...(input.ticket === undefined ? [] : ticketSection(input.ticket)),
     '<history>（更早的消息，仅供理解，不需要处理）',
     ...(input.history.length === 0 ? ['（无）'] : input.history.map(line)),
     '</history>',

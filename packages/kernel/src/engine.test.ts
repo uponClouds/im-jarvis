@@ -172,6 +172,36 @@ describe('Engine tickets', () => {
     expect(t.store.getTicket(first?.id ?? '')?.state).toBe('ended');
   });
 
+  it('gives the brain the ticket with its notes and earlier rounds, and keeps the notes it writes', async () => {
+    const t = setup([
+      { ...ignoreDecision(), ticket: { note: '同事甲反馈登录 500，等日志' } },
+      ignoreDecision(),
+    ]);
+    await t.receive('om_1', { text: '登录接口 500 了' });
+    t.advance(2 * day);
+    t.store.updateTicket(t.store.openTickets()[0]?.id ?? '', {}, t.store.openTickets()[0]?.updatedAt ?? 0);
+    await t.receive('om_2', { text: '日志发你了' });
+    const input = t.brain.inputs[1];
+    expect(input?.ticket).toMatchObject({ title: '登录接口 500 了', notes: '同事甲反馈登录 500，等日志', requester: '同事甲' });
+    expect(input?.ticket?.earlier).toEqual([{ at: 10_000, outcome: 'ignored', summary: '无需处理' }]);
+    expect(input?.history.map((m) => m.text)).toContain('登录接口 500 了');
+  });
+
+  it('ends the ticket when the brain says it is done, after an approved reply is sent', async () => {
+    const t = setup([
+      reply('已修复，请再试', { ticket: { done: true } }),
+      { ...ignoreDecision(), ticket: { done: true } },
+    ]);
+    await t.receive('om_1', { text: '登录接口 500 了' });
+    const [ticket] = t.store.openTickets();
+    expect(t.store.getTicket(ticket?.id ?? '')?.state).toBe('open');
+    await t.click(0, 0);
+    expect(t.channel.replies).toHaveLength(1);
+    expect(t.store.getTicket(ticket?.id ?? '')?.state).toBe('ended');
+    await t.receive('om_2', { text: '谢谢' });
+    expect(t.store.getTicket(ticket?.id ?? '')?.state).toBe('ended');
+  });
+
   it('ends tickets idle for three days', async () => {
     const t = setup([ignoreDecision()]);
     await t.receive('om_1', { text: '在吗' });

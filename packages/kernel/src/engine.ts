@@ -38,6 +38,7 @@ import type {
   OwnerCard,
   OwnerDecision,
   ProposedChange,
+  TicketContext,
   Worker,
 } from './types.ts';
 
@@ -794,12 +795,23 @@ export class Engine {
 
     const requests = store.taskMessages(task.id);
     const recent = store.recentMessages(task.conversationId, now - config.historyWindowMs, 200);
-    const byId = new Map([...recent, ...requests].map((message) => [message.id, message]));
+    // Earlier rounds of the same ticket stay in view even past the history window.
+    const ticket = task.ticketId === null ? null : store.getTicket(task.ticketId);
+    const earlierTasks = ticket === null ? [] : store.ticketTasks(ticket.id).filter((other) => other.id !== task.id).slice(-5);
+    const earlierMessages = earlierTasks.flatMap((other) => store.taskMessages(other.id));
+    const byId = new Map([...earlierMessages, ...recent, ...requests].map((message) => [message.id, message]));
     const context = buildContext({
       messages: [...byId.values()].sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1)),
       requestIds: new Set(requests.map((message) => message.id)),
       ownerId: config.owner.id,
     });
+    const ticketContext: TicketContext | undefined = ticket === null ? undefined : {
+      title: ticket.title,
+      requester: earlierMessages[0]?.senderName ?? requests[0]?.senderName ?? '对方',
+      openedAt: ticket.createdAt,
+      notes: ticket.notes,
+      earlier: earlierTasks.map((other) => ({ at: other.createdAt, outcome: other.outcome ?? other.state, summary: other.summary ?? '' })),
+    };
     const signal = this.#abort.signal;
     const capabilities = this.#d.hub.session(
       {
@@ -828,6 +840,7 @@ export class Engine {
         workers: (this.#d.workers ?? []).map((worker) => ({ name: worker.name, description: worker.description })),
         repos: [...config.repos],
         canDelegate: runs.length < config.maxDelegations && (this.#d.workers ?? []).length > 0,
+        ...(ticketContext === undefined ? {} : { ticket: ticketContext }),
         contextIncomplete: context.contextIncomplete,
         capabilities,
         signal,
@@ -847,7 +860,34 @@ export class Engine {
       return;
     }
     store.audit('brain.decision', task.id, { kind: decision.kind, contextIncomplete: context.contextIncomplete }, this.#d.now());
+    store.updateTask(task.id, { summary: decision.summary }, this.#d.now());
+    if (ticket !== null && decision.ticket?.note !== undefined && decision.ticket.note.trim().length > 0) {
+      store.updateTicket(ticket.id, { notes: [...decision.ticket.note.trim()].slice(0, 2_000).join('') }, this.#d.now());
+    }
     await this.#apply(task, conversation, requests, decision);
+    if (ticket !== null && decision.ticket?.done === true) this.#ticketDone(ticket.id, task.id, decision.kind);
+  }
+
+  /**
+   * The brain says the matter is finished. Answers that went out (or needed
+   * none) end the ticket now; a reply still waiting for approval ends it once sent.
+   */
+  #ticketDone(ticketId: string, taskId: string, kind: BrainDecision['kind']): void {
+    const { store } = this.#d;
+    if (kind === 'ask_owner' || kind === 'delegate') return;
+    const task = store.getTask(taskId);
+    if (kind === 'reply' && task?.state !== 'done') {
+      store.setSetting(`ticket.close_after.${ticketId}`, taskId);
+      return;
+    }
+    this.#endTicket(ticketId, 'done');
+  }
+
+  #endTicket(ticketId: string, reason: string): void {
+    const { store } = this.#d;
+    if (store.getTicket(ticketId)?.state !== 'open') return;
+    store.updateTicket(ticketId, { state: 'ended' }, this.#d.now());
+    store.audit('ticket.ended', null, { ticket: ticketId, reason }, this.#d.now());
   }
 
   async #apply(task: TaskRecord, conversation: WatchedConversation, requests: Message[], decision: BrainDecision): Promise<void> {
@@ -1311,6 +1351,10 @@ export class Engine {
       const now = this.#d.now();
       store.finishOutbox(outboxId, 'sent', sent.messageId, now);
       store.updateTask(task.id, { state: 'done', outcome: 'replied' }, now);
+      if (task.ticketId !== null && store.getSetting(`ticket.close_after.${task.ticketId}`) === task.id) {
+        store.setSetting(`ticket.close_after.${task.ticketId}`, '');
+        this.#endTicket(task.ticketId, 'done');
+      }
       store.audit('reply.sent', task.id, { approved: approval !== null, length: [...payload.draft].length }, now);
       return '已发送';
     } catch (error) {
