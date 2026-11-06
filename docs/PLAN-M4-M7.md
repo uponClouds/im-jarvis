@@ -36,7 +36,7 @@
       大脑决策可附 `ticket_note`（更新摘要）与 `ticket_done`（结束工单）
 - [x] 4.5 主人任务与工单：主人在 Bot 私聊可列出 / 结束 / 关联工单（`jarvis.tickets.list`、`end_ticket`、
       把某会话线程挂到工单 `attach_thread`）
-- [ ] 4.6 主题：`topics` 表 + 主题记忆（事实条目）；工单按会话 / 仓库 / 关键词归入主题并继承记忆；
+- [x] 4.6 主题：`topics` 表 + 主题记忆（事实条目）；工单按会话 / 仓库 / 关键词归入主题并继承记忆；
       大脑可提出 `remember`（写入主题记忆，L1，记审计）
 - [ ] 4.7 主题提议：按会话、参与人、仓库、高频词聚类 → Bot 私聊提议卡片（采纳 / 不要）；
       未归类工单累计后再提议；主人确认才写入
@@ -68,6 +68,11 @@
 - [ ] 7.4 launchd 托管：`jarvis service install|uninstall`；独立 `jarvis health` 每 5 分钟零 token 检查；
       依据事实（最近投递 / 工具调用时间）标记 stalled / lost
 - [ ] 7.5 回放评测：`jarvis replay <合成数据集>` 统计「该不该找你」与路由准确率；提示词改动前跑
+
+## 已知问题
+
+- `packages/hub/src/mcp.test.ts` 偶发一次未处理错误（本机套接字，「drops connections with an unknown or
+  revoked session key」附近），重跑通过；与 M4 无关，后续单独修。
 
 ## 待主人确认
 

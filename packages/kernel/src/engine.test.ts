@@ -202,6 +202,25 @@ describe('Engine tickets', () => {
     expect(t.store.getTicket(ticket?.id ?? '')?.state).toBe('ended');
   });
 
+  it('files new tickets under a topic by conversation, repo or keyword, and keeps what the brain remembers', async () => {
+    const t = setup([
+      { ...ignoreDecision(), ticket: { remember: '发版窗口是周四下午' } },
+      ignoreDecision(),
+      ignoreDecision(),
+    ]);
+    t.store.upsertTopic({ id: 'p1', name: '发布', conversations: [group], repos: ['example/app'], keywords: ['发版'] }, 1);
+    t.store.addTopicFact('p1', '发版需要 Andy 审批', 1);
+    await t.receive('om_1', { conversationId: group, text: '@主人 今天发吗', mentions: [{ id: owner }] });
+    expect(t.store.openTickets()[0]?.topicId).toBe('p1');
+    expect(t.brain.inputs[0]?.topic).toEqual({ name: '发布', facts: ['发版需要 Andy 审批'] });
+    expect(t.store.topicFacts('p1').map((f) => f.text)).toEqual(['发版需要 Andy 审批', '发版窗口是周四下午']);
+
+    await t.receive('om_2', { text: '下周发版能带上我的改动吗' });
+    expect(t.store.getTicket(t.store.getTask(t.brain.inputs[1]?.taskId ?? '')?.ticketId ?? '')?.topicId).toBe('p1');
+    await t.receive('om_3', { conversationId: 'oc_test_dm', text: '帮我看下 example/app 的报错', createdAt: 99_000 });
+    expect(t.brain.inputs[2]?.topic?.name).toBe('发布');
+  });
+
   it('ends tickets idle for three days', async () => {
     const t = setup([ignoreDecision()]);
     await t.receive('om_1', { text: '在吗' });

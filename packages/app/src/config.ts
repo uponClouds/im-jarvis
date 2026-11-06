@@ -16,6 +16,8 @@ export interface JarvisConfig {
   retentionMs: number;
   /** Group handling: follow-ups after someone addresses the owner, and the quiet period before handling. */
   groups: { followUpMs: number; debounceMs: number };
+  /** Topic seeds, loaded into the state store at start when a topic of that name is missing. */
+  topics: { name: string; conversations: string[]; repos: string[]; keywords: string[] }[];
   /** Daily log files: `dir` null means `<state dir>/logs`. */
   log: { dir: string | null; retentionDays: number };
   codex: {
@@ -163,6 +165,31 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
   const lark = r.section(raw, 'lark');
   const reply = r.section(raw, 'reply');
   const groups = r.section(raw, 'groups');
+  const topics: JarvisConfig['topics'] = [];
+  if (raw.topics !== undefined) {
+    if (!Array.isArray(raw.topics)) {
+      r.errors.push('topics 必须是列表');
+    } else {
+      raw.topics.forEach((item: unknown, index: number) => {
+        const path = `topics[${index}]`;
+        if (!isRecord(item)) {
+          r.errors.push(`${path} 必须是对象`);
+          return;
+        }
+        const name = r.string(item, 'name', `${path}.name`);
+        if (topics.some((topic) => topic.name === name)) r.errors.push(`${path}.name 重复：${name}`);
+        const list = (key: string) => {
+          const value = item[key] ?? [];
+          if (!Array.isArray(value) || !value.every((entry) => typeof entry === 'string' && entry.trim().length > 0)) {
+            r.errors.push(`${path}.${key} 必须是非空字符串列表`);
+            return [];
+          }
+          return (value as string[]).map((entry) => entry.trim());
+        };
+        topics.push({ name, conversations: list('conversations'), repos: list('repos'), keywords: list('keywords') });
+      });
+    }
+  }
   const log = r.section(raw, 'log');
   const logDir = log.dir;
   if (logDir !== undefined && (typeof logDir !== 'string' || !logDir.startsWith('/'))) r.errors.push('log.dir 必须是绝对路径');
@@ -251,6 +278,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       ownerActiveWindowMs: r.number(reply, 'owner_active_minutes', 'reply.owner_active_minutes', 15, 0, 24 * 60) * minute,
     },
     retentionMs: r.number(raw, 'retention_days', 'retention_days', 7, 1, 90) * 24 * 60 * minute,
+    topics,
     log: {
       dir: typeof logDir === 'string' && logDir.startsWith('/') ? logDir : null,
       retentionDays: r.number(log, 'retention_days', 'log.retention_days', 7, 1, 90),

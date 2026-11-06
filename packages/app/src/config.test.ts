@@ -87,6 +87,18 @@ workers:
     expect(bad('{ local_repos: { example/app: relative } }')).toThrow(/owner_trusted.local_repos/u);
   });
 
+  it('reads topic seeds by conversation ID, repo and keyword', () => {
+    expect(parseConfig(minimal).topics).toEqual([]);
+    const config = parseConfig(`${minimal}
+github: { repos: [example/app] }
+topics:
+  - { name: 发布, conversations: [oc_test_group], repos: [example/app], keywords: [release, 发版] }
+`);
+    expect(config.topics).toEqual([{ name: '发布', conversations: ['oc_test_group'], repos: ['example/app'], keywords: ['release', '发版'] }]);
+    expect(() => parseConfig(`${minimal}\ntopics: [{ conversations: [oc_x] }]\n`)).toThrow(/topics\[0\].name/u);
+    expect(() => parseConfig(`${minimal}\ntopics: [{ name: a }, { name: a }]\n`)).toThrow(/重复/u);
+  });
+
   it('keeps Codex and GitHub off unless configured', () => {
     const config = parseConfig(minimal);
     expect(config.codex).toMatchObject({ enabled: false, binary: 'codex', authFile: null, allowFakeIp: false, egressHosts: null });

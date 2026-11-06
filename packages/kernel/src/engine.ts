@@ -529,6 +529,16 @@ export class Engine {
     return null;
   }
 
+  /** The topic a new ticket belongs to: by conversation, then repo, then keyword in the request (6.2). */
+  #topicFor(request: Message): string | null {
+    const topics = this.#d.store.topics();
+    const text = (request.text ?? '').toLocaleLowerCase();
+    const byConversation = topics.find((topic) => topic.conversations.includes(request.conversationId));
+    const byRepo = topics.find((topic) => topic.repos.some((repo) => text.includes(repo.toLocaleLowerCase())));
+    const byKeyword = topics.find((topic) => topic.keywords.some((keyword) => keyword.trim().length > 0 && text.includes(keyword.toLocaleLowerCase())));
+    return (byConversation ?? byRepo ?? byKeyword)?.id ?? null;
+  }
+
   /** The ticket a new request starts or continues; a resumed ticket is reopened. */
   #ticketFor(request: Message, kind: ConversationKind, now: number): TicketRecord {
     const { store } = this.#d;
@@ -545,7 +555,7 @@ export class Engine {
     const ticket = store.createTicket({
       id: this.#d.newId(),
       title: [...(request.text ?? '').replace(/\s+/gu, ' ').trim()].slice(0, 40).join('') || '（无标题）',
-      topicId: null,
+      topicId: this.#topicFor(request),
       basis: { source: 'lark', thread: key, requesterId: request.senderId, strength: 'explicit', requestedAt: request.createdAt },
       createdAt: now,
     });
@@ -868,6 +878,7 @@ export class Engine {
       requestIds: new Set(requests.map((message) => message.id)),
       ownerId: config.owner.id,
     });
+    const topic = ticket?.topicId === null || ticket === null ? null : store.getTopic(ticket.topicId);
     const ticketContext: TicketContext | undefined = ticket === null ? undefined : {
       title: ticket.title,
       requester: earlierMessages[0]?.senderName ?? requests[0]?.senderName ?? '对方',
@@ -904,6 +915,7 @@ export class Engine {
         repos: [...config.repos],
         canDelegate: runs.length < config.maxDelegations && (this.#d.workers ?? []).length > 0,
         ...(ticketContext === undefined ? {} : { ticket: ticketContext }),
+        ...(topic === null ? {} : { topic: { name: topic.name, facts: store.topicFacts(topic.id).map((fact) => fact.text) } }),
         contextIncomplete: context.contextIncomplete,
         capabilities,
         signal,
@@ -926,6 +938,11 @@ export class Engine {
     store.updateTask(task.id, { summary: decision.summary }, this.#d.now());
     if (ticket !== null && decision.ticket?.note !== undefined && decision.ticket.note.trim().length > 0) {
       store.updateTicket(ticket.id, { notes: [...decision.ticket.note.trim()].slice(0, 2_000).join('') }, this.#d.now());
+    }
+    const fact = decision.ticket?.remember?.trim();
+    if (topic !== null && fact !== undefined && fact.length > 0) {
+      store.addTopicFact(topic.id, [...fact].slice(0, 500).join(''), this.#d.now());
+      store.audit('topic.remembered', task.id, { topic: topic.id }, this.#d.now());
     }
     await this.#apply(task, conversation, requests, decision);
     if (ticket !== null && decision.ticket?.done === true) this.#ticketDone(ticket.id, task.id, decision.kind);

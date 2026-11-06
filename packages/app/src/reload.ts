@@ -42,6 +42,8 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
     ['workers.codex', running.codex, next.codex],
     ['github', running.github, next.github],
     ['log', running.log, next.log],
+    // Seeds load at start only; topics themselves are confirmed through cards.
+    ['topics', running.topics, next.topics],
   ];
   const changed = (entries: [string, unknown, unknown][]) => entries.filter(([, a, b]) => !same(a, b)).map(([path]) => path);
   return { live: changed(live), restart: changed(restart) };
@@ -57,6 +59,7 @@ function withRunningRestartSettings(running: JarvisConfig, next: JarvisConfig): 
     codex: running.codex,
     github: running.github,
     log: running.log,
+    topics: running.topics,
   };
 }
 

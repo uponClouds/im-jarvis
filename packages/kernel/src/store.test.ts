@@ -107,6 +107,19 @@ describe('Store', () => {
     expect(store.ticketSubscriptions('k1')).toEqual(['lark:oc_test_group#omt_1']);
   });
 
+  it('keeps topics with what they cover and their remembered facts', () => {
+    const store = Store.open(':memory:');
+    store.upsertTopic({ id: 'p1', name: '发布', conversations: ['oc_test_group'], repos: ['example/app'], keywords: ['release', '发版'] }, 1);
+    store.upsertTopic({ id: 'p1', name: '发布', conversations: ['oc_test_group', 'oc_test_dm'], repos: ['example/app'], keywords: ['release'] }, 2);
+    expect(store.topics()).toEqual([{ id: 'p1', name: '发布', conversations: ['oc_test_group', 'oc_test_dm'], repos: ['example/app'], keywords: ['release'], createdAt: 1, updatedAt: 2 }]);
+    expect(store.topicByName('发布')?.id).toBe('p1');
+    store.addTopicFact('p1', '发版窗口是周四下午', 3);
+    store.addTopicFact('p1', '发版需要 Andy 审批', 4);
+    expect(store.topicFacts('p1').map((f) => f.text)).toEqual(['发版窗口是周四下午', '发版需要 Andy 审批']);
+    store.purgeBefore(100);
+    expect(store.topicFacts('p1')).toHaveLength(2);
+  });
+
   it('keeps open tickets through retention and clears notes of long-ended ones', () => {
     const store = Store.open(':memory:');
     const basis = { source: 'owner' as const, thread: 'lark:oc_test_owner', requesterId: owner, strength: 'explicit' as const, requestedAt: 1 };

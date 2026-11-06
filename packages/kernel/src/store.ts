@@ -228,7 +228,48 @@ const migrations: readonly string[] = [
   `
   ALTER TABLE tasks ADD COLUMN summary TEXT;
   `,
+  `
+  CREATE TABLE topics (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    conversations TEXT NOT NULL,
+    repos TEXT NOT NULL,
+    keywords TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE topic_facts (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic_id TEXT NOT NULL REFERENCES topics (id),
+    text TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX topic_facts_topic ON topic_facts (topic_id, seq);
+  `,
 ];
+
+/** A long-running area of the owner's work (6.2): what it covers, by conversation ID, repo and keyword. */
+export interface TopicRecord {
+  id: string;
+  name: string;
+  conversations: string[];
+  repos: string[];
+  keywords: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+function toTopic(row: Row): TopicRecord {
+  return {
+    id: str(row, 'id'),
+    name: str(row, 'name'),
+    conversations: JSON.parse(str(row, 'conversations')) as string[],
+    repos: JSON.parse(str(row, 'repos')) as string[],
+    keywords: JSON.parse(str(row, 'keywords')) as string[],
+    createdAt: num(row, 'created_at'),
+    updatedAt: num(row, 'updated_at'),
+  };
+}
 
 export type TicketState = 'open' | 'ended' | 'stopped';
 
@@ -687,6 +728,49 @@ export class Store {
 
   ticketTasks(ticketId: string): TaskRecord[] {
     return this.#all('SELECT * FROM tasks WHERE ticket_id = ? ORDER BY created_at ASC, id ASC', ticketId).map(toTask);
+  }
+
+  // -- topics ----------------------------------------------------------------
+
+  /** Creates a topic or replaces what an existing one (same id) covers. */
+  upsertTopic(topic: { id: string; name: string; conversations: string[]; repos: string[]; keywords: string[] }, now: number): void {
+    this.#run(
+      `INSERT INTO topics (id, name, conversations, repos, keywords, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET name = excluded.name, conversations = excluded.conversations, repos = excluded.repos,
+           keywords = excluded.keywords, updated_at = excluded.updated_at`,
+      topic.id,
+      topic.name,
+      JSON.stringify(topic.conversations),
+      JSON.stringify(topic.repos),
+      JSON.stringify(topic.keywords),
+      now,
+      now,
+    );
+  }
+
+  topics(): TopicRecord[] {
+    return this.#all('SELECT * FROM topics ORDER BY created_at ASC, id ASC').map(toTopic);
+  }
+
+  getTopic(id: string): TopicRecord | null {
+    const row = this.#get('SELECT * FROM topics WHERE id = ?', id);
+    return row === undefined ? null : toTopic(row);
+  }
+
+  topicByName(name: string): TopicRecord | null {
+    const row = this.#get('SELECT * FROM topics WHERE name = ?', name);
+    return row === undefined ? null : toTopic(row);
+  }
+
+  addTopicFact(topicId: string, text: string, now: number): void {
+    this.#run('INSERT INTO topic_facts (topic_id, text, created_at) VALUES (?, ?, ?)', topicId, text, now);
+  }
+
+  /** A topic's remembered facts, oldest first, at most the latest `limit`. */
+  topicFacts(topicId: string, limit = 30): { text: string; createdAt: number }[] {
+    return this.#all('SELECT text, created_at FROM topic_facts WHERE topic_id = ? ORDER BY seq DESC LIMIT ?', topicId, limit)
+      .map((row) => ({ text: str(row, 'text'), createdAt: num(row, 'created_at') }))
+      .reverse();
   }
 
   // -- follow-ups ------------------------------------------------------------

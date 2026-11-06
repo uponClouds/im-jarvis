@@ -252,6 +252,10 @@ export async function runJarvis(input: {
     const port = await hubServer.start();
     workers.push(createCodexWorker(input.config, { port, server: hubServer }, log, store));
   }
+  // Topic seeds from config: added once, never overwriting a topic the owner already confirmed.
+  for (const seed of input.config.topics) {
+    if (store.topicByName(seed.name) === null) store.upsertTopic({ id: randomUUID(), ...seed }, Date.now());
+  }
   let current = input.config;
   const engine = createEngine(input.config, { store, channel: input.channel, brain: input.brain, log, workers, currentConfig: () => current });
   const reload = input.reload;

@@ -23,6 +23,7 @@ const summary = Type.String({ minLength: 1, maxLength: 500, description: '一句
 
 const ticketNote = Type.Optional(Type.String({ maxLength: 2_000, description: '更新这张工单的摘要笔记：这件事是什么、进展到哪、还差什么（不写则不变）' }));
 const ticketDone = Type.Optional(Type.Boolean({ description: '这件事已经结束（问题解决、对方确认、无需再跟）时为 true' }));
+const remember = Type.Optional(Type.String({ maxLength: 500, description: '值得长期记住的一条事实（约定、负责人、决定），会写进这件事所属主题的记忆；没有就不写' }));
 
 const decisionTools = {
   reply: Type.Object({
@@ -32,6 +33,7 @@ const decisionTools = {
     summary,
     ticket_note: ticketNote,
     ticket_done: ticketDone,
+    remember,
   }, { additionalProperties: false }),
   ask_owner: Type.Object({
     question: Type.String({ minLength: 1, maxLength: 1_000, description: '要私下问主人的具体问题' }),
@@ -42,8 +44,9 @@ const decisionTools = {
     summary,
     ticket_note: ticketNote,
     ticket_done: ticketDone,
+    remember,
   }, { additionalProperties: false }),
-  ignore: Type.Object({ summary, ticket_note: ticketNote, ticket_done: ticketDone }, { additionalProperties: false }),
+  ignore: Type.Object({ summary, ticket_note: ticketNote, ticket_done: ticketDone, remember }, { additionalProperties: false }),
   delegate: Type.Object({
     worker: Type.String({ minLength: 1, maxLength: 64, description: '要委派的助手名称' }),
     mode: Type.Optional(Type.Union([Type.Literal('investigate'), Type.Literal('fix')], {
@@ -116,11 +119,13 @@ function text(value: string) {
 
 /** The central brain: one stateless Pi agent run per wake-up. */
 /** The optional ticket fields of a decision tool call, only when the model set them. */
-function ticketUpdate(args: { ticket_note?: string; ticket_done?: boolean }): { ticket?: TicketUpdate } {
+function ticketUpdate(args: { ticket_note?: string; ticket_done?: boolean; remember?: string }): { ticket?: TicketUpdate } {
   const note = args.ticket_note?.trim();
+  const fact = args.remember?.trim();
   const update: TicketUpdate = {
     ...(note === undefined || note.length === 0 ? {} : { note }),
     ...(args.ticket_done === true ? { done: true } : {}),
+    ...(fact === undefined || fact.length === 0 ? {} : { remember: fact }),
   };
   return Object.keys(update).length === 0 ? {} : { ticket: update };
 }

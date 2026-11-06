@@ -43,6 +43,8 @@ export function systemPrompt(owner: BrainInput['owner'], profile: string): strin
     '- 有 <ticket> 时，这些消息属于一张跨越多轮的工单：先读摘要笔记和此前的处理，别重复问已经问过的事。',
     '- 有新进展时用 `ticket_note` 写一段简短的摘要（这件事是什么、进展到哪、还差什么），下一轮的你只看得到它。',
     '- 这件事结束了（问题解决、对方确认、无需再跟）时设 `ticket_done: true`；只是暂时等待对方时不要设。',
+    '- 有 <topic> 时，这件事属于主人的一个长期领域：遵守其中记住的事实。遇到以后还用得上的事实',
+    '  （约定、负责人、决定），用 `remember` 记一条；聊天内容本身、一次性的细节不要记。',
     profile.trim().length === 0 ? '' : `\n## 关于主人\n${profile.trim()}`,
   ].join('\n');
 }
@@ -77,6 +79,12 @@ export function userPrompt(input: BrainInput): string {
   const parts = [
     `会话：${input.conversation.name}（${kind}）`,
     '',
+    ...(input.topic === undefined ? [] : [
+      `<topic>（这件事所属的主题：${input.topic.name}；记住的事实是主人这边的长期背景）`,
+      ...(input.topic.facts.length === 0 ? ['（暂无）'] : input.topic.facts.map((fact) => `- ${fact}`)),
+      '</topic>',
+      '',
+    ]),
     ...(input.ticket === undefined ? [] : ticketSection(input.ticket)),
     '<history>（更早的消息，仅供理解，不需要处理）',
     ...(input.history.length === 0 ? ['（无）'] : input.history.map(line)),

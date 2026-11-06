@@ -40,6 +40,7 @@ mode: auto
 reply: { mark: 助理代回 }
 groups: { debounce_seconds: 10 }
 log: { retention_days: 3 }
+topics: [{ name: 发布 }]
 lark: { poll_interval_seconds: 45 }
 github: { repos: [example/app] }
 conversations:
@@ -48,7 +49,7 @@ conversations:
 `);
     expect(configChanges(before, after)).toEqual({
       live: ['owner.aliases', 'owner.time_zone', 'mode', 'conversations', 'reply.mark', 'groups'],
-      restart: ['owner.profile', 'lark', 'github', 'log'],
+      restart: ['owner.profile', 'lark', 'github', 'log', 'topics'],
     });
     expect(configChanges(before, parseConfig(base))).toEqual({ live: [], restart: [] });
   });

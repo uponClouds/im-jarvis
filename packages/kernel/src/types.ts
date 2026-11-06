@@ -258,6 +258,8 @@ export interface BrainInput {
   canDelegate: boolean;
   /** The ticket this task belongs to, when it has one. */
   ticket?: TicketContext;
+  /** The ticket's topic and what is remembered about it. */
+  topic?: { name: string; facts: string[] };
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;
@@ -267,6 +269,8 @@ export interface BrainInput {
 export interface TicketUpdate {
   note?: string;
   done?: boolean;
+  /** One fact worth keeping in the ticket's topic memory. */
+  remember?: string;
 }
 
 export type BrainDecision = (
