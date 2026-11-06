@@ -228,6 +228,32 @@ GitHub 上标记已读、评论或做任何改动：
 - **收件箱摘要**（`digest.interval_minutes`，默认 120，0 关闭）：群里没找你、但提到主题关键词或仓库的消息先存着，
   按间隔汇总成一张卡片，按主题分组，每个会话最多列 5 条。
 
+## 常驻运行与健康检查（M7）
+
+让 macOS 的 launchd 托管 Jarvis：开机（登录）自启、崩溃后自动重启，并每 5 分钟跑一次健康检查。
+
+1. 把模型密钥存进「钥匙串」（launchd 没有你的 shell 环境变量；密钥不会写进任何 plist 或文件）：
+
+   ```sh
+   security add-generic-password -s im-jarvis -a DEEPSEEK_API_KEY -w
+   ```
+
+   其他变量名写在配置 `service.keychain_env` 里。`jarvis run` 启动时只补环境里缺少的变量，日志只记变量名。
+2. 安装 / 卸载：
+
+   ```sh
+   pnpm jarvis service install     # 写入 ~/Library/LaunchAgents/com.im-jarvis.{run,health}.plist 并加载
+   pnpm jarvis service uninstall
+   ```
+
+   plist 只带 PATH、HOME、语言、代理和 `IM_JARVIS_*` 路径变量；gh、lark-cli、Codex 用它们自己的登录。
+   启动输出写到日志目录的 `launchd-run.log` / `launchd-health.log`。改了 PATH 或换了 Node 后重新 install。
+3. 健康检查 `pnpm jarvis health`（也可手动跑），不调用模型，只看状态库里的事实：
+   - **lost**：没有在运行的 Jarvis（单实例锁过期）；
+   - **stalled**：在运行但 5 分钟没有心跳、某一轮处理卡住超过 30 分钟，或有任务等了 15 分钟还没开始；
+   - 输出上次心跳、最近一次发出回复、最近一次工具调用的时间；退出码 0 / 1 / 2。
+   状态变化时（变坏或恢复）在 Bot 私聊发一张卡片，不重复打扰。
+
 ## 日志
 
 `pnpm jarvis run` 的日志同时写到终端和本地文件，每天一个：`jarvis-YYYY-MM-DD.log`，默认在

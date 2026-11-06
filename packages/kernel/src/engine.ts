@@ -399,6 +399,8 @@ export class Engine {
   async tick(): Promise<void> {
     const { store } = this.#d;
     const now = this.#d.now();
+    // The heartbeat `jarvis health` reads to tell a hung process from a working one (7.4).
+    store.setSetting('jarvis.tick_at', String(now));
     for (const approval of store.pendingApprovals()) {
       if (now < approval.expiresAt) continue;
       if (store.resolveApproval(approval.id, 'expired', now)) {

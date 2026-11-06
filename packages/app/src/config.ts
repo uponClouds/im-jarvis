@@ -23,6 +23,8 @@ export interface JarvisConfig {
   topics: { name: string; conversations: string[]; repos: string[]; keywords: string[] }[];
   /** Unaddressed group messages that touch a topic, reported together; 0 means off. */
   digest: { intervalMs: number };
+  /** Running as a launchd service (7.4): variables `jarvis run` fills from the Keychain when missing. */
+  service: { keychainEnv: string[] };
   /** Condition waits (M7): URLs a wait may check (exact, or prefixes ending in `/`), and how often. */
   probes: { httpUrls: string[]; intervalMs: number };
   /** Daily log files: `dir` null means `<state dir>/logs`. */
@@ -200,6 +202,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
   }
   const digest = r.section(raw, 'digest');
   const probes = r.section(raw, 'probes');
+  const service = r.section(raw, 'service');
   const log = r.section(raw, 'log');
   const logDir = log.dir;
   if (logDir !== undefined && (typeof logDir !== 'string' || !logDir.startsWith('/'))) r.errors.push('log.dir 必须是绝对路径');
@@ -293,6 +296,11 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
     retentionMs: r.number(raw, 'retention_days', 'retention_days', 7, 1, 90) * 24 * 60 * minute,
     topics,
     digest: { intervalMs: r.number(digest, 'interval_minutes', 'digest.interval_minutes', 120, 0, 24 * 60) * minute },
+    service: {
+      keychainEnv: service.keychain_env === undefined
+        ? ['DEEPSEEK_API_KEY']
+        : stringList(service.keychain_env, 'service.keychain_env', /^[A-Z][A-Z0-9_]{0,63}$/u, '环境变量名'),
+    },
     probes: {
       httpUrls: stringList(probes.http_urls, 'probes.http_urls', /^https?:\/\/[^\s@]+$/u, ' http(s) 地址（不含账号密码）'),
       intervalMs: r.number(probes, 'interval_minutes', 'probes.interval_minutes', 2, 1, 60) * minute,

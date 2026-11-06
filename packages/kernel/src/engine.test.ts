@@ -328,6 +328,12 @@ describe('Engine tickets', () => {
     expect(third.join('').length).toBeLessThanOrEqual(5_100);
   });
 
+  it('records a heartbeat on every tick for the health check', async () => {
+    const t = setup([]);
+    await t.engine.tick();
+    expect(t.store.getSetting('jarvis.tick_at')).toBe('10000');
+  });
+
   it('ends tickets idle for three days', async () => {
     const t = setup([ignoreDecision()]);
     await t.receive('om_1', { text: '在吗' });

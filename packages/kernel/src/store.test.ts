@@ -140,4 +140,17 @@ describe('Store', () => {
     expect(store.getMessage('old')).toBeNull();
     expect(store.getMessage('new')).not.toBeNull();
   });
+
+  it('tells who holds the lease until when, and when audit events of some types last happened', () => {
+    const store = Store.open(':memory:');
+    expect(store.leaseInfo()).toBeNull();
+    store.acquireLease('h1', 1_000, 30_000);
+    expect(store.leaseInfo()).toEqual({ holder: 'h1', expiresAt: 31_000 });
+    expect(store.lastAuditAt(['reply.sent'])).toBeNull();
+    store.audit('reply.sent', null, {}, 5);
+    store.audit('capability.executed', null, {}, 7);
+    store.audit('reply.sent', null, {}, 9);
+    expect(store.lastAuditAt(['reply.sent'])).toBe(9);
+    expect(store.lastAuditAt(['capability.executed', 'other'])).toBe(7);
+  });
 });

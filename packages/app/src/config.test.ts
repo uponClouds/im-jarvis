@@ -89,6 +89,12 @@ conversations:
     expect(() => parseConfig(`${minimal}\nprobes: { http_urls: ['ftp://example.com/'] }\n`)).toThrow(/probes.http_urls/u);
   });
 
+  it('looks up DEEPSEEK_API_KEY in the Keychain by default, or the listed variables', () => {
+    expect(parseConfig(minimal).service.keychainEnv).toEqual(['DEEPSEEK_API_KEY']);
+    expect(parseConfig(`${minimal}\nservice: { keychain_env: [OPENAI_API_KEY] }\n`).service.keychainEnv).toEqual(['OPENAI_API_KEY']);
+    expect(() => parseConfig(`${minimal}\nservice: { keychain_env: ['bad name'] }\n`)).toThrow(/service.keychain_env/u);
+  });
+
   it('turns the router on only with a router model', () => {
     expect(parseConfig(minimal).brain.routerModel).toBeNull();
     expect(parseConfig(`${minimal}\nbrain: { router_model: deepseek/deepseek-flash }\n`).brain.routerModel).toBe('deepseek/deepseek-flash');

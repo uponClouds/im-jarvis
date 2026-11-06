@@ -684,6 +684,19 @@ export class Store {
     return changes === 1;
   }
 
+  /** Who holds the single-instance lease and until when; null when nobody ever took it or it was released. */
+  leaseInfo(): { holder: string; expiresAt: number } | null {
+    const row = this.#get('SELECT holder, expires_at FROM lease WHERE id = 1');
+    return row === undefined ? null : { holder: str(row, 'holder'), expiresAt: num(row, 'expires_at') };
+  }
+
+  /** When an audit event of one of these types last happened, or null. */
+  lastAuditAt(types: readonly string[]): number | null {
+    if (types.length === 0) return null;
+    const row = this.#get(`SELECT MAX(at) AS at FROM audit WHERE type IN (${types.map(() => '?').join(', ')})`, ...types);
+    return row === undefined || row.at === null || row.at === undefined ? null : num(row, 'at');
+  }
+
   releaseLease(holder: string): void {
     this.#run('DELETE FROM lease WHERE holder = ?', holder);
   }

@@ -48,6 +48,7 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
     ['topics', running.topics, next.topics],
     // The HTTP check is wired in at start.
     ['probes', running.probes, next.probes],
+    ['service', running.service, next.service],
   ];
   const changed = (entries: [string, unknown, unknown][]) => entries.filter(([, a, b]) => !same(a, b)).map(([path]) => path);
   return { live: changed(live), restart: changed(restart) };
@@ -65,6 +66,7 @@ function withRunningRestartSettings(running: JarvisConfig, next: JarvisConfig): 
     log: running.log,
     topics: running.topics,
     probes: running.probes,
+    service: running.service,
   };
 }
 

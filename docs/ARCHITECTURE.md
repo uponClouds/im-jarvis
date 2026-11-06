@@ -296,6 +296,10 @@ dsh-superagent 的领域模型，按个人助手收窄。
   主人任务运行：规则原文是指令，触发事件是数据；大脑只能 `respond` / `delegate` / `add_follow_up` /
   `propose_message`（仍走回复审批）/ `ignore`。按规则当前模式：shadow 只记录，confirm 发卡片待主人「执行」，
   auto 直接执行。升级模式须主人在卡片上确认，降级与删除即时生效；每条规则每天最多 20 次，超出即降为 shadow。
+- **托管与健康（M7）**：`jarvis service install` 生成两个 launchd agent（`run` 常驻保活，`health` 每 5 分钟）；
+  plist 只含白名单环境变量，模型密钥在运行时从钥匙串补齐（`service.keychain_env`），不落盘。`jarvis health`
+  独立进程、零 token：依据单实例锁、每次 tick 写入的心跳 `jarvis.tick_at`、卡在 `working` / `open` 的任务与审计
+  中的最近投递 / 工具调用时间判定 ok / stalled / lost，状态变化时经 Lark 通知主人。
 - **工单**：状态 `open → ended`，人可以 `stop`。只有「请求」能创建工单（第 4 节的判定，或主人任务）。
   工单记录**依据**：来源线程、请求者、请求时间、强度（`explicit` 主人任务或 @ / 私聊；`followup` 订阅归入），
   以及一段由大脑维护的**摘要笔记**。任务（第 6 节的状态机）挂在工单下，一次唤醒一个任务。

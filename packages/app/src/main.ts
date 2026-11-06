@@ -1,12 +1,17 @@
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { buildNoticeCard } from '@im-jarvis/kernel';
 import { controlCommand, doctorCommand, loadConfig, openStore, readConfigText, pauseCommand, resolveCommand, resumeCommand, selftestCommand, statusCommand } from './commands.ts';
 import type { Output } from './commands.ts';
 import { createFileLogSink, createLogger } from './log.ts';
 import { resolvePaths } from './paths.ts';
 import { parseConfig } from './config.ts';
+import { healthCommand } from './health.ts';
 import { createBrain, createLarkChannel, larkChannelSettings, runJarvis } from './runtime.ts';
+import { fillFromKeychain, installService, serviceLabels, servicePlists, uninstallService } from './service.ts';
 
 const usage = `用法：jarvis <命令>
 
@@ -17,7 +22,10 @@ const usage = `用法：jarvis <命令>
   control          让 Jarvis 发一张新的控制面板卡片（手机上暂停/恢复）
   resolve <task>   确认一个结果不明的任务已由你处理
   doctor           检查运行环境
-  selftest         运行 Codex 沙箱自检（不启动 Codex）`;
+  selftest         运行 Codex 沙箱自检（不启动 Codex）
+  health           零 token 健康检查：ok / stalled / lost（退出码 0 / 1 / 2），状态变化时通知你
+  service install  用 launchd 托管 Jarvis（开机自启、崩溃重启）并每 5 分钟跑一次 health
+  service uninstall 移除 launchd 托管`;
 
 export async function main(argv: string[], output: Output): Promise<number> {
   const [command, ...rest] = argv;
@@ -38,6 +46,9 @@ export async function main(argv: string[], output: Output): Promise<number> {
       process.once('SIGINT', stop);
       process.once('SIGTERM', stop);
       try {
+        // Under launchd there is no shell profile: model keys come from the Keychain (names only are logged).
+        const filled = await fillFromKeychain(config.service.keychainEnv, process.env);
+        if (filled.length > 0) log.info('keychain.filled', { names: filled });
         const channel = createLarkChannel(config, store, log);
         await runJarvis({
           config,
@@ -77,6 +88,45 @@ export async function main(argv: string[], output: Output): Promise<number> {
     }
     case 'doctor':
       return await doctorCommand(paths, output);
+    case 'health': {
+      const store = openStore(paths);
+      try {
+        let notify: (title: string, lines: string[], tone: 'success' | 'warning' | 'danger') => Promise<void> = async () => { output.err('没有可用的配置，无法通知'); };
+        try {
+          const config = loadConfig(paths);
+          const channel = createLarkChannel(config, store, createLogger());
+          notify = async (title, lines, tone) => {
+            await channel.sendOwnerCard({ card: buildNoticeCard(title, lines.map((text) => ({ text })), tone), idempotencyKey: randomUUID(), signal: AbortSignal.timeout(30_000) });
+          };
+        } catch { /* health still reports without a config */ }
+        return await healthCommand(store, output, notify);
+      } finally {
+        store.close();
+      }
+    }
+    case 'service': {
+      const uid = process.getuid?.() ?? -1;
+      const agentsDir = join(process.env.HOME ?? homedir(), 'Library', 'LaunchAgents');
+      if (rest[0] === 'uninstall') {
+        await uninstallService({ agentsDir, labels: Object.values(serviceLabels), uid });
+        output.out('已移除 launchd 托管。');
+        return 0;
+      }
+      if (rest[0] !== 'install') {
+        output.err(usage);
+        return 2;
+      }
+      const config = loadConfig(paths);
+      const main = fileURLToPath(import.meta.url);
+      const installed = await installService({
+        agentsDir,
+        uid,
+        plists: servicePlists({ node: process.execPath, main, workdir: resolve(dirname(main), '..', '..', '..'), logDir: config.log.dir ?? join(paths.stateDir, 'logs'), env: process.env }),
+      });
+      for (const path of installed) output.out(`已安装 ${path}`);
+      output.out(`模型密钥从「钥匙串」读取（${config.service.keychainEnv.join('、') || '无'}）；还没存的话运行：security add-generic-password -s im-jarvis -a <变量名> -w`);
+      return 0;
+    }
     case 'selftest': {
       const config = loadConfig(paths);
       const store = openStore(paths);

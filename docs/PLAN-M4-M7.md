@@ -65,7 +65,7 @@
 - [x] 7.1 GitHub 来源：轮询通知与订阅的 PR / issue（请你评审、CI 失败、合并 / 关闭）→ 触发；工单订阅 PR
 - [x] 7.2 条件等待：零 token 探针（PR 状态、CI 状态、HTTP 检查）到条件后唤醒工单
 - [x] 7.3 主动规则：规则文本 + 模式 shadow / confirm / auto；shadow 只记录「本会怎么做」，看板可查看
-- [ ] 7.4 launchd 托管：`jarvis service install|uninstall`；独立 `jarvis health` 每 5 分钟零 token 检查；
+- [x] 7.4 launchd 托管：`jarvis service install|uninstall`；独立 `jarvis health` 每 5 分钟零 token 检查；
       依据事实（最近投递 / 工具调用时间）标记 stalled / lost
 - [ ] 7.5 回放评测：`jarvis replay <合成数据集>` 统计「该不该找你」与路由准确率；提示词改动前跑
 
