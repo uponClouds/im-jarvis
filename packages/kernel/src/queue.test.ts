@@ -37,4 +37,50 @@ describe('KeyedRunner', () => {
     expect(peak).toBe(2);
     expect(errors).toEqual(['c']);
   });
+
+  it('keeps one slot for people: background work never takes the last slot, and people go first', async () => {
+    const started: string[] = [];
+    const gates = new Map<string, () => void>();
+    const runner = new KeyedRunner(2, async (key) => {
+      started.push(key);
+      await new Promise<void>((resolve) => gates.set(key, resolve));
+    }, () => {});
+    const settle = async () => { for (let i = 0; i < 5; i += 1) await Promise.resolve(); };
+    runner.request('bg1', 'background');
+    runner.request('bg2', 'background');
+    await settle();
+    expect(started).toEqual(['bg1']);
+    runner.request('h1', 'human');
+    await settle();
+    expect(started).toEqual(['bg1', 'h1']);
+    runner.request('bg3', 'background');
+    runner.request('h2', 'human');
+    gates.get('h1')?.();
+    await settle();
+    expect(started).toEqual(['bg1', 'h1', 'h2']);
+    gates.get('bg1')?.();
+    await settle();
+    expect(started).toEqual(['bg1', 'h1', 'h2', 'bg2']);
+    for (const key of ['h2', 'bg2']) gates.get(key)?.();
+    await settle();
+    gates.get('bg3')?.();
+    await runner.idle();
+    expect(started).toEqual(['bg1', 'h1', 'h2', 'bg2', 'bg3']);
+  });
+
+  it('a key asked for by a person while waiting as background moves up, and a limit of one reserves nothing', async () => {
+    const started: string[] = [];
+    let release: () => void = () => {};
+    const runner = new KeyedRunner(1, async (key) => {
+      started.push(key);
+      if (key === 'bg1') await new Promise<void>((resolve) => { release = resolve; });
+    }, () => {});
+    runner.request('bg1', 'background');
+    runner.request('bg2', 'background');
+    runner.request('x', 'background');
+    runner.request('x', 'human');
+    release();
+    await runner.idle();
+    expect(started).toEqual(['bg1', 'x', 'bg2']);
+  });
 });

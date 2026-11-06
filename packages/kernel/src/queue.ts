@@ -1,12 +1,17 @@
+/** `human`: a person is waiting on this run (a new message, an answer); `background`: everything else. */
+export type RunKind = 'human' | 'background';
+
 /**
  * Runs jobs one at a time per key, with a global concurrency cap. A key that is
  * requested again while running is re-run once after the current job finishes.
+ * With a cap above one, the last slot is kept for people: background runs never
+ * take it, and waiting human runs start first.
  */
 export class KeyedRunner {
   readonly #limit: number;
-  readonly #running = new Set<string>();
-  readonly #dirty = new Set<string>();
-  readonly #waiting: string[] = [];
+  readonly #running = new Map<string, RunKind>();
+  readonly #dirty = new Map<string, RunKind>();
+  readonly #waiting: { key: string; kind: RunKind }[] = [];
   readonly #idle: (() => void)[] = [];
   readonly #job: (key: string) => Promise<void>;
   readonly #onError: (key: string, error: unknown) => void;
@@ -17,13 +22,28 @@ export class KeyedRunner {
     this.#onError = onError;
   }
 
-  request(key: string): void {
+  request(key: string, kind: RunKind = 'human'): void {
     if (this.#running.has(key)) {
-      this.#dirty.add(key);
+      this.#dirty.set(key, this.#dirty.get(key) === 'human' ? 'human' : kind);
       return;
     }
-    if (!this.#waiting.includes(key)) this.#waiting.push(key);
+    this.#enqueue(key, kind);
     this.#pump();
+  }
+
+  #enqueue(key: string, kind: RunKind): void {
+    const waiting = this.#waiting.find((entry) => entry.key === key);
+    if (waiting === undefined) this.#waiting.push({ key, kind });
+    else if (kind === 'human') waiting.kind = 'human';
+  }
+
+  /** The next waiting run allowed to start now, or -1. */
+  #next(): number {
+    const human = this.#waiting.findIndex((entry) => entry.kind === 'human');
+    if (human !== -1) return human;
+    const backgroundLimit = this.#limit > 1 ? this.#limit - 1 : this.#limit;
+    const background = [...this.#running.values()].filter((kind) => kind === 'background').length;
+    return this.#waiting.length > 0 && background < backgroundLimit ? 0 : -1;
   }
 
   /** Resolves when nothing is running or waiting. */
@@ -33,15 +53,22 @@ export class KeyedRunner {
   }
 
   #pump(): void {
-    while (this.#running.size < this.#limit && this.#waiting.length > 0) {
-      const key = this.#waiting.shift();
-      if (key === undefined) break;
-      this.#running.add(key);
+    while (this.#running.size < this.#limit) {
+      const index = this.#next();
+      if (index === -1) break;
+      const [entry] = this.#waiting.splice(index, 1);
+      if (entry === undefined) break;
+      const { key, kind } = entry;
+      this.#running.set(key, kind);
       void this.#job(key)
         .catch((error: unknown) => this.#onError(key, error))
         .finally(() => {
           this.#running.delete(key);
-          if (this.#dirty.delete(key)) this.#waiting.push(key);
+          const again = this.#dirty.get(key);
+          if (again !== undefined) {
+            this.#dirty.delete(key);
+            this.#enqueue(key, again);
+          }
           this.#pump();
           if (this.#running.size === 0 && this.#waiting.length === 0) {
             for (const resolve of this.#idle.splice(0)) resolve();

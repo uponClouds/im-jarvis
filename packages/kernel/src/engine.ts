@@ -359,11 +359,12 @@ export class Engine {
   /** Schedules every conversation that has work. */
   schedule(): void {
     if (isPaused(this.#d.store)) return;
+    // Catch-up after a restart, a resume or a reload: background, so it never takes the slot kept for people.
     for (const conversationId of this.#d.store.conversationsWithUnassignedRequests(this.#d.config.owner.id)) {
-      if (this.#d.config.conversations.has(conversationId)) this.#runner.request(conversationId);
+      if (this.#d.config.conversations.has(conversationId)) this.#runner.request(conversationId, 'background');
     }
-    for (const conversationId of this.#d.store.ownerChatsWithUnassignedRequests(this.#d.config.owner.id)) this.#runner.request(conversationId);
-    for (const task of this.#d.store.tasksInState('open')) this.#runner.request(task.conversationId);
+    for (const conversationId of this.#d.store.ownerChatsWithUnassignedRequests(this.#d.config.owner.id)) this.#runner.request(conversationId, 'background');
+    for (const task of this.#d.store.tasksInState('open')) this.#runner.request(task.conversationId, 'background');
   }
 
   /** Periodic housekeeping: expiry, card refresh, retention. */
@@ -1388,7 +1389,8 @@ export class Engine {
           : false;
         if (!waiting) {
           store.updateTask(task.id, { state: 'open' }, this.#d.now());
-          if (!isPaused(store)) this.#runner.request(task.conversationId);
+          // Re-thinking with a worker's report is background work.
+          if (!isPaused(store)) this.#runner.request(task.conversationId, 'background');
         }
       } catch (error) {
         const reason = signal.aborted ? (controller.signal.aborted ? '已被暂停' : this.#abort.signal.aborted ? 'Jarvis 正在停止' : '超时')
