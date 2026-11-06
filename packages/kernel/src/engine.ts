@@ -387,6 +387,7 @@ export class Engine {
     // The kill switch may have been flipped from the CLI: stop running workers too.
     if (isPaused(store)) for (const run of this.#workerRuns.values()) run.controller.abort();
     await this.syncControlCard();
+    await this.#syncBoard(now);
     store.purgeBefore(now - this.#d.config.retentionMs);
     this.schedule();
   }
@@ -409,7 +410,14 @@ export class Engine {
    */
   #ingestOwner(message: Message): void {
     const { store, config } = this.#d;
-    const request = message.senderId === config.owner.id && !message.senderIsBot;
+    const own = message.senderId === config.owner.id && !message.senderIsBot;
+    if (own && (message.text ?? '').trim() === '看板') {
+      // A fixed command: resend the board on the next tick, no brain involved.
+      store.upsertMessage(message, this.#d.now(), false);
+      store.setSetting('board.request', '1');
+      return;
+    }
+    const request = own;
     if (request) store.setSetting(ownerChatKey, message.conversationId);
     const result = store.upsertMessage(message, this.#d.now(), request);
     if (result === 'unchanged' || !request || message.recalled) return;
@@ -1676,6 +1684,65 @@ export class Engine {
       store.markApprovalSynced(approval.id);
     } catch (error) {
       this.#d.log.warn('approval.card_update_failed', { approvalId: approval.id, error: String(error) });
+    }
+  }
+
+  /** The board: only what waits on the owner, or one line when nothing does. */
+  #buildBoard(now: number): OwnerCard {
+    const { store } = this.#d;
+    const clip = (text: string) => {
+      const chars = [...text.replace(/\s+/gu, ' ').trim()];
+      return chars.length > 40 ? `${chars.slice(0, 40).join('')}…` : chars.join('');
+    };
+    const labelOf = (approval: ApprovalRecord) => {
+      const task = store.getTask(approval.taskId);
+      if (task === null) return '未知会话';
+      const target = approval.kind === 'reply' ? (approval.payload as ReplyPayload | null)?.conversationId : undefined;
+      return this.#labelFor(task, store.taskMessages(task.id), target).name;
+    };
+    const pending = store.pendingApprovals();
+    const questions = pending.filter((approval) => approval.kind === 'clarify')
+      .map((approval) => `${labelOf(approval)}：${clip((approval.payload as ClarifyPayload | null)?.question ?? '（问题已过保留期）')}`);
+    const approvals = pending.filter((approval) => approval.kind !== 'clarify').map((approval) => {
+      const text = approval.kind === 'reply'
+        ? (approval.payload as ReplyPayload | null)?.draft
+        : (approval.payload as ActionPayload | null)?.description;
+      return `${labelOf(approval)}：${clip(text ?? '（内容已过保留期）')}`;
+    });
+    const uncertain = store.tasksInState('uncertain').map((task) => `${this.#label(task.conversationId)}：发送结果不明，请到会话确认`);
+    const soon = store.openFollowUps().filter((followUp) => followUp.dueAt <= now + 86_400_000)
+      .map((followUp) => `${formatLocalTime(followUp.dueAt, this.#timeZone)} ${clip(followUp.what ?? '')}`);
+    const groups: [string, string[]][] = [['待你回答', questions], ['待你审批', approvals], ['结果不明', uncertain], ['24 小时内的提醒', soon]];
+    const sections = groups.filter(([, items]) => items.length > 0).map(([label, items]) => ({ label: `${label}（${items.length}）`, text: items.join('\n') }));
+    return {
+      title: 'Jarvis 看板',
+      tone: sections.length === 0 ? 'success' : 'warning',
+      sections: sections.length === 0 ? [{ text: '一切正常，没有需要你处理的事。' }] : sections,
+      buttons: [],
+      footnote: '只列出需要你处理的事；在私聊里发「看板」可以重发一张。',
+    };
+  }
+
+  /** Keeps the one board card current: sent once (or on request), updated only when it changed. */
+  async #syncBoard(now: number): Promise<void> {
+    const { store } = this.#d;
+    if (isPaused(store)) return;
+    const card = this.#buildBoard(now);
+    const fingerprint = hashOf({ tone: card.tone, sections: card.sections });
+    const existing = store.getSetting('board.card');
+    try {
+      if (existing === null || existing === '' || store.getSetting('board.request') === '1') {
+        const sent = await this.#d.channel.sendOwnerCard({ card, idempotencyKey: this.#d.newId(), signal: this.#abort.signal });
+        store.setSetting('board.card', sent.messageId);
+        store.setSetting('board.hash', fingerprint);
+        store.setSetting('board.request', '');
+        return;
+      }
+      if (store.getSetting('board.hash') === fingerprint) return;
+      await this.#d.channel.updateOwnerCard({ messageId: existing, card, signal: this.#abort.signal });
+      store.setSetting('board.hash', fingerprint);
+    } catch (error) {
+      this.#d.log.error('board.sync_failed', { error: String(error) });
     }
   }
 

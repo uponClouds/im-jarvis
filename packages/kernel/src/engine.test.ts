@@ -625,6 +625,41 @@ describe('Engine owner requests', () => {
   });
 });
 
+describe('Engine board', () => {
+  const board = (t: ReturnType<typeof setup>) => t.channel.cards.filter((c) => c.card.title === 'Jarvis 看板');
+
+  it('keeps one board card listing only what waits on the owner, updated when that changes', async () => {
+    const t = setup([{ kind: 'ask_owner', question: '这周能上线吗？', summary: 's' }]);
+    await t.engine.tick();
+    expect(board(t)).toHaveLength(1);
+    expect(board(t)[0]?.card.sections).toEqual([{ text: '一切正常，没有需要你处理的事。' }]);
+    const updates = t.channel.updates.length;
+    await t.engine.tick();
+    expect(t.channel.updates).toHaveLength(updates);
+
+    await t.receive('om_1', { text: '什么时候上线？' });
+    t.store.insertFollowUp({ id: 'f1', taskId: null, what: '跟进 CI 迁移', dueAt: 10_000 + 3_600_000, nonce: 'n', createdAt: 1 });
+    await t.engine.tick();
+    expect(board(t)).toHaveLength(1);
+    const latest = t.channel.updates.filter((u) => u.messageId === board(t)[0]?.messageId).at(-1)?.card;
+    expect(latest?.sections).toEqual([
+      { label: '待你回答（1）', text: '与同事甲的私聊：这周能上线吗？' },
+      { label: '24 小时内的提醒（1）', text: expect.stringContaining('跟进 CI 迁移') as unknown },
+    ]);
+    expect(latest?.tone).toBe('warning');
+  });
+
+  it('sends a fresh board when the owner says 看板 in the bot chat, without waking the brain', async () => {
+    const t = setup([]);
+    await t.engine.tick();
+    await t.engine.handle({ type: 'owner_message', message: makeMessage({ id: 'om_o1', conversationId: 'oc_test_owner_bot', senderId: owner, senderName: '主人', text: ' 看板 ', createdAt: 10_000 }) });
+    await t.engine.idle();
+    await t.engine.tick();
+    expect(board(t)).toHaveLength(2);
+    expect(t.store.unassignedOwnerRequests('oc_test_owner_bot', owner)).toEqual([]);
+  });
+});
+
 describe('Engine follow-up reminders', () => {
   it('sends reminders for real-length IDs within the channel key limit', async () => {
     const t = setup([]);
