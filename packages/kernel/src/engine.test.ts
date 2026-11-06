@@ -541,7 +541,7 @@ describe('Engine owner requests', () => {
     }
   }
 
-  function ownerSetup(decisions: (OwnerDecision | Error)[], options: { store?: Store; workers?: Worker[] } = {}) {
+  function ownerSetup(decisions: (OwnerDecision | Error)[], options: { store?: Store; workers?: Worker[]; config?: Partial<EngineConfig> } = {}) {
     const grants: string[][] = [];
     const hub: CapabilityHub = {
       session: (_ctx, grant) => {
@@ -555,7 +555,7 @@ describe('Engine owner requests', () => {
     const store = options.store ?? t.store;
     const engine = new Engine({
       store, channel: t.channel, brain, hub, workers: options.workers ?? [], now: () => 10_000, newId: (() => { let i = 0; return () => `o${(i += 1)}`; })(),
-      log: { info() {}, warn() {}, error() {} }, config: t.engine.config,
+      log: { info() {}, warn() {}, error() {} }, config: { ...t.engine.config, ...options.config },
     });
     const send = async (id: string, overrides: Partial<Message> = {}) => {
       await engine.handle({ type: 'owner_message', message: makeMessage({ id, conversationId: ownerChat, senderId: owner, senderName: '主人', createdAt: 10_000, ...overrides }) });
@@ -754,6 +754,94 @@ describe('Engine owner requests', () => {
     expect(t.channel.ownerReplies).toEqual([]);
     expect(t.channel.cards.at(-1)?.card).toMatchObject({ title: 'Jarvis 处理失败 · 你的请求', tone: 'danger' });
     expect(t.store.getTask('o1')).toMatchObject({ state: 'failed', outcome: 'brain_failed' });
+  });
+
+  describe('proactive rules', () => {
+    const daily = { kind: 'daily' as const, at: '00:00' };
+    const cardsTitled = (t: { channel: FakeChannel }, prefix: string) => t.channel.cards.filter((c) => c.card.title.startsWith(prefix));
+    const known = (t: { store: Store }) => t.store.setSetting('jarvis.owner_chat', ownerChat);
+
+    it('adds a rule only after the owner adopts its card, starting in shadow; raising it needs a card, lowering and deleting do not', async () => {
+      const t = ownerSetup([{ kind: 'add_rule', text: 'example/app 的 PR 被要求修改时让 Codex 看看', trigger: { kind: 'github', events: ['changes_requested'], repo: 'Example/App' }, summary: 's' }]);
+      await t.send('om_o1', { text: '以后 example/app 的 PR 被要求修改就让 Codex 看看' });
+      expect(t.store.rules()).toEqual([]);
+      expect(t.channel.ownerReplies.at(-1)?.text).toContain('已发确认卡片');
+      expect(cardsTitled(t, '新规则')).toHaveLength(1);
+      await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('新规则')), 0);
+      expect(t.store.rules()).toMatchObject([{ text: 'example/app 的 PR 被要求修改时让 Codex 看看', trigger: { kind: 'github', events: ['changes_requested'], repo: 'example/app' }, mode: 'shadow' }]);
+      const ruleId = t.store.rules()[0]?.id ?? '';
+
+      t.brain.decisions.push({ kind: 'set_rule_mode', ruleId, mode: 'auto', summary: 's' });
+      await t.send('om_o2', { text: '这条规则改成自动' });
+      expect(t.store.getRule(ruleId)?.mode).toBe('shadow');
+      expect(cardsTitled(t, '升级规则')).toHaveLength(1);
+      await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('升级规则')), 0);
+      expect(t.store.getRule(ruleId)?.mode).toBe('auto');
+
+      t.brain.decisions.push({ kind: 'set_rule_mode', ruleId, mode: 'confirm', summary: 's' }, { kind: 'delete_rule', ruleId, summary: 's' });
+      await t.send('om_o3', { text: '还是改回确认吧' });
+      expect(t.store.getRule(ruleId)?.mode).toBe('confirm');
+      await t.send('om_o4', { text: '删掉这条规则' });
+      expect(t.store.rules()).toEqual([]);
+    });
+
+    it('in shadow only records what it would have done, once a day for a daily rule', async () => {
+      const t = ownerSetup([{ kind: 'respond', text: '今天有三件事开着', summary: 's' }], { config: { timeZone: 'UTC' } });
+      known(t);
+      t.store.insertRule({ id: 'r1', text: '每天把还开着的工单总结给我', trigger: daily, mode: 'shadow', createdAt: 1 });
+      await t.engine.tick();
+      await t.engine.idle();
+      expect(t.brain.inputs[0]?.rule).toEqual({ text: '每天把还开着的工单总结给我', trigger: '每天 00:00', event: '每天 00:00（1970-01-01）' });
+      expect(t.brain.inputs[0]?.requests).toEqual([]);
+      expect(cardsTitled(t, '规则 ·')).toEqual([]);
+      expect(t.store.ruleRuns(0)).toMatchObject([{ ruleId: 'r1', state: 'shadow', summary: '本会：告诉你：今天有三件事开着' }]);
+      const board = t.channel.cards.find((c) => c.card.title === 'Jarvis 看板');
+      await t.engine.tick();
+      expect(t.brain.inputs).toHaveLength(1);
+      const latest = t.channel.updates.filter((u) => u.messageId === board?.messageId).at(-1)?.card ?? board?.card;
+      expect(JSON.stringify(latest)).toContain('本会：告诉你：今天有三件事开着');
+    });
+
+    it('in confirm asks first and acts on 执行; in auto acts at once', async () => {
+      const t = ownerSetup([{ kind: 'respond', text: '今天有三件事开着', summary: 's' }, { kind: 'respond', text: '自动汇报', summary: 's' }], { config: { timeZone: 'UTC' } });
+      known(t);
+      t.store.insertRule({ id: 'r1', text: '每天把还开着的工单总结给我', trigger: daily, mode: 'confirm', createdAt: 1 });
+      await t.engine.tick();
+      await t.engine.idle();
+      expect(cardsTitled(t, '规则 ·')).toEqual([]);
+      expect(cardsTitled(t, '规则想要执行')).toHaveLength(1);
+      await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('规则想要执行')), 0);
+      expect(cardsTitled(t, '规则 ·').map((c) => c.card.sections.map((section) => section.text).join('\n'))).toEqual(['今天有三件事开着']);
+      expect(t.store.ruleRuns(0)[0]?.state).toBe('approved');
+
+      t.store.insertRule({ id: 'r2', text: '每天自动汇报', trigger: daily, mode: 'auto', createdAt: 1 });
+      await t.engine.tick();
+      await t.engine.idle();
+      expect(cardsTitled(t, '规则 ·').map((c) => c.card.sections.map((section) => section.text).join('\n'))).toEqual(['今天有三件事开着', '自动汇报']);
+    });
+
+    it('refuses anything beyond reporting, delegating, reminding or drafting', async () => {
+      const t = ownerSetup([{ kind: 'close_ticket', ticketId: 'k1', how: 'stop', summary: 's' }], { config: { timeZone: 'UTC' } });
+      known(t);
+      t.store.insertRule({ id: 'r1', text: '每天清理工单', trigger: daily, mode: 'auto', createdAt: 1 });
+      await t.engine.tick();
+      await t.engine.idle();
+      expect(t.store.ruleRuns(0)[0]?.state).toBe('refused');
+      expect(t.store.auditLog().some((entry) => entry.type === 'ticket.stopped')).toBe(false);
+    });
+
+    it('fires on topic messages even without a digest, and drops to shadow past 20 a day', async () => {
+      const t = ownerSetup([], { config: { timeZone: 'UTC' } });
+      t.store.upsertTopic({ id: 'tp1', name: '发布', conversations: [], repos: [], keywords: ['发布'] }, 1);
+      t.store.insertRule({ id: 'r1', text: '发布相关的消息都告诉我', trigger: { kind: 'topic', topic: '发布' }, mode: 'auto', createdAt: 1 });
+      for (let i = 0; i < 21; i += 1) {
+        await t.engine.handle({ type: 'message', message: makeMessage({ id: `om_g${i}`, conversationId: group, senderId: 'ou_test_a', senderName: '同事甲', text: `发布进度 ${i}`, createdAt: 10_000 }) });
+      }
+      expect(t.store.ruleRuns(0)).toHaveLength(20);
+      expect(t.store.ruleRuns(0)[0]?.event).toContain('发布进度 0');
+      expect(t.store.getRule('r1')?.mode).toBe('shadow');
+      expect(cardsTitled(t, '规则已降回影子模式')).toHaveLength(1);
+    });
   });
 });
 

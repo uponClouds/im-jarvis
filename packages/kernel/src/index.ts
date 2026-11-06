@@ -13,3 +13,4 @@ export * from './followups.ts';
 export * from './tickets.ts';
 export * from './github.ts';
 export * from './waits.ts';
+export * from './rules.ts';

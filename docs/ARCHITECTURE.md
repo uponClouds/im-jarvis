@@ -291,6 +291,11 @@ dsh-superagent 的领域模型，按个人助手收窄。
   白名单校验后存入 `waits` 表，每 `probeIntervalMs` 用零 token 探针检查（`GitHubWatch`、`HttpProbe`，只读）；
   满足或超时各唤醒工单一次（`events`）。HTTP 探针只访问 `probes.http_urls` 列出的地址（默认无），不带凭据、
   不跟随跳转。有开放等待的工单不会被 `ticket_done` 或空闲超时结束。
+- **主动规则（M7）**：主人在 Bot 私聊里经 `add_rule` 提交、在卡片上采纳的规则（R2 来源一与三），存于 `rules` 表。
+  触发（GitHub 事件、每天定时、主题群消息）零 token 匹配，命中则排一次 `rule_runs`，在主人私聊空闲时作为一个
+  主人任务运行：规则原文是指令，触发事件是数据；大脑只能 `respond` / `delegate` / `add_follow_up` /
+  `propose_message`（仍走回复审批）/ `ignore`。按规则当前模式：shadow 只记录，confirm 发卡片待主人「执行」，
+  auto 直接执行。升级模式须主人在卡片上确认，降级与删除即时生效；每条规则每天最多 20 次，超出即降为 shadow。
 - **工单**：状态 `open → ended`，人可以 `stop`。只有「请求」能创建工单（第 4 节的判定，或主人任务）。
   工单记录**依据**：来源线程、请求者、请求时间、强度（`explicit` 主人任务或 @ / 私聊；`followup` 订阅归入），
   以及一段由大脑维护的**摘要笔记**。任务（第 6 节的状态机）挂在工单下，一次唤醒一个任务。

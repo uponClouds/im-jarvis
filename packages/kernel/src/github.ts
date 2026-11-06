@@ -65,21 +65,38 @@ export function larkConversationOf(key: string): string | null {
   return match === null ? null : match[1] ?? null;
 }
 
-/** What changed on a pull request since the last poll, in words for the brain and the owner. */
-export function pullChanges(before: PullState, after: PullState): string[] {
-  const changes: string[] = [];
-  if (before.state === 'open' && after.state === 'merged') changes.push('已合并');
-  if (before.state === 'open' && after.state === 'closed') changes.push('已关闭（未合并）');
-  if (before.state !== 'open' && after.state === 'open') changes.push('重新打开');
-  if (after.checks === 'failure' && before.checks !== 'failure') changes.push('CI 失败');
-  if (after.checks === 'success' && before.checks === 'failure') changes.push('CI 恢复通过');
-  if (after.review === 'approved' && before.review !== 'approved') changes.push('评审通过');
-  if (after.review === 'changes_requested' && before.review !== 'changes_requested') changes.push('评审要求修改');
-  return changes;
-}
+/** Kinds of GitHub events proactive rules can trigger on (7.3). */
+export type GitHubEventKind = 'merged' | 'closed' | 'reopened' | 'ci_failed' | 'ci_recovered' | 'approved' | 'changes_requested' | NoticeReason;
 
-export const noticeLabels: Readonly<Record<NoticeReason, string>> = {
+export const githubEventLabels: Readonly<Record<GitHubEventKind, string>> = {
+  merged: '已合并',
+  closed: '已关闭（未合并）',
+  reopened: '重新打开',
+  ci_failed: 'CI 失败',
+  ci_recovered: 'CI 恢复通过',
+  approved: '评审通过',
+  changes_requested: '评审要求修改',
   review_requested: '请你评审',
   mention: '提到了你',
   assign: '指派给你',
 };
+
+/** What changed on a pull request since the last poll, by kind. */
+export function pullChangeKinds(before: PullState, after: PullState): GitHubEventKind[] {
+  const kinds: GitHubEventKind[] = [];
+  if (before.state === 'open' && after.state === 'merged') kinds.push('merged');
+  if (before.state === 'open' && after.state === 'closed') kinds.push('closed');
+  if (before.state !== 'open' && after.state === 'open') kinds.push('reopened');
+  if (after.checks === 'failure' && before.checks !== 'failure') kinds.push('ci_failed');
+  if (after.checks === 'success' && before.checks === 'failure') kinds.push('ci_recovered');
+  if (after.review === 'approved' && before.review !== 'approved') kinds.push('approved');
+  if (after.review === 'changes_requested' && before.review !== 'changes_requested') kinds.push('changes_requested');
+  return kinds;
+}
+
+/** What changed on a pull request since the last poll, in words for the brain and the owner. */
+export function pullChanges(before: PullState, after: PullState): string[] {
+  return pullChangeKinds(before, after).map((kind) => githubEventLabels[kind]);
+}
+
+export const noticeLabels: Readonly<Record<NoticeReason, string>> = githubEventLabels;

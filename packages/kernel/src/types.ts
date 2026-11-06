@@ -1,4 +1,5 @@
 import type { Static, TSchema } from 'typebox';
+import type { RuleMode, RuleTrigger } from './rules.ts';
 import type { WaitSpec } from './waits.ts';
 
 /** L0 read-only, L1 low-risk write, L2 needs owner approval, L3 forbidden. */
@@ -337,6 +338,13 @@ export interface OwnerTaskInput {
   tickets: { id: string; title: string; state: string; where: string[]; notes: string | null }[];
   /** Topics with the conversations they cover (by name) and their remembered facts. */
   topics: { id: string; name: string; where: string[]; facts: string[] }[];
+  /** The owner's proactive rules, with their latest runs in words. */
+  rules: { id: string; text: string; trigger: string; mode: RuleMode; recent: string[] }[];
+  /**
+   * Set when this task is a rule firing rather than the owner's message: the
+   * rule (the owner's own instruction) and what triggered it (data).
+   */
+  rule?: { text: string; trigger: string; event: string };
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;
@@ -355,6 +363,11 @@ export type OwnerDecision =
   /** Subscribes a ticket to a watched conversation; in a group, to one person there. */
   | { kind: 'attach_thread'; ticketId: string; conversation: string; person?: string; summary: string }
   | { kind: 'rename_topic'; topicId: string; name: string; summary: string }
+  /** A proactive rule (7.3); the kernel checks the trigger and asks the owner on a card before adding it. */
+  | { kind: 'add_rule'; text: string; trigger: RuleTrigger; summary: string }
+  /** Raising a rule's mode waits for the owner's card; lowering applies at once. */
+  | { kind: 'set_rule_mode'; ruleId: string; mode: RuleMode; summary: string }
+  | { kind: 'delete_rule'; ruleId: string; summary: string }
   | { kind: 'ignore'; summary: string };
 
 /** What the router sees: the new request and the open tickets it might belong to. */

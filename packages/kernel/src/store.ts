@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
 import { redact } from './redact.ts';
 import type { Message } from './types.ts';
+import type { RuleMode, RuleTrigger } from './rules.ts';
 import type { WaitSpec } from './waits.ts';
 
 export type TaskState = 'open' | 'working' | 'waiting_owner' | 'done' | 'failed' | 'uncertain';
@@ -282,7 +283,84 @@ const migrations: readonly string[] = [
   );
   CREATE INDEX waits_open ON waits (state, deadline_at);
   `,
+  `
+  CREATE TABLE rules (
+    id TEXT PRIMARY KEY,
+    text TEXT NOT NULL,
+    trigger TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    fired_day TEXT,
+    fired_count INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE rule_runs (
+    id TEXT PRIMARY KEY,
+    rule_id TEXT NOT NULL,
+    task_id TEXT,
+    event TEXT,
+    mode TEXT NOT NULL,
+    state TEXT NOT NULL,
+    summary TEXT,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX rule_runs_state ON rule_runs (state, created_at);
+  `,
 ];
+
+export interface RuleRecord {
+  id: string;
+  text: string;
+  trigger: RuleTrigger;
+  mode: RuleMode;
+  createdAt: number;
+  updatedAt: number;
+  firedDay: string | null;
+  firedCount: number;
+}
+
+function toRule(row: Row): RuleRecord {
+  return {
+    id: str(row, 'id'),
+    text: str(row, 'text'),
+    trigger: JSON.parse(str(row, 'trigger')) as RuleTrigger,
+    mode: str(row, 'mode') as RuleMode,
+    createdAt: num(row, 'created_at'),
+    updatedAt: num(row, 'updated_at'),
+    firedDay: strOrNull(row, 'fired_day'),
+    firedCount: num(row, 'fired_count'),
+  };
+}
+
+/**
+ * One firing of a rule. `queued` until it gets the owner chat; `running` while
+ * the brain thinks; then `shadow` (recorded only), `proposed` (card sent),
+ * `approved` / `declined` (the owner's answer), `done`, `refused` or `failed`.
+ */
+export interface RuleRunRecord {
+  id: string;
+  ruleId: string;
+  taskId: string | null;
+  /** What triggered it; untrusted data, null once purged. */
+  event: string | null;
+  mode: RuleMode;
+  state: 'queued' | 'running' | 'shadow' | 'proposed' | 'approved' | 'declined' | 'done' | 'refused' | 'failed';
+  summary: string | null;
+  createdAt: number;
+}
+
+function toRuleRun(row: Row): RuleRunRecord {
+  return {
+    id: str(row, 'id'),
+    ruleId: str(row, 'rule_id'),
+    taskId: strOrNull(row, 'task_id'),
+    event: strOrNull(row, 'event'),
+    mode: str(row, 'mode') as RuleMode,
+    state: str(row, 'state') as RuleRunRecord['state'],
+    summary: strOrNull(row, 'summary'),
+    createdAt: num(row, 'created_at'),
+  };
+}
 
 /** A condition a ticket waits for (M7), checked by the kernel without the model. */
 export interface WaitRecord {
@@ -793,6 +871,70 @@ export class Store {
     return this.#all('SELECT * FROM tickets WHERE created_at >= ? ORDER BY created_at ASC, id ASC', sinceMs).map(toTicket);
   }
 
+  // -- proactive rules ------------------------------------------------------
+
+  insertRule(record: { id: string; text: string; trigger: RuleTrigger; mode: RuleMode; createdAt: number }): void {
+    this.#run(
+      'INSERT INTO rules (id, text, trigger, mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+      record.id, record.text, JSON.stringify(record.trigger), record.mode, record.createdAt, record.createdAt,
+    );
+  }
+
+  rules(): RuleRecord[] {
+    return this.#all('SELECT * FROM rules ORDER BY created_at ASC, id ASC').map(toRule);
+  }
+
+  getRule(id: string): RuleRecord | null {
+    const row = this.#get('SELECT * FROM rules WHERE id = ?', id);
+    return row === undefined ? null : toRule(row);
+  }
+
+  updateRule(id: string, patch: Partial<Pick<RuleRecord, 'mode' | 'firedDay' | 'firedCount'>>, now: number): void {
+    const current = this.getRule(id);
+    if (current === null) return;
+    const next = { ...current, ...patch };
+    this.#run('UPDATE rules SET mode = ?, fired_day = ?, fired_count = ?, updated_at = ? WHERE id = ?', next.mode, next.firedDay, next.firedCount, now, id);
+  }
+
+  deleteRule(id: string): boolean {
+    this.#run('DELETE FROM rule_runs WHERE rule_id = ?', id);
+    return this.#run('DELETE FROM rules WHERE id = ?', id) > 0;
+  }
+
+  insertRuleRun(record: { id: string; ruleId: string; event: string; mode: RuleMode; createdAt: number }): void {
+    this.#run(
+      "INSERT INTO rule_runs (id, rule_id, event, mode, state, created_at) VALUES (?, ?, ?, ?, 'queued', ?)",
+      record.id, record.ruleId, record.event, record.mode, record.createdAt,
+    );
+  }
+
+  updateRuleRun(id: string, patch: Partial<Pick<RuleRunRecord, 'state' | 'summary' | 'taskId'>>): void {
+    const current = this.#get('SELECT * FROM rule_runs WHERE id = ?', id);
+    if (current === undefined) return;
+    const next = { ...toRuleRun(current), ...patch };
+    this.#run('UPDATE rule_runs SET state = ?, summary = ?, task_id = ? WHERE id = ?', next.state, next.summary, next.taskId, id);
+  }
+
+  getRuleRun(id: string): RuleRunRecord | null {
+    const row = this.#get('SELECT * FROM rule_runs WHERE id = ?', id);
+    return row === undefined ? null : toRuleRun(row);
+  }
+
+  ruleRunByTask(taskId: string): RuleRunRecord | null {
+    const row = this.#get('SELECT * FROM rule_runs WHERE task_id = ? ORDER BY created_at DESC LIMIT 1', taskId);
+    return row === undefined ? null : toRuleRun(row);
+  }
+
+  nextQueuedRuleRun(): RuleRunRecord | null {
+    const row = this.#get("SELECT * FROM rule_runs WHERE state = 'queued' ORDER BY created_at ASC, rowid ASC LIMIT 1");
+    return row === undefined ? null : toRuleRun(row);
+  }
+
+  /** Runs created at or after `sinceMs`, oldest first. */
+  ruleRuns(sinceMs: number): RuleRunRecord[] {
+    return this.#all('SELECT * FROM rule_runs WHERE created_at >= ? ORDER BY created_at ASC, rowid ASC', sinceMs).map(toRuleRun);
+  }
+
   // -- condition waits ------------------------------------------------------
 
   addWait(record: { id: string; ticketId: string; spec: WaitSpec; createdAt: number; deadlineAt: number }): void {
@@ -1209,6 +1351,7 @@ export class Store {
       this.#run("UPDATE tickets SET notes = NULL WHERE state != 'open' AND updated_at < ?", cutoff);
       this.#run('DELETE FROM inbox WHERE created_at < ?', cutoff);
       this.#run("DELETE FROM waits WHERE state != 'open' AND resolved_at < ?", cutoff);
+      this.#run("DELETE FROM rule_runs WHERE created_at < ? AND state NOT IN ('queued', 'running', 'proposed')", cutoff);
       this.#run('DELETE FROM processed_events WHERE at < ?', cutoff);
     });
   }

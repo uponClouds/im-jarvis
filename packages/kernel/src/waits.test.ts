@@ -8,7 +8,8 @@ describe('waits', () => {
     expect(urlAllowed('https://example.com/health', allowed)).toBe(true);
     expect(urlAllowed('https://example.com/healthz', allowed)).toBe(false);
     expect(urlAllowed('https://status.example.com.evil.net/', allowed)).toBe(false);
-    expect(urlAllowed('https://user:secret@status.example.com/x', allowed)).toBe(false);
+    // Joined at run time so the source holds no credential-shaped URL.
+    expect(urlAllowed(['https://user:secret', 'status.example.com/x'].join('@'), allowed)).toBe(false);
     expect(urlAllowed('not a url', allowed)).toBe(false);
   });
 

@@ -45,6 +45,7 @@ function ownerInput(): OwnerTaskInput {
     followUps: [{ id: 'f1', what: '跟进 CI 迁移', due: '11月4日 周三 15:00' }],
     tickets: [{ id: 'k1', title: 'CI 挂了', state: 'open', where: ['测试群 · 同事甲'], notes: '等日志' }],
     topics: [{ id: 'p1', name: '发布', where: ['测试群'], facts: ['发版窗口是周四下午'] }],
+    rules: [{ id: 'r1', text: 'CI 失败就让 Codex 查', trigger: 'GitHub example/app：CI 失败', mode: 'shadow', recent: ['11月3日 周二 09:00 本会：委派 codex排查：查 CI'] }],
     contextIncomplete: false,
     capabilities: { capabilities: [], invoke: async () => ({ status: 'denied', reason: 'x' }) },
     signal: new AbortController().signal,
@@ -95,6 +96,43 @@ describe('PiBrain owner mode', () => {
     await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'attach_thread', ticketId: 'k1', conversation: '与同事甲的私聊', summary: 's' });
     expect(request).toContain('[p1] 发布');
     expect(request).toContain('发版窗口是周四下午');
+  });
+
+  it('adds, changes and deletes proactive rules, seeing the existing ones', async () => {
+    const { faux, brain } = harness();
+    let request = '';
+    faux.setResponses([
+      (context) => {
+        request = JSON.stringify(context);
+        return fauxAssistantMessage([fauxToolCall('add_rule', { text: 'CI 失败就让 Codex 查原因告诉我', trigger: { kind: 'github', events: ['ci_failed'], repo: 'example/app' }, summary: 's' })], { stopReason: 'toolUse' });
+      },
+      fauxAssistantMessage([fauxToolCall('add_rule', { text: '每天九点总结开着的工单', trigger: { kind: 'daily', at: '09:00' }, summary: 's' })], { stopReason: 'toolUse' }),
+      fauxAssistantMessage([fauxToolCall('set_rule_mode', { rule_id: 'r1', mode: 'auto', summary: 's' })], { stopReason: 'toolUse' }),
+      fauxAssistantMessage([fauxToolCall('delete_rule', { rule_id: 'r1', summary: 's' })], { stopReason: 'toolUse' }),
+    ]);
+    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'add_rule', text: 'CI 失败就让 Codex 查原因告诉我', trigger: { kind: 'github', events: ['ci_failed'], repo: 'example/app' }, summary: 's' });
+    expect(request).toContain('[r1] CI 失败就让 Codex 查');
+    expect(request).toContain('本会：委派 codex排查');
+    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'add_rule', text: '每天九点总结开着的工单', trigger: { kind: 'daily', at: '09:00' }, summary: 's' });
+    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'set_rule_mode', ruleId: 'r1', mode: 'auto', summary: 's' });
+    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'delete_rule', ruleId: 'r1', summary: 's' });
+  });
+
+  it('in a rule firing offers only reporting, drafting, delegating, reminding or nothing, with the rule as the instruction', async () => {
+    const { faux, brain } = harness();
+    let request = '';
+    faux.setResponses([
+      (context) => {
+        request = JSON.stringify(context);
+        return fauxAssistantMessage([fauxToolCall('respond_to_owner', { text: '今天三件事开着', summary: 's' })], { stopReason: 'toolUse' });
+      },
+    ]);
+    const firing = { ...ownerInput(), requests: [], rule: { text: '每天总结开着的工单', trigger: '每天 09:00', event: '每天 09:00（2026-11-03）' } };
+    await expect(brain.runOwnerTask(firing)).resolves.toEqual({ kind: 'respond', text: '今天三件事开着', summary: 's' });
+    expect(request).toContain('<rule>');
+    expect(request).toContain('每天总结开着的工单');
+    for (const name of ['respond_to_owner', 'propose_message', 'add_follow_up', 'ignore']) expect(request).toContain(`"${name}"`);
+    for (const name of ['close_ticket', 'add_rule', 'set_rule_mode', 'attach_thread']) expect(request).not.toContain(`"${name}"`);
   });
 
   it('records and cancels follow-ups, seeing the current time and the open ones', async () => {

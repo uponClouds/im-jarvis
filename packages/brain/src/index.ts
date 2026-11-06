@@ -118,8 +118,36 @@ const ownerDecisionTools = {
     person: Type.Optional(Type.String({ maxLength: 100, description: '群聊时必填：群里哪个人（显示名）' })),
     summary,
   }, { additionalProperties: false }),
+  add_rule: Type.Object({
+    text: Type.String({ minLength: 1, maxLength: 500, description: '规则原文：触发后要做什么，用主人的话写清楚' }),
+    trigger: Type.Union([
+      Type.Object({
+        kind: Type.Literal('github'),
+        events: Type.Array(Type.Union([
+          Type.Literal('ci_failed'), Type.Literal('ci_recovered'), Type.Literal('merged'), Type.Literal('closed'), Type.Literal('reopened'),
+          Type.Literal('approved'), Type.Literal('changes_requested'), Type.Literal('review_requested'), Type.Literal('mention'), Type.Literal('assign'),
+        ]), { minItems: 1, maxItems: 10, description: 'GitHub 事件：CI 失败 / 恢复、合并、关闭、重新打开、评审通过 / 要求修改、请你评审、@ 你、指派给你' }),
+        repo: Type.Optional(Type.String({ maxLength: 201, description: '限定仓库 owner/repo（须在白名单里）；不限定就不写' })),
+      }, { additionalProperties: false }),
+      Type.Object({ kind: Type.Literal('daily'), at: Type.String({ maxLength: 5, description: '每天几点，HH:MM，主人本地时间' }) }, { additionalProperties: false }),
+      Type.Object({ kind: Type.Literal('topic'), topic: Type.String({ maxLength: 40, description: '<topics> 里的主题名' }) }, { additionalProperties: false }),
+    ]),
+    summary,
+  }, { additionalProperties: false }),
+  set_rule_mode: Type.Object({
+    rule_id: Type.String({ minLength: 1, maxLength: 64, description: '<rules> 里方括号中的编号' }),
+    mode: Type.Union([Type.Literal('shadow'), Type.Literal('confirm'), Type.Literal('auto')], { description: 'shadow 只记录；confirm 每次问主人；auto 直接执行' }),
+    summary,
+  }, { additionalProperties: false }),
+  delete_rule: Type.Object({
+    rule_id: Type.String({ minLength: 1, maxLength: 64, description: '<rules> 里方括号中的编号' }),
+    summary,
+  }, { additionalProperties: false }),
   ignore: Type.Object({ summary }, { additionalProperties: false }),
 };
+
+/** A rule firing may only report, draft (owner-approved), delegate, remind or do nothing (7.3). */
+const ruleTools: ReadonlySet<string> = new Set(['respond_to_owner', 'propose_message', 'delegate', 'add_follow_up', 'ignore']);
 
 const ownerDecisionDescriptions: Record<keyof typeof ownerDecisionTools, string> = {
   respond_to_owner: '在你与主人的私聊里答复主人。',
@@ -130,6 +158,9 @@ const ownerDecisionDescriptions: Record<keyof typeof ownerDecisionTools, string>
   close_ticket: '结束或停止一张工单。',
   rename_topic: '给一个主题改名。',
   attach_thread: '把一个监听会话（群聊则指定群里的某人）挂到一张工单上，之后那里的消息归到这张工单。',
+  add_rule: '提交一条主动规则（触发条件 + 要做的事），由主人在卡片上采纳后以影子模式开始。',
+  set_rule_mode: '改变一条规则的模式；升级要主人在卡片上确认，降级立即生效。',
+  delete_rule: '删除一条规则。',
   ignore: '主人的消息不需要答复（例如只是道谢）。',
 };
 
@@ -348,9 +379,19 @@ export class PiBrain implements Brain {
         ...(args.person === undefined || args.person.trim().length === 0 ? {} : { person: args.person.trim() }),
         summary: args.summary,
       })),
+      tool('add_rule', (args) => decide({
+        kind: 'add_rule',
+        text: args.text,
+        trigger: args.trigger.kind === 'github'
+          ? { kind: 'github', events: args.trigger.events, repo: args.trigger.repo === undefined || args.trigger.repo.trim() === '' ? null : args.trigger.repo.trim() }
+          : args.trigger,
+        summary: args.summary,
+      })),
+      tool('set_rule_mode', (args) => decide({ kind: 'set_rule_mode', ruleId: args.rule_id, mode: args.mode, summary: args.summary })),
+      tool('delete_rule', (args) => decide({ kind: 'delete_rule', ruleId: args.rule_id, summary: args.summary })),
       tool('ignore', (args) => decide({ kind: 'ignore', summary: args.summary })),
-      ...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities)),
-    ];
+    ].filter((candidate) => input.rule === undefined || ruleTools.has(candidate.name));
+    tools.push(...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities)));
     await this.#runAgent(input.taskId, ownerSystemPrompt(input.owner, this.#options.ownerProfile ?? ''), ownerUserPrompt(input), tools, input.signal, () => decision !== null);
     if (decision === null) throw new Error('brain made no decision');
     return decision;

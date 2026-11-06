@@ -17,9 +17,12 @@ import { buildContext } from './context.ts';
 import { findConversation } from './conversations.ts';
 import { buildFollowUpCard, formatLocalTime, localNow, parseDueAt, snoozeMs } from './followups.ts';
 import { describeTicketReport, ticketReport } from './tickets.ts';
-import { githubKey, larkConversationOf, noticeLabels, parseGithubKey, pullChanges, pullLinks } from './github.ts';
+import { githubKey, larkConversationOf, noticeLabels, parseGithubKey, pullChangeKinds, pullChanges, pullLinks } from './github.ts';
+import type { GitHubEventKind } from './github.ts';
 import type { GitHubNotice, GitHubWatch, PullState } from './github.ts';
 import { describeWait, normalizeWait } from './waits.ts';
+import { describeOwnerDecision, describeTrigger, isUpgrade, localClock, minutesOf, normalizeTrigger, ruleActions, ruleDailyLimit, ruleModeLabels } from './rules.ts';
+import type { RuleMode, RuleTrigger } from './rules.ts';
 import type { HttpProbe, WaitSpec } from './waits.ts';
 import type { ConversationDirectory } from './conversations.ts';
 import { assessReply, decideReply, sanitizeDraft } from './policy.ts';
@@ -148,6 +151,12 @@ const controlRequestKey = 'jarvis.control.request';
 export function requestControlCard(store: Store): void {
   store.setSetting(controlRequestKey, '1');
 }
+
+/** A rule card waiting for the owner, stored by its card message ID (7.3). */
+type RuleCardData =
+  | { kind: 'create'; nonce: string; text: string; trigger: RuleTrigger }
+  | { kind: 'mode'; nonce: string; ruleId: string; mode: RuleMode }
+  | { kind: 'run'; nonce: string; runId: string; decision: OwnerDecision };
 
 /** A topic proposal waiting for the owner, stored by its card message ID. */
 interface TopicProposal {
@@ -408,6 +417,8 @@ export class Engine {
     if (!isPaused(store)) await this.#digest(now);
     if (!isPaused(store)) await this.#pollGitHub(now);
     if (!isPaused(store)) await this.#checkWaits(now);
+    if (!isPaused(store)) this.#dailyRules(now);
+    this.#startRuleRuns();
     const idleMs = this.#d.config.ticketIdleMs ?? 3 * 86_400_000;
     for (const ticket of store.openTickets()) {
       if (ticket.updatedAt >= now - idleMs || store.activeTask(ticket.basis.thread) !== null || store.openWaits(ticket.id).length > 0) continue;
@@ -707,9 +718,12 @@ export class Engine {
     const now = this.#d.now();
     const fresh = store.unassignedOwnerRequests(chatId, config.owner.id);
     let task = store.activeTask(chatId);
+    // A rule firing runs as a task of its own; the owner's new messages wait for the next one.
+    const ruleRun = task === null ? null : store.ruleRunByTask(task.id);
+    const firing = ruleRun === null ? null : store.getRule(ruleRun.ruleId);
     if (task !== null && store.workerRuns(task.id).some((run) => run.status === 'running')) {
       // As with colleagues: new messages wait with the task and are seen with the worker's report.
-      store.assignMessages(task.id, fresh.map((message) => message.id));
+      if (ruleRun === null) store.assignMessages(task.id, fresh.map((message) => message.id));
       return;
     }
     if (task === null) {
@@ -717,7 +731,7 @@ export class Engine {
       task = store.createTask(this.#d.newId(), chatId, now);
       store.audit('owner_task.created', task.id, { requests: fresh.length }, now);
     }
-    store.assignMessages(task.id, fresh.map((message) => message.id));
+    if (ruleRun === null) store.assignMessages(task.id, fresh.map((message) => message.id));
     store.updateTask(task.id, { state: 'working' }, now);
     const requests = store.taskMessages(task.id);
     const recent = store.recentMessages(chatId, now - config.historyWindowMs, 200);
@@ -760,6 +774,17 @@ export class Engine {
           where: topic.conversations.flatMap((chat) => config.conversations.get(chat)?.name ?? []),
           facts: store.topicFacts(topic.id).map((fact) => fact.text),
         })),
+        rules: store.rules().map((rule) => ({
+          id: rule.id,
+          text: rule.text,
+          trigger: describeTrigger(rule.trigger),
+          mode: rule.mode,
+          recent: store.ruleRuns(now - 7 * 86_400_000)
+            .filter((run) => run.ruleId === rule.id && run.summary !== null)
+            .slice(-3)
+            .map((run) => `${formatLocalTime(run.createdAt, this.#timeZone)} ${run.summary ?? ''}`),
+        })),
+        ...(ruleRun === null || firing === null ? {} : { rule: { text: firing.text, trigger: describeTrigger(firing.trigger), event: ruleRun.event ?? '' } }),
         contextIncomplete: context.contextIncomplete,
         capabilities,
         signal,
@@ -769,6 +794,7 @@ export class Engine {
         store.updateTask(task.id, { state: 'open' }, this.#d.now());
         return;
       }
+      if (ruleRun !== null) store.updateRuleRun(ruleRun.id, { state: 'failed' });
       this.#d.log.error('brain.failed', { taskId: task.id, error: String(error) });
       store.updateTask(task.id, { state: 'failed', outcome: 'brain_failed' }, this.#d.now());
       store.audit('brain.failed', task.id, {}, this.#d.now());
@@ -779,6 +805,13 @@ export class Engine {
       return;
     }
     store.audit('owner_task.decision', task.id, { kind: decision.kind, contextIncomplete: context.contextIncomplete }, this.#d.now());
+    if (ruleRun !== null) await this.#ruleDecided(task, ruleRun.id, decision);
+    else await this.#applyOwnerDecision(task, requests, decision);
+    this.#startRuleRuns();
+  }
+
+  async #applyOwnerDecision(task: TaskRecord, requests: readonly Message[], decision: OwnerDecision): Promise<void> {
+    const { store, config } = this.#d;
     const label = this.#labelFor(task, requests);
     switch (decision.kind) {
       case 'ignore':
@@ -875,6 +908,251 @@ export class Engine {
         await this.#answerOwner(task, requests, `已取消提醒：${followUp.what ?? ''}`, 'follow_up_cancelled');
         return;
       }
+      case 'add_rule': {
+        const text = decision.text.trim();
+        const checked = normalizeTrigger(decision.trigger, config.repos, store.topics().map((topic) => topic.name));
+        if (text.length === 0 || [...text].length > 500 || !checked.ok) {
+          await this.#answerOwner(task, requests, `没有建立规则：${checked.ok ? '规则内容为空或太长' : checked.reason}。`, 'rule_refused');
+          return;
+        }
+        const nonce = this.#d.newId();
+        await this.#sendRuleCard({
+          title: '新规则 · 影子模式',
+          tone: 'info',
+          sections: [
+            { label: '规则', text },
+            { label: '触发', text: describeTrigger(checked.trigger) },
+            { text: '采纳后先以影子模式运行：只记录本会怎么做，不执行。之后可以在私聊里让 Jarvis 升级为确认或自动。' },
+          ],
+          buttons: [
+            { label: '采纳', style: 'primary', value: { verb: 'approve', nonce } },
+            { label: '不要', style: 'default', value: { verb: 'reject', nonce } },
+          ],
+        }, { kind: 'create', nonce, text, trigger: checked.trigger });
+        await this.#answerOwner(task, requests, `已发确认卡片：${text}（${describeTrigger(checked.trigger)}）。采纳后先以影子模式运行。`, 'rule_proposed');
+        return;
+      }
+      case 'set_rule_mode': {
+        const rule = store.getRule(decision.ruleId);
+        if (rule === null || !(decision.mode in ruleModeLabels)) {
+          await this.#answerOwner(task, requests, '没有找到这条规则。', 'rule_missing');
+          return;
+        }
+        if (!isUpgrade(rule.mode, decision.mode)) {
+          store.updateRule(rule.id, { mode: decision.mode }, this.#d.now());
+          store.audit('rule.mode', task.id, { rule: rule.id, mode: decision.mode }, this.#d.now());
+          await this.#answerOwner(task, requests, `已把规则「${rule.text}」改为${ruleModeLabels[decision.mode]}模式。`, 'rule_mode');
+          return;
+        }
+        const nonce = this.#d.newId();
+        await this.#sendRuleCard({
+          title: `升级规则 · ${ruleModeLabels[decision.mode]}模式`,
+          tone: 'warning',
+          sections: [
+            { label: '规则', text: rule.text },
+            { label: '触发', text: describeTrigger(rule.trigger) },
+            { text: decision.mode === 'auto'
+              ? '自动模式下，触发后直接执行（汇报、委派、加提醒）；发给别人的消息仍要你在卡片上批准。'
+              : '确认模式下，每次触发都会先发卡片问你，同意才执行。' },
+          ],
+          buttons: [
+            { label: '同意', style: 'primary', value: { verb: 'approve', nonce } },
+            { label: '不要', style: 'default', value: { verb: 'reject', nonce } },
+          ],
+        }, { kind: 'mode', nonce, ruleId: rule.id, mode: decision.mode });
+        await this.#answerOwner(task, requests, `已发确认卡片：把规则「${rule.text}」升级为${ruleModeLabels[decision.mode]}模式。`, 'rule_mode_proposed');
+        return;
+      }
+      case 'delete_rule': {
+        const rule = store.getRule(decision.ruleId);
+        if (rule === null || !store.deleteRule(rule.id)) {
+          await this.#answerOwner(task, requests, '没有找到这条规则。', 'rule_missing');
+          return;
+        }
+        store.audit('rule.deleted', task.id, { rule: rule.id }, this.#d.now());
+        await this.#answerOwner(task, requests, `已删除规则「${rule.text}」。`, 'rule_deleted');
+        return;
+      }
+    }
+  }
+
+  // -- proactive rules (7.3) -------------------------------------------------
+
+  /** A trigger matched: one queued run, within the daily limit; past it the rule drops to shadow for good. */
+  #fireRule(ruleId: string, event: string): void {
+    const { store } = this.#d;
+    const rule = store.getRule(ruleId);
+    if (rule === null) return;
+    const now = this.#d.now();
+    const day = localClock(now, this.#timeZone).day;
+    const count = rule.firedDay === day ? rule.firedCount : 0;
+    if (count >= ruleDailyLimit) {
+      if (rule.mode !== 'shadow') {
+        store.updateRule(rule.id, { mode: 'shadow' }, now);
+        store.audit('rule.capped', null, { rule: rule.id }, now);
+        void this.#notify('规则已降回影子模式', [
+          { label: '规则', text: rule.text },
+          { text: `今天已触发 ${ruleDailyLimit} 次，超出上限：今天不再触发，之后只记录本会怎么做。需要时在私聊里让 Jarvis 重新升级。` },
+        ], 'warning');
+      }
+      return;
+    }
+    store.updateRule(rule.id, { firedDay: day, firedCount: count + 1 }, now);
+    store.insertRuleRun({ id: this.#d.newId(), ruleId: rule.id, event: [...event].slice(0, 500).join(''), mode: rule.mode, createdAt: now });
+    store.audit('rule.fired', null, { rule: rule.id, mode: rule.mode }, now);
+    this.#startRuleRuns();
+  }
+
+  /** Starts the oldest queued run as a task in the owner's chat, when that chat is known and idle. */
+  #startRuleRuns(): void {
+    const { store } = this.#d;
+    if (isPaused(store)) return;
+    const chat = store.getSetting(ownerChatKey);
+    if (chat === null || chat === '' || store.activeTask(chat) !== null) return;
+    const run = store.nextQueuedRuleRun();
+    if (run === null) return;
+    const task = store.createTask(this.#d.newId(), chat, this.#d.now());
+    store.updateRuleRun(run.id, { state: 'running', taskId: task.id });
+    this.#runner.request(chat, 'background');
+  }
+
+  /**
+   * What the brain chose for a rule firing, by the rule's current mode: shadow
+   * records it, confirm asks on a card, auto (or an approved run) does it.
+   * Only reporting, delegating, reminding and drafting are allowed.
+   */
+  async #ruleDecided(task: TaskRecord, runId: string, decision: OwnerDecision): Promise<void> {
+    const { store } = this.#d;
+    const now = this.#d.now();
+    const run = store.getRuleRun(runId);
+    const rule = run === null ? null : store.getRule(run.ruleId);
+    if (run === null || rule === null) {
+      store.updateTask(task.id, { state: 'done', outcome: 'rule_gone' }, now);
+      return;
+    }
+    if (!ruleActions.has(decision.kind)) {
+      store.updateRuleRun(run.id, { state: 'refused', summary: `规则不能做这件事（${decision.kind}）` });
+      store.updateTask(task.id, { state: 'done', outcome: 'rule_refused' }, now);
+      store.audit('rule.refused', task.id, { rule: rule.id, kind: decision.kind }, now);
+      return;
+    }
+    const what = describeOwnerDecision(decision);
+    if (decision.kind === 'ignore') {
+      if (run.state !== 'approved') store.updateRuleRun(run.id, { state: 'done', summary: what });
+      store.updateTask(task.id, { state: 'done', outcome: 'rule_ignored' }, now);
+      return;
+    }
+    if (run.state === 'approved' || rule.mode === 'auto') {
+      if (run.state !== 'approved') store.updateRuleRun(run.id, { state: 'done', summary: what });
+      store.audit('rule.acted', task.id, { rule: rule.id, kind: decision.kind }, now);
+      await this.#applyOwnerDecision(task, [], decision);
+      return;
+    }
+    store.updateTask(task.id, { state: 'done', outcome: rule.mode === 'shadow' ? 'rule_shadow' : 'rule_proposed' }, now);
+    if (rule.mode === 'shadow') {
+      store.updateRuleRun(run.id, { state: 'shadow', summary: `本会：${what}` });
+      store.audit('rule.shadowed', task.id, { rule: rule.id, kind: decision.kind }, now);
+      return;
+    }
+    const nonce = this.#d.newId();
+    store.updateRuleRun(run.id, { state: 'proposed', summary: what });
+    await this.#sendRuleCard({
+      title: `规则想要执行 · ${clipTitle(rule.text)}`,
+      tone: 'info',
+      sections: [
+        { label: '触发', text: run.event ?? '' },
+        { label: '打算', text: what },
+      ],
+      buttons: [
+        { label: '执行', style: 'primary', value: { verb: 'approve', nonce } },
+        { label: '不要', style: 'default', value: { verb: 'reject', nonce } },
+      ],
+      footnote: '规则处于确认模式：同意才执行。',
+    }, { kind: 'run', nonce, runId: run.id, decision });
+  }
+
+  async #sendRuleCard(card: OwnerCard, data: RuleCardData): Promise<void> {
+    try {
+      const sent = await this.#d.channel.sendOwnerCard({ card, idempotencyKey: data.nonce, signal: this.#abort.signal });
+      this.#d.store.setSetting(`rule.card.${sent.messageId}`, JSON.stringify({ ...data, card }));
+    } catch (error) {
+      this.#d.log.error('rule.card_failed', { error: String(error) });
+    }
+  }
+
+  /** The owner's answer on a rule card: only the owner, only with the card's nonce (R2). */
+  async #handleRuleCard(action: CardAction, saved: RuleCardData & { card: OwnerCard }): Promise<void> {
+    const { store, config } = this.#d;
+    const now = this.#d.now();
+    const verb = action.value.verb;
+    if (action.operatorId !== config.owner.id || action.value.nonce !== saved.nonce || (verb !== 'approve' && verb !== 'reject')) {
+      store.audit('card.rejected', null, { reason: action.operatorId !== config.owner.id ? 'not_owner' : 'binding_mismatch', card: 'rule' }, now);
+      return;
+    }
+    store.setSetting(`rule.card.${action.cardMessageId}`, '');
+    const approved = verb === 'approve';
+    let footnote = approved ? '已同意' : '不要';
+    let apply: (() => Promise<void>) | null = null;
+    if (saved.kind === 'create' && approved) {
+      const id = this.#d.newId();
+      store.insertRule({ id, text: saved.text, trigger: saved.trigger, mode: 'shadow', createdAt: now });
+      // A daily rule adopted after its time starts tomorrow.
+      if (saved.trigger.kind === 'daily') {
+        const clock = localClock(now, this.#timeZone);
+        if (clock.minutes >= minutesOf(saved.trigger.at)) store.setSetting(`rule.daily.${id}`, clock.day);
+      }
+      store.audit('rule.added', null, { rule: id, trigger: saved.trigger.kind }, now);
+      footnote = '已采纳，先以影子模式运行';
+    } else if (saved.kind === 'mode' && approved) {
+      if (store.getRule(saved.ruleId) === null) {
+        footnote = '规则已不存在';
+      } else {
+        store.updateRule(saved.ruleId, { mode: saved.mode }, now);
+        store.audit('rule.mode', null, { rule: saved.ruleId, mode: saved.mode }, now);
+        footnote = `已升级为${ruleModeLabels[saved.mode]}模式`;
+      }
+    } else if (saved.kind === 'run') {
+      const run = store.getRuleRun(saved.runId);
+      const task = run?.taskId === null || run === null ? null : store.getTask(run.taskId);
+      if (run === null || task === null || run.state !== 'proposed') {
+        footnote = '这次触发已失效';
+      } else if (approved) {
+        store.updateRuleRun(run.id, { state: 'approved' });
+        store.audit('rule.approved', task.id, { rule: run.ruleId }, now);
+        footnote = '已执行';
+        apply = async () => await this.#applyOwnerDecision(task, [], saved.decision);
+      } else {
+        store.updateRuleRun(run.id, { state: 'declined' });
+        footnote = '没有执行';
+      }
+    }
+    try {
+      await this.#d.channel.updateOwnerCard({ messageId: action.cardMessageId, card: { ...saved.card, buttons: [], tone: approved ? 'success' : 'neutral', footnote }, signal: this.#abort.signal });
+    } catch (error) {
+      this.#d.log.error('rule.card_update_failed', { error: String(error) });
+    }
+    if (apply !== null) await apply();
+  }
+
+  /** Daily rules fire once a local day, at or after their time. */
+  #dailyRules(now: number): void {
+    const { store } = this.#d;
+    const clock = localClock(now, this.#timeZone);
+    for (const rule of store.rules()) {
+      if (rule.trigger.kind !== 'daily' || clock.minutes < minutesOf(rule.trigger.at)) continue;
+      const key = `rule.daily.${rule.id}`;
+      if (store.getSetting(key) === clock.day) continue;
+      store.setSetting(key, clock.day);
+      this.#fireRule(rule.id, `每天 ${rule.trigger.at}（${clock.day}）`);
+    }
+  }
+
+  #githubRules(repo: string, kinds: readonly GitHubEventKind[], event: string): void {
+    for (const rule of this.#d.store.rules()) {
+      const trigger = rule.trigger;
+      if (trigger.kind !== 'github') continue;
+      if (trigger.repo !== null && trigger.repo.toLowerCase() !== repo.toLowerCase()) continue;
+      if (kinds.some((kind) => trigger.events.includes(kind))) this.#fireRule(rule.id, event);
     }
   }
 
@@ -1056,7 +1334,14 @@ export class Engine {
   async #answerOwner(task: TaskRecord, requests: readonly Message[], text: string, outcome: string): Promise<void> {
     const { store } = this.#d;
     const last = requests.at(-1);
-    if (last === undefined) return;
+    if (last === undefined) {
+      // A rule firing has no message to answer: its result goes out as a card.
+      const run = store.ruleRunByTask(task.id);
+      const rule = run === null ? null : store.getRule(run.ruleId);
+      await this.#notify(`规则 · ${clipTitle(rule?.text ?? 'Jarvis')}`, [{ text }]);
+      store.updateTask(task.id, { state: 'done', outcome }, this.#d.now());
+      return;
+    }
     try {
       // Bound to the task: a re-run after a restart sends the same key, so Lark drops the duplicate.
       await this.#d.channel.replyToOwner({ text, replyToMessageId: last.id, idempotencyKey: `owner-answer-${task.id}`, signal: this.#abort.signal });
@@ -1589,6 +1874,11 @@ export class Engine {
       await this.#handleFollowUpAction(action, followUp);
       return;
     }
+    const ruleCard = store.getSetting(`rule.card.${action.cardMessageId}`);
+    if (ruleCard !== null && ruleCard !== '') {
+      await this.#handleRuleCard(action, JSON.parse(ruleCard) as RuleCardData & { card: OwnerCard });
+      return;
+    }
     const proposal = store.getSetting(`topic.proposal.${action.cardMessageId}`);
     if (proposal !== null && proposal !== '') {
       await this.#handleTopicProposal(action, JSON.parse(proposal) as TopicProposal);
@@ -1862,12 +2152,21 @@ export class Engine {
    */
   #hold(message: Message): void {
     const { store, config } = this.#d;
-    if ((config.digestIntervalMs ?? 0) <= 0 || message.senderIsBot || message.senderId === config.owner.id || message.recalled) return;
+    if (message.senderIsBot || message.senderId === config.owner.id || message.recalled) return;
+    const digest = (config.digestIntervalMs ?? 0) > 0;
+    const topicRules = store.rules().filter((rule) => rule.trigger.kind === 'topic');
+    if (!digest && topicRules.length === 0) return;
     const text = (message.text ?? '').toLocaleLowerCase();
     if (text.length === 0) return;
     const topic = store.topics().find((candidate) => [...candidate.keywords, ...candidate.repos]
       .some((word) => word.trim().length > 0 && text.includes(word.toLocaleLowerCase())));
-    if (topic !== undefined) store.addToInbox(message.id, topic.id, this.#d.now());
+    if (topic === undefined) return;
+    if (digest) store.addToInbox(message.id, topic.id, this.#d.now());
+    for (const rule of topicRules) {
+      if (rule.trigger.kind === 'topic' && rule.trigger.topic === topic.name) {
+        this.#fireRule(rule.id, `主题「${topic.name}」· ${this.#label(message.conversationId)} · ${message.senderName ?? '某人'}：${message.text ?? ''}`);
+      }
+    }
   }
 
   /** One report card per interval with what the inbox held, grouped by topic. */
@@ -2059,6 +2358,7 @@ export class Engine {
       if (changes.length === 0) continue;
       const text = `GitHub ${ref.repo}#${ref.number}「${clipTitle(state.title)}」：${changes.join('、')}`;
       store.audit('github.changed', null, { thread: key, changes }, now);
+      this.#githubRules(ref.repo, pullChangeKinds(JSON.parse(before) as PullState, state), `${text}\n${state.url}`);
       for (const ticket of store.ticketsForThread(key).filter((candidate) => candidate.state === 'open')) {
         await this.#ticketEvent(ticket, text, state.url, state.state !== 'open');
       }
@@ -2073,8 +2373,9 @@ export class Engine {
     const key = githubKey(notice.repo, notice.number);
     const url = `https://github.com/${notice.repo}/${notice.kind === 'pull' ? 'pull' : 'issues'}/${notice.number}`;
     const following = store.ticketsForThread(key).filter((ticket) => ticket.state === 'open');
+    const text = `GitHub ${notice.repo}#${notice.number}「${clipTitle(notice.title)}」：${noticeLabels[notice.reason]}`;
+    this.#githubRules(notice.repo, [notice.reason], `${text}\n${url}`);
     if (following.length > 0) {
-      const text = `GitHub ${notice.repo}#${notice.number}「${clipTitle(notice.title)}」：${noticeLabels[notice.reason]}`;
       for (const ticket of following) await this.#ticketEvent(ticket, text, url, false);
       return;
     }
@@ -2173,7 +2474,12 @@ export class Engine {
       if (store.ticketTasks(ticket.id).some((task) => task.state === 'uncertain')) return [];
       return [`${clip(ticket.title)}：${report.reason}`];
     });
-    const groups: [string, string[]][] = [['待你回答', questions], ['待你审批', approvals], ['结果不明', uncertain], ['受阻', stuck], ['24 小时内的提醒', soon]];
+    // Shadow rules: what they would have done in the last day (7.3).
+    const shadowed = store.ruleRuns(now - 86_400_000).filter((run) => run.state === 'shadow').slice(-5).map((run) => {
+      const rule = store.getRule(run.ruleId);
+      return `「${clip(rule?.text ?? '')}」${run.summary ?? ''}`;
+    });
+    const groups: [string, string[]][] = [['待你回答', questions], ['待你审批', approvals], ['结果不明', uncertain], ['受阻', stuck], ['24 小时内的提醒', soon], ['影子规则（24 小时）', shadowed]];
     const sections = groups.filter(([, items]) => items.length > 0).map(([label, items]) => ({ label: `${label}（${items.length}）`, text: items.join('\n') }));
     return {
       title: 'Jarvis 看板',
