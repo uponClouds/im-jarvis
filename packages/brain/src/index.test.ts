@@ -163,6 +163,12 @@ describe('PiBrain', () => {
     expect(request).toContain('ticket_done');
   });
 
+  it('passes a deferred reply\'s due time through', async () => {
+    const { faux, brain } = harness();
+    faux.setResponses([fauxAssistantMessage([fauxToolCall('reply', { draft: '我确认下再回你', confidence: 0.9, risk: 1, summary: 's', defer_minutes: 60 })], { stopReason: 'toolUse' })]);
+    await expect(brain.run(input())).resolves.toEqual({ kind: 'reply', draft: '我确认下再回你', confidence: 0.9, riskHint: 1, summary: 's', deferMinutes: 60 });
+  });
+
   it('passes ask_owner options through', async () => {
     const { faux, brain } = harness();
     faux.setResponses([fauxAssistantMessage([fauxToolCall('ask_owner', { question: '这周能上线吗？', options: ['能', '不能'], summary: 's' })], { stopReason: 'toolUse' })]);

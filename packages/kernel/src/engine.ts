@@ -380,6 +380,7 @@ export class Engine {
     for (const approval of store.unsyncedApprovals()) await this.#syncCard(approval);
     await this.#remindFollowUps(now);
     if (!isPaused(store)) await this.#proposeTopics(now);
+    if (!isPaused(store)) await this.#remindOwedAnswers(now);
     const idleMs = this.#d.config.ticketIdleMs ?? 3 * 86_400_000;
     for (const ticket of store.openTickets()) {
       if (ticket.updatedAt >= now - idleMs || store.activeTask(ticket.basis.thread) !== null) continue;
@@ -1033,7 +1034,9 @@ export class Engine {
       ownerId: config.owner.id,
     });
     const topic = ticket?.topicId === null || ticket === null ? null : store.getTopic(ticket.topicId);
+    const owed = ticket === null ? '' : store.getSetting(`ticket.owed.${ticket.id}`) ?? '';
     const ticketContext: TicketContext | undefined = ticket === null ? undefined : {
+      ...(owed === '' ? {} : { owes: '已答应对方稍后回复，还没给出答复' }),
       title: ticket.title,
       requester: earlierMessages[0]?.senderName ?? requests[0]?.senderName ?? '对方',
       openedAt: ticket.createdAt,
@@ -1099,7 +1102,9 @@ export class Engine {
       store.audit('topic.remembered', task.id, { topic: topic.id }, this.#d.now());
     }
     await this.#apply(task, conversation, requests, decision);
-    if (ticket !== null && decision.ticket?.done === true) this.#ticketDone(ticket.id, task.id, decision.kind);
+    // A reply that only promises a later answer never finishes the ticket.
+    const deferred = decision.kind === 'reply' && decision.deferMinutes !== undefined;
+    if (ticket !== null && decision.ticket?.done === true && !deferred) this.#ticketDone(ticket.id, task.id, decision.kind);
   }
 
   /**
@@ -1193,6 +1198,7 @@ export class Engine {
         store.audit('reply.assessed', task.id, { level: assessment.level, reasons: assessment.reasons, verdict, mode }, now);
         const lastRequest = requests.at(-1);
         const inThread = lastRequest !== undefined && lastRequest.threadId !== null;
+        const defer = decision.deferMinutes === undefined ? undefined : Math.min(7 * 24 * 60, Math.max(5, Math.round(decision.deferMinutes)));
         const payload: ReplyPayload = {
           draft,
           replyToMessageId: (conversation.kind === 'group' || inThread) && lastRequest !== undefined ? lastRequest.id : null,
@@ -1200,6 +1206,7 @@ export class Engine {
           level: assessment.level,
           reasons: assessment.reasons,
           summary: decision.summary,
+          ...(defer === undefined ? {} : { deferMinutes: defer }),
         };
         if (verdict === 'deny') {
           store.updateTask(task.id, { state: 'done', outcome: 'reply_denied' }, now);
@@ -1621,6 +1628,14 @@ export class Engine {
       store.finishOutbox(outboxId, 'sent', sent.messageId, now);
       store.updateTask(task.id, { state: 'done', outcome: 'replied' }, now);
       await this.#unack(task.id);
+      if (task.ticketId !== null) {
+        // A promise of a later answer is owed until a real reply goes out on the ticket.
+        store.setSetting(`ticket.owed.${task.ticketId}`, payload.deferMinutes === undefined ? '' : JSON.stringify({
+          dueAt: now + payload.deferMinutes * 60_000,
+          request: preview(store.taskMessages(task.id)),
+          reminded: false,
+        }));
+      }
       if (task.ticketId !== null && store.getSetting(`ticket.close_after.${task.ticketId}`) === task.id) {
         store.setSetting(`ticket.close_after.${task.ticketId}`, '');
         this.#endTicket(task.ticketId, 'done');
@@ -1691,6 +1706,23 @@ export class Engine {
       store.markApprovalSynced(approval.id);
     } catch (error) {
       this.#d.log.warn('approval.card_update_failed', { approvalId: approval.id, error: String(error) });
+    }
+  }
+
+  /** Promised later answers that came due with nothing sent since: one report per promise. */
+  async #remindOwedAnswers(now: number): Promise<void> {
+    const { store } = this.#d;
+    for (const ticket of store.openTickets()) {
+      const saved = store.getSetting(`ticket.owed.${ticket.id}`);
+      if (saved === null || saved === '') continue;
+      const owed = JSON.parse(saved) as { dueAt: number; request: string; reminded: boolean };
+      if (owed.reminded || owed.dueAt > now) continue;
+      store.setSetting(`ticket.owed.${ticket.id}`, JSON.stringify({ ...owed, reminded: true }));
+      const chat = /^lark:([^#@]+)/u.exec(ticket.basis.thread)?.[1] ?? '';
+      await this.#reportOnTicket(ticket.id, `答应稍后回复 · ${this.#label(chat)}`, [
+        { label: '对方的请求', text: owed.request },
+        { text: '当时答应了对方稍后回复，现在到时间了，还没有给出答复。可以在私聊里让 Jarvis 跟进，或亲自回复。' },
+      ]);
     }
   }
 

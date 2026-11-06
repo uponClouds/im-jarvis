@@ -279,7 +279,8 @@ export interface TicketUpdate {
 }
 
 export type BrainDecision = (
-  | { kind: 'reply'; draft: string; confidence: number; riskHint: RiskLevel; summary: string }
+  /** `deferMinutes`: the reply only promises a later answer; the ticket owes one until then. */
+  | { kind: 'reply'; draft: string; confidence: number; riskHint: RiskLevel; summary: string; deferMinutes?: number }
   /** `options`: 2–4 one-tap answers; the owner may still type their own. */
   | { kind: 'ask_owner'; question: string; options?: string[]; summary: string }
   | { kind: 'notify_owner'; notice: string; summary: string }
@@ -295,6 +296,8 @@ export interface TicketContext {
   notes: string | null;
   /** Earlier rounds on this ticket, oldest first. */
   earlier: { at: number; outcome: string; summary: string }[];
+  /** Set while a sent reply promised a later answer that has not been given. */
+  owes?: string;
 }
 
 /** A task the owner gave Jarvis in their private chat with the bot (R2, third kind). */

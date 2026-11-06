@@ -31,6 +31,7 @@ const decisionTools = {
     confidence: Type.Number({ minimum: 0, maximum: 1 }),
     risk: Type.Integer({ minimum: 0, maximum: 3 }),
     summary,
+    defer_minutes: Type.Optional(Type.Integer({ minimum: 5, maximum: 10_080, description: '这条回复只是答应稍后回复（如「我确认下再回你」）时，填多少分钟后应给出答复；到点还没答复会提醒主人' })),
     ticket_note: ticketNote,
     ticket_done: ticketDone,
     remember,
@@ -163,6 +164,7 @@ export class PiBrain implements Brain {
         confidence: args.confidence,
         riskHint: args.risk as RiskLevel,
         summary: args.summary,
+        ...(args.defer_minutes === undefined ? {} : { deferMinutes: args.defer_minutes }),
         ...ticketUpdate(args),
       })),
       this.#decisionTool('ask_owner', async (args) => decide({

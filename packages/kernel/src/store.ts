@@ -30,6 +30,8 @@ export interface ReplyPayload {
   inThread?: boolean;
   /** Where to send, when not the task's own conversation (a message the owner asked for); bound by the hash. */
   conversationId?: string;
+  /** The reply only promises a later answer, due this many minutes after it is sent. */
+  deferMinutes?: number;
   level: number;
   reasons: string[];
   summary: string;

@@ -238,6 +238,36 @@ describe('Engine tickets', () => {
     expect(reports()).toHaveLength(3);
   });
 
+  it('remembers a promised later answer and reminds the owner when it comes due', async () => {
+    const t = setup([reply('我确认下再回你', { deferMinutes: 30, ticket: { done: true } }), ignoreDecision()]);
+    await t.receive('om_1', { text: '接口什么时候能好？' });
+    await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('回复审批')), 0);
+    const [ticket] = t.store.openTickets();
+    expect(ticket).toBeDefined();
+    t.advance(29 * 60_000);
+    await t.engine.tick();
+    expect(t.channel.cards.filter((c) => c.card.title.startsWith('答应稍后回复'))).toEqual([]);
+    t.advance(2 * 60_000);
+    await t.engine.tick();
+    await t.engine.tick();
+    const due = t.channel.cards.filter((c) => c.card.title.startsWith('答应稍后回复'));
+    expect(due).toHaveLength(1);
+    expect(due[0]?.card.sections.map((section) => section.text).join('\n')).toContain('接口什么时候能好？');
+    await t.receive('om_2', { text: '好了吗' });
+    expect(t.brain.inputs[1]?.ticket?.owes).toBe('已答应对方稍后回复，还没给出答复');
+  });
+
+  it('forgets the promise once a real reply goes out on the ticket', async () => {
+    const t = setup([reply('我确认下再回你', { deferMinutes: 30 }), reply('明天上午能好')]);
+    await t.receive('om_1', { text: '接口什么时候能好？' });
+    await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('回复审批')), 0);
+    await t.receive('om_2', { text: '大概几点？' });
+    await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('回复审批') && c.card.sections.some((section) => section.text === '明天上午能好')), 0);
+    t.advance(31 * 60_000);
+    await t.engine.tick();
+    expect(t.channel.cards.filter((c) => c.card.title.startsWith('答应稍后回复'))).toEqual([]);
+  });
+
   it('ends tickets idle for three days', async () => {
     const t = setup([ignoreDecision()]);
     await t.receive('om_1', { text: '在吗' });
