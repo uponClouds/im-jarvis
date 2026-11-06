@@ -75,6 +75,17 @@ const ownerDecisionTools = {
     follow_up_id: Type.String({ minLength: 1, maxLength: 64, description: '<follow_ups> 里方括号中的编号' }),
     summary,
   }, { additionalProperties: false }),
+  close_ticket: Type.Object({
+    ticket_id: Type.String({ minLength: 1, maxLength: 64, description: '<tickets> 里方括号中的编号' }),
+    how: Type.Union([Type.Literal('end'), Type.Literal('stop')], { description: 'end：这件事完了，之后有人提起还能续上；stop：不再跟这件事，之后的消息都不归它' }),
+    summary,
+  }, { additionalProperties: false }),
+  attach_thread: Type.Object({
+    ticket_id: Type.String({ minLength: 1, maxLength: 64, description: '<tickets> 里方括号中的编号' }),
+    conversation: Type.String({ minLength: 1, maxLength: 100, description: '要挂上的监听会话名称' }),
+    person: Type.Optional(Type.String({ maxLength: 100, description: '群聊时必填：群里哪个人（显示名）' })),
+    summary,
+  }, { additionalProperties: false }),
   ignore: Type.Object({ summary }, { additionalProperties: false }),
 };
 
@@ -84,6 +95,8 @@ const ownerDecisionDescriptions: Record<keyof typeof ownerDecisionTools, string>
   delegate: '把需要看代码或深入排查的任务委派给专业助手。助手完成后你会带着报告被再次唤醒，再答复主人。',
   add_follow_up: '记下一条到时提醒主人的待办；系统会按存下的时间向主人确认。',
   cancel_follow_up: '取消一条还没完成的待办。',
+  close_ticket: '结束或停止一张工单。',
+  attach_thread: '把一个监听会话（群聊则指定群里的某人）挂到一张工单上，之后那里的消息归到这张工单。',
   ignore: '主人的消息不需要答复（例如只是道谢）。',
 };
 
@@ -191,6 +204,14 @@ export class PiBrain implements Brain {
         : []),
       tool('add_follow_up', (args) => decide({ kind: 'add_follow_up', what: args.what, dueAt: args.due_at, summary: args.summary })),
       tool('cancel_follow_up', (args) => decide({ kind: 'cancel_follow_up', followUpId: args.follow_up_id, summary: args.summary })),
+      tool('close_ticket', (args) => decide({ kind: 'close_ticket', ticketId: args.ticket_id, how: args.how, summary: args.summary })),
+      tool('attach_thread', (args) => decide({
+        kind: 'attach_thread',
+        ticketId: args.ticket_id,
+        conversation: args.conversation,
+        ...(args.person === undefined || args.person.trim().length === 0 ? {} : { person: args.person.trim() }),
+        summary: args.summary,
+      })),
       tool('ignore', (args) => decide({ kind: 'ignore', summary: args.summary })),
       ...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities)),
     ];

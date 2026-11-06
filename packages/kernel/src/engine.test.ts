@@ -447,6 +447,35 @@ describe('Engine owner requests', () => {
     expect(t.channel.ownerReplies.map((reply) => reply.text)).toEqual(['已取消提醒：跟进 CI', '没有找到这条待办，可能已经完成或取消了。']);
   });
 
+  it('shows the owner open tickets and lets them end, stop or attach a conversation to one', async () => {
+    const t = ownerSetup([]);
+    const basis = { source: 'lark' as const, thread: `lark:${group}@ou_test_colleague`, requesterId: 'ou_test_colleague', strength: 'explicit' as const, requestedAt: 1 };
+    t.store.upsertMessage(makeMessage({ id: 'om_g', conversationId: group, senderName: '同事甲', createdAt: 1 }), 1, false);
+    t.store.createTicket({ id: 'k1', title: 'CI 挂了', topicId: null, basis, createdAt: 1 });
+    t.store.subscribe('k1', basis.thread, 1);
+    t.store.updateTicket('k1', { notes: '等日志' }, 2);
+    t.store.createTicket({ id: 'k2', title: '发版时间', topicId: null, basis: { ...basis, thread: `lark:${dm}` }, createdAt: 3 });
+    t.brain.decisions.push(
+      { kind: 'attach_thread', ticketId: 'k1', conversation: '与同事甲的私聊', summary: 's' },
+      { kind: 'close_ticket', ticketId: 'k2', how: 'stop', summary: 's' },
+      { kind: 'close_ticket', ticketId: 'missing', how: 'end', summary: 's' },
+    );
+    await t.send('om_o1', { text: '把和同事甲的私聊挂到 CI 那张单上', createdAt: 9_000 });
+    expect(t.brain.inputs[0]?.tickets).toEqual([
+      { id: 'k1', title: 'CI 挂了', state: 'open', where: ['测试群 · 同事甲'], notes: '等日志' },
+      { id: 'k2', title: '发版时间', state: 'open', where: [], notes: null },
+    ]);
+    expect(t.store.ticketSubscriptions('k1')).toEqual([basis.thread, `lark:${dm}`]);
+    await t.send('om_o2', { text: '发版那张不用跟了', createdAt: 9_500 });
+    await t.send('om_o3', { text: '再关一张' });
+    expect(t.store.getTicket('k2')?.state).toBe('stopped');
+    expect(t.channel.ownerReplies.map((r) => r.text)).toEqual([
+      '已把「与同事甲的私聊」挂到工单「CI 挂了」，之后那里的消息会归到这张工单。',
+      '已停止工单「发版时间」，之后不再接收它的消息。',
+      '没有找到这张工单。',
+    ]);
+  });
+
   it('answers the owner through the bot with an idempotency key bound to the task', async () => {
     const t = ownerSetup([{ kind: 'respond', text: '测试群今天在讨论发版时间。', summary: '总结群聊' }]);
     await t.send('om_o1', { text: '测试群今天在聊什么？' });

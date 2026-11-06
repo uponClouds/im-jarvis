@@ -305,6 +305,8 @@ export interface OwnerTaskInput {
   now: string;
   /** Open follow-ups, so the owner can ask about or cancel them. */
   followUps: { id: string; what: string; due: string }[];
+  /** Open tickets, with where each one listens (conversation names, never IDs). */
+  tickets: { id: string; title: string; state: string; where: string[]; notes: string | null }[];
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;
@@ -318,6 +320,10 @@ export type OwnerDecision =
   /** `dueAt`: ISO 8601 with offset, as the brain wrote it; the kernel validates it. */
   | { kind: 'add_follow_up'; what: string; dueAt: string; summary: string }
   | { kind: 'cancel_follow_up'; followUpId: string; summary: string }
+  /** `end`: done, a later message may resume it; `stop`: it takes nothing more. */
+  | { kind: 'close_ticket'; ticketId: string; how: 'end' | 'stop'; summary: string }
+  /** Subscribes a ticket to a watched conversation; in a group, to one person there. */
+  | { kind: 'attach_thread'; ticketId: string; conversation: string; person?: string; summary: string }
   | { kind: 'ignore'; summary: string };
 
 export interface Brain {

@@ -760,6 +760,25 @@ export class Store {
     return typeof at === 'number' ? at : null;
   }
 
+  /** The latest display name a sender had in a conversation. */
+  senderNameIn(conversationId: string, senderId: string): string | null {
+    const row = this.#get(
+      'SELECT sender_name FROM messages WHERE conversation_id = ? AND sender_id = ? AND sender_name IS NOT NULL ORDER BY created_at DESC LIMIT 1',
+      conversationId,
+      senderId,
+    );
+    return row === undefined ? null : strOrNull(row, 'sender_name');
+  }
+
+  /** People (not bots) seen in a conversation, by their latest display name. */
+  sendersIn(conversationId: string): { id: string; name: string }[] {
+    return this.#all(
+      `SELECT sender_id, sender_name FROM messages m WHERE conversation_id = ? AND sender_is_bot = 0 AND sender_name IS NOT NULL
+         AND created_at = (SELECT MAX(created_at) FROM messages WHERE conversation_id = m.conversation_id AND sender_id = m.sender_id AND sender_name IS NOT NULL)`,
+      conversationId,
+    ).map((row) => ({ id: str(row, 'sender_id'), name: str(row, 'sender_name') }));
+  }
+
   ownerWroteInThread(threadId: string, ownerId: string): boolean {
     return this.#get('SELECT 1 AS hit FROM messages WHERE thread_id = ? AND sender_id = ? LIMIT 1', threadId, ownerId) !== undefined;
   }

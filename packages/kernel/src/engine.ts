@@ -601,6 +601,13 @@ export class Engine {
         canDelegate: runs.length < config.maxDelegations && (this.#d.workers ?? []).length > 0,
         now: localNow(now, this.#timeZone),
         followUps: store.openFollowUps().map((followUp) => ({ id: followUp.id, what: followUp.what ?? '', due: formatLocalTime(followUp.dueAt, this.#timeZone) })),
+        tickets: store.openTickets().slice(-20).map((ticket) => ({
+          id: ticket.id,
+          title: ticket.title,
+          state: ticket.state,
+          where: store.ticketSubscriptions(ticket.id).flatMap((key) => this.#threadLabel(key) ?? []),
+          notes: ticket.notes,
+        })),
         contextIncomplete: context.contextIncomplete,
         capabilities,
         signal,
@@ -648,6 +655,50 @@ export class Engine {
         await this.#answerOwner(task, requests, `已记下，${formatLocalTime(due.dueAt, this.#timeZone)} 提醒你：${what}`, 'follow_up_added');
         return;
       }
+      case 'close_ticket': {
+        const target = store.getTicket(decision.ticketId);
+        if (target === null || target.state === 'stopped') {
+          await this.#answerOwner(task, requests, '没有找到这张工单。', 'ticket_missing');
+          return;
+        }
+        const state = decision.how === 'stop' ? 'stopped' : 'ended';
+        store.updateTicket(target.id, { state }, this.#d.now());
+        store.audit(state === 'stopped' ? 'ticket.stopped' : 'ticket.ended', task.id, { ticket: target.id, reason: 'owner' }, this.#d.now());
+        await this.#answerOwner(task, requests, state === 'stopped'
+          ? `已停止工单「${target.title}」，之后不再接收它的消息。`
+          : `已结束工单「${target.title}」。`, 'ticket_closed');
+        return;
+      }
+      case 'attach_thread': {
+        const target = store.getTicket(decision.ticketId);
+        if (target === null || target.state === 'stopped') {
+          await this.#answerOwner(task, requests, '没有找到这张工单。', 'ticket_missing');
+          return;
+        }
+        const entries = [...config.conversations.entries()].map(([id, conversation]) => ({ id, name: conversation.name, kind: conversation.kind }));
+        const found = findConversation(entries, decision.conversation);
+        if (!found.ok) {
+          await this.#answerOwner(task, requests, `没有挂上：${found.reason}。`, 'ticket_attach_failed');
+          return;
+        }
+        let key = `lark:${found.entry.id}`;
+        let where = found.entry.name;
+        if (found.entry.kind === 'group') {
+          const wanted = decision.person?.trim().toLocaleLowerCase() ?? '';
+          const person = store.sendersIn(found.entry.id).find((sender) => sender.name.toLocaleLowerCase() === wanted);
+          if (person === undefined) {
+            await this.#answerOwner(task, requests, `没有挂上：群聊要指明是群里的谁（例如「${found.entry.name} 里的某人」）。`, 'ticket_attach_failed');
+            return;
+          }
+          key = `lark:${found.entry.id}@${person.id}`;
+          where = `${found.entry.name} 里的 ${person.name}`;
+        }
+        store.subscribe(target.id, key, this.#d.now());
+        if (target.state !== 'open') store.updateTicket(target.id, { state: 'open' }, this.#d.now());
+        store.audit('ticket.attached', task.id, { ticket: target.id }, this.#d.now());
+        await this.#answerOwner(task, requests, `已把「${where}」挂到工单「${target.title}」，之后那里的消息会归到这张工单。`, 'ticket_attached');
+        return;
+      }
       case 'cancel_follow_up': {
         const followUp = store.getFollowUp(decision.followUpId);
         if (followUp === null || !store.resolveFollowUp(followUp.id, 'cancelled', this.#d.now())) {
@@ -660,6 +711,18 @@ export class Engine {
         return;
       }
     }
+  }
+
+  /** A thread key in words for the owner, or null when it is not a watched conversation. */
+  #threadLabel(key: string): string | null {
+    const match = /^lark:([^#@]+)(?:#(.+)|@(.+))?$/u.exec(key);
+    const chat = match?.[1];
+    if (chat === undefined) return null;
+    const name = this.#d.config.conversations.get(chat)?.name;
+    if (name === undefined) return null;
+    if (match?.[2] !== undefined) return `${name} · 话题`;
+    if (match?.[3] !== undefined) return `${name} · ${this.#d.store.senderNameIn(chat, match[3]) ?? '某人'}`;
+    return name;
   }
 
   get #timeZone(): string {

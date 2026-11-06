@@ -43,6 +43,7 @@ function ownerInput(): OwnerTaskInput {
     canDelegate: false,
     now: '2026-11-03 14:00 周二（Asia/Shanghai，GMT+08:00）',
     followUps: [{ id: 'f1', what: '跟进 CI 迁移', due: '11月4日 周三 15:00' }],
+    tickets: [{ id: 'k1', title: 'CI 挂了', state: 'open', where: ['测试群 · 同事甲'], notes: '等日志' }],
     contextIncomplete: false,
     capabilities: { capabilities: [], invoke: async () => ({ status: 'denied', reason: 'x' }) },
     signal: new AbortController().signal,
@@ -50,6 +51,22 @@ function ownerInput(): OwnerTaskInput {
 }
 
 describe('PiBrain owner mode', () => {
+  it('lists tickets and can close one or attach a conversation to it', async () => {
+    const { faux, brain } = harness();
+    let request = '';
+    faux.setResponses([
+      (context) => {
+        request = JSON.stringify(context);
+        return fauxAssistantMessage([fauxToolCall('close_ticket', { ticket_id: 'k1', how: 'end', summary: 's' })], { stopReason: 'toolUse' });
+      },
+      fauxAssistantMessage([fauxToolCall('attach_thread', { ticket_id: 'k1', conversation: '与同事甲的私聊', summary: 's' })], { stopReason: 'toolUse' }),
+    ]);
+    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'close_ticket', ticketId: 'k1', how: 'end', summary: 's' });
+    expect(request).toContain('[k1] CI 挂了');
+    expect(request).toContain('测试群 · 同事甲');
+    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'attach_thread', ticketId: 'k1', conversation: '与同事甲的私聊', summary: 's' });
+  });
+
   it('records and cancels follow-ups, seeing the current time and the open ones', async () => {
     const { faux, brain } = harness();
     let request = '';
