@@ -59,6 +59,9 @@ export class HubMcpServer {
     socket.on('error', () => socket.destroy());
     socket.setTimeout(10 * 60_000, () => socket.destroy());
     const lines = createInterface({ input: socket, crlfDelay: Infinity });
+    // readline re-emits the socket's errors (e.g. ECONNRESET when a bridge dies); unhandled,
+    // one worker's broken connection would take the whole process down.
+    lines.on('error', () => socket.destroy());
     let session: CapabilitySession | null = null;
     let key = '';
     const send = (message: Json) => {

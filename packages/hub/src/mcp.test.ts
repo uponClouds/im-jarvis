@@ -14,7 +14,16 @@ const session = (invoke: CapabilitySession['invoke'] = vi.fn(async () => ({ stat
 
 function client(port: number) {
   const socket = connect({ host: '127.0.0.1', port });
+  // A dropped connection can reset while we still write: expected here, and it must not
+  // surface as an unhandled error. Anything else still fails the test.
+  const resets: string[] = [];
+  socket.on('error', (error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ECONNRESET' && error.code !== 'EPIPE') throw error;
+    resets.push(error.code);
+  });
   const lines = createInterface({ input: socket });
+  // readline re-emits the socket's errors; the socket handler above already sorted them.
+  lines.on('error', () => {});
   const queue: unknown[] = [];
   const waiters: ((value: unknown) => void)[] = [];
   lines.on('line', (line) => {
@@ -25,7 +34,8 @@ function client(port: number) {
   });
   return {
     socket,
-    send: (value: unknown) => socket.write(`${JSON.stringify(value)}\n`),
+    resets,
+    send: (value: unknown) => { if (!socket.destroyed) socket.write(`${JSON.stringify(value)}\n`); },
     next: async () => (queue.length > 0 ? queue.shift() : await new Promise((resolve) => waiters.push(resolve))),
     closed: new Promise<void>((resolve) => socket.once('close', () => resolve())),
   };
@@ -71,6 +81,8 @@ describe('HubMcpServer', () => {
     const port = await server.start();
     const bad = client(port);
     bad.send({ session: 'nope' });
+    // Data still in flight when the server drops the connection makes it reset (ECONNRESET / EPIPE).
+    for (let i = 0; i < 64; i += 1) bad.send({ jsonrpc: '2.0', id: i, method: 'ping', params: { pad: 'x'.repeat(16_384) } });
     await bad.closed;
     const { key, revoke } = server.register(session());
     const c = client(port);
@@ -78,6 +90,25 @@ describe('HubMcpServer', () => {
     revoke();
     c.send({ jsonrpc: '2.0', id: 1, method: 'ping' });
     await c.closed;
+  });
+
+  it('survives a worker connection that resets, and keeps serving others', async () => {
+    server = new HubMcpServer();
+    const port = await server.start();
+    const { key } = server.register(session());
+    const dying = client(port);
+    dying.send({ session: key });
+    dying.send({ jsonrpc: '2.0', id: 1, method: 'ping' });
+    expect(await dying.next()).toMatchObject({ id: 1, result: {} });
+    // An abrupt reset (a crashed bridge) makes the server's read fail with ECONNRESET.
+    dying.socket.resetAndDestroy();
+    await dying.closed;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const next = client(port);
+    next.send({ session: key });
+    next.send({ jsonrpc: '2.0', id: 2, method: 'ping' });
+    expect(await next.next()).toMatchObject({ id: 2, result: {} });
+    next.socket.destroy();
   });
 
   it('is reachable through the stdio bridge script', async () => {

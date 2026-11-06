@@ -71,8 +71,9 @@
 
 ## 已知问题
 
-- `packages/hub/src/mcp.test.ts` 偶发一次未处理错误（本机套接字，「drops connections with an unknown or
-  revoked session key」附近），重跑通过；与 M4 无关，后续单独修。
+- ~~`packages/hub/src/mcp.test.ts` 偶发一次未处理错误~~（已修复）：测试客户端没处理服务器断开时的 EPIPE / ECONNRESET；
+  同时发现 Hub 服务端的 readline 会把套接字错误再抛一次而无人监听，一个 worker 连接被重置就可能让整个进程崩溃，
+  已加处理并补测试。
 
 ## 待主人确认
 
