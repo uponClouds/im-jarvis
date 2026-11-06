@@ -6,6 +6,8 @@ import { describe, expect, it } from 'vitest';
 import { clarifyInputName } from './approval.ts';
 import { WatchedConversations } from './conversations.ts';
 import { Engine, isPaused, pause, requestControlCard, resume } from './engine.ts';
+import { githubKey } from './github.ts';
+import type { GitHubNotice, GitHubWatch, PullState } from './github.ts';
 import type { EngineConfig } from './engine.ts';
 import { Store } from './store.ts';
 import { FakeChannel, emptyHub, fakeSecrets, makeMessage } from './testing.ts';
@@ -60,7 +62,7 @@ const reply = (draft: string, extra: Partial<Extract<BrainDecision, { kind: 'rep
   ...extra,
 });
 
-function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfig> = {}, workers: Worker[] = [], hub: CapabilityHub = emptyHub, givenStore?: Store) {
+function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfig> = {}, workers: Worker[] = [], hub: CapabilityHub = emptyHub, givenStore?: Store, github?: GitHubWatch) {
   let clock = 10_000;
   let ids = 0;
   const store = givenStore ?? Store.open(':memory:');
@@ -72,6 +74,7 @@ function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfi
     brain,
     hub,
     workers,
+    ...(github === undefined ? {} : { github }),
     now: () => clock,
     newId: () => `id${(ids += 1)}`,
     log: { info() {}, warn() {}, error() {} },
@@ -800,6 +803,88 @@ describe('Engine inbox digest', () => {
     t.advance(86_400_000);
     await t.engine.tick();
     expect(t.channel.cards.filter((c) => c.card.title.startsWith('收件箱摘要'))).toEqual([]);
+  });
+});
+
+class FakeGitHub implements GitHubWatch {
+  readonly notices: GitHubNotice[] = [];
+  readonly pulls = new Map<string, PullState>();
+  readonly sinces: number[] = [];
+
+  async notifications(since: number): Promise<GitHubNotice[]> {
+    this.sinces.push(since);
+    return this.notices.splice(0);
+  }
+
+  async pull(repo: string, number: number): Promise<PullState | null> {
+    return this.pulls.get(githubKey(repo, number)) ?? null;
+  }
+}
+
+describe('Engine GitHub source', () => {
+  const key = 'github:example/app#12';
+  const pr = (extra: Partial<PullState> = {}): PullState => ({ state: 'open', title: '修复登录', url: 'https://github.com/example/app/pull/12', checks: 'pending', review: 'none', ...extra });
+  const notice: GitHubNotice = { id: 'n1', repo: 'example/app', number: 12, kind: 'pull', reason: 'review_requested', title: '修复登录', updatedAt: 5_000 };
+
+  it('follows a pull request linked on a ticket and wakes the ticket when it changes', async () => {
+    const github = new FakeGitHub();
+    const t = setup([reply('等合并了告诉你'), reply('已经合并了')], { githubPollMs: 60_000 }, [], emptyHub, undefined, github);
+    github.pulls.set(key, pr());
+    await t.receive('om_1', { text: '帮我盯下 https://github.com/example/app/pull/12 什么时候合' });
+    const ticketId = t.store.getTask('id1')?.ticketId ?? '';
+    expect(t.store.ticketSubscriptions(ticketId)).toContain(key);
+    await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('回复审批')), 0);
+    await t.engine.tick();
+    expect(t.brain.inputs).toHaveLength(1);
+    github.pulls.set(key, pr({ state: 'merged', checks: 'success' }));
+    t.advance(60_000);
+    await t.engine.tick();
+    await t.engine.idle();
+    expect(t.brain.inputs).toHaveLength(2);
+    expect(t.brain.inputs[1]?.events).toEqual(['GitHub example/app#12「修复登录」：已合并']);
+    expect(t.brain.inputs[1]?.requests).toEqual([]);
+    expect(t.store.ticketTasks(ticketId)).toHaveLength(2);
+  });
+
+  it('turns the owner\'s review requests into a GitHub ticket with one report card that follows the pull request', async () => {
+    const github = new FakeGitHub();
+    const t = setup([], { githubPollMs: 60_000 }, [], emptyHub, undefined, github);
+    const reports = () => t.channel.cards.filter((c) => c.card.title.startsWith('GitHub'));
+    github.notices.push(notice);
+    github.pulls.set(key, pr());
+    await t.engine.tick();
+    expect(github.sinces).toEqual([10_000 - 60_000]);
+    expect(reports().map((c) => c.card.title)).toEqual(['GitHub · 请你评审 · example/app#12']);
+    const [ticket] = t.store.openTickets();
+    expect(ticket).toMatchObject({ title: '修复登录', basis: { source: 'github', thread: key } });
+    expect(t.store.ticketSubscriptions(ticket?.id ?? '')).toEqual([key]);
+
+    github.notices.push(notice);
+    t.advance(60_000);
+    await t.engine.tick();
+    expect(github.sinces.at(-1)).toBe(10_000);
+    expect(reports()).toHaveLength(1);
+
+    github.pulls.set(key, pr({ state: 'merged' }));
+    t.advance(60_000);
+    await t.engine.tick();
+    expect(reports()).toHaveLength(1);
+    const updated = t.channel.updates.filter((u) => u.messageId === reports()[0]?.messageId).at(-1)?.card;
+    expect(JSON.stringify(updated)).toContain('已合并');
+    expect(t.store.getTicket(ticket?.id ?? '')?.state).toBe('ended');
+    expect(t.brain.inputs).toEqual([]);
+  });
+
+  it('does not poll unless configured, and only as often as configured', async () => {
+    const github = new FakeGitHub();
+    const off = setup([], {}, [], emptyHub, undefined, github);
+    await off.engine.tick();
+    expect(github.sinces).toEqual([]);
+    const on = setup([], { githubPollMs: 60_000 }, [], emptyHub, undefined, github);
+    await on.engine.tick();
+    on.advance(30_000);
+    await on.engine.tick();
+    expect(github.sinces).toHaveLength(1);
   });
 });
 

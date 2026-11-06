@@ -273,6 +273,8 @@ export interface BrainInput {
   session?: string[];
   /** Hands the kernel this round's working log (tool calls, short results, decision) to keep. */
   record?: (entry: string) => void;
+  /** What happened outside the chat since the last round, e.g. a followed pull request was merged (M7; untrusted data). */
+  events?: string[];
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;

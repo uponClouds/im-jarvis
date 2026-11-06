@@ -20,6 +20,8 @@ export interface TaskRecord {
   summary: string | null;
   /** The brain's working log of this round (5.2); null if none or once purged. */
   log: string | null;
+  /** Outside events this round answers to, e.g. a followed pull request was merged (M7); untrusted data. */
+  events: string[];
 }
 
 export type ApprovalKind = 'reply' | 'clarify' | 'action';
@@ -263,6 +265,9 @@ const migrations: readonly string[] = [
   `
   ALTER TABLE tasks ADD COLUMN log TEXT;
   `,
+  `
+  ALTER TABLE tasks ADD COLUMN events TEXT;
+  `,
 ];
 
 /** A long-running area of the owner's work (6.2): what it covers, by conversation ID, repo and keyword. */
@@ -292,7 +297,8 @@ export type TicketState = 'open' | 'ended' | 'stopped';
 
 /** Why a ticket may exist: where the request came from and how strongly it was made. */
 export interface TicketBasis {
-  source: 'lark' | 'owner';
+  /** `github`: one of the owner's GitHub notifications (M7). */
+  source: 'lark' | 'owner' | 'github';
   /** The thread the request arrived on, e.g. `lark:<chat>` or `lark:<chat>#<thread>`. */
   thread: string;
   requesterId: string;
@@ -449,6 +455,7 @@ function toTask(row: Row): TaskRecord {
     ticketId: strOrNull(row, 'ticket_id'),
     summary: strOrNull(row, 'summary'),
     log: strOrNull(row, 'log'),
+    events: JSON.parse(strOrNull(row, 'events') ?? '[]') as string[],
   };
 }
 
@@ -948,20 +955,21 @@ export class Store {
 
   updateTask(
     id: string,
-    patch: Partial<Pick<TaskRecord, 'state' | 'clarifyRounds' | 'ownerNotes' | 'outcome' | 'summary' | 'log'>>,
+    patch: Partial<Pick<TaskRecord, 'state' | 'clarifyRounds' | 'ownerNotes' | 'outcome' | 'summary' | 'log' | 'events'>>,
     now: number,
   ): void {
     const current = this.getTask(id);
     if (current === null) throw new Error('unknown task');
     const next = { ...current, ...patch };
     this.#run(
-      'UPDATE tasks SET state = ?, clarify_rounds = ?, owner_notes = ?, outcome = ?, summary = ?, log = ?, updated_at = ? WHERE id = ?',
+      'UPDATE tasks SET state = ?, clarify_rounds = ?, owner_notes = ?, outcome = ?, summary = ?, log = ?, events = ?, updated_at = ? WHERE id = ?',
       next.state,
       next.clarifyRounds,
       JSON.stringify(next.ownerNotes),
       next.outcome,
       next.summary,
       next.log,
+      next.events.length === 0 ? null : JSON.stringify(next.events),
       now,
       id,
     );
@@ -1133,7 +1141,7 @@ export class Store {
     this.transaction(() => {
       this.#run('DELETE FROM messages WHERE created_at < ?', cutoff);
       this.#run("UPDATE approvals SET payload = NULL WHERE created_at < ? AND status != 'pending'", cutoff);
-      this.#run("UPDATE tasks SET owner_notes = '[]', summary = NULL, log = NULL WHERE updated_at < ? AND state IN ('done', 'failed')", cutoff);
+      this.#run("UPDATE tasks SET owner_notes = '[]', summary = NULL, log = NULL, events = NULL WHERE updated_at < ? AND state IN ('done', 'failed')", cutoff);
       this.#run("UPDATE worker_runs SET brief = NULL, report = NULL, error = NULL WHERE created_at < ? AND status != 'running'", cutoff);
       this.#run('UPDATE changes SET payload = NULL WHERE created_at < ?', cutoff);
       this.#run("UPDATE follow_ups SET what = NULL WHERE updated_at < ? AND state != 'open'", cutoff);

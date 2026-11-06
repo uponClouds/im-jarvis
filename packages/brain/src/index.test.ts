@@ -191,6 +191,20 @@ describe('PiBrain', () => {
     expect(request).toContain('ticket_done');
   });
 
+  it('shows outside events as data in the prompt', async () => {
+    const { faux, brain } = harness();
+    let request = '';
+    faux.setResponses([
+      (context) => {
+        request = JSON.stringify(context);
+        return fauxAssistantMessage([fauxToolCall('ignore', { summary: 's' })], { stopReason: 'toolUse' });
+      },
+    ]);
+    await brain.run({ ...input(), requests: [], events: ['GitHub example/app#12「修复登录」：已合并'] });
+    expect(request).toContain('<events>');
+    expect(request).toContain('GitHub example/app#12「修复登录」：已合并');
+  });
+
   it('passes a deferred reply\'s due time through', async () => {
     const { faux, brain } = harness();
     faux.setResponses([fauxAssistantMessage([fauxToolCall('reply', { draft: '我确认下再回你', confidence: 0.9, risk: 1, summary: 's', defer_minutes: 60 })], { stopReason: 'toolUse' })]);

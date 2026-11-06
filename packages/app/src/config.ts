@@ -36,7 +36,8 @@ export interface JarvisConfig {
     /** Extra room for tasks the owner gives in the bot chat; still sandboxed, credentials still hidden. */
     ownerTrusted: { toolPaths: string[]; egressHosts: string[]; localRepos: Record<string, string> };
   };
-  github: { ghPath: string; repos: string[]; autoDraftRepos: string[] };
+  /** `watchMs`: how often GitHub is polled as a source (M7); 0 is off. */
+  github: { ghPath: string; repos: string[]; autoDraftRepos: string[]; watchMs: number };
 }
 
 export class ConfigError extends Error {
@@ -313,12 +314,15 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       ghPath: r.string(github, 'gh_path', 'github.gh_path', 'gh'),
       repos: stringList(github.repos, 'github.repos', /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/u, ' owner/repo '),
       autoDraftRepos: stringList(github.auto_draft_repos, 'github.auto_draft_repos', /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/u, ' owner/repo '),
+      watchMs: r.number(github, 'watch_minutes', 'github.watch_minutes', 0, 0, 24 * 60) * minute,
     },
   };
   const known = new Set(config.github.repos.map((repo) => repo.toLowerCase()));
   for (const repo of Object.keys(config.codex.ownerTrusted.localRepos)) {
     if (!known.has(repo.toLowerCase())) r.errors.push(`workers.codex.owner_trusted.local_repos 中的 ${repo} 不在 github.repos 里`);
   }
+  if (config.github.watchMs > 0 && config.github.watchMs < 2 * minute) r.errors.push('github.watch_minutes 至少为 2（0 表示不监视）');
+  if (config.github.watchMs > 0 && config.github.repos.length === 0) r.errors.push('github.watch_minutes 需要先在 github.repos 里列出仓库');
   for (const repo of config.github.autoDraftRepos) {
     if (!known.has(repo.toLowerCase())) r.errors.push(`github.auto_draft_repos 中的 ${repo} 不在 github.repos 里`);
   }

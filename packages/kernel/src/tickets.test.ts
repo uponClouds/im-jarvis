@@ -81,4 +81,10 @@ describe('ticketReport', () => {
     expect(ticketReport(t.store, 'k1')).toBeNull();
     expect(ticketReport(t.store, 'nope')).toBeNull();
   });
+
+  it('reports a GitHub ticket with no rounds as waiting on the owner there', () => {
+    const store = Store.open(':memory:');
+    store.createTicket({ id: 'g1', title: '修复登录', topicId: null, basis: { ...basis, source: 'github', thread: 'github:example/app#12', requesterId: '' }, createdAt: 1 });
+    expect(ticketReport(store, 'g1')).toEqual({ status: 'waiting', reason: '在 GitHub 上等你处理', settled: true });
+  });
 });

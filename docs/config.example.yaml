@@ -89,3 +89,4 @@ workers:
 github:
   repos: []                        # 例如 [example-org/example-app]
   auto_draft_repos: []             # 确认 Draft PR 不跑带 secrets 的 CI 的仓库：无审查标记时自动开 Draft PR
+  watch_minutes: 0                 # 每隔几分钟看一次 GitHub（只读）：你的通知与工单关注的 PR；0 为关闭，最少 2

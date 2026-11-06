@@ -78,7 +78,7 @@ export function ticketReport(store: Store, ticketId: string, exceptTaskId?: stri
   if (owed !== null && owed !== '') return report('waiting', '答应稍后回复，还没给出答复');
 
   const latest: TaskRecord | undefined = tasks.at(-1);
-  if (latest === undefined) return report('progress', '刚建立，尚未处理');
+  if (latest === undefined) return ticket.basis.source === 'github' ? report('waiting', '在 GitHub 上等你处理', true) : report('progress', '刚建立，尚未处理');
   const outcome = latest.outcome ?? '';
   if (latest.state === 'failed') return report('failed', failedOutcomes[outcome] ?? '上一轮失败');
   const failed = failedOutcomes[outcome];

@@ -11,3 +11,4 @@ export * from './conversations.ts';
 export * from './status.ts';
 export * from './followups.ts';
 export * from './tickets.ts';
+export * from './github.ts';

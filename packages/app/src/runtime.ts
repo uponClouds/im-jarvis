@@ -10,6 +10,7 @@ import { eraseCapability, Engine, jarvisStatusCapability } from '@im-jarvis/kern
 import type { Brain, Capability, Channel, EngineConfig, Logger, ProposedChange, Store, Worker } from '@im-jarvis/kernel';
 import {
   GhCli,
+  GhWatch,
   githubBranchesCapability,
   githubDraftPrCapability,
   githubIssueCapability,
@@ -78,6 +79,7 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     loopBreaker: { maxReplies: 4, windowMs: 10 * 60_000, pauseMs: 30 * 60_000 },
     workerGrants: { codex: config.github.repos.length > 0 ? githubReadCapabilities : [] },
     repos: config.github.repos,
+    ...(config.github.watchMs > 0 ? { githubPollMs: config.github.watchMs } : {}),
     maxDelegations: 2,
     workerTimeoutMs: config.codex.timeoutMs,
   };
@@ -124,9 +126,12 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
       now,
     })),
   );
+  let github: GhWatch | undefined;
   if (config.github.repos.length > 0) {
     const gh = components.gh ?? new GhCli({ path: config.github.ghPath });
     const repos = new RepoAllowlist(config.github.repos);
+    // Read-only GitHub source (M7), polled only when github.watch_minutes is set.
+    if (config.github.watchMs > 0) github = new GhWatch({ gh, repos });
     capabilities.push(
       eraseCapability(githubIssueCapability({ gh, repos })),
       eraseCapability(githubBranchesCapability({ gh, repos })),
@@ -154,6 +159,7 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
     brain: components.brain,
     hub,
     ...(components.workers === undefined ? {} : { workers: components.workers }),
+    ...(github === undefined ? {} : { github }),
     config: engineConfig(config),
     now,
     newId: components.newId ?? randomUUID,

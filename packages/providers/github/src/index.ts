@@ -247,3 +247,4 @@ export async function localRepoSnapshot(input: {
 
 export { githubDraftPrCapability, githubPrReadyCapability, normalizeBranchName } from './pr.ts';
 export type { ChangeSource } from './pr.ts';
+export { GhWatch } from './watch.ts';

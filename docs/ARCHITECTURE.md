@@ -282,7 +282,11 @@ dsh-superagent 的领域模型，按个人助手收窄。
 
 - **线程（Thread）**：消息归属的最小单位。飞书私聊是一个线程（`lark:<chat>`）；群里的话题是一个线程
   （`lark:<chat>#<thread>`）；群的主时间线不整体作为线程，而以「请求者在该群」作为后续归属依据。
-  GitHub 的 PR / issue 在 M7 成为线程（`github:<owner/repo>#<number>`）。
+  GitHub 的 PR / issue 在 M7 成为线程（`github:<owner/repo>#<number>`）：Kernel 经只读的 `GitHubWatch` 端口按
+  `github.watch_minutes` 轮询主人的通知（白名单仓库内的请你评审 / @ / 指派，各开一张 `source: github` 的工单，
+  只报告给主人）与开放工单订阅的 PR（对话里出现的白名单 PR 链接、Jarvis 为工单开的 Draft PR）。PR 的变化作为
+  `events`（不可信数据）唤醒工单所在会话的新一轮（后台工作，不占给人的槽位），对外动作仍按原规则审批。
+  不在 GitHub 上写任何东西。
 - **工单**：状态 `open → ended`，人可以 `stop`。只有「请求」能创建工单（第 4 节的判定，或主人任务）。
   工单记录**依据**：来源线程、请求者、请求时间、强度（`explicit` 主人任务或 @ / 私聊；`followup` 订阅归入），
   以及一段由大脑维护的**摘要笔记**。任务（第 6 节的状态机）挂在工单下，一次唤醒一个任务。

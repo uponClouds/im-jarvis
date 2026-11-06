@@ -75,6 +75,13 @@ conversations:
     expect(() => parseConfig(`${minimal}\ndigest: { interval_minutes: 99999 }\n`)).toThrow(/digest.interval_minutes/u);
   });
 
+  it('watches GitHub only when asked, and only with repositories', () => {
+    expect(parseConfig(minimal).github.watchMs).toBe(0);
+    expect(parseConfig(`${minimal}\ngithub: { repos: [example/app], watch_minutes: 5 }\n`).github.watchMs).toBe(5 * 60_000);
+    expect(() => parseConfig(`${minimal}\ngithub: { watch_minutes: 5 }\n`)).toThrow(/github.watch_minutes/u);
+    expect(() => parseConfig(`${minimal}\ngithub: { repos: [example/app], watch_minutes: 1 }\n`)).toThrow(/github.watch_minutes/u);
+  });
+
   it('turns the router on only with a router model', () => {
     expect(parseConfig(minimal).brain.routerModel).toBeNull();
     expect(parseConfig(`${minimal}\nbrain: { router_model: deepseek/deepseek-flash }\n`).brain.routerModel).toBe('deepseek/deepseek-flash');

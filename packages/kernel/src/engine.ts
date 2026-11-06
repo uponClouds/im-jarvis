@@ -17,6 +17,8 @@ import { buildContext } from './context.ts';
 import { findConversation } from './conversations.ts';
 import { buildFollowUpCard, formatLocalTime, localNow, parseDueAt, snoozeMs } from './followups.ts';
 import { describeTicketReport, ticketReport } from './tickets.ts';
+import { githubKey, larkConversationOf, noticeLabels, parseGithubKey, pullChanges, pullLinks } from './github.ts';
+import type { GitHubNotice, GitHubWatch, PullState } from './github.ts';
 import type { ConversationDirectory } from './conversations.ts';
 import { assessReply, decideReply, sanitizeDraft } from './policy.ts';
 import { KeyedRunner } from './queue.ts';
@@ -91,6 +93,8 @@ export interface EngineConfig {
   ticketResumeMs?: number;
   /** Open tickets with no activity this long end on their own (default 3 days). */
   ticketIdleMs?: number;
+  /** How often GitHub is polled (notifications and followed pull requests); absent: never (M7). */
+  githubPollMs?: number;
   /** Capabilities for owner tasks (the owner's private chat with the bot); never granted to colleague tasks. */
   ownerGrant?: readonly string[];
   concurrency: number;
@@ -116,6 +120,8 @@ export interface EngineDeps {
   brain: Brain;
   hub: CapabilityHub;
   workers?: readonly Worker[];
+  /** Read-only GitHub source; used only when `config.githubPollMs` is set. */
+  github?: GitHubWatch;
   config: EngineConfig;
   now: () => number;
   newId: () => string;
@@ -152,6 +158,11 @@ export function threadKey(message: Pick<Message, 'conversationId' | 'threadId' |
   if (kind === 'p2p') return `lark:${message.conversationId}`;
   if (message.threadId !== null) return `lark:${message.conversationId}#${message.threadId}`;
   return `lark:${message.conversationId}@${message.senderId}`;
+}
+
+function clipTitle(text: string): string {
+  const chars = [...text.replace(/\s+/gu, ' ').trim()];
+  return chars.length > 80 ? `${chars.slice(0, 80).join('')}…` : chars.join('');
 }
 
 export function isPaused(store: Store): boolean {
@@ -387,6 +398,7 @@ export class Engine {
     if (!isPaused(store)) await this.#proposeTopics(now);
     if (!isPaused(store)) await this.#remindOwedAnswers(now);
     if (!isPaused(store)) await this.#digest(now);
+    if (!isPaused(store)) await this.#pollGitHub(now);
     const idleMs = this.#d.config.ticketIdleMs ?? 3 * 86_400_000;
     for (const ticket of store.openTickets()) {
       if (ticket.updatedAt >= now - idleMs || store.activeTask(ticket.basis.thread) !== null) continue;
@@ -557,7 +569,11 @@ export class Engine {
     }
     if (task.ticketId !== null) {
       const kind = config.conversations.get(conversationId)?.kind ?? 'p2p';
-      for (const message of fresh) store.subscribe(task.ticketId, threadKey(message, kind), now);
+      for (const message of fresh) {
+        store.subscribe(task.ticketId, threadKey(message, kind), now);
+        // A pull request named in the conversation is followed by the ticket (M7).
+        for (const link of pullLinks(message.text ?? '', config.repos)) store.subscribe(task.ticketId, githubKey(link.repo, link.number), now);
+      }
       store.updateTicket(task.ticketId, {}, now);
     }
     store.assignMessages(task.id, fresh.map((message) => message.id));
@@ -1159,6 +1175,7 @@ export class Engine {
         ...(ticketContext === undefined ? {} : { ticket: ticketContext }),
         ...(topic === null ? {} : { topic: { name: topic.name, facts: store.topicFacts(topic.id).map((fact) => fact.text) } }),
         ...(session.length === 0 ? {} : { session }),
+        ...(task.events.length === 0 ? {} : { events: task.events }),
         record: (entry: string) => {
           const log = [...entry.trim()].slice(0, 3_000).join('');
           if (log.length > 0) store.updateTask(task.id, { log }, this.#d.now());
@@ -1447,7 +1464,15 @@ export class Engine {
     store.appendWorkerReport(task.id, result.status === 'ok'
       ? `[Draft PR 已创建] ${JSON.stringify(result.data)}`
       : `[Draft PR 未创建] ${result.reason}`);
+    if (result.status === 'ok') this.#followPull(task, change.repo, result.data);
     return false;
+  }
+
+  /** The ticket follows a pull request Jarvis opened for it, so its merge or CI result comes back (M7). */
+  #followPull(task: TaskRecord, repo: string, data: unknown): void {
+    const number = typeof data === 'object' && data !== null ? (data as { number?: unknown }).number : undefined;
+    if (task.ticketId === null || typeof number !== 'number' || !Number.isInteger(number) || number <= 0) return;
+    this.#d.store.subscribe(task.ticketId, githubKey(repo, number), this.#d.now());
   }
 
   /** Registers an L2 capability call as an owner approval; deduplicated by its hash. */
@@ -1683,6 +1708,12 @@ export class Engine {
       // No automatic retry (R6): the owner checks and decides.
       : `执行失败（${result.reason}），Jarvis 不会自动重试，请到目标系统确认`;
     await this.#syncCard(store.getApproval(approval.id) ?? approval, outcome);
+    if (result.status === 'ok' && payload.capability === 'github.draft_pr.create') {
+      const changeId = (payload.args as { change_id?: unknown } | null)?.change_id;
+      const change = typeof changeId === 'string' ? store.getChange(changeId) : null;
+      const repo = (change?.payload as { repo?: unknown } | undefined)?.repo;
+      if (typeof repo === 'string') this.#followPull(task, repo, result.data);
+    }
     this.#actionDecided(approval, `[已批准操作] ${payload.description}：${outcome}`);
   }
 
@@ -1904,6 +1935,115 @@ export class Engine {
     } catch (error) {
       this.#d.log.warn('ack.remove_failed', { error: String(error) });
     }
+  }
+
+  /**
+   * GitHub as a source (M7), at most once per `githubPollMs`: the owner's
+   * notifications on allowlisted repositories, then the pull requests open
+   * tickets follow. Read-only; nothing is sent to GitHub.
+   */
+  async #pollGitHub(now: number): Promise<void> {
+    const { store, config, log } = this.#d;
+    const watch = this.#d.github;
+    const every = config.githubPollMs;
+    if (watch === undefined || every === undefined || every <= 0) return;
+    const saved = store.getSetting('github.polled_at');
+    const last = saved === null || saved === '' ? null : Number(saved);
+    if (last !== null && now - last < every) return;
+    store.setSetting('github.polled_at', String(now));
+    const signal = this.#abort.signal;
+    try {
+      for (const notice of await watch.notifications(last ?? now - every, signal)) await this.#onNotice(notice, now);
+    } catch (error) {
+      log.warn('github.notifications_failed', { error: String(error) });
+    }
+    const followed = new Set<string>();
+    for (const ticket of store.openTickets()) {
+      for (const key of store.ticketSubscriptions(ticket.id)) if (parseGithubKey(key) !== null) followed.add(key);
+    }
+    for (const key of [...followed].slice(0, 30)) {
+      const ref = parseGithubKey(key);
+      if (ref === null) continue;
+      let state: PullState | null;
+      try {
+        state = await watch.pull(ref.repo, ref.number, signal);
+      } catch (error) {
+        log.warn('github.pull_failed', { error: String(error) });
+        continue;
+      }
+      if (state === null) continue;
+      const seenKey = `github.seen.${key}`;
+      const before = store.getSetting(seenKey);
+      store.setSetting(seenKey, JSON.stringify(state));
+      // The first look is only a baseline.
+      if (before === null || before === '') continue;
+      const changes = pullChanges(JSON.parse(before) as PullState, state);
+      if (changes.length === 0) continue;
+      const text = `GitHub ${ref.repo}#${ref.number}「${clipTitle(state.title)}」：${changes.join('、')}`;
+      store.audit('github.changed', null, { thread: key, changes }, now);
+      for (const ticket of store.ticketsForThread(key).filter((candidate) => candidate.state === 'open')) {
+        await this.#ticketEvent(ticket, text, state.url, state.state !== 'open');
+      }
+    }
+  }
+
+  async #onNotice(notice: GitHubNotice, now: number): Promise<void> {
+    const { store } = this.#d;
+    const seen = `github.notice.${notice.id}`;
+    if (store.getSetting(seen) === String(notice.updatedAt)) return;
+    store.setSetting(seen, String(notice.updatedAt));
+    const key = githubKey(notice.repo, notice.number);
+    const url = `https://github.com/${notice.repo}/${notice.kind === 'pull' ? 'pull' : 'issues'}/${notice.number}`;
+    const following = store.ticketsForThread(key).filter((ticket) => ticket.state === 'open');
+    if (following.length > 0) {
+      const text = `GitHub ${notice.repo}#${notice.number}「${clipTitle(notice.title)}」：${noticeLabels[notice.reason]}`;
+      for (const ticket of following) await this.#ticketEvent(ticket, text, url, false);
+      return;
+    }
+    // A notification is a request to the owner on GitHub: it opens a ticket of its own (6.1).
+    const ticket = store.createTicket({
+      id: this.#d.newId(),
+      title: clipTitle(notice.title),
+      topicId: null,
+      basis: { source: 'github', thread: key, requesterId: '', strength: 'explicit', requestedAt: notice.updatedAt },
+      createdAt: now,
+    });
+    store.subscribe(ticket.id, key, now);
+    store.audit('ticket.opened', null, { ticket: ticket.id, source: 'github', reason: notice.reason }, now);
+    await this.#reportOnTicket(ticket.id, `GitHub · ${noticeLabels[notice.reason]} · ${notice.repo}#${notice.number}`, [
+      { label: notice.kind === 'pull' ? 'Pull request' : 'Issue', text: notice.title },
+      { text: url },
+    ]);
+  }
+
+  /**
+   * Something happened on GitHub that a ticket follows. A ticket from a watched
+   * conversation gets a new round there (background work); others are reported
+   * to the owner on the ticket's card, and a GitHub ticket ends with its PR.
+   */
+  async #ticketEvent(ticket: TicketRecord, text: string, url: string, finished: boolean): Promise<void> {
+    const { store, config } = this.#d;
+    const now = this.#d.now();
+    const chat = larkConversationOf(ticket.basis.thread);
+    if (ticket.basis.source === 'lark' && chat !== null && config.conversations.has(chat)) {
+      const active = store.activeTask(chat);
+      if (active === null) {
+        const task = store.createTask(this.#d.newId(), chat, now, ticket.id);
+        store.updateTask(task.id, { events: [text] }, now);
+        store.audit('task.created', task.id, { events: 1, ticket: ticket.id }, now);
+      } else if (active.ticketId === ticket.id) {
+        store.updateTask(active.id, { events: [...active.events, text].slice(-10) }, now);
+      } else {
+        await this.#reportOnTicket(ticket.id, `GitHub 更新 · ${ticket.title}`, [{ text }, { text: url }]);
+        return;
+      }
+      store.updateTicket(ticket.id, {}, now);
+      if (!isPaused(store)) this.#runner.request(chat, 'background');
+      return;
+    }
+    store.updateTicket(ticket.id, {}, now);
+    await this.#reportOnTicket(ticket.id, `GitHub 更新 · ${ticket.title}`, [{ text }, { text: url }]);
+    if (finished && ticket.basis.source === 'github') this.#endTicket(ticket.id, 'github_finished');
   }
 
   /** Workers keep a workdir per ticket while it is open or ended within the retention period. */

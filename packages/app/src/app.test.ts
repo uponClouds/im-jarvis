@@ -123,6 +123,8 @@ workers: { codex: { enabled: true } }
 
   it('passes the configured time zone to the engine, and none when unset', () => {
     expect(engineConfig(config)).not.toHaveProperty('timeZone');
+    expect(engineConfig(config)).not.toHaveProperty('githubPollMs');
+    expect(engineConfig(parseConfig('owner: { open_id: ou_test_owner, name: 主人 }\ngithub: { repos: [example/app], watch_minutes: 5 }')).githubPollMs).toBe(5 * 60_000);
     expect(engineConfig(parseConfig('owner: { open_id: ou_test_owner, name: 主人, time_zone: Asia/Tokyo }')).timeZone).toBe('Asia/Tokyo');
   });
 
