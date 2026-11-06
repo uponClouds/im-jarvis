@@ -1336,6 +1336,12 @@ class FakeWorker implements Worker {
   finish(value: { report: string } | Error): void {
     this.#release(value);
   }
+
+  live: ((ticketId: string) => boolean) | null = null;
+
+  async prune(isLive: (ticketId: string) => boolean): Promise<void> {
+    this.live = isLive;
+  }
 }
 
 const delegate = (extra: Partial<Extract<BrainDecision, { kind: 'delegate' }>> = {}): BrainDecision => ({
@@ -1358,6 +1364,21 @@ describe('Engine delegation', () => {
     expect(t.channel.cards[1]?.card.title).toContain('回复审批');
     expect(t.store.auditLog().map((r) => r.type)).toEqual(expect.arrayContaining(['worker.started', 'worker.succeeded']));
     expect(JSON.stringify(t.store.auditLog())).not.toContain('未判空');
+  });
+
+  it('hands the worker the ticket so it can keep a workdir, and lets it drop those of tickets gone past retention', async () => {
+    const worker = new FakeWorker();
+    const t = setup([delegate()], {}, [worker]);
+    await t.receive('om_1', { text: '登录接口 500 了' });
+    const ticketId = t.store.getTask('id1')?.ticketId ?? '';
+    expect(ticketId).not.toBe('');
+    expect(worker.tasks[0]?.ticketId).toBe(ticketId);
+    await t.engine.tick();
+    expect(worker.live?.(ticketId)).toBe(true);
+    expect(worker.live?.('unknown')).toBe(false);
+    t.store.updateTicket(ticketId, { state: 'ended' }, 10_000);
+    t.advance(7 * 86_400_000 + 1);
+    expect(worker.live?.(ticketId)).toBe(false);
   });
 
   it('refuses repositories outside the allowlist and unknown workers', async () => {

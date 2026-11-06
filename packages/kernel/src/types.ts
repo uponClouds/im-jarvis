@@ -217,6 +217,8 @@ export interface WorkerTask {
    * may use its owner-trusted setup (still sandboxed, credentials still hidden).
    */
   ownerTrusted: boolean;
+  /** The ticket this run is part of; a worker may keep a workdir per ticket and pick it up again. */
+  ticketId?: string | null;
   capabilities: CapabilitySession;
   signal: AbortSignal;
 }
@@ -227,6 +229,8 @@ export interface Worker {
   readonly description: string;
   /** Resolves with a plain-text report; throws on failure (including a failed sandbox self-test). */
   run(task: WorkerTask): Promise<{ report: string; change?: ProposedChange }>;
+  /** Drops kept workdirs whose ticket is no longer live. */
+  prune?(isLive: (ticketId: string) => boolean): Promise<void>;
 }
 
 // ---------------------------------------------------------------------------

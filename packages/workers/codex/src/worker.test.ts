@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -89,6 +89,7 @@ class FakeAppServer implements AppServerConnection {
     const respond = (result: unknown) => queueMicrotask(() => this.#onMessage({ id: message.id, result }));
     if (message.method === 'initialize') respond({});
     if (message.method === 'thread/start') respond({ thread: { id: 'th' } });
+    if (message.method === 'thread/resume') respond({ thread: { id: (message.params as { threadId: string }).threadId } });
     if (message.method === 'turn/start') {
       respond({ turn: { id: 'tu' } });
       setTimeout(() => this.#onMessage({
@@ -123,7 +124,8 @@ describe('CodexWorker', () => {
     };
   }
 
-  function worker(overrides: { observations?: (r: ProbeRequest) => ProbeObservations; reply?: string; edit?: (cwd: string) => void; toolsFail?: boolean; turnError?: JsonObject; denied?: EgressDecision[]; ownerTrusted?: CodexWorkerOptions['ownerTrusted'] } = {}) {
+  function worker(overrides: { observations?: (r: ProbeRequest) => ProbeObservations; reply?: string | (() => string); edit?: (cwd: string) => void; toolsFail?: boolean; turnError?: JsonObject; denied?: EgressDecision[]; ownerTrusted?: CodexWorkerOptions['ownerTrusted']; workdirRoot?: string } = {}) {
+    const servers: FakeAppServer[] = [];
     const profiles: string[] = [];
     const localSnapshots: [string, string][] = [];
     const warnings: [string, Record<string, unknown> | undefined][] = [];
@@ -183,11 +185,15 @@ describe('CodexWorker', () => {
       connect: (launch) => {
         launches.push(launch);
         overrides.edit?.(launch.cwd);
-        return new FakeAppServer(overrides.reply ?? JSON.stringify({ summary: '空指针在 src/a.ts:12' }), overrides.turnError);
+        const reply = typeof overrides.reply === 'function' ? overrides.reply() : overrides.reply;
+        const server = new FakeAppServer(reply ?? JSON.stringify({ summary: '空指针在 src/a.ts:12' }), overrides.turnError);
+        servers.push(server);
+        return server;
       },
       warn: (event, data) => warnings.push([event, data]),
+      ...(overrides.workdirRoot === undefined ? {} : { workdirRoot: overrides.workdirRoot }),
     });
-    return { instance, revoke, launches, snapshot, proxyHosts, warnings, profiles, localSnapshots };
+    return { instance, revoke, launches, snapshot, proxyHosts, warnings, profiles, localSnapshots, servers };
   }
 
   it('widens tools, egress and the repo snapshot only for owner-trusted runs', async () => {
@@ -299,6 +305,50 @@ describe('CodexWorker', () => {
     const t = worker();
     await t.instance.run({ taskId: 't1', ownerTrusted: false, mode: 'investigate', brief: 'b', repo: null, capabilities, signal: new AbortController().signal });
     expect(t.proxyHosts[0]).toEqual(['chatgpt.com']);
+  });
+
+  it('keeps a ticket\'s clone and Codex thread between runs, resumes the thread and collects changes since the first snapshot', async () => {
+    const root = join(dir, 'workdirs');
+    let round = 0;
+    const seen: string[] = [];
+    const t = worker({
+      workdirRoot: root,
+      edit: (cwd) => {
+        round += 1;
+        seen.push(readFileSync(join(cwd, 'src', 'login.ts'), 'utf8'));
+        if (round === 1) writeFileSync(join(cwd, 'src', 'login.ts'), 'fixed');
+        if (round === 2) writeFileSync(join(cwd, 'src', 'extra.ts'), 'added');
+      },
+      reply: () => JSON.stringify({ summary: `第 ${round} 轮`, change: { branch: 'fix/login', title: 'Fix login', body: 'b', files: round === 1 ? ['src/login.ts'] : ['src/login.ts', 'src/extra.ts'] } }),
+    });
+    const run = async () => await t.instance.run({ taskId: `t${round + 1}`, ticketId: 'k1', ownerTrusted: false, mode: 'fix', brief: '修复', repo: 'example/app', capabilities, signal: new AbortController().signal });
+    await run();
+    const second = await run();
+    expect(t.snapshot).toHaveBeenCalledTimes(1);
+    expect(seen).toEqual(['old', 'fixed']);
+    expect(t.servers[0]?.sent.some((m) => m.method === 'thread/start')).toBe(true);
+    expect(t.servers[1]?.sent.some((m) => m.method === 'thread/start')).toBe(false);
+    expect(t.servers[1]?.sent.find((m) => m.method === 'thread/resume')?.params).toMatchObject({ threadId: 'th' });
+    expect(second.change?.baseSha).toBe('abcdef1234567890');
+    expect(second.change?.files.map((f) => f.path).sort()).toEqual(['src/extra.ts', 'src/login.ts']);
+    expect(existsSync(join(root, 'k1', 'repo', 'src', 'extra.ts'))).toBe(true);
+    expect(existsSync(join(root, 'k1', 'codex-home', 'auth.json'))).toBe(false);
+  });
+
+  it('starts over for another repo, keeps nothing without a ticket, and prunes workdirs of tickets no longer live', async () => {
+    const root = join(dir, 'workdirs');
+    const t = worker({ workdirRoot: root });
+    const run = async (repo: string, ticketId?: string) => await t.instance.run({ taskId: 't', ...(ticketId === undefined ? {} : { ticketId }), ownerTrusted: false, mode: 'investigate', brief: 'b', repo, capabilities, signal: new AbortController().signal });
+    await run('example/app', 'k1');
+    await run('example/other', 'k1');
+    expect(t.snapshot).toHaveBeenCalledTimes(2);
+    expect(t.servers[1]?.sent.some((m) => m.method === 'thread/start')).toBe(true);
+    await run('example/app');
+    await run('example/app', '../escape');
+    expect(readdirSync(root)).toEqual(['k1']);
+    await run('example/app', 'k2');
+    await t.instance.prune((ticketId) => ticketId === 'k2');
+    expect(readdirSync(root)).toEqual(['k2']);
   });
 
   it('frames the brief as data in the prompt', () => {

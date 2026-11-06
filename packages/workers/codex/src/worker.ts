@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { mkdir, realpath } from 'node:fs/promises';
+import { cp, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { capabilityToolName } from '@im-jarvis/kernel';
 import type { CapabilitySession, ProposedChange, Worker, WorkerMode, WorkerTask } from '@im-jarvis/kernel';
@@ -16,6 +16,7 @@ import {
 } from '@im-jarvis/sandbox';
 import type { EgressDecision, SandboxRunner, SelfTestReport, TaskSandbox } from '@im-jarvis/sandbox';
 import { buildManifest, collectChange } from './change.ts';
+import type { Manifest, ManifestEntry } from './change.ts';
 import { buildAppServerArgs, hubServerName } from './config.ts';
 import type { CodexLogin } from './login.ts';
 import { createNodeAppServerConnection } from './process.ts';
@@ -64,6 +65,12 @@ export interface CodexWorkerOptions {
   onSelfTest?: (report: SelfTestReport) => void;
   /** Local log; payloads go through the app logger's `redact()`. */
   warn?: (event: string, data?: Record<string, unknown>) => void;
+  /**
+   * Where each ticket's clone and Codex thread are kept between runs (Jarvis's
+   * own state directory). They are moved into a fresh sandbox for every run and
+   * back out by this trusted side; the sandbox never sees this directory.
+   */
+  workdirRoot?: string;
   /** Test seams. */
   createSandbox?: () => Promise<TaskSandbox>;
   createProxy?: (hosts: readonly string[], allowFakeIp: boolean, onDecision?: (decision: EgressDecision) => void) => Proxy;
@@ -164,14 +171,80 @@ export function buildCodexPrompt(input: { brief: string; snapshot: { repo: strin
   ].join('\n');
 }
 
+/** What a ticket's kept workdir holds besides the clone and the Codex sessions. */
+interface KeptState {
+  repo: string | null;
+  head: string;
+  branch: string;
+  fullHistory: boolean;
+  threadId: string | null;
+  /** The first snapshot's manifest, so a later fix collects every change since it. */
+  manifest: [string, ManifestEntry][] | null;
+}
+
+const ticketDirPattern = /^[A-Za-z0-9_-]{1,64}$/u;
+
+/** Moves a directory, copying (symlinks kept as links, never followed) when it crosses file systems. */
+async function moveDir(from: string, to: string): Promise<void> {
+  await rm(to, { recursive: true, force: true });
+  try {
+    await rename(from, to);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
+    await cp(from, to, { recursive: true, verbatimSymlinks: true });
+    await rm(from, { recursive: true, force: true });
+  }
+}
+
+async function readKept(dir: string): Promise<KeptState | null> {
+  try {
+    const value = JSON.parse(await readFile(join(dir, 'state.json'), 'utf8')) as KeptState;
+    return typeof value === 'object' && value !== null && typeof value.head === 'string' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Runs Codex in a fresh Seatbelt sandbox per task; refuses to start if the self-test fails. */
 export class CodexWorker implements Worker {
   readonly name = 'codex';
   readonly description = '在只读沙箱里阅读代码、排查 bug、分析报错，可读取白名单仓库的代码快照与 issue。适合需要看代码才能回答的问题。';
   readonly #o: CodexWorkerOptions;
+  /** One run at a time per ticket workdir. */
+  readonly #ticketLocks = new Map<string, Promise<unknown>>();
 
   constructor(options: CodexWorkerOptions) {
     this.#o = options;
+  }
+
+  /** Removes kept workdirs of tickets that are no longer live (and not in use). */
+  async prune(isLive: (ticketId: string) => boolean): Promise<void> {
+    const root = this.#o.workdirRoot;
+    if (root === undefined) return;
+    let entries: string[];
+    try {
+      entries = await readdir(root);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!ticketDirPattern.test(entry) || this.#ticketLocks.has(entry) || isLive(entry)) continue;
+      await rm(join(root, entry), { recursive: true, force: true });
+    }
+  }
+
+  async run(task: WorkerTask): Promise<{ report: string; change?: ProposedChange }> {
+    const ticketId = task.ticketId ?? null;
+    const root = this.#o.workdirRoot;
+    if (root === undefined || ticketId === null || !ticketDirPattern.test(ticketId)) return await this.#run(task, null);
+    const previous = this.#ticketLocks.get(ticketId) ?? Promise.resolve();
+    const current = previous.catch(() => undefined).then(async () => await this.#run(task, join(root, ticketId)));
+    this.#ticketLocks.set(ticketId, current);
+    try {
+      return await current;
+    } finally {
+      if (this.#ticketLocks.get(ticketId) === current) this.#ticketLocks.delete(ticketId);
+    }
   }
 
   /** Stages the runtime, writes the profile and runs the self-test; throws if any check fails. */
@@ -290,7 +363,7 @@ export class CodexWorker implements Worker {
     });
   }
 
-  async run(task: WorkerTask): Promise<{ report: string; change?: ProposedChange }> {
+  async #run(task: WorkerTask, keptDir: string | null): Promise<{ report: string; change?: ProposedChange }> {
     const o = this.#o;
     const fixing = task.mode === 'fix';
     if (fixing && task.repo === null) throw new Error('fix mode needs a repository');
@@ -304,51 +377,114 @@ export class CodexWorker implements Worker {
         let snapshot: { repo: string; head: string; branch: string } | null = null;
         let cwd = sandbox.workspace;
         const localSource = task.repo === null ? undefined : trusted?.localRepos[task.repo];
-        const fullHistory = localSource !== undefined && o.localSnapshot !== undefined;
+        let fullHistory = localSource !== undefined && o.localSnapshot !== undefined;
+        // A ticket's earlier run left its clone and Codex sessions; another repo starts over.
+        let kept = keptDir === null ? null : await readKept(keptDir);
+        if (keptDir !== null && kept !== null && kept.repo !== task.repo) {
+          await rm(keptDir, { recursive: true, force: true });
+          kept = null;
+        }
         if (task.repo !== null) {
           cwd = join(sandbox.workspace, 'repo');
-          const taken = fullHistory && localSource !== undefined && o.localSnapshot !== undefined
-            ? await o.localSnapshot(task.repo, localSource, cwd, task.signal)
-            : await o.snapshot(task.repo, cwd, task.signal);
-          snapshot = { repo: task.repo, ...taken };
+          if (keptDir !== null && kept !== null && existsSync(join(keptDir, 'repo'))) {
+            await moveDir(join(keptDir, 'repo'), cwd);
+            snapshot = { repo: task.repo, head: kept.head, branch: kept.branch };
+            fullHistory = kept.fullHistory;
+          } else {
+            kept = null;
+            const taken = fullHistory && localSource !== undefined && o.localSnapshot !== undefined
+              ? await o.localSnapshot(task.repo, localSource, cwd, task.signal)
+              : await o.snapshot(task.repo, cwd, task.signal);
+            snapshot = { repo: task.repo, ...taken };
+          }
         }
-        // Taken before Codex starts; the only reference for what it changed.
-        const manifest = fixing ? await buildManifest(cwd) : null;
-        const tools = task.capabilities.capabilities.map((capability) => capabilityToolName(capability.name));
-        const args = buildAppServerArgs({
-          bridgeCommand: prepared.node,
-          bridgeArgs: [prepared.bridge],
-          bridgeEnv: { JARVIS_HUB_PORT: String(o.hub.port), JARVIS_HUB_SESSION: session.key },
-          enabledTools: tools,
-        });
-        const launch = { command: '/usr/bin/sandbox-exec', args: ['-f', sandbox.profilePath, prepared.codex, ...args], cwd, env: prepared.env };
-        const prompt = fixing && snapshot !== null
-          ? buildFixPrompt({ brief: task.brief, snapshot, tools, registries })
-          : buildCodexPrompt({ brief: task.brief, snapshot, tools, fullHistory });
-        const output = await o.login.lend(prepared.codexHome, async () =>
-          await this.#turn(launch, prompt, tools, task.signal, fixing ? 'workspace-write' : 'read-only'));
-        const summary = typeof output.summary === 'string' ? [...output.summary].slice(0, 6_000).join('') : '';
-        if (summary.trim().length === 0) throw new Error('Codex report is missing a summary');
-        const proposal = fixing ? parseFixProposal(output.change) : null;
-        if (proposal === null || manifest === null || snapshot === null) return { report: summary };
-        const collected = await collectChange({
-          root: cwd,
-          manifest,
-          reported: proposal.files,
-          repo: snapshot.repo,
-          baseBranch: snapshot.branch,
-          baseSha: snapshot.head,
-          branch: proposal.branch,
-          title: proposal.title,
-          body: proposal.body,
-        });
-        return collected.ok
-          ? { report: summary, change: collected.change }
-          : { report: `${summary}\n\n[未提交修改] ${collected.reason}` };
+        // Only the thread transcripts carry over, never Codex's config or login.
+        if (keptDir !== null && kept !== null && existsSync(join(keptDir, 'codex-home', 'sessions'))) {
+          await mkdir(prepared.codexHome, { recursive: true, mode: 0o700 });
+          await moveDir(join(keptDir, 'codex-home', 'sessions'), join(prepared.codexHome, 'sessions'));
+        }
+        // Taken before Codex first touches the clone; the only reference for what it changed.
+        let manifest: Manifest | null = kept?.manifest === null || kept?.manifest === undefined ? null : new Map(kept.manifest);
+        if (manifest === null && (fixing || keptDir !== null) && snapshot !== null) manifest = await buildManifest(cwd);
+        const thread = { id: kept?.threadId ?? null };
+        const keep = async () => {
+          if (keptDir === null) return;
+          try {
+            await mkdir(join(keptDir, 'codex-home'), { recursive: true, mode: 0o700 });
+            if (snapshot !== null && existsSync(cwd)) await moveDir(cwd, join(keptDir, 'repo'));
+            if (existsSync(join(prepared.codexHome, 'sessions'))) await moveDir(join(prepared.codexHome, 'sessions'), join(keptDir, 'codex-home', 'sessions'));
+            const state: KeptState = {
+              repo: snapshot?.repo ?? null,
+              head: snapshot?.head ?? '',
+              branch: snapshot?.branch ?? '',
+              fullHistory,
+              threadId: thread.id,
+              manifest: manifest === null ? null : [...manifest],
+            };
+            await writeFile(join(keptDir, 'state.json'), JSON.stringify(state), { mode: 0o600 });
+          } catch (error) {
+            // A workdir that cannot be kept is dropped; the next run starts fresh.
+            o.warn?.('codex.workdir_keep_failed', { error: String(error instanceof Error ? error.message : error) });
+            await rm(keptDir, { recursive: true, force: true }).catch(() => undefined);
+          }
+        };
+        try {
+          return await this.#runCodex({ task, prepared, sandbox, session, snapshot, cwd, fullHistory, manifest: fixing ? manifest : null, registries, thread });
+        } finally {
+          await keep();
+        }
       });
     } finally {
       session.revoke();
     }
+  }
+
+  async #runCodex(input: {
+    task: WorkerTask;
+    prepared: { node: string; codex: string; bridge: string; env: NodeJS.ProcessEnv; codexHome: string };
+    sandbox: TaskSandbox;
+    session: { key: string };
+    snapshot: { repo: string; head: string; branch: string } | null;
+    cwd: string;
+    fullHistory: boolean;
+    manifest: Manifest | null;
+    registries: string[];
+    thread: { id: string | null };
+  }): Promise<{ report: string; change?: ProposedChange }> {
+    const o = this.#o;
+    const { task, prepared, sandbox, session, snapshot, cwd, fullHistory, manifest, registries, thread } = input;
+    const fixing = task.mode === 'fix';
+    const tools = task.capabilities.capabilities.map((capability) => capabilityToolName(capability.name));
+    const args = buildAppServerArgs({
+      bridgeCommand: prepared.node,
+      bridgeArgs: [prepared.bridge],
+      bridgeEnv: { JARVIS_HUB_PORT: String(o.hub.port), JARVIS_HUB_SESSION: session.key },
+      enabledTools: tools,
+    });
+    const launch = { command: '/usr/bin/sandbox-exec', args: ['-f', sandbox.profilePath, prepared.codex, ...args], cwd, env: prepared.env };
+    const prompt = fixing && snapshot !== null
+      ? buildFixPrompt({ brief: task.brief, snapshot, tools, registries })
+      : buildCodexPrompt({ brief: task.brief, snapshot, tools, fullHistory });
+    const output = await o.login.lend(prepared.codexHome, async () =>
+      await this.#turn(launch, prompt, tools, task.signal, fixing ? 'workspace-write' : 'read-only', thread));
+    const summary = typeof output.summary === 'string' ? [...output.summary].slice(0, 6_000).join('') : '';
+    if (summary.trim().length === 0) throw new Error('Codex report is missing a summary');
+    const proposal = fixing ? parseFixProposal(output.change) : null;
+    if (proposal === null || manifest === null || snapshot === null) return { report: summary };
+    const collected = await collectChange({
+      root: cwd,
+      manifest,
+      reported: proposal.files,
+      repo: snapshot.repo,
+      baseBranch: snapshot.branch,
+      baseSha: snapshot.head,
+      branch: proposal.branch,
+      title: proposal.title,
+      body: proposal.body,
+    });
+    return collected.ok
+      ? { report: summary, change: collected.change }
+      : { report: `${summary}\n\n[未提交修改] ${collected.reason}` };
   }
 
   async #turn(
@@ -357,6 +493,7 @@ export class CodexWorker implements Worker {
     tools: readonly string[],
     signal: AbortSignal,
     sandboxMode: 'read-only' | 'workspace-write',
+    thread: { id: string | null } = { id: null },
   ): Promise<Record<string, unknown>> {
     const connect = this.#o.connect ?? ((l) => createNodeAppServerConnection({ command: l.command, args: l.args, cwd: l.cwd, environment: l.env }));
     const timeout = this.#o.timeoutMs;
@@ -369,7 +506,15 @@ export class CodexWorker implements Worker {
     signal.addEventListener('abort', interrupt, { once: true });
     try {
       await client.initialize(timeout);
-      threadId = await client.startThread(launch.cwd, timeout);
+      if (thread.id !== null) {
+        try {
+          threadId = await client.resumeThread(thread.id, launch.cwd, timeout);
+        } catch (error) {
+          this.#o.warn?.('codex.resume_failed', { error: String(error instanceof Error ? error.message : error) });
+        }
+      }
+      threadId ??= await client.startThread(launch.cwd, timeout);
+      thread.id = threadId;
       const schema = sandboxMode === 'workspace-write' ? fixSchema : investigateSchema;
       turnId = await client.startTurn(threadId, prompt, schema as unknown as Record<string, unknown>, timeout);
       const completion = await client.waitForTurn(threadId, turnId, timeout);

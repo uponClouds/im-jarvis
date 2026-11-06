@@ -397,6 +397,7 @@ export class Engine {
     await this.syncControlCard();
     await this.#syncBoard(now);
     store.purgeBefore(now - this.#d.config.retentionMs);
+    await this.#pruneWorkdirs();
     this.schedule();
   }
 
@@ -1378,7 +1379,7 @@ export class Engine {
     const done = (async () => {
       try {
         const ownerTrusted = task.conversationId === store.getSetting(ownerChatKey);
-        const result = await worker.run({ taskId: task.id, mode: decision.mode, brief: decision.brief, repo, ownerTrusted, capabilities, signal });
+        const result = await worker.run({ taskId: task.id, ticketId: task.ticketId, mode: decision.mode, brief: decision.brief, repo, ownerTrusted, capabilities, signal });
         const report = [...result.report].slice(0, 8_000).join('');
         store.finishWorkerRun(runId, { status: 'succeeded', report }, this.#d.now());
         store.audit('worker.succeeded', task.id, { worker: worker.name, report, change: result.change === undefined ? 0 : result.change.files.length }, this.#d.now());
@@ -1900,6 +1901,23 @@ export class Engine {
       await this.#d.channel.removeReaction({ messageId, reactionId, signal: this.#abort.signal });
     } catch (error) {
       this.#d.log.warn('ack.remove_failed', { error: String(error) });
+    }
+  }
+
+  /** Workers keep a workdir per ticket while it is open or ended within the retention period. */
+  async #pruneWorkdirs(): Promise<void> {
+    const { store } = this.#d;
+    const isLive = (ticketId: string) => {
+      const ticket = store.getTicket(ticketId);
+      if (ticket === null) return false;
+      return ticket.state === 'open' || ticket.updatedAt >= this.#d.now() - this.#d.config.retentionMs;
+    };
+    for (const worker of this.#d.workers ?? []) {
+      try {
+        await worker.prune?.(isLive);
+      } catch (error) {
+        this.#d.log.warn('worker.prune_failed', { worker: worker.name, error: String(error) });
+      }
     }
   }
 

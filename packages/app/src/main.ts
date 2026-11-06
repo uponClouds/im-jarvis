@@ -46,6 +46,7 @@ export async function main(argv: string[], output: Output): Promise<number> {
           channel,
           brain: createBrain(config),
           signal: controller.signal,
+          workdirRoot: join(paths.stateDir, 'workdirs'),
           reload: { text, read: () => readFileSync(paths.configFile, 'utf8'), reconfigureChannel: (next) => channel.reconfigure(larkChannelSettings(next)) },
         });
       } finally {

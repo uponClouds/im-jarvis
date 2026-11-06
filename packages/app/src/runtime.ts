@@ -191,7 +191,7 @@ export function createLarkChannel(config: JarvisConfig, store: Store, log: Logge
 }
 
 /** The Codex worker, sandboxed; needs a running hub MCP server. */
-export function createCodexWorker(config: JarvisConfig, hub: { port: number; server: HubMcpServer }, log: Logger, store: Store): CodexWorker {
+export function createCodexWorker(config: JarvisConfig, hub: { port: number; server: HubMcpServer }, log: Logger, store: Store, workdirRoot?: string): CodexWorker {
   const binary = findExecutable(config.codex.binary);
   if (binary === null) throw new Error(`找不到 codex（${config.codex.binary}）`);
   const home = process.env.HOME ?? homedir();
@@ -212,6 +212,8 @@ export function createCodexWorker(config: JarvisConfig, hub: { port: number; ser
     localSnapshot: async (repo, source, dir, signal) => await localRepoSnapshot({ gh, repos, repo, source, dir, signal }),
     timeoutMs: config.codex.timeoutMs,
     packageRegistries: config.codex.packageRegistries,
+    // Each ticket's clone and Codex thread, kept between delegations (M5.4).
+    ...(workdirRoot === undefined ? {} : { workdirRoot }),
     warn: (event, data) => log.warn(event, data),
     onSelfTest: (report) => {
       store.audit('sandbox.selftest', null, { passed: report.passed, failed: report.checks.filter((c) => !c.ok).map((c) => c.id) }, Date.now());
@@ -243,6 +245,8 @@ export async function runJarvis(input: {
   signal: AbortSignal;
   tickMs?: number;
   leaseTtlMs?: number;
+  /** Where the Codex worker keeps each ticket's workdir; none kept when absent. */
+  workdirRoot?: string;
   /** Watches the config file: `text` is what `config` was parsed from, `read` re-reads it each tick. */
   reload?: { text: string; read: () => string; reconfigureChannel?: (config: JarvisConfig) => void };
 }): Promise<void> {
@@ -255,7 +259,7 @@ export async function runJarvis(input: {
   if (input.config.codex.enabled) {
     hubServer = new HubMcpServer();
     const port = await hubServer.start();
-    workers.push(createCodexWorker(input.config, { port, server: hubServer }, log, store));
+    workers.push(createCodexWorker(input.config, { port, server: hubServer }, log, store, input.workdirRoot));
   }
   // Topic seeds from config: added once, never overwriting a topic the owner already confirmed.
   for (const seed of input.config.topics) {
