@@ -222,9 +222,11 @@ export function createCodexWorker(config: JarvisConfig, hub: { port: number; ser
 
 export function createBrain(config: JarvisConfig): Brain {
   const { model, streamFn } = resolveModel(config.brain.model);
+  const router = config.brain.routerModel === null ? undefined : resolveModel(config.brain.routerModel);
   return new PiBrain({
     model,
     streamFn,
+    ...(router === undefined ? {} : { router: { model: router.model, streamFn: router.streamFn } }),
     ownerProfile: config.owner.profile,
     maxTurns: config.brain.maxTurns,
     timeoutMs: config.brain.timeoutMs,

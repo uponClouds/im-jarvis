@@ -38,6 +38,7 @@ import type {
   OwnerCard,
   OwnerDecision,
   ProposedChange,
+  RouteDecision,
   TicketContext,
   Worker,
 } from './types.ts';
@@ -544,7 +545,9 @@ export class Engine {
       const first = fresh[0];
       if (first === undefined) return;
       const taskId = this.#d.newId();
-      const ticket = this.#ticketFor(first, config.conversations.get(conversationId)?.kind ?? 'p2p', now);
+      const routed = await this.#route(fresh, conversationId, now);
+      if (routed === 'ignored') return;
+      const ticket = routed ?? this.#ticketFor(first, config.conversations.get(conversationId)?.kind ?? 'p2p', now);
       task = store.createTask(taskId, conversationId, now, ticket.id);
       store.audit('task.created', task.id, { requests: fresh.length, ticket: ticket.id }, now);
       await this.#ack(task.id, first.id);
@@ -572,6 +575,62 @@ export class Engine {
     return null;
   }
 
+  /**
+   * Asks the router where a request belongs when there is a choice: a new
+   * ticket, an open one (here or elsewhere, which then follows this thread),
+   * or nothing beside a live ticket. Null leaves it to the thread rules.
+   */
+  async #route(fresh: Message[], conversationId: string, now: number): Promise<TicketRecord | 'ignored' | null> {
+    const { store, config, brain } = this.#d;
+    const conversation = config.conversations.get(conversationId);
+    const first = fresh[0];
+    if (brain.route === undefined || conversation === undefined || first === undefined) return null;
+    const key = threadKey(first, conversation.kind);
+    const live = this.#liveTicket(key, now);
+    const usableLive = live !== null && (live.state === 'open' || !key.includes('@')) ? live : null;
+    const candidates = store.openTickets().slice(-10);
+    if (usableLive !== null && !candidates.some((ticket) => ticket.id === usableLive.id)) candidates.push(usableLive);
+    if (candidates.length === 0) return null;
+    let decision: RouteDecision;
+    try {
+      decision = await brain.route({
+        requests: fresh.map((message) => message.text ?? '').filter((text) => text.length > 0),
+        conversation: { name: conversation.name, kind: conversation.kind },
+        tickets: candidates.map((ticket) => ({
+          id: ticket.id,
+          title: ticket.title,
+          notes: ticket.notes,
+          where: store.ticketSubscriptions(ticket.id).flatMap((thread) => this.#threadLabel(thread) ?? []),
+          here: ticket.id === usableLive?.id || store.ticketSubscriptions(ticket.id).includes(key),
+        })),
+        signal: this.#abort.signal,
+      });
+    } catch (error) {
+      this.#d.log.warn('router.failed', { error: String(error) });
+      store.audit('router.failed', null, {}, now);
+      return null;
+    }
+    if (decision.kind === 'ignore') {
+      if (usableLive === null) return null;
+      const task = store.createTask(this.#d.newId(), conversationId, now, usableLive.id);
+      store.assignMessages(task.id, fresh.map((message) => message.id));
+      store.updateTask(task.id, { state: 'done', outcome: 'router_ignored', summary: decision.reason }, now);
+      store.audit('router.ignored', task.id, { ticket: usableLive.id }, now);
+      return 'ignored';
+    }
+    if (decision.kind === 'join') {
+      const target = candidates.find((ticket) => ticket.id === decision.ticketId);
+      if (target === undefined) return null;
+      if (target.state !== 'open') store.updateTicket(target.id, { state: 'open' }, now);
+      store.subscribe(target.id, key, now);
+      store.audit('router.joined', null, { ticket: target.id }, now);
+      return store.getTicket(target.id) ?? target;
+    }
+    const ticket = this.#openTicket(first, key, now);
+    store.audit('router.new', null, { ticket: ticket.id }, now);
+    return ticket;
+  }
+
   /** The topic a new ticket belongs to: by conversation, then repo, then keyword in the request (6.2). */
   #topicFor(request: Message): string | null {
     const topics = this.#d.store.topics();
@@ -595,6 +654,12 @@ export class Engine {
       }
       return store.getTicket(live.id) ?? live;
     }
+    return this.#openTicket(request, key, now);
+  }
+
+  /** A new ticket for a request, following its thread. */
+  #openTicket(request: Message, key: string, now: number): TicketRecord {
+    const { store } = this.#d;
     const ticket = store.createTicket({
       id: this.#d.newId(),
       title: [...(request.text ?? '').replace(/\s+/gu, ' ').trim()].slice(0, 40).join('') || '（无标题）',

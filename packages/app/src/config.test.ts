@@ -75,6 +75,11 @@ conversations:
     expect(() => parseConfig(`${minimal}\ndigest: { interval_minutes: 99999 }\n`)).toThrow(/digest.interval_minutes/u);
   });
 
+  it('turns the router on only with a router model', () => {
+    expect(parseConfig(minimal).brain.routerModel).toBeNull();
+    expect(parseConfig(`${minimal}\nbrain: { router_model: deepseek/deepseek-flash }\n`).brain.routerModel).toBe('deepseek/deepseek-flash');
+  });
+
   it('polls Lark every 30 seconds by default', () => {
     expect(parseConfig(minimal).lark.pollIntervalMs).toBe(30_000);
     expect(parseConfig(minimal).lark.reactions).toBe(false);

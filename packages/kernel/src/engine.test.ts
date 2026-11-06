@@ -10,7 +10,7 @@ import type { EngineConfig } from './engine.ts';
 import { Store } from './store.ts';
 import { FakeChannel, emptyHub, fakeSecrets, makeMessage } from './testing.ts';
 import { DeliveryRejectedError } from './types.ts';
-import type { Brain, BrainDecision, BrainInput, CapabilityContext, CapabilityHub, CardAction, Message, OwnerDecision, OwnerTaskInput, ProposedChange, Worker, WorkerTask } from './types.ts';
+import type { Brain, BrainDecision, BrainInput, RouteDecision, RouteInput, CapabilityContext, CapabilityHub, CardAction, Message, OwnerDecision, OwnerTaskInput, ProposedChange, Worker, WorkerTask } from './types.ts';
 
 const owner = 'ou_test_owner';
 const dm = 'oc_test_dm';
@@ -19,10 +19,25 @@ const testBot = 'cli_test_bot';
 
 class ScriptedBrain implements Brain {
   readonly inputs: BrainInput[] = [];
+  readonly routeInputs: RouteInput[] = [];
   readonly #decisions: (BrainDecision | Error)[];
+  /** Set to give this brain a router; each call takes the next route. */
+  routes: (RouteDecision | Error)[] | null = null;
 
   constructor(decisions: (BrainDecision | Error)[]) {
     this.#decisions = decisions;
+  }
+
+  get route(): ((input: RouteInput) => Promise<RouteDecision>) | undefined {
+    const routes = this.routes;
+    if (routes === null) return undefined;
+    return async (input: RouteInput) => {
+      this.routeInputs.push(input);
+      const next = routes.shift();
+      if (next === undefined) throw new Error('no scripted route');
+      if (next instanceof Error) throw next;
+      return next;
+    };
   }
 
   async run(input: BrainInput): Promise<BrainDecision> {
@@ -275,6 +290,48 @@ describe('Engine tickets', () => {
     t.advance(3 * day + 1);
     await t.engine.tick();
     expect(t.store.getTicket(ticket?.id ?? '')?.state).toBe('ended');
+  });
+});
+
+describe('Engine router', () => {
+  const open = (t: ReturnType<typeof setup>, id: string, thread: string, title: string) => {
+    t.store.createTicket({ id, title, topicId: null, basis: { source: 'lark', thread, requesterId: 'ou_test_colleague', strength: 'explicit', requestedAt: 1 }, createdAt: 1 });
+    t.store.subscribe(id, thread, 1);
+  };
+
+  it('routes a request with candidate tickets: a new ticket, a join elsewhere, or an ignore beside a live one', async () => {
+    const t = setup([ignoreDecision(), ignoreDecision()]);
+    t.brain.routes = [{ kind: 'new', reason: '换了个话题' }, { kind: 'join', ticketId: 'kg', reason: '说的是群里那件事' }, { kind: 'ignore', reason: '道谢' }];
+    open(t, 'kd', `lark:${dm}`, '发版时间');
+    open(t, 'kg', `lark:${group}#omt_1`, 'CI 挂了');
+    await t.receive('om_1', { text: '另外问下报销流程' });
+    expect(t.brain.routeInputs[0]).toMatchObject({ requests: ['另外问下报销流程'], conversation: { name: '与同事甲的私聊', kind: 'p2p' } });
+    expect(t.brain.routeInputs[0]?.tickets.map((k) => [k.id, k.here])).toEqual([['kd', true], ['kg', false]]);
+    const fresh = t.store.getTask(t.brain.inputs[0]?.taskId ?? '')?.ticketId;
+    expect(fresh).not.toBe('kd');
+    expect(t.store.getTicket(fresh ?? '')?.title).toBe('另外问下报销流程');
+
+    t.advance(1_000);
+    await t.receive('om_2', { text: '群里那个 CI 怎么样了' });
+    expect(t.store.getTask(t.brain.inputs[1]?.taskId ?? '')?.ticketId).toBe('kg');
+    expect(t.store.ticketSubscriptions('kg')).toContain(`lark:${dm}`);
+
+    t.advance(1_000);
+    await t.receive('om_3', { text: '谢谢' });
+    expect(t.brain.inputs).toHaveLength(2);
+    expect(t.store.auditLog().some((entry) => entry.type === 'router.ignored')).toBe(true);
+  });
+
+  it('asks the router nothing without candidates, and falls back when it fails or ignores with no live ticket', async () => {
+    const t = setup([ignoreDecision(), ignoreDecision()]);
+    t.brain.routes = [new Error('router down'), { kind: 'ignore', reason: 'x' }];
+    await t.receive('om_1', { text: '在吗' });
+    expect(t.brain.routeInputs).toEqual([]);
+    expect(t.brain.inputs).toHaveLength(1);
+    open(t, 'kg', `lark:${group}#omt_1`, 'CI 挂了');
+    t.store.updateTicket(t.store.getTask(t.brain.inputs[0]?.taskId ?? '')?.ticketId ?? '', { state: 'stopped' }, 10_000);
+    await t.receive('om_2', { text: '报销流程' });
+    expect(t.brain.inputs).toHaveLength(2);
   });
 });
 

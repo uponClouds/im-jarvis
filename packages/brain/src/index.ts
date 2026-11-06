@@ -2,18 +2,20 @@ import { Agent } from '@earendil-works/pi-agent-core';
 import type { AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
 import type { Api, Model } from '@earendil-works/pi-ai';
 import { capabilityToolName } from '@im-jarvis/kernel';
-import type { Brain, BrainDecision, BrainInput, CapabilityDescriptor, CapabilitySession, OwnerDecision, OwnerTaskInput, RiskLevel, TicketUpdate } from '@im-jarvis/kernel';
+import type { Brain, BrainDecision, BrainInput, CapabilityDescriptor, CapabilitySession, OwnerDecision, OwnerTaskInput, RiskLevel, RouteDecision, RouteInput, TicketUpdate } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 import type { Static } from 'typebox';
-import { ownerSystemPrompt, ownerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
+import { ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
 
-export { ownerSystemPrompt, ownerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
+export { ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
 
 export interface PiBrainOptions {
   model: Model<Api>;
   streamFn: StreamFn;
   /** Free-form notes about the owner: team, responsibilities, tone. */
   ownerProfile?: string;
+  /** A fast model for routing requests to tickets; without it the brain has no `route`. */
+  router?: { model: Model<Api>; streamFn: StreamFn };
   /** Provider round-trips allowed per run. */
   maxTurns?: number;
   timeoutMs?: number;
@@ -142,11 +144,61 @@ function ticketUpdate(args: { ticket_note?: string; ticket_done?: boolean; remem
   return Object.keys(update).length === 0 ? {} : { ticket: update };
 }
 
+const routeTool = Type.Object({
+  decision: Type.Union([Type.Literal('new'), Type.Literal('join'), Type.Literal('ignore')], {
+    description: 'new：一件新的事；join：属于某张已有工单；ignore：只是道谢、好的这类，且这里已有工单（here）',
+  }),
+  ticket_id: Type.Optional(Type.String({ maxLength: 64, description: 'join 时填 <tickets> 里方括号中的编号' })),
+  reason: Type.String({ minLength: 1, maxLength: 200, description: '一句话理由' }),
+}, { additionalProperties: false });
+
 export class PiBrain implements Brain {
   readonly #options: PiBrainOptions;
+  /** Present only with a router model (5.1). */
+  readonly route?: (input: RouteInput) => Promise<RouteDecision>;
 
   constructor(options: PiBrainOptions) {
     this.#options = options;
+    const router = options.router;
+    if (router !== undefined) this.route = async (input) => await this.#route(input, router);
+  }
+
+  async #route(input: RouteInput, router: NonNullable<PiBrainOptions['router']>): Promise<RouteDecision> {
+    let decision: RouteDecision | null = null;
+    const tools: AgentTool[] = [{
+      name: 'route',
+      label: 'route',
+      description: '判断新消息属于哪件事。',
+      parameters: routeTool,
+      executionMode: 'sequential',
+      execute: async (_id, params) => {
+        const args = params as Static<typeof routeTool>;
+        decision = args.decision === 'join' && args.ticket_id !== undefined
+          ? { kind: 'join', ticketId: args.ticket_id, reason: args.reason }
+          : args.decision === 'ignore' ? { kind: 'ignore', reason: args.reason } : { kind: 'new', reason: args.reason };
+        return { ...text('已记录'), terminate: true };
+      },
+    }];
+    const agent = new Agent({
+      initialState: { systemPrompt: routerSystemPrompt(), model: router.model, thinkingLevel: 'off', tools },
+      streamFn: router.streamFn,
+      sessionId: `route-${Date.now()}`,
+      identity: { attribution: null, userAgent: 'short' },
+      toolExecution: 'sequential',
+      finishTurn: async () => ({ action: 'end' }),
+    });
+    const timeout = AbortSignal.timeout(30_000);
+    const stop = () => agent.abort();
+    input.signal.addEventListener('abort', stop, { once: true });
+    timeout.addEventListener('abort', stop, { once: true });
+    try {
+      await agent.prompt(routerUserPrompt(input));
+    } finally {
+      input.signal.removeEventListener('abort', stop);
+      timeout.removeEventListener('abort', stop);
+    }
+    if (decision === null) throw new Error('router made no decision');
+    return decision;
   }
 
   async run(input: BrainInput): Promise<BrainDecision> {

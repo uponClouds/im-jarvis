@@ -51,6 +51,33 @@ function ownerInput(): OwnerTaskInput {
   };
 }
 
+describe('PiBrain router', () => {
+  it('routes with its own model and has no route without one', async () => {
+    const faux = fauxProvider();
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const streamFn = models.streamSimple.bind(models);
+    expect(new PiBrain({ model: faux.getModel(), streamFn }).route).toBeUndefined();
+    const brain = new PiBrain({ model: faux.getModel(), streamFn, router: { model: faux.getModel(), streamFn } });
+    let request = '';
+    faux.setResponses([
+      (context) => {
+        request = JSON.stringify(context);
+        return fauxAssistantMessage([fauxToolCall('route', { decision: 'join', ticket_id: 'kg', reason: '同一件事' })], { stopReason: 'toolUse' });
+      },
+    ]);
+    const decision = await brain.route?.({
+      requests: ['群里那个 CI 怎么样了'],
+      conversation: { name: '与同事甲的私聊', kind: 'p2p' },
+      tickets: [{ id: 'kg', title: 'CI 挂了', notes: '等日志', where: ['测试群 · 话题'], here: false }],
+      signal: new AbortController().signal,
+    });
+    expect(decision).toEqual({ kind: 'join', ticketId: 'kg', reason: '同一件事' });
+    expect(request).toContain('[kg] CI 挂了');
+    expect(request).toContain('群里那个 CI 怎么样了');
+  });
+});
+
 describe('PiBrain owner mode', () => {
   it('lists tickets and can close one or attach a conversation to it', async () => {
     const { faux, brain } = harness();

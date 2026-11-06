@@ -8,7 +8,8 @@ export interface JarvisConfig {
   owner: { openId: string; name: string; aliases: string[]; profile: string; timeZone: string | null };
   mode: Mode;
   reportAllDecisions: boolean;
-  brain: { model: string; maxTurns: number; timeoutMs: number };
+  /** `routerModel`: a fast model that routes requests to tickets (5.1); null means off. */
+  brain: { model: string; maxTurns: number; timeoutMs: number; routerModel: string | null };
   /** `reactions`: answer questions with 👍 (needs the reaction event enabled in the Lark console). */
   lark: { cliPath: string; profile?: string; pollIntervalMs: number; reactions: boolean };
   /** Listed conversations, plus every private chat when a `'*'` p2p entry is present. */
@@ -269,6 +270,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       model: r.string(brain, 'model', 'brain.model', 'deepseek/deepseek-flash'),
       maxTurns: r.number(brain, 'max_turns', 'brain.max_turns', 6, 1, 20),
       timeoutMs: r.number(brain, 'timeout_seconds', 'brain.timeout_seconds', 120, 10, 900) * 1_000,
+      routerModel: brain.router_model === undefined ? null : r.string(brain, 'router_model', 'brain.router_model'),
     },
     lark: {
       cliPath: r.string(lark, 'cli_path', 'lark.cli_path', 'lark-cli'),

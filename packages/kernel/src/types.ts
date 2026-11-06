@@ -342,8 +342,25 @@ export type OwnerDecision =
   | { kind: 'rename_topic'; topicId: string; name: string; summary: string }
   | { kind: 'ignore'; summary: string };
 
+/** What the router sees: the new request and the open tickets it might belong to. */
+export interface RouteInput {
+  requests: string[];
+  conversation: { name: string; kind: ConversationKind };
+  /** `here`: the ticket already follows this thread. */
+  tickets: { id: string; title: string; notes: string | null; where: string[]; here: boolean }[];
+  signal: AbortSignal;
+}
+
+export type RouteDecision =
+  | { kind: 'new'; reason: string }
+  | { kind: 'join'; ticketId: string; reason: string }
+  /** Allowed only beside a live ticket on the thread (thanks, OK); the kernel enforces it. */
+  | { kind: 'ignore'; reason: string };
+
 export interface Brain {
   run(input: BrainInput): Promise<BrainDecision>;
+  /** A fast model's routing call; brains without it leave routing to the thread rules. */
+  readonly route?: ((input: RouteInput) => Promise<RouteDecision>) | undefined;
   /** Owner mode; brains without it leave owner requests unanswered. */
   runOwnerTask?(input: OwnerTaskInput): Promise<OwnerDecision>;
 }
