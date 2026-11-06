@@ -163,6 +163,12 @@ describe('PiBrain', () => {
     expect(request).toContain('ticket_done');
   });
 
+  it('passes ask_owner options through', async () => {
+    const { faux, brain } = harness();
+    faux.setResponses([fauxAssistantMessage([fauxToolCall('ask_owner', { question: '这周能上线吗？', options: ['能', '不能'], summary: 's' })], { stopReason: 'toolUse' })]);
+    await expect(brain.run(input())).resolves.toEqual({ kind: 'ask_owner', question: '这周能上线吗？', options: ['能', '不能'], summary: 's' });
+  });
+
   it('puts the conversation in the prompt as data with ephemeral refs', async () => {
     const { faux, brain } = harness();
     let seen = '';

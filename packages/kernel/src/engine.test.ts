@@ -45,10 +45,10 @@ const reply = (draft: string, extra: Partial<Extract<BrainDecision, { kind: 'rep
   ...extra,
 });
 
-function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfig> = {}, workers: Worker[] = [], hub: CapabilityHub = emptyHub) {
+function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfig> = {}, workers: Worker[] = [], hub: CapabilityHub = emptyHub, givenStore?: Store) {
   let clock = 10_000;
   let ids = 0;
-  const store = Store.open(':memory:');
+  const store = givenStore ?? Store.open(':memory:');
   const channel = new FakeChannel();
   const brain = new ScriptedBrain(decisions);
   const engine = new Engine({
@@ -752,6 +752,52 @@ describe('Engine in ask mode', () => {
     expect(t.brain.inputs[1]?.ownerNotes).toEqual([{ question: '这周能上线吗？', answer: '周五' }]);
     expect(t.channel.cards[1]?.card.title).toContain('回复审批');
     expect(t.channel.replies).toEqual([]);
+  });
+
+  it('offers the brain\'s options as one-tap answers, still accepting a typed one', async () => {
+    const t = setup([
+      { kind: 'ask_owner', question: '这周能上线吗？', options: ['周五上线', '下周再说'], summary: '对方问上线时间' },
+      reply('周五上线'),
+    ]);
+    await t.receive('om_1', { text: '什么时候上线？' });
+    const card = t.channel.cards[0]?.card;
+    expect(card?.buttons.map((b) => b.label)).toEqual(['补充并继续', '周五上线', '下周再说', '不处理']);
+    expect(card?.buttons[1]?.value).toMatchObject({ verb: 'answer', option: '0' });
+    await t.click(0, 1);
+    expect(t.brain.inputs[1]?.ownerNotes).toEqual([{ question: '这周能上线吗？', answer: '周五上线' }]);
+  });
+
+  it('keeps a pending question when new messages arrive, and shows them once the owner answers', async () => {
+    const t = setup([
+      { kind: 'ask_owner', question: '这周能上线吗？', options: ['能', '不能'], summary: 's' },
+      reply('能，周五'),
+    ]);
+    await t.receive('om_1', { text: '什么时候上线？' });
+    await t.receive('om_2', { text: '老板在催' });
+    expect(t.brain.inputs).toHaveLength(1);
+    expect(t.store.pendingApprovals().map((a) => a.kind)).toEqual(['clarify']);
+    await t.click(0, 1);
+    expect(t.brain.inputs[1]?.requests.map((m) => m.text)).toEqual(['什么时候上线？', '老板在催']);
+  });
+
+  it('refuses an option whose stored text was changed after the card went out', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jarvis-clarify-'));
+    try {
+      const file = join(dir, 'jarvis.db');
+      const store = Store.open(file);
+      const t = setup([{ kind: 'ask_owner', question: '发吗？', options: ['不发', '再等等'], summary: 's' }, reply('发')], {}, [], emptyHub, store);
+      await t.receive('om_1', { text: '发吗' });
+      const raw = new DatabaseSync(file);
+      const row = raw.prepare("SELECT id, payload FROM approvals WHERE kind = 'clarify'").get() as { id: string; payload: string };
+      raw.prepare('UPDATE approvals SET payload = ? WHERE id = ?').run(JSON.stringify({ ...JSON.parse(row.payload) as object, options: ['立刻发', '再等等'] }), row.id);
+      raw.close();
+      await t.click(0, 1);
+      expect(t.brain.inputs).toHaveLength(1);
+      expect(t.store.auditLog().some((entry) => entry.type === 'card.rejected')).toBe(true);
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('cancels the approval and alerts the owner when the approval card cannot be sent', async () => {

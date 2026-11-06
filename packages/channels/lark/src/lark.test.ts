@@ -184,6 +184,20 @@ describe('cards', () => {
     expect(json).toContain(`"name":"${buttonName({ verb: 'answer', nonce: 'n-1' })}"`);
   });
 
+  it('gives option buttons their own names, apart from the form submit with the same verb', () => {
+    const card = renderOwnerCard({
+      title: 't', tone: 'info', sections: [], input: { name: 'owner_answer', placeholder: 'p' },
+      buttons: [
+        { label: '补充并继续', style: 'primary', value: { verb: 'answer', nonce: 'n1' } },
+        { label: '能', style: 'default', value: { verb: 'answer', nonce: 'n1', option: '0' } },
+        { label: '不能', style: 'default', value: { verb: 'answer', nonce: 'n1', option: '1' } },
+      ],
+    });
+    const names = JSON.stringify(card).match(/"name":"jv_[^"]+"/gu) ?? [];
+    expect(new Set(names).size).toBe(names.length);
+    expect(JSON.stringify(card)).toContain('"option":"1"');
+  });
+
   it('follows Lark form rules: no behaviors on the submit button, input at most 1000 chars', () => {
     const card = renderOwnerCard({
       title: 't',

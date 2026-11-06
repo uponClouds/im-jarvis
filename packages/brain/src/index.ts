@@ -37,6 +37,11 @@ const decisionTools = {
   }, { additionalProperties: false }),
   ask_owner: Type.Object({
     question: Type.String({ minLength: 1, maxLength: 1_000, description: '要私下问主人的具体问题' }),
+    options: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 60 }), {
+      minItems: 2,
+      maxItems: 4,
+      description: '2–4 个主人可一键选择的答复（每个是完整可执行的答案，如「周五上线」「下周再说」）；主人仍可自己写',
+    })),
     summary,
   }, { additionalProperties: false }),
   notify_owner: Type.Object({
@@ -160,7 +165,12 @@ export class PiBrain implements Brain {
         summary: args.summary,
         ...ticketUpdate(args),
       })),
-      this.#decisionTool('ask_owner', async (args) => decide({ kind: 'ask_owner', question: args.question, summary: args.summary })),
+      this.#decisionTool('ask_owner', async (args) => decide({
+        kind: 'ask_owner',
+        question: args.question,
+        ...(args.options === undefined ? {} : { options: args.options }),
+        summary: args.summary,
+      })),
       this.#decisionTool('notify_owner', async (args) => decide({ kind: 'notify_owner', notice: args.notice, summary: args.summary, ...ticketUpdate(args) })),
       this.#decisionTool('ignore', async (args) => decide({ kind: 'ignore', summary: args.summary, ...ticketUpdate(args) })),
       ...(input.canDelegate

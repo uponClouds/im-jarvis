@@ -502,10 +502,15 @@ export class Engine {
     }
     if (task !== null && task.state === 'waiting_owner') {
       if (fresh.length === 0) return;
-      // New messages change the situation: earlier drafts and questions are stale.
-      for (const approval of store.pendingApprovals(task.id)) {
-        // Owner-approved operations stand on their own; only drafts and questions go stale.
-        if (approval.kind !== 'action') store.resolveApproval(approval.id, 'superseded', now);
+      const pending = store.pendingApprovals(task.id);
+      if (pending.some((approval) => approval.kind === 'clarify')) {
+        // A question to the owner stands: new messages wait with it and are seen with the answer.
+        store.assignMessages(task.id, fresh.map((message) => message.id));
+        return;
+      }
+      // New messages change the situation: earlier drafts are stale; approved operations stand on their own.
+      for (const approval of pending) {
+        if (approval.kind === 'reply') store.resolveApproval(approval.id, 'superseded', now);
       }
     }
     if (task === null) {
@@ -1129,8 +1134,9 @@ export class Engine {
           ], 'warning');
           return;
         }
-        const payload: ClarifyPayload = { question: decision.question, summary: decision.summary };
-        await this.#requestApproval(task, 'clarify', clarifyHash({ taskId: task.id, question: decision.question }), payload, label);
+        const options = (decision.options ?? []).map((option) => option.trim()).filter((option) => option.length > 0).slice(0, 4);
+        const payload: ClarifyPayload = { question: decision.question, ...(options.length >= 2 ? { options } : {}), summary: decision.summary };
+        await this.#requestApproval(task, 'clarify', clarifyHash({ taskId: task.id, question: decision.question, ...(payload.options === undefined ? {} : { options: payload.options }) }), payload, label);
         await this.#report(label, '向你提问', decision.summary);
         return;
       }
@@ -1471,7 +1477,7 @@ export class Engine {
       case 'answer': {
         const payload = approval.payload as ClarifyPayload | null;
         if (payload === null || verdict.answer === null) return;
-        if (clarifyHash({ taskId: task.id, question: payload.question }) !== approval.hash) {
+        if (clarifyHash({ taskId: task.id, question: payload.question, ...(payload.options === undefined ? {} : { options: payload.options }) }) !== approval.hash) {
           store.audit('card.rejected', task.id, { reason: 'payload_mismatch' }, now);
           return;
         }

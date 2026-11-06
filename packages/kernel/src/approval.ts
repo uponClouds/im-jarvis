@@ -24,8 +24,10 @@ export function replyHash(input: {
   return hashOf(inThread === true ? { kind: 'reply', ...rest, inThread: true } : { kind: 'reply', ...rest });
 }
 
-export function clarifyHash(input: { taskId: string; question: string }): string {
-  return hashOf({ kind: 'clarify', ...input });
+export function clarifyHash(input: { taskId: string; question: string; options?: readonly string[] }): string {
+  const { options, ...rest } = input;
+  // Options bind too, so a stored option cannot be changed into another answer; questions without them hash as before.
+  return hashOf(options === undefined || options.length === 0 ? { kind: 'clarify', ...rest } : { kind: 'clarify', ...rest, options: [...options] });
 }
 
 /** Binds an action approval to the exact capability call (R4). */
@@ -103,6 +105,11 @@ export function buildClarifyCard(
     input: { name: clarifyInputName, placeholder: '在这里补充，Jarvis 会据此重新拟稿' },
     buttons: [
       { label: '补充并继续', style: 'primary', value: buttonValue(approval, 'answer') },
+      ...(payload.options ?? []).map((option, index) => ({
+        label: [...option].slice(0, 30).join(''),
+        style: 'default' as const,
+        value: { ...buttonValue(approval, 'answer'), option: String(index) },
+      })),
       { label: '不处理', style: 'default', value: buttonValue(approval, 'cancel') },
     ],
     footnote: '补充内容只用于拟稿，最终回复仍需你审批。',
@@ -196,6 +203,13 @@ export function verifyCardAction(input: {
   const verb = action.value.verb as CardVerb;
   if (!verbsByKind[approval.kind].includes(verb)) return { ok: false, reason: 'invalid_verb' };
   if (verb !== 'answer') return { ok: true, verb, answer: null };
+  const option = action.value.option;
+  if (option !== undefined) {
+    // A one-tap answer is the option the card offered, read from the stored question.
+    const chosen = (approval.payload as ClarifyPayload | null)?.options?.[Number(option)];
+    if (!/^[0-9]$/u.test(option) || chosen === undefined) return { ok: false, reason: 'invalid_option' };
+    return { ok: true, verb, answer: chosen };
+  }
   const answer = (action.formValue[clarifyInputName] ?? '').trim();
   if (answer.length === 0) return { ok: false, reason: 'empty_answer' };
   return { ok: true, verb, answer: [...answer].slice(0, 1_000).join('') };

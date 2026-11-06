@@ -275,7 +275,8 @@ export interface TicketUpdate {
 
 export type BrainDecision = (
   | { kind: 'reply'; draft: string; confidence: number; riskHint: RiskLevel; summary: string }
-  | { kind: 'ask_owner'; question: string; summary: string }
+  /** `options`: 2–4 one-tap answers; the owner may still type their own. */
+  | { kind: 'ask_owner'; question: string; options?: string[]; summary: string }
   | { kind: 'notify_owner'; notice: string; summary: string }
   | { kind: 'ignore'; summary: string }
   | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string }

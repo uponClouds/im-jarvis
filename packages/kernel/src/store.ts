@@ -37,6 +37,8 @@ export interface ReplyPayload {
 
 export interface ClarifyPayload {
   question: string;
+  /** One-tap answers offered on the card; bound by the approval hash. */
+  options?: string[];
   summary: string;
 }
 

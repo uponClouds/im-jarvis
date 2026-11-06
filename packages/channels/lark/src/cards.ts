@@ -49,7 +49,9 @@ const buttonTypes: Record<CardButton['style'], string> = {
  * so the verb and nonce are encoded in both.
  */
 export function buttonName(value: Record<string, string>): string {
-  return `jv_${value.verb ?? 'none'}_${value.nonce ?? 'none'}`;
+  // Option buttons share the form submit's verb, so they carry their index to stay unique.
+  const option = value.option === undefined ? '' : `_o${value.option}`;
+  return `jv_${value.verb ?? 'none'}_${value.nonce ?? 'none'}${option}`;
 }
 
 const buttonNamePattern = /^jv_(approve|reject|answer|cancel)_([A-Za-z0-9-]{1,64})$/u;
