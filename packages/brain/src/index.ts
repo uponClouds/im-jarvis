@@ -117,7 +117,7 @@ const ownerDecisionDescriptions: Record<keyof typeof ownerDecisionTools, string>
 const decisionDescriptions: Record<keyof typeof decisionTools, string> = {
   reply: '起草一条以主人身份发出的回复（发送前会经过审核）。',
   ask_owner: '私下向主人提一个问题，等主人补充后再处理。',
-  notify_owner: '只通知主人，不回复对方。',
+  notify_owner: '只告诉主人一声（report，主人不需要回复），不回复对方。需要主人拿主意时用 ask_owner。',
   ignore: '与主人无关，不处理。',
   delegate: '把需要看代码或深入排查的问题委派给专业助手。助手完成后你会收到它的报告，再决定如何回复。',
 };

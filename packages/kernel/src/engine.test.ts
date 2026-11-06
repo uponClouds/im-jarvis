@@ -221,6 +221,23 @@ describe('Engine tickets', () => {
     expect(t.brain.inputs[2]?.topic?.name).toBe('发布');
   });
 
+  it('updates one report card per ticket instead of sending a new one, for a day', async () => {
+    const notify = (notice: string): BrainDecision => ({ kind: 'notify_owner', notice, summary: 's' });
+    const t = setup([notify('同事甲在问发版'), notify('同事甲又催了一次'), notify('隔天的新进展'), notify('另一件事')]);
+    await t.receive('om_1', { text: '今天发版吗' });
+    await t.receive('om_2', { text: '催一下' });
+    const reports = () => t.channel.cards.filter((c) => c.card.title.startsWith('需要你知道'));
+    expect(reports()).toHaveLength(1);
+    expect(t.channel.updates.at(-1)?.messageId).toBe(reports()[0]?.messageId);
+    expect(t.channel.updates.at(-1)?.card.sections.map((section) => section.text).join('\n')).toContain('同事甲又催了一次');
+    expect(t.channel.updates.at(-1)?.card.footnote).toContain('第 2 次');
+    t.advance(day + 1);
+    await t.receive('om_3', { text: '还发吗' });
+    expect(reports()).toHaveLength(2);
+    await t.receive('om_4', { conversationId: group, text: '@主人 别的事', mentions: [{ id: owner }] });
+    expect(reports()).toHaveLength(3);
+  });
+
   it('ends tickets idle for three days', async () => {
     const t = setup([ignoreDecision()]);
     await t.receive('om_1', { text: '在吗' });

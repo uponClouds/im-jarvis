@@ -1131,7 +1131,7 @@ export class Engine {
       }
       case 'notify_owner': {
         store.updateTask(task.id, { state: 'done', outcome: 'notified' }, now);
-        await this.#notify(`需要你知道 · ${conversation.name}`, [
+        await this.#reportOnTicket(task.ticketId, `需要你知道 · ${conversation.name}`, [
           { label: `${label.requester} 的消息`, text: label.requestPreview },
           { label: 'Jarvis', text: decision.notice },
         ]);
@@ -1676,6 +1676,38 @@ export class Engine {
       store.markApprovalSynced(approval.id);
     } catch (error) {
       this.#d.log.warn('approval.card_update_failed', { approvalId: approval.id, error: String(error) });
+    }
+  }
+
+  /**
+   * A report (no answer needed). Reports on the same ticket within a day
+   * update one card in place instead of piling up new ones.
+   */
+  async #reportOnTicket(ticketId: string | null, title: string, sections: OwnerCard['sections']): Promise<void> {
+    const { store } = this.#d;
+    if (ticketId === null) {
+      await this.#notify(title, sections);
+      return;
+    }
+    const now = this.#d.now();
+    const key = `report.card.${ticketId}`;
+    const saved = store.getSetting(key);
+    const previous = saved === null || saved === '' ? null : JSON.parse(saved) as { messageId: string; at: number; count: number };
+    try {
+      if (previous !== null && now - previous.at < 86_400_000) {
+        const count = previous.count + 1;
+        await this.#d.channel.updateOwnerCard({
+          messageId: previous.messageId,
+          card: { ...buildNoticeCard(title, sections), footnote: `同一件事的第 ${count} 次通知，这是最新进展` },
+          signal: this.#abort.signal,
+        });
+        store.setSetting(key, JSON.stringify({ ...previous, count }));
+        return;
+      }
+      const sent = await this.#d.channel.sendOwnerCard({ card: buildNoticeCard(title, sections), idempotencyKey: this.#d.newId(), signal: this.#abort.signal });
+      store.setSetting(key, JSON.stringify({ messageId: sent.messageId, at: now, count: 1 }));
+    } catch (error) {
+      this.#d.log.error('notice.failed', { error: String(error) });
     }
   }
 
