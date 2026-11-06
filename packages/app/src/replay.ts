@@ -1,0 +1,247 @@
+import { Engine, Store } from '@im-jarvis/kernel';
+import type { Brain, BrainDecision, BrainInput, ConversationKind, EngineConfig, Message, RouteInput, WatchedConversation } from '@im-jarvis/kernel';
+import { FakeChannel, emptyHub } from '@im-jarvis/kernel/testing';
+import { parse } from 'yaml';
+
+/**
+ * Replay evaluation (7.5): synthetic conversations with what should happen,
+ * run through the real kernel. The gate (does this wake the brain at all) is
+ * free; the brain's decision and the router's choice use the configured model.
+ * Run it before changing prompts. Nothing is ever sent: the channel is fake.
+ */
+
+const decisionKinds = ['reply', 'ask_owner', 'notify_owner', 'ignore', 'delegate'] as const;
+
+export interface ReplayMessage {
+  from: string;
+  text: string;
+  /** The owner wrote it. */
+  owner: boolean;
+  atOwner: boolean;
+  atOthers: boolean;
+  bot: boolean;
+  thread: string | null;
+}
+
+export interface ReplayCase {
+  name: string;
+  conversation: { kind: ConversationKind; name: string };
+  messages: ReplayMessage[];
+  /** Candidate tickets for a routing case. */
+  tickets: { id: string; title: string; notes: string | null; where: string[]; here: boolean }[];
+  expect: { addressed?: boolean; decision?: BrainDecision['kind']; route?: string };
+}
+
+export interface ReplayDataset {
+  owner: { name: string; aliases: string[] };
+  cases: ReplayCase[];
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+export function parseReplayDataset(text: string): ReplayDataset {
+  const raw = parse(text) as unknown;
+  if (!isRecord(raw) || !Array.isArray(raw.cases)) throw new Error('数据集需要 cases 列表');
+  const owner = isRecord(raw.owner) ? raw.owner : {};
+  const cases = raw.cases.map((item, index): ReplayCase => {
+    const name = isRecord(item) && typeof item.name === 'string' ? item.name : `第 ${index + 1} 个用例`;
+    const fail = (what: string): never => { throw new Error(`${name}：${what}`); };
+    if (!isRecord(item)) return fail('格式不对');
+    const conversation = isRecord(item.conversation) ? item.conversation : fail('缺少 conversation');
+    if (conversation.kind !== 'p2p' && conversation.kind !== 'group') fail('conversation.kind 只能是 p2p 或 group');
+    const messages = Array.isArray(item.messages) ? item.messages : fail('缺少 messages');
+    const expectation = isRecord(item.expect) ? item.expect : fail('缺少 expect');
+    if (expectation.decision !== undefined && !decisionKinds.includes(expectation.decision as never)) fail(`expect.decision 只能是 ${decisionKinds.join(' / ')}`);
+    if (expectation.addressed !== undefined && typeof expectation.addressed !== 'boolean') fail('expect.addressed 只能是 true 或 false');
+    if (expectation.route !== undefined && typeof expectation.route !== 'string') fail('expect.route 写 new、ignore 或工单编号');
+    return {
+      name,
+      conversation: { kind: conversation.kind as ConversationKind, name: typeof conversation.name === 'string' ? conversation.name : name },
+      messages: messages.map((message) => {
+        if (!isRecord(message) || typeof message.text !== 'string') return fail('每条消息要有 text');
+        return {
+          from: typeof message.from === 'string' ? message.from : '同事',
+          text: message.text,
+          owner: message.owner === true,
+          atOwner: message.at_owner === true,
+          atOthers: message.at_others === true,
+          bot: message.bot === true,
+          thread: typeof message.thread === 'string' ? message.thread : null,
+        };
+      }),
+      tickets: (Array.isArray(item.tickets) ? item.tickets : []).map((ticket) => {
+        if (!isRecord(ticket) || typeof ticket.id !== 'string' || typeof ticket.title !== 'string') return fail('tickets 每项要有 id 和 title');
+        return {
+          id: ticket.id,
+          title: ticket.title,
+          notes: typeof ticket.notes === 'string' ? ticket.notes : null,
+          where: Array.isArray(ticket.where) ? ticket.where.filter((place): place is string => typeof place === 'string') : [],
+          here: ticket.here === true,
+        };
+      }),
+      expect: {
+        ...(typeof expectation.addressed === 'boolean' ? { addressed: expectation.addressed } : {}),
+        ...(expectation.decision === undefined ? {} : { decision: expectation.decision as BrainDecision['kind'] }),
+        ...(typeof expectation.route === 'string' ? { route: expectation.route } : {}),
+      },
+    };
+  });
+  return {
+    owner: {
+      name: typeof owner.name === 'string' ? owner.name : '主人',
+      aliases: Array.isArray(owner.aliases) ? owner.aliases.filter((alias): alias is string => typeof alias === 'string') : [],
+    },
+    cases,
+  };
+}
+
+export interface Score { total: number; correct: number }
+
+export interface ReplayResult {
+  gate: Score;
+  decision: Score;
+  route: Score;
+  mismatches: string[];
+}
+
+const ownerId = 'ou_replay_owner';
+const chatId = 'oc_replay_chat';
+const quiet = { info() {}, warn() {}, error() {} };
+
+/** Keeps the brain's first decision for a case; without a real brain, ignores everything (gate only). */
+class RecordingBrain implements Brain {
+  readonly decisions: BrainDecision['kind'][] = [];
+  readonly #inner: Pick<Brain, 'run'> | null;
+
+  constructor(inner: Pick<Brain, 'run'> | null) {
+    this.#inner = inner;
+  }
+
+  async run(input: BrainInput): Promise<BrainDecision> {
+    const decision = this.#inner === null ? { kind: 'ignore' as const, summary: 'replay' } : await this.#inner.run(input);
+    this.decisions.push(decision.kind);
+    return decision;
+  }
+}
+
+function engineConfig(dataset: ReplayDataset, conversation: WatchedConversation): EngineConfig {
+  return {
+    owner: { id: ownerId, name: dataset.owner.name, aliases: dataset.owner.aliases },
+    mode: 'ask',
+    conversations: new Map([[chatId, conversation]]),
+    reportAllDecisions: false,
+    approvalTtlMs: 3_600_000,
+    autoConfidenceThreshold: 0.85,
+    ownerActiveWindowMs: 0,
+    historyWindowMs: 86_400_000,
+    retentionMs: 7 * 86_400_000,
+    maxClarifyRounds: 3,
+    replyMark: 'Agent Reply',
+    brainGrant: [],
+    concurrency: 1,
+    loopBreaker: { maxReplies: 4, windowMs: 600_000, pauseMs: 1_800_000 },
+    workerGrants: {},
+    repos: [],
+    maxDelegations: 0,
+    workerTimeoutMs: 60_000,
+  };
+}
+
+/** Plays one case's messages into a fresh in-memory kernel; returns the brain's decisions in order. */
+async function replayCase(dataset: ReplayDataset, testCase: ReplayCase, inner: Pick<Brain, 'run'> | null): Promise<BrainDecision['kind'][]> {
+  const store = Store.open(':memory:');
+  const brain = new RecordingBrain(inner);
+  let clock = 1_000_000;
+  const senders = new Map<string, string>();
+  const senderId = (message: ReplayMessage) => {
+    if (message.owner) return ownerId;
+    if (!senders.has(message.from)) senders.set(message.from, `ou_replay_${senders.size + 1}`);
+    return senders.get(message.from) ?? 'ou_replay_x';
+  };
+  const engine = new Engine({
+    store,
+    channel: new FakeChannel(),
+    brain,
+    hub: emptyHub,
+    config: engineConfig(dataset, { kind: testCase.conversation.kind, name: testCase.conversation.name }),
+    now: () => clock,
+    newId: (() => { let n = 0; return () => `replay-${(n += 1)}`; })(),
+    log: quiet,
+  });
+  try {
+    for (const [index, message] of testCase.messages.entries()) {
+      clock += 1_000;
+      const event: Message = {
+        id: `om_replay_${index + 1}`,
+        conversationId: chatId,
+        senderId: senderId(message),
+        senderName: message.owner ? dataset.owner.name : message.from,
+        senderIsBot: message.bot,
+        text: message.text,
+        mentions: [
+          ...(message.atOwner ? [{ id: ownerId, name: dataset.owner.name }] : []),
+          ...(message.atOthers ? [{ id: 'ou_replay_other', name: '其他人' }] : []),
+        ],
+        parentId: null,
+        rootId: message.thread,
+        threadId: message.thread,
+        createdAt: clock,
+        recalled: false,
+      };
+      await engine.handle({ type: 'message', message: event });
+      await engine.idle({ workers: false });
+    }
+    return brain.decisions;
+  } finally {
+    engine.stop();
+    store.close();
+  }
+}
+
+/** Runs every case; `brain` null checks the gate only and spends no tokens. */
+export async function runReplay(dataset: ReplayDataset, brain: (Pick<Brain, 'run'> & { route?: Brain['route'] }) | null): Promise<ReplayResult> {
+  const result: ReplayResult = { gate: { total: 0, correct: 0 }, decision: { total: 0, correct: 0 }, route: { total: 0, correct: 0 }, mismatches: [] };
+  for (const testCase of dataset.cases) {
+    const routing = testCase.expect.route !== undefined;
+    if (!routing || testCase.expect.addressed !== undefined || testCase.expect.decision !== undefined) {
+      const decisions = await replayCase(dataset, testCase, brain);
+      const addressed = decisions.length > 0;
+      const expectedAddressed = testCase.expect.addressed ?? testCase.expect.decision !== undefined;
+      result.gate.total += 1;
+      if (addressed === expectedAddressed) result.gate.correct += 1;
+      else result.mismatches.push(`${testCase.name}：应${expectedAddressed ? '' : '不'}唤醒大脑，实际${addressed ? '' : '没有'}唤醒`);
+      if (brain !== null && testCase.expect.decision !== undefined) {
+        result.decision.total += 1;
+        const actual = decisions[0] ?? '（未唤醒）';
+        if (actual === testCase.expect.decision) result.decision.correct += 1;
+        else result.mismatches.push(`${testCase.name}：大脑决策应为 ${testCase.expect.decision}，实际 ${actual}`);
+      }
+    }
+    if (routing && brain?.route !== undefined) {
+      result.route.total += 1;
+      const input: RouteInput = {
+        requests: testCase.messages.map((message) => message.text),
+        conversation: testCase.conversation,
+        tickets: testCase.tickets,
+        signal: AbortSignal.timeout(120_000),
+      };
+      const decision = await brain.route(input);
+      const actual = decision.kind === 'join' ? decision.ticketId : decision.kind;
+      if (actual === testCase.expect.route) result.route.correct += 1;
+      else result.mismatches.push(`${testCase.name}：路由应为 ${testCase.expect.route ?? ''}，实际 ${actual}`);
+    }
+  }
+  return result;
+}
+
+const percent = (score: Score) => (score.total === 0 ? '—' : `${Math.round((score.correct / score.total) * 100)}%`);
+
+export function formatReplayReport(result: ReplayResult): string[] {
+  const line = (label: string, score: Score) => `${label}：${score.correct}/${score.total}（${percent(score)}）`;
+  return [
+    line('唤醒判定', result.gate),
+    ...(result.decision.total === 0 ? [] : [line('大脑决策', result.decision)]),
+    ...(result.route.total === 0 ? [] : [line('路由', result.route)]),
+    ...(result.mismatches.length === 0 ? [] : ['不一致：', ...result.mismatches.map((mismatch) => `- ${mismatch}`)]),
+  ];
+}

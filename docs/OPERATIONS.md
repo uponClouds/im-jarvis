@@ -254,6 +254,19 @@ GitHub 上标记已读、评论或做任何改动：
    - 输出上次心跳、最近一次发出回复、最近一次工具调用的时间；退出码 0 / 1 / 2。
    状态变化时（变坏或恢复）在 Bot 私聊发一张卡片，不重复打扰。
 
+## 回放评测（M7）
+
+改提示词或换模型前，用合成数据集看 Jarvis「该不该找你」判得准不准：
+
+```sh
+pnpm jarvis replay docs/replay/sample.yaml --gate-only   # 只测确定性的唤醒判定，不调用模型
+pnpm jarvis replay docs/replay/sample.yaml               # 再加上大脑决策与路由（调用配置的模型，会花 token）
+```
+
+数据集格式见 `docs/replay/sample.yaml`：每个用例写会话、消息和期望（`addressed` / `decision` / `route`）。
+回放在内存里的独立状态库上跑，渠道是假的，不会发出任何消息；输出各项准确率和不一致的用例。
+数据集只放合成内容，不要放真实聊天记录。
+
 ## 日志
 
 `pnpm jarvis run` 的日志同时写到终端和本地文件，每天一个：`jarvis-YYYY-MM-DD.log`，默认在

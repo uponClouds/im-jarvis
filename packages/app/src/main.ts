@@ -10,6 +10,7 @@ import { createFileLogSink, createLogger } from './log.ts';
 import { resolvePaths } from './paths.ts';
 import { parseConfig } from './config.ts';
 import { healthCommand } from './health.ts';
+import { formatReplayReport, parseReplayDataset, runReplay } from './replay.ts';
 import { createBrain, createLarkChannel, larkChannelSettings, runJarvis } from './runtime.ts';
 import { fillFromKeychain, installService, serviceLabels, servicePlists, uninstallService } from './service.ts';
 
@@ -25,7 +26,8 @@ const usage = `用法：jarvis <命令>
   selftest         运行 Codex 沙箱自检（不启动 Codex）
   health           零 token 健康检查：ok / stalled / lost（退出码 0 / 1 / 2），状态变化时通知你
   service install  用 launchd 托管 Jarvis（开机自启、崩溃重启）并每 5 分钟跑一次 health
-  service uninstall 移除 launchd 托管`;
+  service uninstall 移除 launchd 托管
+  replay <数据集>  回放评测：该不该找你、大脑决策、路由的准确率（加 --gate-only 只测零 token 的唤醒判定）`;
 
 export async function main(argv: string[], output: Output): Promise<number> {
   const [command, ...rest] = argv;
@@ -103,6 +105,22 @@ export async function main(argv: string[], output: Output): Promise<number> {
       } finally {
         store.close();
       }
+    }
+    case 'replay': {
+      const file = rest.find((arg) => !arg.startsWith('--'));
+      if (file === undefined) {
+        output.err(usage);
+        return 2;
+      }
+      const dataset = parseReplayDataset(readFileSync(file, 'utf8'));
+      let brain = null;
+      if (!rest.includes('--gate-only')) {
+        const config = loadConfig(paths);
+        await fillFromKeychain(config.service.keychainEnv, process.env);
+        brain = createBrain(config);
+      }
+      for (const line of formatReplayReport(await runReplay(dataset, brain))) output.out(line);
+      return 0;
     }
     case 'service': {
       const uid = process.getuid?.() ?? -1;

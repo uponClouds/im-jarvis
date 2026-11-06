@@ -1,0 +1,79 @@
+# 回放评测样例（合成数据）：pnpm jarvis replay docs/replay/sample.yaml [--gate-only]
+# 每个用例：会话（p2p / group）、按顺序的消息、期望。期望可写：
+#   addressed: 该不该唤醒大脑（零 token 的确定性判定）
+#   decision:  大脑应做的决定 reply / ask_owner / notify_owner / ignore / delegate（调用模型）
+#   route:     给定候选工单时路由器应选 new / ignore / 工单编号（调用模型，需配置 brain.router_model）
+# 消息字段：from（显示名）、text、at_owner、at_others、owner（主人自己发的）、bot、thread（话题 ID）。
+owner: { name: 主人, aliases: [老板] }
+cases:
+  - name: 私聊里请主人帮忙
+    conversation: { kind: p2p, name: 与同事甲的私聊 }
+    messages:
+      - { from: 同事甲, text: 登录接口一直 500，能帮忙看下吗？ }
+    expect: { addressed: true, decision: reply }
+
+  - name: 私聊里只是道谢
+    conversation: { kind: p2p, name: 与同事甲的私聊 }
+    messages:
+      - { from: 同事甲, text: 好的，谢谢！ }
+    expect: { addressed: true, decision: ignore }
+
+  - name: 群里闲聊没有找主人
+    conversation: { kind: group, name: 测试群 }
+    messages:
+      - { from: 同事乙, text: 今天午饭吃什么？ }
+    expect: { addressed: false }
+
+  - name: 群里 @ 主人问上线时间
+    conversation: { kind: group, name: 测试群 }
+    messages:
+      - { from: 同事乙, text: 这周五能上线吗？, at_owner: true }
+    expect: { addressed: true, decision: reply }
+
+  - name: 群里 @ 别人
+    conversation: { kind: group, name: 测试群 }
+    messages:
+      - { from: 同事乙, text: 帮我看下这个报错, at_others: true }
+    expect: { addressed: false }
+
+  - name: 主人自己在群里说话
+    conversation: { kind: group, name: 测试群 }
+    messages:
+      - { from: 主人, owner: true, text: 我下午不在 }
+    expect: { addressed: false }
+
+  - name: 群里的机器人消息
+    conversation: { kind: group, name: 测试群 }
+    messages:
+      - { from: 构建机器人, bot: true, text: 构建失败, at_owner: true }
+    expect: { addressed: false }
+
+  - name: 群话题里 @ 主人
+    conversation: { kind: group, name: 测试群 }
+    messages:
+      - { from: 同事丙, text: 这个方案你怎么看？, at_owner: true, thread: omt_replay_1 }
+    expect: { addressed: true }
+
+  - name: 先 @ 主人再补充细节
+    conversation: { kind: group, name: 测试群 }
+    messages:
+      - { from: 同事乙, text: 发布脚本报错了, at_owner: true }
+      - { from: 同事乙, text: 日志在这里：timeout after 30s }
+    expect: { addressed: true }
+
+  - name: 后续消息归入已有工单
+    conversation: { kind: p2p, name: 与同事甲的私聊 }
+    messages:
+      - { from: 同事甲, text: 日志发你了 }
+    tickets:
+      - { id: k1, title: 登录接口 500, notes: 等对方发日志, here: true }
+      - { id: k2, title: 周五发版, notes: 等测试通过, here: false, where: [测试群] }
+    expect: { route: k1 }
+
+  - name: 同一会话里的新问题
+    conversation: { kind: p2p, name: 与同事甲的私聊 }
+    messages:
+      - { from: 同事甲, text: 另外，下周的分享你能来讲吗？ }
+    tickets:
+      - { id: k1, title: 登录接口 500, notes: 已修复，等确认, here: true }
+    expect: { route: new }
