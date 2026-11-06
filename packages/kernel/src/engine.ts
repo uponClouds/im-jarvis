@@ -1103,6 +1103,18 @@ export class Engine {
       ownerId: config.owner.id,
     });
     const topic = ticket?.topicId === null || ticket === null ? null : store.getTopic(ticket.topicId);
+    // Earlier rounds' working logs, newest kept first within the budget; rules and topic facts are rebuilt each round.
+    const session: string[] = [];
+    let budget = 5_000;
+    for (const other of [...earlierTasks].reverse()) {
+      if (other.log === null) continue;
+      if (other.log.length > budget) {
+        session.unshift('（更早的几轮已省略，见工单摘要笔记）');
+        break;
+      }
+      budget -= other.log.length;
+      session.unshift(other.log);
+    }
     const owed = ticket === null ? '' : store.getSetting(`ticket.owed.${ticket.id}`) ?? '';
     const ticketContext: TicketContext | undefined = ticket === null ? undefined : {
       ...(owed === '' ? {} : { owes: '已答应对方稍后回复，还没给出答复' }),
@@ -1142,6 +1154,11 @@ export class Engine {
         canDelegate: runs.length < config.maxDelegations && (this.#d.workers ?? []).length > 0,
         ...(ticketContext === undefined ? {} : { ticket: ticketContext }),
         ...(topic === null ? {} : { topic: { name: topic.name, facts: store.topicFacts(topic.id).map((fact) => fact.text) } }),
+        ...(session.length === 0 ? {} : { session }),
+        record: (entry: string) => {
+          const log = [...entry.trim()].slice(0, 3_000).join('');
+          if (log.length > 0) store.updateTask(task.id, { log }, this.#d.now());
+        },
         contextIncomplete: context.contextIncomplete,
         capabilities,
         signal,

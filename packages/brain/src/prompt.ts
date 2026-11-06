@@ -91,6 +91,12 @@ export function userPrompt(input: BrainInput): string {
       '',
     ]),
     ...(input.ticket === undefined ? [] : ticketSection(input.ticket)),
+    ...(input.session === undefined ? [] : [
+      '<session>（这张工单此前几轮你做过的查询与结果，仅供参考；需要最新情况时再查一次）',
+      ...input.session,
+      '</session>',
+      '',
+    ]),
     '<history>（更早的消息，仅供理解，不需要处理）',
     ...(input.history.length === 0 ? ['（无）'] : input.history.map(line)),
     '</history>',

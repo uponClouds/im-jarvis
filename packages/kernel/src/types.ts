@@ -265,6 +265,10 @@ export interface BrainInput {
   ticket?: TicketContext;
   /** The ticket's topic and what is remembered about it. */
   topic?: { name: string; facts: string[] };
+  /** Working logs of this ticket's latest earlier rounds, oldest first (5.2). */
+  session?: string[];
+  /** Hands the kernel this round's working log (tool calls, short results, decision) to keep. */
+  record?: (entry: string) => void;
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;

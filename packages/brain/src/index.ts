@@ -132,6 +132,37 @@ function text(value: string) {
 }
 
 /** The central brain: one stateless Pi agent run per wake-up. */
+const clipText = (value: string, max: number) => {
+  const chars = [...value.replace(/\s+/gu, ' ').trim()];
+  return chars.length > max ? `${chars.slice(0, max).join('')}…` : chars.join('');
+};
+
+/**
+ * One round's working log from its transcript: the lookups made (tool and
+ * arguments), a short piece of each result, and the decision. Decision tools
+ * and the prompts themselves are left out; the kernel keeps it for later rounds.
+ */
+function workingLog(messages: readonly unknown[], decisionNames: ReadonlySet<string>, decision: string): string {
+  const lines: string[] = [];
+  for (const message of messages) {
+    if (typeof message !== 'object' || message === null) continue;
+    const record = message as { role?: string; content?: unknown; toolName?: string };
+    if (record.role === 'assistant' && Array.isArray(record.content)) {
+      for (const part of record.content as { type?: string; name?: string; arguments?: unknown }[]) {
+        if (part.type === 'toolCall' && part.name !== undefined && !decisionNames.has(part.name)) {
+          lines.push(`- ${part.name}(${clipText(JSON.stringify(part.arguments ?? {}), 200)})`);
+        }
+      }
+    }
+    if (record.role === 'toolResult' && record.toolName !== undefined && !decisionNames.has(record.toolName) && Array.isArray(record.content)) {
+      const text = (record.content as { type?: string; text?: string }[]).map((part) => (part.type === 'text' ? part.text ?? '' : '')).join(' ');
+      lines.push(`  → ${clipText(text, 300)}`);
+    }
+  }
+  lines.push(decision);
+  return lines.join('\n');
+}
+
 /** The optional ticket fields of a decision tool call, only when the model set them. */
 function ticketUpdate(args: { ticket_note?: string; ticket_done?: boolean; remember?: string }): { ticket?: TicketUpdate } {
   const note = args.ticket_note?.trim();
@@ -240,9 +271,15 @@ export class PiBrain implements Brain {
       ...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities)),
     ];
 
-    await this.#runAgent(input.taskId, systemPrompt(input.owner, this.#options.ownerProfile ?? ''), userPrompt(input), tools, input.signal, () => decision !== null);
-    if (decision === null) throw new Error('brain made no decision');
-    return decision;
+    const transcript = await this.#runAgent(input.taskId, systemPrompt(input.owner, this.#options.ownerProfile ?? ''), userPrompt(input), tools, input.signal, () => decision !== null);
+    // Assigned inside tool callbacks, which flow analysis does not see.
+    const made = decision as BrainDecision | null;
+    if (made === null) throw new Error('brain made no decision');
+    if (input.record !== undefined) {
+      const log = workingLog(transcript, new Set(Object.keys(decisionTools)), `决定：${made.kind}（${made.summary}）`);
+      if (log.length > 0) input.record(log);
+    }
+    return made;
   }
 
   /** Owner mode: a task the owner gave in their private chat with the bot. */
@@ -297,7 +334,7 @@ export class PiBrain implements Brain {
   }
 
   /** One agent run until a decision tool fires, the turn budget runs out, or time is up. */
-  async #runAgent(taskId: string, system: string, prompt: string, tools: AgentTool[], signal: AbortSignal, decided: () => boolean): Promise<void> {
+  async #runAgent(taskId: string, system: string, prompt: string, tools: AgentTool[], signal: AbortSignal, decided: () => boolean): Promise<readonly unknown[]> {
     const maxTurns = this.#options.maxTurns ?? 6;
     let turns = 0;
     const agent = new Agent({
@@ -332,6 +369,7 @@ export class PiBrain implements Brain {
       const reason = timeout.aborted ? 'timeout' : agent.state.errorMessage ?? `no decision after ${turns} turns`;
       throw new Error(`brain made no decision: ${reason}`);
     }
+    return agent.state.messages;
   }
 
   #decisionTool<K extends keyof typeof decisionTools>(

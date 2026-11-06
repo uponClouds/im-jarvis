@@ -40,7 +40,7 @@ class ScriptedBrain implements Brain {
     };
   }
 
-  async run(input: BrainInput): Promise<BrainDecision> {
+  run = async (input: BrainInput): Promise<BrainDecision> => {
     this.inputs.push(input);
     const next = this.#decisions.shift();
     if (next === undefined) throw new Error('no scripted decision');
@@ -281,6 +281,31 @@ describe('Engine tickets', () => {
     t.advance(31 * 60_000);
     await t.engine.tick();
     expect(t.channel.cards.filter((c) => c.card.title.startsWith('答应稍后回复'))).toEqual([]);
+  });
+
+  it('keeps each round\'s working log and hands the newest ones to the next round, trimming old ones', async () => {
+    const t = setup([]);
+    let round = 0;
+    t.brain.run = async (input) => {
+      t.brain.inputs.push(input);
+      round += 1;
+      input.record?.(`${round === 1 ? 'A' : 'B'} 查了 github_pr_list：${'x'.repeat(5_000)}`);
+      return ignoreDecision();
+    };
+    await t.receive('om_1', { text: '登录 500' });
+    t.advance(1_000);
+    await t.receive('om_2', { text: '日志发你了' });
+    t.advance(1_000);
+    await t.receive('om_3', { text: '好了吗' });
+    expect(t.brain.inputs[0]?.session).toBeUndefined();
+    const second = t.brain.inputs[1]?.session ?? [];
+    expect(second).toHaveLength(1);
+    expect(second[0]?.startsWith('A 查了 github_pr_list')).toBe(true);
+    expect(second[0]?.length).toBeLessThanOrEqual(3_000);
+    const third = t.brain.inputs[2]?.session ?? [];
+    expect(third[0]).toContain('更早的几轮已省略');
+    expect(third.at(-1)?.startsWith('B ')).toBe(true);
+    expect(third.join('').length).toBeLessThanOrEqual(5_100);
   });
 
   it('ends tickets idle for three days', async () => {

@@ -218,6 +218,25 @@ describe('PiBrain', () => {
     expect(seen).toContain('只写你核实过的事实');
   });
 
+  it('records a working log of the round: tool calls with arguments, short results, and the decision', async () => {
+    const { faux, brain } = harness();
+    const session: CapabilitySession = {
+      capabilities: [{ name: 'github.pr.list', description: '搜 PR', parameters: Type.Object({ query: Type.String() }) }],
+      invoke: async () => ({ status: 'ok' as const, data: [{ number: 7, title: '修登录', body: 'y'.repeat(2_000) }] }),
+    };
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall(toolName('github.pr.list'), { query: '登录' })], { stopReason: 'toolUse' }),
+      fauxAssistantMessage([fauxToolCall('ignore', { summary: '已有 PR 在修' })], { stopReason: 'toolUse' }),
+    ]);
+    const logs: string[] = [];
+    await brain.run({ ...input(session), record: (entry) => logs.push(entry) });
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toContain('github_pr_list({"query":"登录"})');
+    expect(logs[0]).toContain('"number":7');
+    expect(logs[0]?.length).toBeLessThan(1_500);
+    expect(logs[0]).toContain('决定：ignore（已有 PR 在修）');
+  });
+
   it('relays granted capabilities through the hub session', async () => {
     const { faux, brain } = harness();
     const invoke = vi.fn(async () => ({ status: 'ok' as const, data: [{ text: '昨天说过三点' }] }));
