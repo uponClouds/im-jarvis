@@ -48,6 +48,11 @@ export interface LarkChannelOptions {
    * backstop read runs at most this often (default 60 s).
    */
   ownerPollIntervalMs?: number;
+  /**
+   * Stream emoji reactions (im.message.reaction.created_v1). Off by default: the
+   * event and its scope must be enabled in the Lark developer console first.
+   */
+  reactions?: boolean;
   overlapMs?: number;
   initialLookbackMs?: number;
   /** First delay before re-opening an event stream that ended; doubles up to `maxReconnectMs`. */
@@ -294,6 +299,19 @@ export class LarkChannel implements Channel {
         }
       },
     );
+    if (this.#o.reactions === true) {
+      void streamLoop(['event', 'consume', 'im.message.reaction.created_v1', '--as', 'bot', '--quiet'], (line) => {
+        const raw = asRecord(line);
+        const event = isRecord(raw?.event) ? raw.event : null;
+        const header = isRecord(raw?.header) ? raw.header : null;
+        const emoji = isRecord(event?.reaction_type) ? event.reaction_type.emoji_type : undefined;
+        const operator = isRecord(event?.user_id) ? event.user_id.open_id : undefined;
+        const messageId = event?.message_id;
+        const eventId = header?.event_id;
+        if (typeof emoji !== 'string' || typeof operator !== 'string' || typeof messageId !== 'string' || typeof eventId !== 'string') return;
+        queue.push({ type: 'reaction', reaction: { eventId, messageId, operatorId: operator, emoji } });
+      });
+    }
     void streamLoop(
       ['event', 'consume', 'card.action.trigger', '--as', 'bot', '--quiet', '--jq',
         '{event_id,operator_id,message_id,action_tag,action_value,action_name,form_value}'],

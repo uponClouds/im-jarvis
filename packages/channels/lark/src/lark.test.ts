@@ -696,6 +696,36 @@ describe('LarkChannel', () => {
     ]);
   });
 
+  it('streams reactions only when enabled and turns them into reaction events', async () => {
+    const run = async (reactions: boolean) => {
+      const controller = new AbortController();
+      const streams: string[] = [];
+      const line = JSON.stringify({ header: { event_id: 'e1' }, event: { message_id: 'om_card', reaction_type: { emoji_type: 'THUMBSUP' }, user_id: { open_id: owner }, operator_type: 'user' } });
+      const cli = new LarkCli({
+        path: 'lark-cli',
+        exec: async () => ({ stdout: JSON.stringify({ ok: true, data: { items: [], has_more: false } }), failed: false, reason: '' }),
+        spawn: async function* (_file, args) {
+          streams.push(String(args[2]));
+          if (args[2] === 'im.message.reaction.created_v1') yield line;
+          await new Promise((resolve) => controller.signal.addEventListener('abort', resolve, { once: true }));
+        },
+      });
+      const instance = new LarkChannel({
+        cli, ownerId: owner, conversations: [], replyMark: 'Agent Reply', cursors: { get: () => null, set: () => {} },
+        now: () => 0, warn: () => {}, reactions, pollIntervalMs: 1_000_000,
+        sleep: async (_ms, sleepSignal) => { await new Promise((resolve) => { setTimeout(resolve, 20); sleepSignal.addEventListener('abort', resolve, { once: true }); }); },
+      });
+      const events: unknown[] = [];
+      setTimeout(() => controller.abort(), 60);
+      for await (const event of instance.events(controller.signal)) events.push(event);
+      return { streams, events };
+    };
+    const off = await run(false);
+    expect(off.streams).not.toContain('im.message.reaction.created_v1');
+    const on = await run(true);
+    expect(on.events).toEqual([{ type: 'reaction', reaction: { eventId: 'e1', messageId: 'om_card', operatorId: owner, emoji: 'THUMBSUP' } }]);
+  });
+
   it('backs off reconnecting a failing event stream and logs the reason with the next delay', async () => {
     const delays: number[] = [];
     const warnings: Record<string, unknown>[] = [];

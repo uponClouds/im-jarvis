@@ -183,6 +183,7 @@ export function createLarkChannel(config: JarvisConfig, store: Store, log: Logge
     cursors: { get: (key) => store.getSetting(key), set: (key, value) => store.setSetting(key, value) },
     now: Date.now,
     pollIntervalMs: config.lark.pollIntervalMs,
+    reactions: config.lark.reactions,
     warn: (event, data) => log.warn(event, data),
   });
 }

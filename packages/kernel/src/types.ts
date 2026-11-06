@@ -41,7 +41,9 @@ export type ChannelEvent =
   | { type: 'message'; message: Message }
   /** A message in the owner's private chat with the bot, whoever sent it; the kernel checks the sender (R2). */
   | { type: 'owner_message'; message: Message }
-  | { type: 'card_action'; action: CardAction };
+  | { type: 'card_action'; action: CardAction }
+  /** An emoji reaction on a message the bot sent; the kernel checks who reacted. */
+  | { type: 'reaction'; reaction: { eventId: string; messageId: string; operatorId: string; emoji: string } };
 
 // ---------------------------------------------------------------------------
 // Owner cards: channel-neutral description, rendered by each Channel.

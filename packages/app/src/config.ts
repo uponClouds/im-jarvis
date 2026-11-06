@@ -9,7 +9,8 @@ export interface JarvisConfig {
   mode: Mode;
   reportAllDecisions: boolean;
   brain: { model: string; maxTurns: number; timeoutMs: number };
-  lark: { cliPath: string; profile?: string; pollIntervalMs: number };
+  /** `reactions`: answer questions with 👍 (needs the reaction event enabled in the Lark console). */
+  lark: { cliPath: string; profile?: string; pollIntervalMs: number; reactions: boolean };
   /** Listed conversations, plus every private chat when a `'*'` p2p entry is present. */
   conversations: WatchedConversations;
   reply: { mark: string; approvalTtlMs: number; autoConfidenceThreshold: number; ownerActiveWindowMs: number };
@@ -269,6 +270,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       cliPath: r.string(lark, 'cli_path', 'lark.cli_path', 'lark-cli'),
       ...(typeof larkProfile === 'string' && larkProfile.length > 0 ? { profile: larkProfile } : {}),
       pollIntervalMs: r.number(lark, 'poll_interval_seconds', 'lark.poll_interval_seconds', 30, 5, 600) * 1_000,
+      reactions: r.boolean(lark, 'reactions', 'lark.reactions', false),
     },
     conversations: new WatchedConversations(conversations, allP2p, unnamed),
     reply: {

@@ -780,6 +780,44 @@ describe('Engine in ask mode', () => {
     expect(t.brain.inputs[1]?.requests.map((m) => m.text)).toEqual(['什么时候上线？', '老板在催']);
   });
 
+  it('takes a quote-reply to the question card in the bot chat as the answer', async () => {
+    const t = setup([
+      { kind: 'ask_owner', question: '这周能上线吗？', summary: 's' },
+      reply('周四上线'),
+    ]);
+    await t.receive('om_1', { text: '什么时候上线？' });
+    const card = t.channel.cards[0];
+    await t.engine.handle({ type: 'owner_message', message: makeMessage({ id: 'om_o1', conversationId: 'oc_test_owner_bot', senderId: owner, senderName: '主人', text: '周四', parentId: card?.messageId ?? '', createdAt: 10_000 }) });
+    await t.engine.idle();
+    expect(t.brain.inputs[1]?.ownerNotes).toEqual([{ question: '这周能上线吗？', answer: '周四' }]);
+    expect(t.store.unassignedOwnerRequests('oc_test_owner_bot', owner)).toEqual([]);
+  });
+
+  it('takes the owner\'s thumbs-up on a question with options as its first option, and nothing else', async () => {
+    const t = setup([
+      { kind: 'ask_owner', question: '这周能上线吗？', options: ['周五上线', '下周再说'], summary: 's' },
+      reply('周五上线'),
+    ]);
+    await t.receive('om_1', { text: '什么时候上线？' });
+    const cardId = t.channel.cards[0]?.messageId ?? '';
+    await t.engine.handle({ type: 'reaction', reaction: { eventId: 'r1', messageId: cardId, operatorId: 'ou_test_colleague', emoji: 'THUMBSUP' } });
+    await t.engine.handle({ type: 'reaction', reaction: { eventId: 'r2', messageId: cardId, operatorId: owner, emoji: 'SMILE' } });
+    await t.engine.idle();
+    expect(t.brain.inputs).toHaveLength(1);
+    await t.engine.handle({ type: 'reaction', reaction: { eventId: 'r3', messageId: cardId, operatorId: owner, emoji: 'THUMBSUP' } });
+    await t.engine.idle();
+    expect(t.brain.inputs[1]?.ownerNotes).toEqual([{ question: '这周能上线吗？', answer: '周五上线' }]);
+  });
+
+  it('never approves a send with a thumbs-up', async () => {
+    const t = setup([reply('下午三点')]);
+    await t.receive('om_1', { text: '几点发版？' });
+    await t.engine.handle({ type: 'reaction', reaction: { eventId: 'r1', messageId: t.channel.cards[0]?.messageId ?? '', operatorId: owner, emoji: 'THUMBSUP' } });
+    await t.engine.idle();
+    expect(t.channel.replies).toEqual([]);
+    expect(t.store.pendingApprovals().map((a) => a.kind)).toEqual(['reply']);
+  });
+
   it('refuses an option whose stored text was changed after the card went out', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'jarvis-clarify-'));
     try {

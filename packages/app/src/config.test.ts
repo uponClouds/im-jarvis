@@ -65,6 +65,8 @@ conversations:
 
   it('polls Lark every 30 seconds by default', () => {
     expect(parseConfig(minimal).lark.pollIntervalMs).toBe(30_000);
+    expect(parseConfig(minimal).lark.reactions).toBe(false);
+    expect(parseConfig(`${minimal}\nlark: { reactions: true }\n`).lark.reactions).toBe(true);
   });
 
   it('reads the owner-trusted Codex setup, empty by default', () => {

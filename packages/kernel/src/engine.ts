@@ -332,7 +332,19 @@ export class Engine {
       return;
     }
     if (event.type === 'owner_message') {
+      // A quote-reply to a question card answers that question rather than starting an owner task.
+      const quoted = event.message.parentId === null ? null : this.#d.store.approvalByCard(event.message.parentId);
+      const own = event.message.senderId === this.#d.config.owner.id && !event.message.senderIsBot;
+      if (own && quoted !== null && quoted.kind === 'clarify' && quoted.status === 'pending' && (event.message.text ?? '').trim().length > 0) {
+        this.#d.store.upsertMessage(event.message, this.#d.now(), false);
+        await this.#answerClarify(quoted, [...(event.message.text ?? '').trim()].slice(0, 1_000).join(''), 'quote', this.#d.now());
+        return;
+      }
       this.#ingestOwner(event.message);
+      return;
+    }
+    if (event.type === 'reaction') {
+      await this.#handleReaction(event.reaction);
       return;
     }
     this.#ingest(event.message);
@@ -1475,24 +1487,50 @@ export class Engine {
         return;
       }
       case 'answer': {
-        const payload = approval.payload as ClarifyPayload | null;
-        if (payload === null || verdict.answer === null) return;
-        if (clarifyHash({ taskId: task.id, question: payload.question, ...(payload.options === undefined ? {} : { options: payload.options }) }) !== approval.hash) {
-          store.audit('card.rejected', task.id, { reason: 'payload_mismatch' }, now);
-          return;
-        }
-        if (!store.resolveApproval(approval.id, 'approved', now)) return;
-        store.updateTask(task.id, {
-          state: 'open',
-          clarifyRounds: task.clarifyRounds + 1,
-          ownerNotes: [...task.ownerNotes, { question: payload.question, answer: verdict.answer }],
-        }, now);
-        store.audit('clarify.answered', task.id, { answer: verdict.answer }, now);
-        await this.#syncCard(store.getApproval(approval.id) ?? approval);
-        this.#runner.request(task.conversationId);
+        if (verdict.answer === null) return;
+        await this.#answerClarify(approval, verdict.answer, 'card', now);
         return;
       }
     }
+  }
+
+  /**
+   * Records the owner's answer to a pending question, however it came (card,
+   * quote-reply in the bot chat, thumbs-up), after checking the question's hash.
+   */
+  async #answerClarify(approval: ApprovalRecord, answer: string, via: 'card' | 'quote' | 'reaction', now: number): Promise<void> {
+    const { store } = this.#d;
+    const task = store.getTask(approval.taskId);
+    const payload = approval.payload as ClarifyPayload | null;
+    if (task === null || payload === null || approval.kind !== 'clarify' || approval.status !== 'pending') return;
+    if (clarifyHash({ taskId: task.id, question: payload.question, ...(payload.options === undefined ? {} : { options: payload.options }) }) !== approval.hash) {
+      store.audit('card.rejected', task.id, { reason: 'payload_mismatch' }, now);
+      return;
+    }
+    if (now >= approval.expiresAt || !store.resolveApproval(approval.id, 'approved', now)) return;
+    store.updateTask(task.id, {
+      state: 'open',
+      clarifyRounds: task.clarifyRounds + 1,
+      ownerNotes: [...task.ownerNotes, { question: payload.question, answer }],
+    }, now);
+    store.audit('clarify.answered', task.id, { answer, via }, now);
+    await this.#syncCard(store.getApproval(approval.id) ?? approval);
+    this.#runner.request(task.conversationId);
+  }
+
+  /**
+   * The owner's thumbs-up on a question card that offered options picks the
+   * first one. It never approves anything sent in the owner's name.
+   */
+  async #handleReaction(reaction: { eventId: string; messageId: string; operatorId: string; emoji: string }): Promise<void> {
+    const { store, config } = this.#d;
+    const now = this.#d.now();
+    if (!store.claimEvent(reaction.eventId, now)) return;
+    if (reaction.operatorId !== config.owner.id || reaction.emoji !== 'THUMBSUP') return;
+    const approval = store.approvalByCard(reaction.messageId);
+    const first = (approval?.payload as ClarifyPayload | null | undefined)?.options?.[0];
+    if (approval === null || approval.kind !== 'clarify' || first === undefined) return;
+    await this.#answerClarify(approval, first, 'reaction', now);
   }
 
   /** Executes exactly the approved call through the hub, or records the refusal (R4). */
