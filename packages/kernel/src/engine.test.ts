@@ -546,6 +546,18 @@ describe('Engine owner requests', () => {
     ]);
   });
 
+  it('shows the owner topics with their memory and lets them rename one', async () => {
+    const t = ownerSetup([]);
+    t.store.upsertTopic({ id: 'p1', name: '测试群', conversations: [group], repos: [], keywords: [] }, 1);
+    t.store.addTopicFact('p1', '发版窗口是周四下午', 1);
+    t.brain.decisions.push({ kind: 'rename_topic', topicId: 'p1', name: '发布', summary: 's' }, { kind: 'rename_topic', topicId: 'p2', name: 'x', summary: 's' });
+    await t.send('om_o1', { text: '把「测试群」主题改名叫发布', createdAt: 9_000 });
+    expect(t.brain.inputs[0]?.topics).toEqual([{ id: 'p1', name: '测试群', where: ['测试群'], facts: ['发版窗口是周四下午'] }]);
+    expect(t.store.getTopic('p1')?.name).toBe('发布');
+    await t.send('om_o2', { text: '再改一个' });
+    expect(t.channel.ownerReplies.map((r) => r.text)).toEqual(['已把主题「测试群」改名为「发布」。', '没有找到这个主题，或新名字已被别的主题用了。']);
+  });
+
   it('answers the owner through the bot with an idempotency key bound to the task', async () => {
     const t = ownerSetup([{ kind: 'respond', text: '测试群今天在讨论发版时间。', summary: '总结群聊' }]);
     await t.send('om_o1', { text: '测试群今天在聊什么？' });

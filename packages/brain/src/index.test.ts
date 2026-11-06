@@ -44,6 +44,7 @@ function ownerInput(): OwnerTaskInput {
     now: '2026-11-03 14:00 周二（Asia/Shanghai，GMT+08:00）',
     followUps: [{ id: 'f1', what: '跟进 CI 迁移', due: '11月4日 周三 15:00' }],
     tickets: [{ id: 'k1', title: 'CI 挂了', state: 'open', where: ['测试群 · 同事甲'], notes: '等日志' }],
+    topics: [{ id: 'p1', name: '发布', where: ['测试群'], facts: ['发版窗口是周四下午'] }],
     contextIncomplete: false,
     capabilities: { capabilities: [], invoke: async () => ({ status: 'denied', reason: 'x' }) },
     signal: new AbortController().signal,
@@ -65,6 +66,8 @@ describe('PiBrain owner mode', () => {
     expect(request).toContain('[k1] CI 挂了');
     expect(request).toContain('测试群 · 同事甲');
     await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'attach_thread', ticketId: 'k1', conversation: '与同事甲的私聊', summary: 's' });
+    expect(request).toContain('[p1] 发布');
+    expect(request).toContain('发版窗口是周四下午');
   });
 
   it('records and cancels follow-ups, seeing the current time and the open ones', async () => {

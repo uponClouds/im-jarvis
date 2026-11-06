@@ -83,6 +83,11 @@ const ownerDecisionTools = {
     how: Type.Union([Type.Literal('end'), Type.Literal('stop')], { description: 'end：这件事完了，之后有人提起还能续上；stop：不再跟这件事，之后的消息都不归它' }),
     summary,
   }, { additionalProperties: false }),
+  rename_topic: Type.Object({
+    topic_id: Type.String({ minLength: 1, maxLength: 64, description: '<topics> 里方括号中的编号' }),
+    name: Type.String({ minLength: 1, maxLength: 40, description: '新的主题名' }),
+    summary,
+  }, { additionalProperties: false }),
   attach_thread: Type.Object({
     ticket_id: Type.String({ minLength: 1, maxLength: 64, description: '<tickets> 里方括号中的编号' }),
     conversation: Type.String({ minLength: 1, maxLength: 100, description: '要挂上的监听会话名称' }),
@@ -99,6 +104,7 @@ const ownerDecisionDescriptions: Record<keyof typeof ownerDecisionTools, string>
   add_follow_up: '记下一条到时提醒主人的待办；系统会按存下的时间向主人确认。',
   cancel_follow_up: '取消一条还没完成的待办。',
   close_ticket: '结束或停止一张工单。',
+  rename_topic: '给一个主题改名。',
   attach_thread: '把一个监听会话（群聊则指定群里的某人）挂到一张工单上，之后那里的消息归到这张工单。',
   ignore: '主人的消息不需要答复（例如只是道谢）。',
 };
@@ -210,6 +216,7 @@ export class PiBrain implements Brain {
       tool('add_follow_up', (args) => decide({ kind: 'add_follow_up', what: args.what, dueAt: args.due_at, summary: args.summary })),
       tool('cancel_follow_up', (args) => decide({ kind: 'cancel_follow_up', followUpId: args.follow_up_id, summary: args.summary })),
       tool('close_ticket', (args) => decide({ kind: 'close_ticket', ticketId: args.ticket_id, how: args.how, summary: args.summary })),
+      tool('rename_topic', (args) => decide({ kind: 'rename_topic', topicId: args.topic_id, name: args.name, summary: args.summary })),
       tool('attach_thread', (args) => decide({
         kind: 'attach_thread',
         ticketId: args.ticket_id,

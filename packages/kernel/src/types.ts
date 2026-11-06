@@ -311,6 +311,8 @@ export interface OwnerTaskInput {
   followUps: { id: string; what: string; due: string }[];
   /** Open tickets, with where each one listens (conversation names, never IDs). */
   tickets: { id: string; title: string; state: string; where: string[]; notes: string | null }[];
+  /** Topics with the conversations they cover (by name) and their remembered facts. */
+  topics: { id: string; name: string; where: string[]; facts: string[] }[];
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;
@@ -328,6 +330,7 @@ export type OwnerDecision =
   | { kind: 'close_ticket'; ticketId: string; how: 'end' | 'stop'; summary: string }
   /** Subscribes a ticket to a watched conversation; in a group, to one person there. */
   | { kind: 'attach_thread'; ticketId: string; conversation: string; person?: string; summary: string }
+  | { kind: 'rename_topic'; topicId: string; name: string; summary: string }
   | { kind: 'ignore'; summary: string };
 
 export interface Brain {

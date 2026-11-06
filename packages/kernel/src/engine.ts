@@ -628,6 +628,12 @@ export class Engine {
           where: store.ticketSubscriptions(ticket.id).flatMap((key) => this.#threadLabel(key) ?? []),
           notes: ticket.notes,
         })),
+        topics: store.topics().map((topic) => ({
+          id: topic.id,
+          name: topic.name,
+          where: topic.conversations.flatMap((chat) => config.conversations.get(chat)?.name ?? []),
+          facts: store.topicFacts(topic.id).map((fact) => fact.text),
+        })),
         contextIncomplete: context.contextIncomplete,
         capabilities,
         signal,
@@ -687,6 +693,19 @@ export class Engine {
         await this.#answerOwner(task, requests, state === 'stopped'
           ? `已停止工单「${target.title}」，之后不再接收它的消息。`
           : `已结束工单「${target.title}」。`, 'ticket_closed');
+        return;
+      }
+      case 'rename_topic': {
+        const topic = store.getTopic(decision.topicId);
+        const name = decision.name.trim();
+        const clash = store.topicByName(name);
+        if (topic === null || name.length === 0 || (clash !== null && clash.id !== topic.id)) {
+          await this.#answerOwner(task, requests, '没有找到这个主题，或新名字已被别的主题用了。', 'topic_rename_failed');
+          return;
+        }
+        store.upsertTopic({ ...topic, name }, this.#d.now());
+        store.audit('topic.renamed', task.id, { topic: topic.id }, this.#d.now());
+        await this.#answerOwner(task, requests, `已把主题「${topic.name}」改名为「${name}」。`, 'topic_renamed');
         return;
       }
       case 'attach_thread': {
