@@ -272,6 +272,21 @@ describe('Engine tickets', () => {
     expect(t.brain.inputs[1]?.ticket?.owes).toBe('已答应对方稍后回复，还没给出答复');
   });
 
+  it('tells the brain where the ticket stands and does not end it on the brain\'s word while an answer is owed', async () => {
+    const t = setup([reply('我确认下再回你', { deferMinutes: 30 }), { kind: 'ignore', summary: '已经说过了', ticket: { done: true } }, { kind: 'ignore', summary: '结束', ticket: { done: true } }]);
+    await t.receive('om_1', { text: '接口什么时候能好？' });
+    expect(t.brain.inputs[0]?.ticket?.status).toBe('进行中：刚建立，尚未处理');
+    await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('回复审批')), 0);
+    await t.receive('om_2', { text: '好的' });
+    expect(t.brain.inputs[1]?.ticket?.status).toBe('等待：答应稍后回复，还没给出答复');
+    const [ticket] = t.store.openTickets();
+    expect(ticket).toBeDefined();
+    expect(t.store.auditLog().filter((a) => a.type === 'ticket.done_refused')).toHaveLength(1);
+    t.store.setSetting(`ticket.owed.${ticket?.id ?? ''}`, '');
+    await t.receive('om_3', { text: '谢谢' });
+    expect(t.store.getTicket(ticket?.id ?? '')?.state).toBe('ended');
+  });
+
   it('forgets the promise once a real reply goes out on the ticket', async () => {
     const t = setup([reply('我确认下再回你', { deferMinutes: 30 }), reply('明天上午能好')]);
     await t.receive('om_1', { text: '接口什么时候能好？' });
@@ -661,8 +676,8 @@ describe('Engine owner requests', () => {
     );
     await t.send('om_o1', { text: '把和同事甲的私聊挂到 CI 那张单上', createdAt: 9_000 });
     expect(t.brain.inputs[0]?.tickets).toEqual([
-      { id: 'k1', title: 'CI 挂了', state: 'open', where: ['测试群 · 同事甲'], notes: '等日志' },
-      { id: 'k2', title: '发版时间', state: 'open', where: [], notes: null },
+      { id: 'k1', title: 'CI 挂了', state: '进行中：刚建立，尚未处理', where: ['测试群 · 同事甲'], notes: '等日志' },
+      { id: 'k2', title: '发版时间', state: '进行中：刚建立，尚未处理', where: [], notes: null },
     ]);
     expect(t.store.ticketSubscriptions('k1')).toEqual([basis.thread, `lark:${dm}`]);
     await t.send('om_o2', { text: '发版那张不用跟了', createdAt: 9_500 });
@@ -810,6 +825,14 @@ describe('Engine board', () => {
       { label: '24 小时内的提醒（1）', text: expect.stringContaining('跟进 CI 迁移') as unknown },
     ]);
     expect(latest?.tone).toBe('warning');
+  });
+
+  it('lists tickets whose last round failed or got stuck under 受阻', async () => {
+    const t = setup([ignoreDecision()]);
+    await t.receive('om_1', { text: '登录 500 了' });
+    t.store.updateTask('id1', { state: 'failed', outcome: 'send_failed' }, 10_000);
+    await t.engine.tick();
+    expect(board(t)[0]?.card.sections).toEqual([{ label: '受阻（1）', text: '登录 500 了：回复发送失败' }]);
   });
 
   it('sends a fresh board when the owner says 看板 in the bot chat, without waking the brain', async () => {

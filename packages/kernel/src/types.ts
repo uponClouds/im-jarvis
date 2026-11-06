@@ -302,6 +302,8 @@ export interface TicketContext {
   earlier: { at: number; outcome: string; summary: string }[];
   /** Set while a sent reply promised a later answer that has not been given. */
   owes?: string;
+  /** Where the ticket stood before this round, as the kernel observed it (not what earlier rounds claimed). */
+  status: string;
 }
 
 /** A task the owner gave Jarvis in their private chat with the bot (R2, third kind). */
@@ -322,7 +324,7 @@ export interface OwnerTaskInput {
   now: string;
   /** Open follow-ups, so the owner can ask about or cancel them. */
   followUps: { id: string; what: string; due: string }[];
-  /** Open tickets, with where each one listens (conversation names, never IDs). */
+  /** Open tickets, with where each one listens (conversation names, never IDs); `state` is the observed status. */
   tickets: { id: string; title: string; state: string; where: string[]; notes: string | null }[];
   /** Topics with the conversations they cover (by name) and their remembered facts. */
   topics: { id: string; name: string; where: string[]; facts: string[] }[];

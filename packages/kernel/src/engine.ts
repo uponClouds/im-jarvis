@@ -16,6 +16,7 @@ import { hashOf } from './canonical.ts';
 import { buildContext } from './context.ts';
 import { findConversation } from './conversations.ts';
 import { buildFollowUpCard, formatLocalTime, localNow, parseDueAt, snoozeMs } from './followups.ts';
+import { describeTicketReport, ticketReport } from './tickets.ts';
 import type { ConversationDirectory } from './conversations.ts';
 import { assessReply, decideReply, sanitizeDraft } from './policy.ts';
 import { KeyedRunner } from './queue.ts';
@@ -722,7 +723,7 @@ export class Engine {
         tickets: store.openTickets().slice(-20).map((ticket) => ({
           id: ticket.id,
           title: ticket.title,
-          state: ticket.state,
+          state: this.#ticketStatus(ticket.id),
           where: store.ticketSubscriptions(ticket.id).flatMap((key) => this.#threadLabel(key) ?? []),
           notes: ticket.notes,
         })),
@@ -1119,6 +1120,7 @@ export class Engine {
     const ticketContext: TicketContext | undefined = ticket === null ? undefined : {
       ...(owed === '' ? {} : { owes: '已答应对方稍后回复，还没给出答复' }),
       title: ticket.title,
+      status: this.#ticketStatus(ticket.id, task.id),
       requester: earlierMessages[0]?.senderName ?? requests[0]?.senderName ?? '对方',
       openedAt: ticket.createdAt,
       notes: ticket.notes,
@@ -1205,7 +1207,18 @@ export class Engine {
       store.setSetting(`ticket.close_after.${ticketId}`, taskId);
       return;
     }
+    // The brain's word alone does not end a ticket that still waits on someone or went wrong.
+    const report = ticketReport(store, ticketId);
+    if (report !== null && !report.settled) {
+      store.audit('ticket.done_refused', taskId, { ticket: ticketId, status: report.status }, this.#d.now());
+      return;
+    }
     this.#endTicket(ticketId, 'done');
+  }
+
+  #ticketStatus(ticketId: string, exceptTaskId?: string): string {
+    const report = ticketReport(this.#d.store, ticketId, exceptTaskId);
+    return report === null ? '已结束' : describeTicketReport(report);
   }
 
   #endTicket(ticketId: string, reason: string): void {
@@ -1915,7 +1928,14 @@ export class Engine {
     const uncertain = store.tasksInState('uncertain').map((task) => `${this.#label(task.conversationId)}：发送结果不明，请到会话确认`);
     const soon = store.openFollowUps().filter((followUp) => followUp.dueAt <= now + 86_400_000)
       .map((followUp) => `${formatLocalTime(followUp.dueAt, this.#timeZone)} ${clip(followUp.what ?? '')}`);
-    const groups: [string, string[]][] = [['待你回答', questions], ['待你审批', approvals], ['结果不明', uncertain], ['24 小时内的提醒', soon]];
+    // Unknown sends have their own line above; other stuck or failed tickets go here.
+    const stuck = store.openTickets().flatMap((ticket) => {
+      const report = ticketReport(store, ticket.id);
+      if (report === null || (report.status !== 'failed' && report.status !== 'blocked')) return [];
+      if (store.ticketTasks(ticket.id).some((task) => task.state === 'uncertain')) return [];
+      return [`${clip(ticket.title)}：${report.reason}`];
+    });
+    const groups: [string, string[]][] = [['待你回答', questions], ['待你审批', approvals], ['结果不明', uncertain], ['受阻', stuck], ['24 小时内的提醒', soon]];
     const sections = groups.filter(([, items]) => items.length > 0).map(([label, items]) => ({ label: `${label}（${items.length}）`, text: items.join('\n') }));
     return {
       title: 'Jarvis 看板',

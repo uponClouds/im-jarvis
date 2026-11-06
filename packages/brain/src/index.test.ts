@@ -178,7 +178,7 @@ describe('PiBrain', () => {
     ]);
     const withTicket = {
       ...input(),
-      ticket: { title: '登录接口 500', requester: '同事甲', openedAt: 0, notes: '等日志', earlier: [{ at: 0, outcome: 'ignored', summary: '先等日志' }] },
+      ticket: { title: '登录接口 500', requester: '同事甲', openedAt: 0, notes: '等日志', status: '失败：回复发送失败', earlier: [{ at: 0, outcome: 'ignored', summary: '先等日志' }] },
       topic: { name: '账号', facts: ['登录改动要先过安全评审'] },
     };
     await expect(brain.run(withTicket)).resolves.toEqual({ kind: 'ignore', summary: '已解决', ticket: { note: '已确认修复', done: true, remember: '登录服务由同事甲负责' } });
@@ -187,6 +187,7 @@ describe('PiBrain', () => {
     expect(request).toContain('<ticket>');
     expect(request).toContain('登录接口 500');
     expect(request).toContain('等日志');
+    expect(request).toContain('当前状态（Jarvis 实际观察到的）：失败：回复发送失败');
     expect(request).toContain('ticket_done');
   });
 
