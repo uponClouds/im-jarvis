@@ -231,6 +231,57 @@ describe('Engine tickets', () => {
   });
 });
 
+describe('Engine topic proposals', () => {
+  const day = 86_400_000;
+  const unfiled = (t: ReturnType<typeof setup>, id: string, thread: string, title: string, at: number) => {
+    t.store.createTicket({ id, title, topicId: null, basis: { source: 'lark', thread, requesterId: 'ou_test_a', strength: 'explicit', requestedAt: at }, createdAt: at });
+    t.store.subscribe(id, thread, at);
+  };
+
+  it('proposes a topic for a conversation with several unfiled tickets, once a day, and files them on accept', async () => {
+    const t = setup([]);
+    for (const [i, title] of ['发版延期', '回滚流程', '灰度比例'].entries()) unfiled(t, `k${i}`, `lark:${group}@ou_test_a`, title, 10_000);
+    unfiled(t, 'k9', `lark:${dm}`, '无关的一件', 10_000);
+    await t.engine.tick();
+    await t.engine.tick();
+    const proposals = t.channel.cards.filter((c) => c.card.title.startsWith('建议新建主题'));
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0]?.card.title).toBe('建议新建主题 · 测试群');
+    expect(proposals[0]?.card.sections.map((section) => section.text).join('\n')).toContain('最近 14 天有 3 件事没有归入主题');
+
+    const index = t.channel.cards.indexOf(proposals[0]!);
+    await t.click(index, 0, { operatorId: 'ou_test_colleague' });
+    expect(t.store.topics()).toEqual([]);
+    await t.click(index, 0);
+    const [topic] = t.store.topics();
+    expect(topic).toMatchObject({ name: '测试群', conversations: [group] });
+    expect(['k0', 'k1', 'k2'].map((id) => t.store.getTicket(id)?.topicId)).toEqual([topic?.id, topic?.id, topic?.id]);
+    expect(t.store.getTicket('k9')?.topicId).toBeNull();
+    expect(t.channel.updates.at(-1)?.card.footnote).toContain('已采纳');
+  });
+
+  it('groups conversations that share a repo, and does not propose again for 30 days after a no', async () => {
+    const t = setup([]);
+    unfiled(t, 'a1', `lark:${dm}`, 'example/app 登录报错', 10_000);
+    unfiled(t, 'a2', `lark:${dm}`, 'example/app 构建失败', 10_000);
+    unfiled(t, 'a3', `lark:${group}@ou_test_a`, '看下 example/app 的 CI', 10_000);
+    await t.engine.tick();
+    const proposal = t.channel.cards.find((c) => c.card.title.startsWith('建议新建主题'));
+    expect(proposal?.card.sections.map((section) => section.text).join('\n')).toMatch(/与同事甲的私聊、测试群[\s\S]*example\/app/u);
+    await t.click(t.channel.cards.indexOf(proposal!), 1);
+    expect(t.store.topics()).toEqual([]);
+    t.advance(day + 1);
+    await t.engine.tick();
+    expect(t.channel.cards.filter((c) => c.card.title.startsWith('建议新建主题'))).toHaveLength(1);
+    t.advance(30 * day);
+    unfiled(t, 'a4', `lark:${dm}`, 'example/app 又挂了', 10_000 + 31 * day);
+    unfiled(t, 'a5', `lark:${dm}`, 'example/app 还在挂', 10_000 + 31 * day);
+    unfiled(t, 'a6', `lark:${dm}`, 'example/app 修好没', 10_000 + 31 * day);
+    await t.engine.tick();
+    expect(t.channel.cards.filter((c) => c.card.title.startsWith('建议新建主题'))).toHaveLength(2);
+  });
+});
+
 describe('Engine group addressing', () => {
   const inGroup = (overrides: Partial<Message> = {}) => ({ conversationId: group, ...overrides });
 

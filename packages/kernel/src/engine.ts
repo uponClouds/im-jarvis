@@ -129,6 +129,15 @@ export function requestControlCard(store: Store): void {
   store.setSetting(controlRequestKey, '1');
 }
 
+/** A topic proposal waiting for the owner, stored by its card message ID. */
+interface TopicProposal {
+  nonce: string;
+  name: string;
+  conversations: string[];
+  repos: string[];
+  card: OwnerCard;
+}
+
 /**
  * The thread a message belongs to (6.1): a private chat as a whole, a group
  * topic, or on a group's main timeline the sender in that group.
@@ -356,6 +365,7 @@ export class Engine {
     }
     for (const approval of store.unsyncedApprovals()) await this.#syncCard(approval);
     await this.#remindFollowUps(now);
+    if (!isPaused(store)) await this.#proposeTopics(now);
     const idleMs = this.#d.config.ticketIdleMs ?? 3 * 86_400_000;
     for (const ticket of store.openTickets()) {
       if (ticket.updatedAt >= now - idleMs || store.activeTask(ticket.basis.thread) !== null) continue;
@@ -720,6 +730,103 @@ export class Engine {
         await this.#answerOwner(task, requests, `已取消提醒：${followUp.what ?? ''}`, 'follow_up_cancelled');
         return;
       }
+    }
+  }
+
+  /**
+   * Once a day: tickets of the last 14 days that no topic took, grouped by a
+   * shared allowlisted repo or else by conversation; three or more make a
+   * proposal card. Nothing changes until the owner accepts (6.2).
+   */
+  async #proposeTopics(now: number): Promise<void> {
+    const { store, config } = this.#d;
+    const day = 86_400_000;
+    const last = store.getSetting('topic.proposal.last');
+    if (last !== null && now - Number(last) < day) return;
+    store.setSetting('topic.proposal.last', String(now));
+    const chatOf = (ticket: TicketRecord) => /^lark:([^#@]+)/u.exec(ticket.basis.thread)?.[1];
+    const declined = (chat: string) => Number(store.getSetting(`topic.proposal.declined.${chat}`) ?? 0) > now;
+    const unfiled = store.ticketsCreatedSince(now - 14 * day).filter((ticket) => {
+      const chat = chatOf(ticket);
+      return ticket.topicId === null && chat !== undefined && config.conversations.has(chat) && !declined(chat);
+    });
+    let candidate: { conversations: string[]; repos: string[]; count: number } | null = null;
+    for (const repo of config.repos) {
+      const hits = unfiled.filter((ticket) => ticket.title.toLocaleLowerCase().includes(repo.toLocaleLowerCase()));
+      if (hits.length < 3) continue;
+      candidate = { conversations: [...new Set(hits.map((ticket) => chatOf(ticket) ?? ''))], repos: [repo], count: hits.length };
+      break;
+    }
+    if (candidate === null) {
+      const counts = new Map<string, number>();
+      for (const ticket of unfiled) {
+        const chat = chatOf(ticket) ?? '';
+        counts.set(chat, (counts.get(chat) ?? 0) + 1);
+      }
+      const best = [...counts].sort((a, b) => b[1] - a[1])[0];
+      if (best !== undefined && best[1] >= 3) candidate = { conversations: [best[0]], repos: [], count: best[1] };
+    }
+    if (candidate === null) return;
+    const names = candidate.conversations.map((chat) => this.#label(chat));
+    const name = candidate.conversations.length === 1 ? names[0] ?? '新主题' : candidate.repos[0] ?? names[0] ?? '新主题';
+    const nonce = this.#d.newId();
+    const card: OwnerCard = {
+      title: `建议新建主题 · ${name}`,
+      tone: 'info',
+      sections: [
+        { label: '覆盖的会话', text: names.join('、') },
+        ...(candidate.repos.length === 0 ? [] : [{ label: '仓库', text: candidate.repos.join('、') }]),
+        { label: '依据', text: `最近 14 天有 ${candidate.count} 件事没有归入主题。采纳后，这些会话里的新工单会带上这个主题的记忆。` },
+      ],
+      buttons: [
+        { label: '采纳', style: 'primary', value: { verb: 'adopt', nonce } },
+        { label: '不要', style: 'default', value: { verb: 'decline', nonce } },
+      ],
+      footnote: '主题名可在采纳后在私聊里让 Jarvis 改。',
+    };
+    try {
+      const sent = await this.#d.channel.sendOwnerCard({ card, idempotencyKey: nonce, signal: this.#abort.signal });
+      const proposal: TopicProposal = { nonce, name, conversations: candidate.conversations, repos: candidate.repos, card };
+      store.setSetting(`topic.proposal.${sent.messageId}`, JSON.stringify(proposal));
+      store.audit('topic.proposed', null, { conversations: candidate.conversations.length, tickets: candidate.count }, now);
+    } catch (error) {
+      this.#d.log.error('topic.proposal_failed', { error: String(error) });
+    }
+  }
+
+  /** The owner's answer to a topic proposal: only the owner, only with the card's nonce (R2). */
+  async #handleTopicProposal(action: CardAction, proposal: TopicProposal): Promise<void> {
+    const { store, config } = this.#d;
+    const now = this.#d.now();
+    const verb = action.value.verb;
+    if (action.operatorId !== config.owner.id || action.value.nonce !== proposal.nonce || (verb !== 'adopt' && verb !== 'decline')) {
+      store.audit('card.rejected', null, { reason: action.operatorId !== config.owner.id ? 'not_owner' : 'binding_mismatch', card: 'topic_proposal' }, now);
+      return;
+    }
+    store.setSetting(`topic.proposal.${action.cardMessageId}`, '');
+    let footnote: string;
+    if (verb === 'adopt') {
+      const taken = new Set(store.topics().map((topic) => topic.name));
+      let name = proposal.name;
+      for (let n = 2; taken.has(name); n += 1) name = `${proposal.name} ${n}`;
+      const id = this.#d.newId();
+      store.upsertTopic({ id, name, conversations: proposal.conversations, repos: proposal.repos, keywords: [] }, now);
+      for (const ticket of store.openTickets()) {
+        const chat = /^lark:([^#@]+)/u.exec(ticket.basis.thread)?.[1] ?? '';
+        const byRepo = proposal.repos.some((repo) => ticket.title.toLocaleLowerCase().includes(repo.toLocaleLowerCase()));
+        if (ticket.topicId === null && (proposal.conversations.includes(chat) || byRepo)) store.updateTicket(ticket.id, { topicId: id }, now);
+      }
+      store.audit('topic.adopted', null, { topic: id }, now);
+      footnote = `已采纳，主题「${name}」`;
+    } else {
+      for (const chat of proposal.conversations) store.setSetting(`topic.proposal.declined.${chat}`, String(now + 30 * 86_400_000));
+      store.audit('topic.declined', null, {}, now);
+      footnote = '不要，30 天内不再就这些会话提议';
+    }
+    try {
+      await this.#d.channel.updateOwnerCard({ messageId: action.cardMessageId, card: { ...proposal.card, buttons: [], tone: verb === 'adopt' ? 'success' : 'neutral', footnote }, signal: this.#abort.signal });
+    } catch (error) {
+      this.#d.log.error('topic.card_update_failed', { error: String(error) });
     }
   }
 
@@ -1282,6 +1389,11 @@ export class Engine {
     const followUp = store.followUpByCard(action.cardMessageId);
     if (followUp !== null) {
       await this.#handleFollowUpAction(action, followUp);
+      return;
+    }
+    const proposal = store.getSetting(`topic.proposal.${action.cardMessageId}`);
+    if (proposal !== null && proposal !== '') {
+      await this.#handleTopicProposal(action, JSON.parse(proposal) as TopicProposal);
       return;
     }
     const approval = store.approvalByCard(action.cardMessageId);

@@ -726,6 +726,11 @@ export class Store {
     ).map(toTicket);
   }
 
+  /** Tickets opened since `sinceMs`, whatever their state, oldest first. */
+  ticketsCreatedSince(sinceMs: number): TicketRecord[] {
+    return this.#all('SELECT * FROM tickets WHERE created_at >= ? ORDER BY created_at ASC, id ASC', sinceMs).map(toTicket);
+  }
+
   ticketTasks(ticketId: string): TaskRecord[] {
     return this.#all('SELECT * FROM tasks WHERE ticket_id = ? ORDER BY created_at ASC, id ASC', ticketId).map(toTask);
   }
