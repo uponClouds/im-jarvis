@@ -305,6 +305,9 @@ dsh-superagent 的领域模型，按个人助手收窄。
   plist 只含白名单环境变量，模型密钥在运行时从钥匙串补齐（`service.keychain_env`），不落盘。`jarvis health`
   独立进程、零 token：依据单实例锁、每次 tick 写入的心跳 `jarvis.tick_at`、卡在 `working` / `open` 的任务与审计
   中的最近投递 / 工具调用时间判定 ok / stalled / lost，状态变化时经 Lark 通知主人。
+- **手册（playbook）**：主人写的「去哪查什么」与工作约定（`owner.playbook_file`，默认配置旁的 `playbook.md`），每轮读取、
+  随提示词交给大脑（可信背景，最多 8000 字）；大脑的规则是事实问题先查、查不了就委派，需要主人拍板或只有主人知道的事才问主人。
+  Codex 向大脑的自我介绍随是否开启完整环境而变。
 - **图片**：消息只在状态库里记图片 key（`messages.images`）。处理一轮时 Kernel 经渠道的 `downloadImage`（主人身份）取这一轮
   消息里的图片（每轮最多 3 张、单张 ≤5 MB，按文件头识别 PNG / JPEG / GIF / WebP），只在临时目录里落地、读完即删；
   模型支持图片输入时随提示词一起发送，并标明每张属于哪条消息、内容是数据。图片与消息正文一样不进日志与审计。

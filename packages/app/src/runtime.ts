@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { resolveModel, PiBrain } from '@im-jarvis/brain';
 import { LarkChannel, LarkCli } from '@im-jarvis/channel-lark';
 import type { LarkChannelSettings } from '@im-jarvis/channel-lark';
@@ -25,6 +25,7 @@ import { codexEgressHosts, probeWorkerPath } from '@im-jarvis/sandbox';
 import { CodexLogin, CodexWorker } from '@im-jarvis/worker-codex';
 import type { JarvisConfig } from './config.ts';
 import { fileConfigEditor } from './configEdit.ts';
+import { playbookReader } from './playbook.ts';
 import { ConfigReloader } from './reload.ts';
 
 /** Capabilities the brain may use; github only when repositories are configured. */
@@ -102,6 +103,8 @@ export interface Components {
   currentConfig?: () => JarvisConfig;
   /** Writes watched conversations into the config file on the owner's card approval. */
   configEditor?: ConfigEditor;
+  /** The owner's playbook, read each round. */
+  playbook?: () => string | null;
 }
 
 /** Wires the kernel to its plugins. The only place that knows every package. */
@@ -167,6 +170,7 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
     ...(components.workers === undefined ? {} : { workers: components.workers }),
     ...(github === undefined ? {} : { github }),
     ...(components.configEditor === undefined ? {} : { configEditor: components.configEditor }),
+    ...(components.playbook === undefined ? {} : { playbook: components.playbook }),
     ...(config.probes.httpUrls.length === 0 ? {} : { http: { status: async (url: string, signal: AbortSignal) => await httpStatus(url, signal) } }),
     config: engineConfig(config),
     now,
@@ -306,6 +310,7 @@ export async function runJarvis(input: {
     workers,
     currentConfig: () => current,
     ...(input.configFile === undefined ? {} : { configEditor: fileConfigEditor(input.configFile) }),
+    ...(input.configFile === undefined ? {} : { playbook: playbookReader(input.config.owner.playbookFile ?? join(dirname(input.configFile), 'playbook.md')) }),
   });
   const reload = input.reload;
   const reloader = reload === undefined ? null : new ConfigReloader({

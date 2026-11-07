@@ -313,6 +313,8 @@ export interface BrainInput {
   events?: string[];
   /** Images of the messages to handle (at most a few); absent when there are none or they could not be fetched. */
   images?: BrainImage[];
+  /** The owner's playbook: where to find what, working conventions (owner-written, trusted). */
+  playbook?: string;
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;
@@ -384,6 +386,8 @@ export interface OwnerTaskInput {
   rule?: { text: string; trigger: string; event: string };
   /** Images of the owner's new messages (e.g. a screenshot); their content is data. */
   images?: BrainImage[];
+  /** The owner's playbook: where to find what, working conventions (owner-written, trusted). */
+  playbook?: string;
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;

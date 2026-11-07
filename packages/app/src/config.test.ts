@@ -100,6 +100,12 @@ conversations:
     expect(parseConfig(`${minimal}\nworkers: { codex: { enabled: true, full_environment: true } }\n`).codex.fullEnvironment).toBe(true);
   });
 
+  it('takes a playbook file path only as an absolute path', () => {
+    expect(parseConfig(minimal).owner.playbookFile).toBeNull();
+    expect(parseConfig('owner: { open_id: ou_test_owner, name: 主人, playbook_file: /Volumes/notes/playbook.md }').owner.playbookFile).toBe('/Volumes/notes/playbook.md');
+    expect(() => parseConfig('owner: { open_id: ou_test_owner, name: 主人, playbook_file: notes.md }')).toThrow(/owner.playbook_file/u);
+  });
+
   it('turns the router on only with a router model', () => {
     expect(parseConfig(minimal).brain.routerModel).toBeNull();
     expect(parseConfig(`${minimal}\nbrain: { router_model: deepseek/deepseek-flash }\n`).brain.routerModel).toBe('deepseek/deepseek-flash');

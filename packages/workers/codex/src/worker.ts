@@ -258,7 +258,14 @@ async function readKept(dir: string): Promise<KeptState | null> {
 /** Runs Codex in a fresh Seatbelt sandbox per task; refuses to start if the self-test fails. */
 export class CodexWorker implements Worker {
   readonly name = 'codex';
-  readonly description = '在只读沙箱里阅读代码、排查 bug、分析报错，可读取白名单仓库的代码快照与 issue。适合需要看代码才能回答的问题。';
+  /** What the brain is told this worker can do; wider when the full environment is on. */
+  get description(): string {
+    return this.#o.fullEnvironment === undefined
+      ? '在只读沙箱里阅读代码、排查 bug、分析报错，可读取白名单仓库的代码快照与 issue。适合需要看代码才能回答的问题。'
+      : '能在主人电脑上用主人的命令行与工具（git、gh、kubectl、curl 内部服务、本机仓库与脚本等）去查事实：线上 / 测试环境的指标与压测数据、'
+        + '日志、发布与 CI 状态、配置、代码与 issue，也能排查 bug、跑命令、修改代码。凡是「去看一下才知道」的事实问题都可以交给它；'
+        + '联网、推送等越界操作会逐次请主人批准。同事的任务要用主人电脑时需申请完整环境（主人批准），否则在只读沙箱里只能看代码。';
+  }
   readonly #o: CodexWorkerOptions;
   /** One run at a time per ticket workdir. */
   readonly #ticketLocks = new Map<string, Promise<unknown>>();

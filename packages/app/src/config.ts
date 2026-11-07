@@ -5,7 +5,8 @@ import type { AllP2pRule, Mode, WatchedConversation } from '@im-jarvis/kernel';
 
 export interface JarvisConfig {
   /** `timeZone`: IANA name for follow-up times; null means this machine's zone. */
-  owner: { openId: string; name: string; aliases: string[]; profile: string; timeZone: string | null };
+  /** `playbookFile`: the owner's playbook (where to find what); null means `playbook.md` next to the config file. */
+  owner: { openId: string; name: string; aliases: string[]; profile: string; timeZone: string | null; playbookFile: string | null };
   mode: Mode;
   reportAllDecisions: boolean;
   /** `routerModel`: a fast model that routes requests to tickets (5.1); null means off. */
@@ -130,6 +131,9 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
     : (r.errors.push('owner.aliases 必须是字符串列表'), []);
   const profile = owner.profile ?? '';
   if (typeof profile !== 'string') r.errors.push('owner.profile 必须是字符串');
+  if (owner.playbook_file !== undefined && (typeof owner.playbook_file !== 'string' || !owner.playbook_file.startsWith('/'))) {
+    r.errors.push('owner.playbook_file 必须是绝对路径');
+  }
   const timeZoneRaw = owner.time_zone;
   let timeZone: string | null = null;
   if (timeZoneRaw !== undefined) {
@@ -276,6 +280,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       aliases,
       profile: typeof profile === 'string' ? profile : '',
       timeZone,
+      playbookFile: typeof owner.playbook_file === 'string' && owner.playbook_file.startsWith('/') ? owner.playbook_file : null,
     },
     mode: r.mode(raw.mode ?? 'ask', 'mode') ?? 'ask',
     reportAllDecisions: r.boolean(raw, 'report_all_decisions', 'report_all_decisions', false),

@@ -370,6 +370,14 @@ describe('CodexWorker', () => {
   describe('full environment', () => {
     const fullEnvironment = { localRepos: { 'example/app': '/Volumes/code/app' } };
 
+    it('tells the brain it can look things up on the owner\'s machine only when the full environment is on', () => {
+      expect(worker().instance.description).toContain('只读沙箱');
+      const full = worker({ fullEnvironment }).instance.description;
+      expect(full).toContain('主人电脑');
+      expect(full).toContain('指标');
+      expect(full).toContain('kubectl');
+    });
+
     it('runs the owner\'s own Codex in the local checkout, asks the owner for anything beyond its sandbox, and keeps model keys out', async () => {
       const asked: unknown[] = [];
       const t = worker({ fullEnvironment, approval: { command: 'git fetch origin', cwd: '/Volumes/code/app', reason: '需要联网取最新分支' } });

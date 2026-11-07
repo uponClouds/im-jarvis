@@ -155,6 +155,8 @@ export interface EngineDeps {
   http?: HttpProbe;
   /** Writes watched conversations into the config file (owner-approved); absent: the owner edits it by hand. */
   configEditor?: ConfigEditor;
+  /** The owner's playbook (where to find what), read each round so edits apply at once; null when there is none. */
+  playbook?: () => string | null;
   config: EngineConfig;
   now: () => number;
   newId: () => string;
@@ -826,6 +828,7 @@ export class Engine {
         })),
         ...(ruleRun === null || firing === null ? {} : { rule: { text: firing.text, trigger: describeTrigger(firing.trigger), event: ruleRun.event ?? '' } }),
         ...await this.#imagesOf(requests, context.refs),
+        ...this.#playbookInput(),
         contextIncomplete: context.contextIncomplete,
         capabilities,
         signal,
@@ -1646,6 +1649,7 @@ export class Engine {
         ...(session.length === 0 ? {} : { session }),
         ...(task.events.length === 0 ? {} : { events: task.events }),
         ...await this.#imagesOf(requests, context.refs),
+        ...this.#playbookInput(),
         record: (entry: string) => {
           const log = [...entry.trim()].slice(0, 3_000).join('');
           if (log.length > 0) store.updateTask(task.id, { log }, this.#d.now());
@@ -2548,6 +2552,16 @@ export class Engine {
       await this.#d.channel.removeReaction({ messageId, reactionId, signal: this.#abort.signal });
     } catch (error) {
       this.#d.log.warn('ack.remove_failed', { error: String(error) });
+    }
+  }
+
+  #playbookInput(): { playbook?: string } {
+    try {
+      const text = this.#d.playbook?.() ?? null;
+      return text === null || text.trim() === '' ? {} : { playbook: text };
+    } catch (error) {
+      this.#d.log.warn('playbook.unreadable', { error: String(error instanceof Error ? error.message : error) });
+      return {};
     }
   }
 

@@ -284,6 +284,22 @@ describe('PiBrain', () => {
     expect(seen).toContain('当前模型看不了图片');
   });
 
+  it('looks facts up before asking the owner, and carries the owner\'s playbook into both prompts', async () => {
+    const { faux, brain } = harness();
+    const seen: string[] = [];
+    faux.setResponses([
+      (context) => { seen.push(JSON.stringify(context.messages)); return fauxAssistantMessage([fauxToolCall('ignore', { summary: 's' })], { stopReason: 'toolUse' }); },
+      (context) => { seen.push(JSON.stringify(context.messages)); return fauxAssistantMessage([fauxToolCall('ignore', { summary: 's' })], { stopReason: 'toolUse' }); },
+    ]);
+    const playbook = '国内站指标看 Grafana「CN 概览」面板；压测结果在 example/loadtest 仓库的 reports 目录。';
+    await brain.run({ ...input(), playbook });
+    expect(seen[0]).toContain('<playbook>');
+    expect(seen[0]).toContain('CN 概览');
+    expect(seen[0]).toContain('先查');
+    await brain.runOwnerTask({ ...ownerInput(), playbook });
+    expect(seen[1]).toContain('CN 概览');
+  });
+
   it('shows outside events as data in the prompt', async () => {
     const { faux, brain } = harness();
     let request = '';

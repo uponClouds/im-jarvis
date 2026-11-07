@@ -128,7 +128,12 @@ function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfi
     });
     await engine.idle();
   };
-  return { store, channel, brain, engine, advance, receive, click };
+  return { store, channel, brain, engine, advance, receive, click, deps: { store, channel, brain, hub, workers, now: () => clock, newId: () => `id${(ids += 1)}`, log: { info() {}, warn() {}, error() {} }, config: engine.config } };
+}
+
+/** The same dependencies as a setup's engine, to build a variant of it. */
+function engineDeps(t: ReturnType<typeof setup>) {
+  return t.deps;
 }
 
 describe('Engine tickets', () => {
@@ -332,6 +337,19 @@ describe('Engine tickets', () => {
     const t = setup([]);
     await t.engine.tick();
     expect(t.store.getSetting('jarvis.tick_at')).toBe('10000');
+  });
+
+  it('hands the brain the owner\'s playbook, read fresh each round', async () => {
+    const t = setup([ignoreDecision(), ignoreDecision()]);
+    let text: string | null = '指标看 Grafana「CN 概览」';
+    const engine = new Engine({ ...engineDeps(t), playbook: () => text });
+    await engine.handle({ type: 'message', message: makeMessage({ id: 'om_1', conversationId: dm, createdAt: 10_000 }) });
+    await engine.idle({ workers: false });
+    text = null;
+    await engine.handle({ type: 'message', message: makeMessage({ id: 'om_2', conversationId: dm, text: '还有一件事', createdAt: 10_001 }) });
+    await engine.idle({ workers: false });
+    expect(t.brain.inputs[0]?.playbook).toBe('指标看 Grafana「CN 概览」');
+    expect(t.brain.inputs[1]).not.toHaveProperty('playbook');
   });
 
   it('shows the brain the images of the messages it handles, at most three a round, skipping ones that fail to download', async () => {

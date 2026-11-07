@@ -39,6 +39,7 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
   const restart: [string, unknown, unknown][] = [
     ['owner.open_id', running.owner.openId, next.owner.openId],
     ['owner.profile', running.owner.profile, next.owner.profile],
+    ['owner.playbook_file', running.owner.playbookFile, next.owner.playbookFile],
     ['brain', running.brain, next.brain],
     ['lark', running.lark, next.lark],
     ['workers.codex', running.codex, next.codex],
@@ -58,7 +59,7 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
 function withRunningRestartSettings(running: JarvisConfig, next: JarvisConfig): JarvisConfig {
   return {
     ...next,
-    owner: { ...next.owner, openId: running.owner.openId, profile: running.owner.profile },
+    owner: { ...next.owner, openId: running.owner.openId, profile: running.owner.profile, playbookFile: running.owner.playbookFile },
     brain: running.brain,
     lark: running.lark,
     codex: running.codex,
