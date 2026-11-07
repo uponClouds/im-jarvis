@@ -95,6 +95,11 @@ conversations:
     expect(() => parseConfig(`${minimal}\nservice: { keychain_env: ['bad name'] }\n`)).toThrow(/service.keychain_env/u);
   });
 
+  it('keeps Codex out of the full environment unless asked', () => {
+    expect(parseConfig(minimal).codex.fullEnvironment).toBe(false);
+    expect(parseConfig(`${minimal}\nworkers: { codex: { enabled: true, full_environment: true } }\n`).codex.fullEnvironment).toBe(true);
+  });
+
   it('turns the router on only with a router model', () => {
     expect(parseConfig(minimal).brain.routerModel).toBeNull();
     expect(parseConfig(`${minimal}\nbrain: { router_model: deepseek/deepseek-flash }\n`).brain.routerModel).toBe('deepseek/deepseek-flash');

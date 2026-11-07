@@ -259,6 +259,26 @@ describe('PiBrain', () => {
     await expect(brain.run(input())).resolves.toEqual({ kind: 'reply', draft: '我确认下再回你', confidence: 0.9, riskHint: 1, summary: 's', deferMinutes: 60 });
   });
 
+  it('lets a delegation ask for the full environment, and says when it can', async () => {
+    const { faux, brain } = harness();
+    let request = '';
+    faux.setResponses([
+      (context) => {
+        request = JSON.stringify(context);
+        return fauxAssistantMessage([fauxToolCall('delegate', { worker: 'codex', brief: '查本地构建', summary: 's', full_environment: true })], { stopReason: 'toolUse' });
+      },
+      (context) => {
+        request = JSON.stringify(context);
+        return fauxAssistantMessage([fauxToolCall('ignore', { summary: 's' })], { stopReason: 'toolUse' });
+      },
+    ]);
+    const base = { ...input(), canDelegate: true, workers: [{ name: 'codex', description: 'd' }] };
+    await expect(brain.run({ ...base, canUseFullEnvironment: true })).resolves.toMatchObject({ kind: 'delegate', fullEnvironment: true });
+    expect(request).toContain('申请完整环境');
+    await brain.run(base);
+    expect(request).not.toContain('申请完整环境');
+  });
+
   it('passes ask_owner options through', async () => {
     const { faux, brain } = harness();
     faux.setResponses([fauxAssistantMessage([fauxToolCall('ask_owner', { question: '这周能上线吗？', options: ['能', '不能'], summary: 's' })], { stopReason: 'toolUse' })]);

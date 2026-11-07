@@ -156,6 +156,9 @@ export async function doctorCommand(paths: Paths, output: Output): Promise<numbe
     }
     check(await commandWorks(config.lark.cliPath, ['--version']), `lark-cli（${config.lark.cliPath}）`, '找不到 lark-cli');
     check(true, `日志 ${config.log.dir ?? join(paths.stateDir, 'logs')}（保留 ${config.log.retentionDays} 天）`);
+    if (config.codex.enabled && config.codex.fullEnvironment) {
+      output.out('! Codex 完整环境已开启：你下达的委派、以及你在卡片上批准的同事委派，会在你的电脑上用你的 Codex 配置运行；越界操作逐次发卡片问你');
+    }
     if (config.codex.enabled) {
       const codex = findExecutable(config.codex.binary);
       const version = codex === null ? null : await commandOutput(codex, ['--version']);

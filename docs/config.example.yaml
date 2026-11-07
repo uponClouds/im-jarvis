@@ -82,8 +82,12 @@ workers:
     # owner_trusted:
     #   tool_paths: [/opt/homebrew]                  # 额外可执行的工具目录（只读）；不能在家目录里
     #   egress_hosts: [github.com, proxy.golang.org] # 额外出口域名
-    #   local_repos:                                 # 用本机仓库的完整历史（全部分支）代替浅克隆
+    #   local_repos:                                 # 用本机仓库的完整历史（全部分支）代替浅克隆；完整环境下直接读这些检出
     #     example/app: /Users/example/Code/app       # 仓库须在 github.repos 里；只复制已提交内容
+
+# 完整环境（M8，默认关）：在 workers.codex 下加 full_environment: true。
+#   你在 Bot 私聊下达的委派、以及你在卡片上批准的同事委派，在你的电脑上用你的 Codex 配置运行；
+#   Codex 要联网、写工作区外、推送等越界操作时，逐次发卡片问你（10 分钟不回视为拒绝）。
 
 # GitHub（经 gh CLI，先运行 gh auth login）。只允许操作这里列出的仓库。
 github:

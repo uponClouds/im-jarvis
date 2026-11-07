@@ -109,6 +109,29 @@ Jarvis 遇到需要看代码的问题时，可以把它交给 Codex 在沙箱里
 - 换了仓库就从头开始。工单结束后超过 `retention_days` 的目录会被自动删除。
 - 沙箱本身没有变化：它看不到 `workdirs/`，只在运行时拿到这张工单的那一份。
 
+### 完整环境（M8，可选）
+
+沙箱里的 Codex 看不到你的家目录、登录和本机仓库，有些事做不了或容易失败。在配置里打开：
+
+```yaml
+workers:
+  codex:
+    enabled: true
+    full_environment: true
+    owner_trusted:
+      local_repos: { example/app: /Volumes/code/app }   # 本机检出，完整环境直接用
+```
+
+- **你在 Bot 私聊下达的委派**直接在完整环境运行：用你自己的 Codex 配置与登录，排查时读本机检出，修复时在
+  `workdirs/<工单>/worktree`（本机仓库的独立 git worktree，不动你正在用的工作区）里改；同一工单再次委派续跑同一个线程。
+- **同事的委派**默认仍在沙箱里。大脑认为必须用完整环境时会申请，你会收到「用完整环境运行？」卡片，
+  选「用完整环境」或「在沙箱里」；不回复就在沙箱里跑。是否进入完整环境只看你是否下达或批准，不看消息内容。
+- 在完整环境里，Codex 用它自带的沙箱：排查只读、修复只能写 worktree。要联网、写别处、`git push`、开 PR 等
+  越界操作时，你会收到「Codex 想要执行命令」这类卡片（写明命令、目录、原因），点「允许」才继续，10 分钟不回视为拒绝。
+- 交给 Codex 的环境变量里不含名字像密钥 / 令牌 / 密码的变量（如 `DEEPSEEK_API_KEY`）；它用的是你 Codex 自己的登录。
+- 委派失败时不再直接丢给你：大脑会带着失败原因再处理一轮（自己回答、问你，或申请完整环境再试）。
+- 工单结束后超过保留期，Jarvis 删除它的 worktree 目录；git 里残留的 worktree 记录可以用 `git worktree prune` 清掉。
+
 ## 让 Codex 修复并开 Draft PR（M2c）
 
 对方明确要求修复、且仓库在 `github.repos` 里时，大脑可以用修复模式委派 Codex：Codex 在沙箱里

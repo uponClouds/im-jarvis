@@ -762,6 +762,20 @@ describe('Engine owner requests', () => {
     expect(t.store.getTask('o1')).toMatchObject({ state: 'failed', outcome: 'brain_failed' });
   });
 
+  it('runs the owner\'s own delegations in the full environment when it is enabled, and in the sandbox otherwise', async () => {
+    const worker = new FakeWorker();
+    const t = ownerSetup([{ kind: 'delegate', worker: 'codex', mode: 'investigate', brief: '查本地构建', repo: null, summary: 's' }], { workers: [worker], config: { fullEnvironment: true } });
+    await t.send('om_o1', { text: '帮我查下本地构建为什么挂' });
+    expect(worker.tasks[0]?.environment).toBe('full');
+    expect(t.channel.cards.some((c) => c.card.title.startsWith('用完整环境运行？'))).toBe(false);
+    worker.finish({ report: 'r' });
+    const off = new FakeWorker();
+    const u = ownerSetup([{ kind: 'delegate', worker: 'codex', mode: 'investigate', brief: '查本地构建', repo: null, summary: 's' }], { workers: [off] });
+    await u.send('om_o1', { text: '帮我查下本地构建为什么挂' });
+    expect(off.tasks[0]?.environment).toBe('sandbox');
+    off.finish({ report: 'r' });
+  });
+
   describe('proactive rules', () => {
     const daily = { kind: 'daily' as const, at: '00:00' };
     const cardsTitled = (t: { channel: FakeChannel }, prefix: string) => t.channel.cards.filter((c) => c.card.title.startsWith(prefix));
@@ -1680,6 +1694,48 @@ describe('Engine delegation', () => {
       { kind: 'permissions', approved: false, via: 'timeout' },
     ]);
     expect(JSON.stringify(t.store.auditLog())).not.toContain('git push');
+    worker.finish({ report: 'r' });
+  });
+
+  it('keeps a colleague\'s delegation in the sandbox unless the owner approves the full environment on a card', async () => {
+    const plain = new FakeWorker();
+    const a = setup([delegate({ fullEnvironment: true })], {}, [plain]);
+    await a.receive('om_1');
+    expect(plain.tasks[0]?.environment).toBe('sandbox');
+
+    const worker = new FakeWorker();
+    const t = setup([delegate({ fullEnvironment: true }), delegate({ fullEnvironment: true })], { fullEnvironment: true }, [worker]);
+    await t.receive('om_1', { text: '帮忙看下本地构建为什么挂' });
+    expect(worker.tasks).toEqual([]);
+    const ask = () => t.channel.cards.findIndex((c, i) => i > last && c.card.title.startsWith('用完整环境运行？'));
+    let last = -1;
+    const first = ask();
+    expect(first).toBeGreaterThanOrEqual(0);
+    expect(t.channel.cards[first]?.card.sections).toEqual(expect.arrayContaining([{ label: '委派说明', text: '查一下登录接口为什么 500' }]));
+    const choose = async (index: number, button: number) => {
+      const sent = t.channel.cards[index];
+      await t.engine.handle({ type: 'card_action', action: { eventId: `ev-${index}`, operatorId: owner, cardMessageId: sent?.messageId ?? '', value: sent?.card.buttons[button]?.value ?? {}, formValue: {} } });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    };
+    await choose(first, 0);
+    expect(worker.tasks[0]?.environment).toBe('full');
+    worker.finish({ report: 'r1' });
+    await t.engine.idle({ workers: false });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    last = first;
+    const second = ask();
+    expect(second).toBeGreaterThan(first);
+    await choose(second, 1);
+    expect(worker.tasks[1]?.environment).toBe('sandbox');
+    worker.finish({ report: 'r2' });
+  });
+
+  it('runs an unrequested colleague delegation in the sandbox without asking', async () => {
+    const worker = new FakeWorker();
+    const t = setup([delegate()], { fullEnvironment: true }, [worker]);
+    await t.receive('om_1');
+    expect(worker.tasks[0]?.environment).toBe('sandbox');
+    expect(t.channel.cards.some((c) => c.card.title.startsWith('用完整环境运行？'))).toBe(false);
     worker.finish({ report: 'r' });
   });
 

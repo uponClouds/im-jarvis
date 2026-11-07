@@ -39,6 +39,12 @@ export interface JarvisConfig {
     packageRegistries: string[];
     /** Extra room for tasks the owner gives in the bot chat; still sandboxed, credentials still hidden. */
     ownerTrusted: { toolPaths: string[]; egressHosts: string[]; localRepos: Record<string, string> };
+    /**
+     * R5 exception (M8): the owner's own delegations, and a colleague's the owner
+     * approves on a card, run in the owner's full environment (local checkouts
+     * from `ownerTrusted.localRepos`). Off by default.
+     */
+    fullEnvironment: boolean;
   };
   /** `watchMs`: how often GitHub is polled as a source (M7); 0 is off. */
   github: { ghPath: string; repos: string[]; autoDraftRepos: string[]; watchMs: number };
@@ -321,6 +327,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       allowFakeIp: r.boolean(codex, 'allow_fake_ip', 'workers.codex.allow_fake_ip', false),
       egressHosts: egress,
       ownerTrusted: { toolPaths, egressHosts: trustedEgress, localRepos },
+      fullEnvironment: r.boolean(codex, 'full_environment', 'workers.codex.full_environment', false),
       packageRegistries: codex.package_registries === undefined
         ? ['registry.npmjs.org']
         : stringList(codex.package_registries, 'workers.codex.package_registries', /^[a-z0-9.-]+\.[a-z]{2,}$/u, '域名'),

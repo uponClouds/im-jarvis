@@ -80,6 +80,7 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     workerGrants: { codex: config.github.repos.length > 0 ? githubReadCapabilities : [] },
     repos: config.github.repos,
     ...(config.github.watchMs > 0 ? { githubPollMs: config.github.watchMs } : {}),
+    ...(config.codex.enabled && config.codex.fullEnvironment ? { fullEnvironment: true } : {}),
     probeIntervalMs: config.probes.intervalMs,
     probeUrls: config.probes.httpUrls,
     maxDelegations: 2,
@@ -237,6 +238,8 @@ export function createCodexWorker(config: JarvisConfig, hub: { port: number; ser
     packageRegistries: config.codex.packageRegistries,
     // Each ticket's clone and Codex thread, kept between delegations (M5.4).
     ...(workdirRoot === undefined ? {} : { workdirRoot }),
+    // R5 exception (M8): the owner's own Codex setup, for runs the owner gave or approved.
+    ...(config.codex.fullEnvironment ? { fullEnvironment: { localRepos: config.codex.ownerTrusted.localRepos } } : {}),
     warn: (event, data) => log.warn(event, data),
     onSelfTest: (report) => {
       store.audit('sandbox.selftest', null, { passed: report.passed, failed: report.checks.filter((c) => !c.ok).map((c) => c.id) }, Date.now());

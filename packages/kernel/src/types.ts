@@ -285,6 +285,8 @@ export interface BrainInput {
   repos: string[];
   /** False once the task has used up its delegations. */
   canDelegate: boolean;
+  /** True when a delegation may ask the owner for the full environment (M8). */
+  canUseFullEnvironment?: boolean;
   /** The ticket this task belongs to, when it has one. */
   ticket?: TicketContext;
   /** The ticket's topic and what is remembered about it. */
@@ -317,7 +319,8 @@ export type BrainDecision = (
   | { kind: 'ask_owner'; question: string; options?: string[]; summary: string }
   | { kind: 'notify_owner'; notice: string; summary: string }
   | { kind: 'ignore'; summary: string }
-  | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string }
+  /** `fullEnvironment`: ask the owner to let this run use their full environment (M8). */
+  | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string; fullEnvironment?: boolean }
 ) & { ticket?: TicketUpdate };
 
 /** The ticket a colleague task is a round of, as the brain sees it. */

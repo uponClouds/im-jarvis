@@ -125,6 +125,8 @@ workers: { codex: { enabled: true } }
     expect(engineConfig(config)).not.toHaveProperty('timeZone');
     expect(engineConfig(config)).not.toHaveProperty('githubPollMs');
     expect(engineConfig(config)).toMatchObject({ probeIntervalMs: 2 * 60_000, probeUrls: [] });
+    expect(engineConfig(config)).not.toHaveProperty('fullEnvironment');
+    expect(engineConfig(parseConfig('owner: { open_id: ou_test_owner, name: 主人 }\nworkers: { codex: { enabled: true, full_environment: true } }')).fullEnvironment).toBe(true);
     expect(engineConfig(parseConfig('owner: { open_id: ou_test_owner, name: 主人 }\ngithub: { repos: [example/app], watch_minutes: 5 }')).githubPollMs).toBe(5 * 60_000);
     expect(engineConfig(parseConfig('owner: { open_id: ou_test_owner, name: 主人, time_zone: Asia/Tokyo }')).timeZone).toBe('Asia/Tokyo');
   });
