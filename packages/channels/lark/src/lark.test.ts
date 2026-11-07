@@ -1,3 +1,5 @@
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { DeliveryRejectedError } from '@im-jarvis/kernel';
 import type { OwnerCard } from '@im-jarvis/kernel';
 import { describe, expect, it } from 'vitest';
@@ -10,11 +12,11 @@ import { cardShape, cardText, isPlaceholderOnly, normalizeMessage, parseHistoryP
 
 const owner = 'ou_test_owner';
 
-function fakeCli(respond: (args: readonly string[]) => { stdout: string; failed?: boolean }) {
+function fakeCli(respond: (args: readonly string[], cwd?: string) => { stdout: string; failed?: boolean }) {
   const calls: string[][] = [];
-  const exec: Exec = async (_file, args) => {
+  const exec: Exec = async (_file, args, options) => {
     calls.push([...args]);
-    const result = respond(args);
+    const result = respond(args, options.cwd);
     return { stdout: result.stdout, failed: result.failed ?? false, reason: result.failed === true ? 'exit 1' : '' };
   };
   const spawn: Spawn = async function* (_file, _args, options) {
@@ -100,6 +102,18 @@ describe('normalize', () => {
       createdAt: 1_700_000_000_000,
       recalled: false,
     });
+  });
+
+  it('keeps the keys of images, alone or inside rich text, with a placeholder where each one was', () => {
+    const image = normalizeMessage({ ...raw, msg_type: 'image', mentions: [], body: { content: JSON.stringify({ image_key: 'img_v3_test_a' }) } });
+    expect(image).toMatchObject({ text: '[图片]', images: ['img_v3_test_a'] });
+    const post = normalizeMessage({ ...raw, msg_type: 'post', mentions: [], body: { content: JSON.stringify({ zh_cn: { title: '', content: [
+      [{ tag: 'text', text: '看下这个报错' }],
+      [{ tag: 'img', image_key: 'img_v3_test_b' }],
+      [{ tag: 'text', text: '还有' }, { tag: 'img', image_key: 'img_v3_test_c' }, { tag: 'img', image_key: 'bad key' }],
+    ] } }) } });
+    expect(post).toMatchObject({ text: '看下这个报错\n[图片]\n还有[图片][图片]', images: ['img_v3_test_b', 'img_v3_test_c'] });
+    expect(normalizeMessage(raw)).not.toHaveProperty('images');
   });
 
   it('flattens rich text posts and drops recalled bodies', () => {
@@ -244,7 +258,7 @@ describe('parseCardAction', () => {
   });
 });
 
-function channel(respond: (args: readonly string[]) => { stdout: string; failed?: boolean }, extra: { sleep?: (ms: number, signal: AbortSignal) => Promise<void> } = {}) {
+function channel(respond: (args: readonly string[], cwd?: string) => { stdout: string; failed?: boolean }, extra: { sleep?: (ms: number, signal: AbortSignal) => Promise<void> } = {}) {
   const { calls, cli } = fakeCli(respond);
   const cursors = new Map<string, string>();
   let now = 1_000_000;
@@ -842,6 +856,30 @@ describe('LarkChannel', () => {
     ] }));
     expect(await t.instance.searchGroups({ query: '项目', signal })).toEqual([{ id: 'oc_test_p1', name: '项目一群' }, { id: 'oc_test_p2', name: '项目二群' }]);
     expect(t.calls[0]).toEqual(['im', '+chat-search', '--as', 'user', '--query', '项目', '--page-size', '10', '--format', 'json']);
+  });
+
+  it('downloads a message image as the owner into a scratch directory, returns it as base64 and leaves nothing behind', async () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+    let scratch = '';
+    const t = channel((args, cwd) => {
+      scratch = cwd ?? '';
+      writeFileSync(join(cwd ?? '', `${args[args.indexOf('--output') + 1] ?? 'x'}.png`), png);
+      return ok({});
+    });
+    expect(await t.instance.downloadImage({ messageId: 'om_1', imageKey: 'img_v3_test_a', signal })).toEqual({ mimeType: 'image/png', data: png.toString('base64') });
+    expect(t.calls[0]).toEqual(['im', '+messages-resources-download', '--as', 'user', '--message-id', 'om_1', '--file-key', 'img_v3_test_a', '--type', 'image', '--output', 'image', '--format', 'json']);
+    expect(scratch).not.toBe('');
+    expect(existsSync(scratch)).toBe(false);
+  });
+
+  it('refuses images that are too large, not images, or asked for with odd keys', async () => {
+    const big = channel((args, cwd) => { writeFileSync(join(cwd ?? '', 'image.jpg'), Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(6 * 1024 * 1024)])); return ok({}); });
+    await expect(big.instance.downloadImage({ messageId: 'om_1', imageKey: 'img_v3_test_a', signal })).rejects.toThrow(/too large/u);
+    const html = channel((args, cwd) => { writeFileSync(join(cwd ?? '', 'image'), '<html>'); return ok({}); });
+    await expect(html.instance.downloadImage({ messageId: 'om_1', imageKey: 'img_v3_test_a', signal })).rejects.toThrow(/not an image/u);
+    const odd = channel(() => ok({}));
+    await expect(odd.instance.downloadImage({ messageId: 'om_1', imageKey: '../../etc/passwd', signal })).rejects.toThrow(/invalid/u);
+    expect(odd.calls).toEqual([]);
   });
 
   it('sends owner cards from the bot to the owner', async () => {

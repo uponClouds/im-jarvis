@@ -1,3 +1,6 @@
+import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DeliveryRejectedError } from '@im-jarvis/kernel';
 import type { CardAction, Channel, ChannelEvent, Message, OwnerCard } from '@im-jarvis/kernel';
 import { renderOwnerCard, renderReplyCard, parseButtonName } from './cards.ts';
@@ -125,6 +128,18 @@ function messageIdOf(data: Record<string, unknown>): string {
   const id = data.message_id;
   if (typeof id !== 'string' || id.length === 0) throw new Error('lark send response has no message_id');
   return id;
+}
+
+/** Images larger than this stay a [图片] placeholder. */
+const maxImageBytes = 5 * 1024 * 1024;
+
+/** The image type from its first bytes; null for anything that is not PNG, JPEG, GIF or WebP. */
+function imageMimeType(bytes: Buffer): string | null {
+  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  if (bytes.length >= 6 && (bytes.subarray(0, 6).toString('latin1') === 'GIF87a' || bytes.subarray(0, 6).toString('latin1') === 'GIF89a')) return 'image/gif';
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString('latin1') === 'RIFF' && bytes.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp';
+  return null;
 }
 
 const defaultSleep = async (ms: number, signal: AbortSignal) =>
@@ -775,6 +790,33 @@ export class LarkChannel implements Channel {
 
   async history(input: { conversationId: string; sinceMs: number; signal: AbortSignal }) {
     return await this.#history(input.conversationId, input.sinceMs, this.#o.now(), input.signal);
+  }
+
+  /**
+   * One image of a message, as the owner, for the brain to look at. lark-cli
+   * writes it into a scratch directory (one of its allowed roots is the working
+   * directory), which is removed right after; nothing is kept on disk.
+   */
+  async downloadImage(input: { messageId: string; imageKey: string; signal: AbortSignal }): Promise<{ mimeType: string; data: string }> {
+    if (!/^om_[A-Za-z0-9_-]{1,200}$/u.test(input.messageId) || !/^img_[A-Za-z0-9_-]{1,200}$/u.test(input.imageKey)) throw new Error('invalid image reference');
+    const scratch = await mkdtemp(join(tmpdir(), 'jarvis-image-'));
+    try {
+      await this.#o.cli.call(
+        ['im', '+messages-resources-download', '--as', 'user', '--message-id', input.messageId, '--file-key', input.imageKey, '--type', 'image', '--output', 'image', '--format', 'json'],
+        input.signal,
+        { cwd: scratch },
+      );
+      const [name] = (await readdir(scratch)).filter((entry) => entry.startsWith('image'));
+      if (name === undefined) throw new Error('image download wrote nothing');
+      const path = join(scratch, name);
+      if ((await stat(path)).size > maxImageBytes) throw new Error('image too large');
+      const bytes = await readFile(path);
+      const mimeType = imageMimeType(bytes);
+      if (mimeType === null) throw new Error('downloaded file is not an image');
+      return { mimeType, data: bytes.toString('base64') };
+    } finally {
+      await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 
   /** Group chats the owner can see whose name matches, as the owner (for watching one). */

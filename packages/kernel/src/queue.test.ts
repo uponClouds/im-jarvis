@@ -83,4 +83,15 @@ describe('KeyedRunner', () => {
     await runner.idle();
     expect(started).toEqual(['bg1', 'x', 'bg2']);
   });
+
+  it('says whether it is busy', async () => {
+    let release: () => void = () => {};
+    const runner = new KeyedRunner(1, async () => { await new Promise<void>((resolve) => { release = resolve; }); }, () => {});
+    expect(runner.busy).toBe(false);
+    runner.request('a');
+    expect(runner.busy).toBe(true);
+    release();
+    await runner.idle();
+    expect(runner.busy).toBe(false);
+  });
 });

@@ -50,6 +50,7 @@ import type {
   TicketContext,
   Worker,
   WorkerApprovalRequest,
+  BrainImage,
 } from './types.ts';
 
 export interface WatchedConversation {
@@ -296,7 +297,11 @@ export class Engine {
       await this.#runner.idle();
       if (options.workers === false) return;
       const pending = [...this.#workerRuns.values()].map((run) => run.done);
-      if (pending.length === 0) return;
+      // A worker that just finished may already have queued its re-think: check the runner again.
+      if (pending.length === 0) {
+        if (this.#runner.busy) continue;
+        return;
+      }
       await Promise.all(pending);
     }
   }
@@ -820,6 +825,7 @@ export class Engine {
             .map((run) => `${formatLocalTime(run.createdAt, this.#timeZone)} ${run.summary ?? ''}`),
         })),
         ...(ruleRun === null || firing === null ? {} : { rule: { text: firing.text, trigger: describeTrigger(firing.trigger), event: ruleRun.event ?? '' } }),
+        ...await this.#imagesOf(requests, context.refs),
         contextIncomplete: context.contextIncomplete,
         capabilities,
         signal,
@@ -1639,6 +1645,7 @@ export class Engine {
         ...(topic === null ? {} : { topic: { name: topic.name, facts: store.topicFacts(topic.id).map((fact) => fact.text) } }),
         ...(session.length === 0 ? {} : { session }),
         ...(task.events.length === 0 ? {} : { events: task.events }),
+        ...await this.#imagesOf(requests, context.refs),
         record: (entry: string) => {
           const log = [...entry.trim()].slice(0, 3_000).join('');
           if (log.length > 0) store.updateTask(task.id, { log }, this.#d.now());
@@ -2542,6 +2549,31 @@ export class Engine {
     } catch (error) {
       this.#d.log.warn('ack.remove_failed', { error: String(error) });
     }
+  }
+
+  /**
+   * The images of the messages a round handles, for the brain to look at: in
+   * order, at most three, each tied to its message's ref. One that cannot be
+   * fetched is skipped (the brain still sees its [图片] placeholder).
+   */
+  async #imagesOf(messages: readonly Message[], refs: ReadonlyMap<string, string>): Promise<{ images?: BrainImage[] }> {
+    const download = this.#d.channel.downloadImage?.bind(this.#d.channel);
+    if (download === undefined) return {};
+    const images: BrainImage[] = [];
+    for (const message of messages) {
+      const ref = refs.get(message.id);
+      if (ref === undefined || message.recalled) continue;
+      for (const imageKey of message.images ?? []) {
+        if (images.length >= 3) return { images };
+        try {
+          const image = await download({ messageId: message.id, imageKey, signal: this.#abort.signal });
+          images.push({ ref, ...image });
+        } catch (error) {
+          this.#d.log.warn('image.download_failed', { error: String(error instanceof Error ? error.message : error) });
+        }
+      }
+    }
+    return images.length === 0 ? {} : { images };
   }
 
   /** Records a condition the brain wants to wait for, if it can be checked and its target is allowed. */

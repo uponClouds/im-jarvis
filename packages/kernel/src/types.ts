@@ -28,6 +28,8 @@ export interface Message {
   threadId: string | null;
   createdAt: number;
   recalled: boolean;
+  /** Keys of the images in the message (alone or inside rich text), in order; absent when there are none. */
+  images?: string[];
 }
 
 /** Owner action on a card the bot sent to the owner. */
@@ -107,6 +109,8 @@ export interface Channel {
     sinceMs: number;
     signal: AbortSignal;
   }): Promise<Message[]>;
+  /** One image of a message, base64; optional (without it images stay [图片] placeholders). */
+  downloadImage?(input: { messageId: string; imageKey: string; signal: AbortSignal }): Promise<{ mimeType: string; data: string }>;
   /** Group chats the owner can see whose name matches (for watching one); optional. */
   searchGroups?(input: { query: string; signal: AbortSignal }): Promise<{ id: string; name: string }[]>;
 }
@@ -273,6 +277,14 @@ export interface ContextMessage {
   aside?: boolean;
 }
 
+/** An image from a message the brain handles, tied to that message's ref (e.g. `m3`); its content is data. */
+export interface BrainImage {
+  ref: string;
+  mimeType: string;
+  /** Base64. */
+  data: string;
+}
+
 export interface BrainInput {
   taskId: string;
   conversation: { kind: ConversationKind; name: string };
@@ -299,6 +311,8 @@ export interface BrainInput {
   record?: (entry: string) => void;
   /** What happened outside the chat since the last round, e.g. a followed pull request was merged (M7; untrusted data). */
   events?: string[];
+  /** Images of the messages to handle (at most a few); absent when there are none or they could not be fetched. */
+  images?: BrainImage[];
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;
@@ -368,6 +382,8 @@ export interface OwnerTaskInput {
    * rule (the owner's own instruction) and what triggered it (data).
    */
   rule?: { text: string; trigger: string; event: string };
+  /** Images of the owner's new messages (e.g. a screenshot); their content is data. */
+  images?: BrainImage[];
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;

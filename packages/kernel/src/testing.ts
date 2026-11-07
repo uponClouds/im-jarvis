@@ -93,6 +93,9 @@ export class FakeChannel implements Channel {
     return this.historyMessages.filter((m) => m.conversationId === input.conversationId && m.createdAt >= input.sinceMs);
   }
 
+  /** Set in a test to make images downloadable. */
+  downloadImage?: (input: { messageId: string; imageKey: string; signal: AbortSignal }) => Promise<{ mimeType: string; data: string }>;
+
   /** Group chats `searchGroups` can find, by name. */
   groups: { id: string; name: string }[] = [];
 

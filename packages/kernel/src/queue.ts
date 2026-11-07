@@ -46,6 +46,11 @@ export class KeyedRunner {
     return this.#waiting.length > 0 && background < backgroundLimit ? 0 : -1;
   }
 
+  /** True while a job runs or waits. */
+  get busy(): boolean {
+    return this.#running.size > 0 || this.#waiting.length > 0;
+  }
+
   /** Resolves when nothing is running or waiting. */
   async idle(): Promise<void> {
     if (this.#running.size === 0 && this.#waiting.length === 0) return;

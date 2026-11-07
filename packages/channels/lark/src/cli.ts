@@ -14,7 +14,7 @@ export class LarkTransportError extends Error {
 export type Exec = (
   file: string,
   args: readonly string[],
-  options: { env: NodeJS.ProcessEnv; timeout: number; maxBuffer: number; signal: AbortSignal },
+  options: { env: NodeJS.ProcessEnv; timeout: number; maxBuffer: number; signal: AbortSignal; cwd?: string },
 ) => Promise<{ stdout: string; stderr?: string; failed: boolean; reason: string }>;
 
 export type Spawn = (
@@ -149,13 +149,14 @@ export class LarkCli {
   }
 
   /** Runs a command and returns `data` from `{ ok: true, data }`. */
-  async call(args: readonly string[], signal: AbortSignal): Promise<Record<string, unknown>> {
+  async call(args: readonly string[], signal: AbortSignal, options: { cwd?: string } = {}): Promise<Record<string, unknown>> {
     const exec = this.#options.exec ?? nodeExec;
     const result = await exec(this.#options.path, this.#withProfile(args), {
       env: this.#env,
       timeout: this.#options.timeoutMs ?? 30_000,
       maxBuffer: 16 * 1024 * 1024,
       signal,
+      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
     });
     let parsed: unknown;
     try {

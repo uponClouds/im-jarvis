@@ -254,6 +254,36 @@ describe('PiBrain', () => {
     await expect(brain.run(input())).resolves.toMatchObject({ ticket: { wait: { kind: 'http_ok', url: 'https://status.example.com/health', hours: 24 } } });
   });
 
+  it('sends message images with the prompt when the model can see them, and says so when it cannot', async () => {
+    const { faux, brain } = harness();
+    let seen = '';
+    faux.setResponses([
+      (context) => {
+        seen = JSON.stringify(context.messages);
+        return fauxAssistantMessage([fauxToolCall('ignore', { summary: 's' })], { stopReason: 'toolUse' });
+      },
+    ]);
+    const images = [{ ref: 'm1', mimeType: 'image/png', data: 'aW1hZ2UtYQ==' }, { ref: 'm1', mimeType: 'image/jpeg', data: 'aW1hZ2UtYg==' }];
+    await brain.run({ ...input(), images });
+    expect(seen).toContain('"type":"image"');
+    expect(seen).toContain('aW1hZ2UtYQ==');
+    expect(seen).toContain('第 1 张：m1');
+    expect(seen).toContain('第 2 张：m1');
+
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const textOnly = new PiBrain({ model: { ...faux.getModel(), input: ['text'] }, streamFn: models.streamSimple.bind(models), maxTurns: 3 });
+    faux.setResponses([
+      (context) => {
+        seen = JSON.stringify(context.messages);
+        return fauxAssistantMessage([fauxToolCall('ignore', { summary: 's' })], { stopReason: 'toolUse' });
+      },
+    ]);
+    await textOnly.run({ ...input(), images });
+    expect(seen).not.toContain('"type":"image"');
+    expect(seen).toContain('当前模型看不了图片');
+  });
+
   it('shows outside events as data in the prompt', async () => {
     const { faux, brain } = harness();
     let request = '';

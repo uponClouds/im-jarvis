@@ -305,6 +305,9 @@ dsh-superagent 的领域模型，按个人助手收窄。
   plist 只含白名单环境变量，模型密钥在运行时从钥匙串补齐（`service.keychain_env`），不落盘。`jarvis health`
   独立进程、零 token：依据单实例锁、每次 tick 写入的心跳 `jarvis.tick_at`、卡在 `working` / `open` 的任务与审计
   中的最近投递 / 工具调用时间判定 ok / stalled / lost，状态变化时经 Lark 通知主人。
+- **图片**：消息只在状态库里记图片 key（`messages.images`）。处理一轮时 Kernel 经渠道的 `downloadImage`（主人身份）取这一轮
+  消息里的图片（每轮最多 3 张、单张 ≤5 MB，按文件头识别 PNG / JPEG / GIF / WebP），只在临时目录里落地、读完即删；
+  模型支持图片输入时随提示词一起发送，并标明每张属于哪条消息、内容是数据。图片与消息正文一样不进日志与审计。
 - **增减监听会话**：主人在 Bot 私聊里经 `watch_group` / `unwatch_conversation` 提出，Kernel 按群名搜索（主人身份）
   后发卡片，主人在卡片上选定（R2 来源一）才由 app 侧的 `ConfigEditor` 写入配置文件（保留注释，写前校验），再经热加载
   生效。Bot 私聊里的话本身只到 L1，不直接改监听范围。

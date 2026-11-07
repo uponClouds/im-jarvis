@@ -5,7 +5,7 @@ import { capabilityToolName } from '@im-jarvis/kernel';
 import type { Brain, BrainDecision, BrainInput, CapabilityDescriptor, CapabilitySession, OwnerDecision, OwnerTaskInput, RiskLevel, RouteDecision, RouteInput, TicketUpdate, WaitSpec } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 import type { Static } from 'typebox';
-import { ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
+import { imagesNote, ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
 
 export { ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
 
@@ -337,7 +337,8 @@ export class PiBrain implements Brain {
       ...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities)),
     ];
 
-    const transcript = await this.#runAgent(input.taskId, systemPrompt(input.owner, this.#options.ownerProfile ?? ''), userPrompt(input), tools, input.signal, () => decision !== null);
+    const canSee = this.#canSeeImages;
+    const transcript = await this.#runAgent(input.taskId, systemPrompt(input.owner, this.#options.ownerProfile ?? ''), `${userPrompt(input)}${imagesNote(input.images, canSee)}`, tools, input.signal, () => decision !== null, canSee ? input.images ?? [] : []);
     // Assigned inside tool callbacks, which flow analysis does not see.
     const made = decision as BrainDecision | null;
     if (made === null) throw new Error('brain made no decision');
@@ -406,13 +407,27 @@ export class PiBrain implements Brain {
       tool('ignore', (args) => decide({ kind: 'ignore', summary: args.summary })),
     ].filter((candidate) => input.rule === undefined || ruleTools.has(candidate.name));
     tools.push(...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities)));
-    await this.#runAgent(input.taskId, ownerSystemPrompt(input.owner, this.#options.ownerProfile ?? ''), ownerUserPrompt(input), tools, input.signal, () => decision !== null);
+    const canSee = this.#canSeeImages;
+    await this.#runAgent(input.taskId, ownerSystemPrompt(input.owner, this.#options.ownerProfile ?? ''), `${ownerUserPrompt(input)}${imagesNote(input.images, canSee)}`, tools, input.signal, () => decision !== null, canSee ? input.images ?? [] : []);
     if (decision === null) throw new Error('brain made no decision');
     return decision;
   }
 
   /** One agent run until a decision tool fires, the turn budget runs out, or time is up. */
-  async #runAgent(taskId: string, system: string, prompt: string, tools: AgentTool[], signal: AbortSignal, decided: () => boolean): Promise<readonly unknown[]> {
+  /** Whether the brain model accepts images (e.g. deepseek-flash); otherwise they stay [图片] placeholders. */
+  get #canSeeImages(): boolean {
+    return this.#options.model.input.includes('image');
+  }
+
+  async #runAgent(
+    taskId: string,
+    system: string,
+    prompt: string,
+    tools: AgentTool[],
+    signal: AbortSignal,
+    decided: () => boolean,
+    images: readonly { mimeType: string; data: string }[] = [],
+  ): Promise<readonly unknown[]> {
     const maxTurns = this.#options.maxTurns ?? 6;
     let turns = 0;
     const agent = new Agent({
@@ -437,7 +452,8 @@ export class PiBrain implements Brain {
     signal.addEventListener('abort', stop, { once: true });
     timeout.addEventListener('abort', stop, { once: true });
     try {
-      await agent.prompt(prompt);
+      if (images.length === 0) await agent.prompt(prompt);
+      else await agent.prompt(prompt, images.map((image) => ({ type: 'image' as const, data: image.data, mimeType: image.mimeType })));
     } finally {
       signal.removeEventListener('abort', stop);
       timeout.removeEventListener('abort', stop);

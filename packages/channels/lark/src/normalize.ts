@@ -44,6 +44,7 @@ function postText(content: unknown): string | null {
     const line = row.map((element: unknown) => {
       if (!isRecord(element)) return '';
       if (element.tag === 'at') return `@${nonempty(element.user_name) ?? '成员'}`;
+      if (element.tag === 'img') return '[图片]';
       return ['text', 'md', 'a', 'code_block'].includes(String(element.tag)) && typeof element.text === 'string' ? element.text : '';
     }).join('');
     if (line.length > 0) lines.push(line);
@@ -172,6 +173,27 @@ export function cardText(content: unknown): string {
   return lines.join('\n').slice(0, maxText);
 }
 
+const imageKeyPattern = /^img_[A-Za-z0-9_-]{1,200}$/u;
+
+/** Image keys of an image message or of the images inside a rich text post, in order (at most 10). */
+function imageKeys(type: string, raw: Record<string, unknown>): string[] {
+  const content = decodedContent(raw);
+  if (!isRecord(content)) return [];
+  const keys: string[] = [];
+  if (type === 'image' && typeof content.image_key === 'string') keys.push(content.image_key);
+  if (type === 'post') {
+    const locale = Array.isArray(content.content)
+      ? content
+      : [content.zh_cn, content.en_us, ...Object.values(content)].find((value) => isRecord(value) && Array.isArray(value.content));
+    const rows = isRecord(locale) && Array.isArray(locale.content) ? locale.content : [];
+    for (const row of rows.slice(0, 200)) {
+      if (!Array.isArray(row)) continue;
+      for (const element of row) if (isRecord(element) && element.tag === 'img' && typeof element.image_key === 'string') keys.push(element.image_key);
+    }
+  }
+  return keys.filter((key) => imageKeyPattern.test(key)).slice(0, 10);
+}
+
 function messageText(type: string, raw: Record<string, unknown>, mentions: { key: string; name?: string }[]): string | null {
   const content = decodedContent(raw);
   if (type === 'post') return postText(content);
@@ -211,6 +233,7 @@ export function normalizeMessage(raw: unknown): Message | undefined {
   const mentions: Mention[] = keyed.map(({ id: mentionId, name }) => (name === undefined ? { id: mentionId } : { id: mentionId, name }));
   const senderType = nonempty(raw.sender.sender_type);
   const recalled = raw.deleted === true;
+  const images = recalled ? [] : imageKeys(type, raw);
   return {
     id,
     conversationId,
@@ -223,6 +246,7 @@ export function normalizeMessage(raw: unknown): Message | undefined {
     threadId: nonempty(raw.thread_id) ?? null,
     createdAt,
     recalled,
+    ...(images.length === 0 ? {} : { images }),
   };
 }
 

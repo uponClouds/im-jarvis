@@ -153,4 +153,15 @@ describe('Store', () => {
     expect(store.lastAuditAt(['reply.sent'])).toBe(9);
     expect(store.lastAuditAt(['capability.executed', 'other'])).toBe(7);
   });
+
+  it('keeps a message\'s image keys, and drops them when it is recalled', () => {
+    const store = Store.open(':memory:');
+    const base = { id: 'om_i', conversationId: 'oc_test_dm', senderId: 'ou_test_a', senderIsBot: false, text: '[图片]', mentions: [], parentId: null, rootId: null, threadId: null, createdAt: 1, recalled: false };
+    store.upsertMessage({ ...base, images: ['img_v3_test_a'] }, 1);
+    expect(store.getMessage('om_i')?.images).toEqual(['img_v3_test_a']);
+    store.upsertMessage({ ...base, id: 'om_t', text: '没有图' }, 1);
+    expect(store.getMessage('om_t')).not.toHaveProperty('images');
+    store.upsertMessage({ ...base, recalled: true, images: ['img_v3_test_a'] }, 2);
+    expect(store.getMessage('om_i')).not.toHaveProperty('images');
+  });
 });

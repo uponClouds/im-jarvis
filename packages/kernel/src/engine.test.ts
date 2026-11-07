@@ -334,6 +334,30 @@ describe('Engine tickets', () => {
     expect(t.store.getSetting('jarvis.tick_at')).toBe('10000');
   });
 
+  it('shows the brain the images of the messages it handles, at most three a round, skipping ones that fail to download', async () => {
+    const t = setup([ignoreDecision()]);
+    const asked: string[] = [];
+    t.channel.downloadImage = async (input) => {
+      asked.push(input.imageKey);
+      if (input.imageKey === 'img_v3_test_broken') throw new Error('gone');
+      return { mimeType: 'image/png', data: `data-${input.imageKey}` };
+    };
+    // Both arrive before the round starts, so one round handles them together.
+    t.store.upsertMessage(makeMessage({ id: 'om_1', conversationId: dm, text: '看下这个报错 [图片]', images: ['img_v3_test_a', 'img_v3_test_broken'], createdAt: 10_000 }), 10_000, true);
+    t.store.upsertMessage(makeMessage({ id: 'om_2', conversationId: dm, text: '[图片][图片][图片]', images: ['img_v3_test_b', 'img_v3_test_c', 'img_v3_test_d'], createdAt: 10_000 }), 10_000, true);
+    t.engine.schedule();
+    await t.engine.idle({ workers: false });
+    const input = t.brain.inputs[0];
+    const refs = new Map((input?.requests ?? []).map((request) => [request.text, request.ref]));
+    expect(input?.images).toEqual([
+      { ref: refs.get('看下这个报错 [图片]'), mimeType: 'image/png', data: 'data-img_v3_test_a' },
+      { ref: refs.get('[图片][图片][图片]'), mimeType: 'image/png', data: 'data-img_v3_test_b' },
+      { ref: refs.get('[图片][图片][图片]'), mimeType: 'image/png', data: 'data-img_v3_test_c' },
+    ]);
+    expect(asked).toEqual(['img_v3_test_a', 'img_v3_test_broken', 'img_v3_test_b', 'img_v3_test_c']);
+    expect(JSON.stringify(t.store.auditLog())).not.toContain('data-img');
+  });
+
   it('ends tickets idle for three days', async () => {
     const t = setup([ignoreDecision()]);
     await t.receive('om_1', { text: '在吗' });

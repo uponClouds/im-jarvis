@@ -18,6 +18,8 @@ export interface BuiltContext {
   history: ContextMessage[];
   requests: ContextMessage[];
   contextIncomplete: boolean;
+  /** Message ID → its ref in this context (e.g. `m3`). */
+  refs: ReadonlyMap<string, string>;
 }
 
 /**
@@ -112,5 +114,6 @@ export function buildContext(input: {
     history: ordered.slice(0, keptHistory.length).map(toContext),
     requests: ordered.slice(keptHistory.length).map(toContext),
     contextIncomplete: incomplete,
+    refs,
   };
 }

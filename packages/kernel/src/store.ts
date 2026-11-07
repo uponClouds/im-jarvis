@@ -306,6 +306,9 @@ const migrations: readonly string[] = [
   );
   CREATE INDEX rule_runs_state ON rule_runs (state, created_at);
   `,
+  `
+  ALTER TABLE messages ADD COLUMN images TEXT;
+  `,
 ];
 
 export interface RuleRecord {
@@ -554,6 +557,7 @@ function toMessage(row: Row): Message {
     threadId: strOrNull(row, 'thread_id'),
     createdAt: num(row, 'created_at'),
     recalled: num(row, 'recalled') === 1,
+    ...(strOrNull(row, 'images') === null ? {} : { images: JSON.parse(strOrNull(row, 'images') ?? '[]') as string[] }),
   };
 }
 
@@ -727,11 +731,12 @@ export class Store {
       message.createdAt,
       message.recalled ? 1 : 0,
       isRequest ? 1 : 0,
+      message.recalled || message.images === undefined || message.images.length === 0 ? null : JSON.stringify(message.images),
     ];
     if (existing === null) {
       this.#run(
         `INSERT INTO messages (conversation_id, sender_id, sender_name, sender_is_bot, text, mentions, parent_id,
-           root_id, thread_id, created_at, recalled, is_request, id, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           root_id, thread_id, created_at, recalled, is_request, images, id, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ...values,
         message.id,
         receivedAt,
@@ -743,7 +748,7 @@ export class Store {
     }
     this.#run(
       `UPDATE messages SET conversation_id = ?, sender_id = ?, sender_name = ?, sender_is_bot = ?, text = ?, mentions = ?,
-         parent_id = ?, root_id = ?, thread_id = ?, created_at = ?, recalled = ?, is_request = ? WHERE id = ?`,
+         parent_id = ?, root_id = ?, thread_id = ?, created_at = ?, recalled = ?, is_request = ?, images = ? WHERE id = ?`,
       ...values,
       message.id,
     );
