@@ -833,6 +833,17 @@ describe('LarkChannel', () => {
     expect(attempts).toBe(1);
   });
 
+  it('searches the owner\'s visible group chats by name, as the owner, keeping live ones', async () => {
+    const t = channel(() => ok({ items: [
+      { chat_id: 'oc_test_p1', name: '项目一群', chat_status: 'normal' },
+      { chat_id: 'oc_test_old', name: '项目旧群', chat_status: 'dissolved' },
+      { chat_id: '', name: '坏数据' },
+      { chat_id: 'oc_test_p2', name: '项目二群' },
+    ] }));
+    expect(await t.instance.searchGroups({ query: '项目', signal })).toEqual([{ id: 'oc_test_p1', name: '项目一群' }, { id: 'oc_test_p2', name: '项目二群' }]);
+    expect(t.calls[0]).toEqual(['im', '+chat-search', '--as', 'user', '--query', '项目', '--page-size', '10', '--format', 'json']);
+  });
+
   it('sends owner cards from the bot to the owner', async () => {
     const t = channel(() => ok({ message_id: 'om_c' }));
     await t.instance.sendOwnerCard({ card: { title: 't', tone: 'info', sections: [], buttons: [] }, idempotencyKey: 'k', signal });

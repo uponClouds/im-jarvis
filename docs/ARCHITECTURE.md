@@ -305,6 +305,9 @@ dsh-superagent 的领域模型，按个人助手收窄。
   plist 只含白名单环境变量，模型密钥在运行时从钥匙串补齐（`service.keychain_env`），不落盘。`jarvis health`
   独立进程、零 token：依据单实例锁、每次 tick 写入的心跳 `jarvis.tick_at`、卡在 `working` / `open` 的任务与审计
   中的最近投递 / 工具调用时间判定 ok / stalled / lost，状态变化时经 Lark 通知主人。
+- **增减监听会话**：主人在 Bot 私聊里经 `watch_group` / `unwatch_conversation` 提出，Kernel 按群名搜索（主人身份）
+  后发卡片，主人在卡片上选定（R2 来源一）才由 app 侧的 `ConfigEditor` 写入配置文件（保留注释，写前校验），再经热加载
+  生效。Bot 私聊里的话本身只到 L1，不直接改监听范围。
 - **回放评测（M7）**：`jarvis replay <数据集>` 把合成用例逐个灌进全新的内存状态库与真实 Kernel（假渠道，不外发），
   统计唤醒判定（零 token）、大脑决策与路由（调用配置的模型）的准确率；`docs/replay/sample.yaml` 也是 Kernel 唤醒
   规则的回归测试。

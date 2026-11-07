@@ -776,4 +776,18 @@ export class LarkChannel implements Channel {
   async history(input: { conversationId: string; sinceMs: number; signal: AbortSignal }) {
     return await this.#history(input.conversationId, input.sinceMs, this.#o.now(), input.signal);
   }
+
+  /** Group chats the owner can see whose name matches, as the owner (for watching one). */
+  async searchGroups(input: { query: string; signal: AbortSignal }) {
+    const data = await this.#o.cli.call(
+      ['im', '+chat-search', '--as', 'user', '--query', [...input.query].slice(0, 64).join(''), '--page-size', '10', '--format', 'json'],
+      input.signal,
+    );
+    const items = Array.isArray(data.items) ? data.items : Array.isArray(data.chats) ? data.chats : [];
+    return items.flatMap((item) => {
+      if (!isRecord(item) || typeof item.chat_id !== 'string' || item.chat_id.length === 0) return [];
+      if (typeof item.chat_status === 'string' && item.chat_status !== 'normal') return [];
+      return [{ id: item.chat_id, name: typeof item.name === 'string' && item.name.trim() !== '' ? item.name.trim() : '群聊' }];
+    });
+  }
 }

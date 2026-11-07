@@ -131,6 +131,17 @@ export interface Logger {
   error(event: string, data?: Record<string, unknown>): void;
 }
 
+/** Edits the owner's config file on the owner's card approval; the hot reload applies them. */
+export interface ConfigEditor {
+  addConversation(entry: { id: string; kind: 'group'; name: string }): Promise<void>;
+  removeConversation(id: string): Promise<void>;
+}
+
+/** A watch card waiting for the owner, stored by its card message ID. */
+type WatchCardData =
+  | { action: 'add'; nonce: string; candidates: { id: string; name: string }[]; card: OwnerCard }
+  | { action: 'remove'; nonce: string; target: { id: string; name: string }; card: OwnerCard };
+
 export interface EngineDeps {
   store: Store;
   channel: Channel;
@@ -141,6 +152,8 @@ export interface EngineDeps {
   github?: GitHubWatch;
   /** HTTP checks for condition waits on allowlisted URLs. */
   http?: HttpProbe;
+  /** Writes watched conversations into the config file (owner-approved); absent: the owner edits it by hand. */
+  configEditor?: ConfigEditor;
   config: EngineConfig;
   now: () => number;
   newId: () => string;
@@ -985,6 +998,89 @@ export class Engine {
         await this.#answerOwner(task, requests, `已发确认卡片：把规则「${rule.text}」升级为${ruleModeLabels[decision.mode]}模式。`, 'rule_mode_proposed');
         return;
       }
+      case 'watch_group': {
+        const editor = this.#d.configEditor;
+        const query = [...decision.query.trim()].slice(0, 64).join('');
+        if (editor === undefined || this.#d.channel.searchGroups === undefined) {
+          await this.#answerOwner(task, requests, '这里没法直接改监听范围：请在配置文件的 conversations 里加上这个群的 ID（保存后自动生效）。', 'watch_unavailable');
+          return;
+        }
+        if (query.length === 0) {
+          await this.#answerOwner(task, requests, '要监听哪个群？告诉我群名里的关键词。', 'watch_refused');
+          return;
+        }
+        let found: { id: string; name: string }[];
+        try {
+          found = await this.#d.channel.searchGroups({ query, signal: this.#abort.signal });
+        } catch (error) {
+          this.#d.log.warn('watch.search_failed', { error: String(error) });
+          await this.#answerOwner(task, requests, '搜索群聊失败，请稍后再试，或直接在配置文件里加上群 ID。', 'watch_search_failed');
+          return;
+        }
+        const candidates = found.filter((candidate) => !config.conversations.has(candidate.id)).slice(0, 4);
+        if (candidates.length === 0) {
+          const already = found.find((candidate) => config.conversations.has(candidate.id));
+          await this.#answerOwner(task, requests, already === undefined ? `没有找到名字里有「${query}」、你能看到的群。` : `「${already.name}」已在监听。`, 'watch_none');
+          return;
+        }
+        const nonce = this.#d.newId();
+        const card: OwnerCard = {
+          title: '开始监听群聊？',
+          tone: 'warning',
+          sections: [
+            { label: '找到的群', text: candidates.map((candidate, index) => `${index + 1}. ${candidate.name}（${candidate.id}）`).join('\n') },
+            { text: '开始后，Jarvis 会读取这个群里找你的消息（@ 你、提到你、回复你等），按当前模式处理（ask 模式下回复都要你审批），并写入你的配置文件。' },
+          ],
+          buttons: [
+            ...candidates.map((candidate, index) => ({
+              label: `监听「${[...candidate.name].slice(0, 12).join('')}」`,
+              style: index === 0 ? 'primary' as const : 'default' as const,
+              value: { verb: 'approve', nonce, option: String(index) },
+            })),
+            { label: '不要', style: 'default', value: { verb: 'reject', nonce } },
+          ],
+          footnote: '只有你点的那个群会被加入。',
+        };
+        if (!await this.#sendWatchCard({ action: 'add', nonce, candidates, card })) {
+          await this.#answerOwner(task, requests, '确认卡片没有发出去，请稍后再试。', 'watch_card_failed');
+          return;
+        }
+        store.audit('conversation.watch_proposed', task.id, { candidates: candidates.length }, this.#d.now());
+        await this.#answerOwner(task, requests, `找到 ${candidates.length} 个群，请在卡片上确认要监听哪一个。`, 'watch_proposed');
+        return;
+      }
+      case 'unwatch_conversation': {
+        if (this.#d.configEditor === undefined) {
+          await this.#answerOwner(task, requests, '这里没法直接改监听范围：请在配置文件的 conversations 里删掉这个会话（保存后自动生效）。', 'watch_unavailable');
+          return;
+        }
+        const entries = [...config.conversations.entries()].map(([id, conversation]) => ({ id, name: conversation.name, kind: conversation.kind }));
+        const found = findConversation(entries, decision.conversation);
+        if (!found.ok) {
+          await this.#answerOwner(task, requests, `没有停止：${found.reason}。`, 'unwatch_unknown');
+          return;
+        }
+        const nonce = this.#d.newId();
+        const target = { id: found.entry.id, name: found.entry.name };
+        const card: OwnerCard = {
+          title: '停止监听？',
+          tone: 'warning',
+          sections: [
+            { label: '会话', text: `${target.name}（${target.id}）` },
+            { text: '停止后 Jarvis 不再读取这里的消息；已有的工单和记录不受影响。会从你的配置文件里移除。' },
+          ],
+          buttons: [
+            { label: '停止监听', style: 'danger', value: { verb: 'approve', nonce } },
+            { label: '不要', style: 'default', value: { verb: 'reject', nonce } },
+          ],
+        };
+        if (!await this.#sendWatchCard({ action: 'remove', nonce, target, card })) {
+          await this.#answerOwner(task, requests, '确认卡片没有发出去，请稍后再试。', 'watch_card_failed');
+          return;
+        }
+        await this.#answerOwner(task, requests, `已发确认卡片：停止监听「${target.name}」。`, 'unwatch_proposed');
+        return;
+      }
       case 'delete_rule': {
         const rule = store.getRule(decision.ruleId);
         if (rule === null || !store.deleteRule(rule.id)) {
@@ -995,6 +1091,58 @@ export class Engine {
         await this.#answerOwner(task, requests, `已删除规则「${rule.text}」。`, 'rule_deleted');
         return;
       }
+    }
+  }
+
+  async #sendWatchCard(data: WatchCardData): Promise<boolean> {
+    try {
+      const sent = await this.#d.channel.sendOwnerCard({ card: data.card, idempotencyKey: data.nonce, signal: this.#abort.signal });
+      this.#d.store.setSetting(`watch.card.${sent.messageId}`, JSON.stringify(data));
+      return true;
+    } catch (error) {
+      this.#d.log.error('watch.card_failed', { error: String(error) });
+      return false;
+    }
+  }
+
+  /** The owner's answer on a watch card: only the owner, only with the card's nonce (R2); then the config file changes. */
+  async #handleWatchCard(action: CardAction, saved: WatchCardData): Promise<void> {
+    const { store, config } = this.#d;
+    const now = this.#d.now();
+    const verb = action.value.verb;
+    if (action.operatorId !== config.owner.id || action.value.nonce !== saved.nonce || (verb !== 'approve' && verb !== 'reject')) {
+      store.audit('card.rejected', null, { reason: action.operatorId !== config.owner.id ? 'not_owner' : 'binding_mismatch', card: 'watch' }, now);
+      return;
+    }
+    store.setSetting(`watch.card.${action.cardMessageId}`, '');
+    let footnote = '不要';
+    let tone: OwnerCard['tone'] = 'neutral';
+    const editor = this.#d.configEditor;
+    if (verb === 'approve' && editor !== undefined) {
+      try {
+        if (saved.action === 'add') {
+          const chosen = saved.candidates[Number(action.value.option ?? '0')];
+          if (chosen === undefined) throw new Error('没有这个选项');
+          await editor.addConversation({ id: chosen.id, kind: 'group', name: chosen.name });
+          store.audit('conversation.watched', null, { conversation: chosen.id }, now);
+          footnote = `已加入监听：${chosen.name}，几秒内生效`;
+        } else {
+          await editor.removeConversation(saved.target.id);
+          store.audit('conversation.unwatched', null, { conversation: saved.target.id }, now);
+          footnote = `已停止监听：${saved.target.name}，几秒内生效`;
+        }
+        tone = 'success';
+      } catch (error) {
+        const reason = String(error instanceof Error ? error.message : error);
+        store.audit('conversation.watch_failed', null, { action: saved.action }, now);
+        footnote = `没有修改配置：${[...reason].slice(0, 100).join('')}`;
+        tone = 'danger';
+      }
+    }
+    try {
+      await this.#d.channel.updateOwnerCard({ messageId: action.cardMessageId, card: { ...saved.card, buttons: [], tone, footnote }, signal: this.#abort.signal });
+    } catch (error) {
+      this.#d.log.error('watch.card_update_failed', { error: String(error) });
     }
   }
 
@@ -2015,6 +2163,11 @@ export class Engine {
       return;
     }
     if (this.#handleWorkerApproval(action)) return;
+    const watchCard = store.getSetting(`watch.card.${action.cardMessageId}`);
+    if (watchCard !== null && watchCard !== '') {
+      await this.#handleWatchCard(action, JSON.parse(watchCard) as WatchCardData);
+      return;
+    }
     const ruleCard = store.getSetting(`rule.card.${action.cardMessageId}`);
     if (ruleCard !== null && ruleCard !== '') {
       await this.#handleRuleCard(action, JSON.parse(ruleCard) as RuleCardData & { card: OwnerCard });

@@ -107,6 +107,8 @@ export interface Channel {
     sinceMs: number;
     signal: AbortSignal;
   }): Promise<Message[]>;
+  /** Group chats the owner can see whose name matches (for watching one); optional. */
+  searchGroups?(input: { query: string; signal: AbortSignal }): Promise<{ id: string; name: string }[]>;
 }
 
 /** Thrown by `Channel.reply` when the platform definitely did not deliver the message. */
@@ -389,6 +391,10 @@ export type OwnerDecision =
   /** Raising a rule's mode waits for the owner's card; lowering applies at once. */
   | { kind: 'set_rule_mode'; ruleId: string; mode: RuleMode; summary: string }
   | { kind: 'delete_rule'; ruleId: string; summary: string }
+  /** Watch a group chat found by name; the owner picks it on a card before the config file changes. */
+  | { kind: 'watch_group'; query: string; summary: string }
+  /** Stop watching a listed conversation, after the owner confirms on a card. */
+  | { kind: 'unwatch_conversation'; conversation: string; summary: string }
   | { kind: 'ignore'; summary: string };
 
 /** What the router sees: the new request and the open tickets it might belong to. */

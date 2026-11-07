@@ -92,6 +92,13 @@ export class FakeChannel implements Channel {
   async history(input: { conversationId: string; sinceMs: number }) {
     return this.historyMessages.filter((m) => m.conversationId === input.conversationId && m.createdAt >= input.sinceMs);
   }
+
+  /** Group chats `searchGroups` can find, by name. */
+  groups: { id: string; name: string }[] = [];
+
+  async searchGroups(input: { query: string }) {
+    return this.groups.filter((group) => group.name.includes(input.query));
+  }
 }
 
 /** A hub that grants nothing. */

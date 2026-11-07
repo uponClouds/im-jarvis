@@ -135,6 +135,21 @@ describe('PiBrain owner mode', () => {
     for (const name of ['close_ticket', 'add_rule', 'set_rule_mode', 'attach_thread']) expect(request).not.toContain(`"${name}"`);
   });
 
+  it('asks to watch a group by name or to stop watching a conversation', async () => {
+    const { faux, brain } = harness();
+    let system = '';
+    faux.setResponses([
+      (context) => {
+        system = JSON.stringify(context);
+        return fauxAssistantMessage([fauxToolCall('watch_group', { query: '项目一群', summary: 's' })], { stopReason: 'toolUse' });
+      },
+      fauxAssistantMessage([fauxToolCall('unwatch_conversation', { conversation: '测试群', summary: 's' })], { stopReason: 'toolUse' }),
+    ]);
+    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'watch_group', query: '项目一群', summary: 's' });
+    expect(system).toContain('watch_group');
+    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'unwatch_conversation', conversation: '测试群', summary: 's' });
+  });
+
   it('records and cancels follow-ups, seeing the current time and the open ones', async () => {
     const { faux, brain } = harness();
     let request = '';

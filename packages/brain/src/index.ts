@@ -144,6 +144,14 @@ const ownerDecisionTools = {
     rule_id: Type.String({ minLength: 1, maxLength: 64, description: '<rules> 里方括号中的编号' }),
     summary,
   }, { additionalProperties: false }),
+  watch_group: Type.Object({
+    query: Type.String({ minLength: 1, maxLength: 64, description: '主人说的群名或群名里的关键词' }),
+    summary,
+  }, { additionalProperties: false }),
+  unwatch_conversation: Type.Object({
+    conversation: Type.String({ minLength: 1, maxLength: 100, description: '要停止监听的会话名称（<conversations> 里的）' }),
+    summary,
+  }, { additionalProperties: false }),
   ignore: Type.Object({ summary }, { additionalProperties: false }),
 };
 
@@ -162,6 +170,8 @@ const ownerDecisionDescriptions: Record<keyof typeof ownerDecisionTools, string>
   add_rule: '提交一条主动规则（触发条件 + 要做的事），由主人在卡片上采纳后以影子模式开始。',
   set_rule_mode: '改变一条规则的模式；升级要主人在卡片上确认，降级立即生效。',
   delete_rule: '删除一条规则。',
+  watch_group: '主人要 Jarvis 开始读取某个群时，按群名搜索；系统发卡片让主人选定后才写入配置。',
+  unwatch_conversation: '主人要 Jarvis 不再读取某个监听会话时用；系统发卡片请主人确认后才从配置里移除。',
   ignore: '主人的消息不需要答复（例如只是道谢）。',
 };
 
@@ -391,6 +401,8 @@ export class PiBrain implements Brain {
       })),
       tool('set_rule_mode', (args) => decide({ kind: 'set_rule_mode', ruleId: args.rule_id, mode: args.mode, summary: args.summary })),
       tool('delete_rule', (args) => decide({ kind: 'delete_rule', ruleId: args.rule_id, summary: args.summary })),
+      tool('watch_group', (args) => decide({ kind: 'watch_group', query: args.query, summary: args.summary })),
+      tool('unwatch_conversation', (args) => decide({ kind: 'unwatch_conversation', conversation: args.conversation, summary: args.summary })),
       tool('ignore', (args) => decide({ kind: 'ignore', summary: args.summary })),
     ].filter((candidate) => input.rule === undefined || ruleTools.has(candidate.name));
     tools.push(...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities)));

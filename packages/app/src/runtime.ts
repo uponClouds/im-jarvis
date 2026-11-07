@@ -7,7 +7,7 @@ import { LarkChannel, LarkCli } from '@im-jarvis/channel-lark';
 import type { LarkChannelSettings } from '@im-jarvis/channel-lark';
 import { Hub, HubMcpServer, mcpBridgePath } from '@im-jarvis/hub';
 import { eraseCapability, Engine, jarvisStatusCapability } from '@im-jarvis/kernel';
-import type { Brain, Capability, Channel, EngineConfig, Logger, ProposedChange, Store, Worker } from '@im-jarvis/kernel';
+import type { Brain, Capability, Channel, ConfigEditor, EngineConfig, Logger, ProposedChange, Store, Worker } from '@im-jarvis/kernel';
 import {
   GhCli,
   GhWatch,
@@ -24,6 +24,7 @@ import { imConversationReadCapability, imConversationsCapability, imHistoryCapab
 import { codexEgressHosts, probeWorkerPath } from '@im-jarvis/sandbox';
 import { CodexLogin, CodexWorker } from '@im-jarvis/worker-codex';
 import type { JarvisConfig } from './config.ts';
+import { fileConfigEditor } from './configEdit.ts';
 import { ConfigReloader } from './reload.ts';
 
 /** Capabilities the brain may use; github only when repositories are configured. */
@@ -99,6 +100,8 @@ export interface Components {
   newId?: () => string;
   /** The config in force after reloads; defaults to the config the engine was created with. */
   currentConfig?: () => JarvisConfig;
+  /** Writes watched conversations into the config file on the owner's card approval. */
+  configEditor?: ConfigEditor;
 }
 
 /** Wires the kernel to its plugins. The only place that knows every package. */
@@ -163,6 +166,7 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
     hub,
     ...(components.workers === undefined ? {} : { workers: components.workers }),
     ...(github === undefined ? {} : { github }),
+    ...(components.configEditor === undefined ? {} : { configEditor: components.configEditor }),
     ...(config.probes.httpUrls.length === 0 ? {} : { http: { status: async (url: string, signal: AbortSignal) => await httpStatus(url, signal) } }),
     config: engineConfig(config),
     now,
@@ -273,6 +277,8 @@ export async function runJarvis(input: {
   leaseTtlMs?: number;
   /** Where the Codex worker keeps each ticket's workdir; none kept when absent. */
   workdirRoot?: string;
+  /** The config file, so the owner can add or remove watched groups from the bot chat (card-confirmed). */
+  configFile?: string;
   /** Watches the config file: `text` is what `config` was parsed from, `read` re-reads it each tick. */
   reload?: { text: string; read: () => string; reconfigureChannel?: (config: JarvisConfig) => void };
 }): Promise<void> {
@@ -292,7 +298,15 @@ export async function runJarvis(input: {
     if (store.topicByName(seed.name) === null) store.upsertTopic({ id: randomUUID(), ...seed }, Date.now());
   }
   let current = input.config;
-  const engine = createEngine(input.config, { store, channel: input.channel, brain: input.brain, log, workers, currentConfig: () => current });
+  const engine = createEngine(input.config, {
+    store,
+    channel: input.channel,
+    brain: input.brain,
+    log,
+    workers,
+    currentConfig: () => current,
+    ...(input.configFile === undefined ? {} : { configEditor: fileConfigEditor(input.configFile) }),
+  });
   const reload = input.reload;
   const reloader = reload === undefined ? null : new ConfigReloader({
     text: reload.text,

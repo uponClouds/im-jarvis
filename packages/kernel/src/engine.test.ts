@@ -9,7 +9,7 @@ import { Engine, isPaused, pause, requestControlCard, resume } from './engine.ts
 import { githubKey } from './github.ts';
 import type { GitHubNotice, GitHubWatch, PullState } from './github.ts';
 import type { HttpProbe } from './waits.ts';
-import type { EngineConfig } from './engine.ts';
+import type { ConfigEditor, EngineConfig } from './engine.ts';
 import { Store } from './store.ts';
 import { FakeChannel, emptyHub, fakeSecrets, makeMessage } from './testing.ts';
 import { DeliveryRejectedError } from './types.ts';
@@ -547,7 +547,7 @@ describe('Engine owner requests', () => {
     }
   }
 
-  function ownerSetup(decisions: (OwnerDecision | Error)[], options: { store?: Store; workers?: Worker[]; config?: Partial<EngineConfig> } = {}) {
+  function ownerSetup(decisions: (OwnerDecision | Error)[], options: { store?: Store; workers?: Worker[]; config?: Partial<EngineConfig>; editor?: ConfigEditor } = {}) {
     const grants: string[][] = [];
     const hub: CapabilityHub = {
       session: (_ctx, grant) => {
@@ -562,6 +562,7 @@ describe('Engine owner requests', () => {
     const engine = new Engine({
       store, channel: t.channel, brain, hub, workers: options.workers ?? [], now: () => 10_000, newId: (() => { let i = 0; return () => `o${(i += 1)}`; })(),
       log: { info() {}, warn() {}, error() {} }, config: { ...t.engine.config, ...options.config },
+      ...(options.editor === undefined ? {} : { configEditor: options.editor }),
     });
     const send = async (id: string, overrides: Partial<Message> = {}) => {
       await engine.handle({ type: 'owner_message', message: makeMessage({ id, conversationId: ownerChat, senderId: owner, senderName: '主人', createdAt: 10_000, ...overrides }) });
@@ -774,6 +775,60 @@ describe('Engine owner requests', () => {
     await u.send('om_o1', { text: '帮我查下本地构建为什么挂' });
     expect(off.tasks[0]?.environment).toBe('sandbox');
     off.finish({ report: 'r' });
+  });
+
+  describe('watching groups from the bot chat', () => {
+    const editor = () => {
+      const added: unknown[] = [];
+      const removed: string[] = [];
+      return { added, removed, editor: { addConversation: async (entry: { id: string; kind: 'group'; name: string }) => { added.push(entry); }, removeConversation: async (id: string) => { removed.push(id); } } };
+    };
+    const press = async (t: ReturnType<typeof ownerSetup>, title: string, button: number, operatorId = owner) => {
+      const index = t.channel.cards.findIndex((c) => c.card.title.startsWith(title));
+      const sent = t.channel.cards[index];
+      await t.engine.handle({ type: 'card_action', action: { eventId: `ev-${title}-${button}-${operatorId}`, operatorId, cardMessageId: sent?.messageId ?? '', value: sent?.card.buttons[button]?.value ?? {}, formValue: {} } });
+      await t.engine.idle();
+      return sent?.messageId ?? '';
+    };
+
+    it('finds the group by name, asks on a card which to watch, and writes only the one the owner picks', async () => {
+      const e = editor();
+      const t = ownerSetup([{ kind: 'watch_group', query: '项目', summary: 's' }], { editor: e.editor });
+      t.channel.groups = [{ id: 'oc_test_group', name: '测试群项目' }, { id: 'oc_test_p1', name: '项目一群' }, { id: 'oc_test_p2', name: '项目二群' }];
+      await t.send('om_o1', { text: '把项目群加进监听' });
+      expect(e.added).toEqual([]);
+      expect(t.channel.ownerReplies.at(-1)?.text).toContain('找到 2 个群');
+      const card = t.channel.cards.find((c) => c.card.title.startsWith('开始监听群聊？'));
+      expect(card?.card.buttons.map((b) => b.label)).toEqual(['监听「项目一群」', '监听「项目二群」', '不要']);
+      await press(t, '开始监听群聊？', 0, 'ou_test_colleague');
+      expect(e.added).toEqual([]);
+      const messageId = await press(t, '开始监听群聊？', 1);
+      expect(e.added).toEqual([{ id: 'oc_test_p2', kind: 'group', name: '项目二群' }]);
+      expect(t.channel.updates.filter((u) => u.messageId === messageId).at(-1)?.card.footnote).toContain('已加入监听');
+      expect(t.store.auditLog().map((a) => a.type)).toEqual(expect.arrayContaining(['conversation.watched', 'card.rejected']));
+    });
+
+    it('says so when nothing new is found, and points to the config file without an editor', async () => {
+      const e = editor();
+      const t = ownerSetup([{ kind: 'watch_group', query: '测试群', summary: 's' }, { kind: 'watch_group', query: '不存在', summary: 's' }], { editor: e.editor });
+      t.channel.groups = [{ id: 'oc_test_group', name: '测试群' }];
+      await t.send('om_o1', { text: '监听测试群' });
+      expect(t.channel.ownerReplies.at(-1)?.text).toContain('已在监听');
+      await t.send('om_o2', { text: '监听不存在的群' });
+      expect(t.channel.ownerReplies.at(-1)?.text).toContain('没有找到');
+      const bare = ownerSetup([{ kind: 'watch_group', query: '项目', summary: 's' }]);
+      await bare.send('om_o1', { text: '把项目群加进监听' });
+      expect(bare.channel.ownerReplies.at(-1)?.text).toContain('配置文件');
+    });
+
+    it('stops watching a listed conversation after the owner confirms on a card', async () => {
+      const e = editor();
+      const t = ownerSetup([{ kind: 'unwatch_conversation', conversation: '测试群', summary: 's' }], { editor: e.editor });
+      await t.send('om_o1', { text: '不用再看测试群了' });
+      expect(e.removed).toEqual([]);
+      await press(t, '停止监听？', 0);
+      expect(e.removed).toEqual([group]);
+    });
   });
 
   describe('proactive rules', () => {
