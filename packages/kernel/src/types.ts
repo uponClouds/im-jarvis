@@ -207,6 +207,16 @@ export interface ProposedChange {
 
 export type WorkerMode = 'investigate' | 'fix';
 
+/** Something a worker asks to do beyond its sandbox (Codex's own words: untrusted, shown to the owner only). */
+export interface WorkerApprovalRequest {
+  kind: 'command' | 'file' | 'permissions';
+  command: string | null;
+  cwd: string | null;
+  reason: string | null;
+  /** For file writes the extra root asked for; for permissions the requested profile as JSON. */
+  detail: string | null;
+}
+
 export interface WorkerTask {
   taskId: string;
   mode: WorkerMode;
@@ -221,6 +231,8 @@ export interface WorkerTask {
   ownerTrusted: boolean;
   /** The ticket this run is part of; a worker may keep a workdir per ticket and pick it up again. */
   ticketId?: string | null;
+  /** Asks the owner (a card) whether the worker may go beyond its sandbox; false on refusal or timeout. */
+  approve?: (request: WorkerApprovalRequest) => Promise<boolean>;
   capabilities: CapabilitySession;
   signal: AbortSignal;
 }

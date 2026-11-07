@@ -1652,6 +1652,54 @@ describe('Engine delegation', () => {
     expect(t.channel.cards.at(-1)?.card.title).toContain('回复审批');
   });
 
+  it('turns a worker\'s approval request into an owner card: allowed on 允许, refused on timeout', async () => {
+    const answers: boolean[] = [];
+    const worker = new FakeWorker();
+    const t = setup([delegate()], { workerApprovalTimeoutMs: 600_000 }, [worker]);
+    await t.receive('om_1', { text: '登录接口 500 了' });
+    const approve = worker.tasks[0]?.approve;
+    expect(approve).toBeDefined();
+    const first = approve?.({ kind: 'command', command: 'git push origin fix/login', cwd: '/work/app', reason: '推送修复分支', detail: null }).then((ok) => answers.push(ok));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const index = t.channel.cards.findIndex((c) => c.card.title.startsWith('Codex 想要执行命令'));
+    expect(index).toBeGreaterThanOrEqual(0);
+    expect(t.channel.cards[index]?.card.sections).toEqual(expect.arrayContaining([{ label: '命令', text: 'git push origin fix/login' }, { label: '原因', text: '推送修复分支' }]));
+    const sent = t.channel.cards[index];
+    await t.engine.handle({ type: 'card_action', action: { eventId: 'ev-approve', operatorId: owner, cardMessageId: sent?.messageId ?? '', value: sent?.card.buttons[0]?.value ?? {}, formValue: {} } });
+    await first;
+    expect(answers).toEqual([true]);
+
+    const second = approve?.({ kind: 'permissions', command: null, cwd: '/work/app', reason: '需要联网', detail: '{"network":{"enabled":true}}' }).then((ok) => answers.push(ok));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    t.advance(600_001);
+    await t.engine.tick();
+    await second;
+    expect(answers).toEqual([true, false]);
+    expect(t.store.auditLog().filter((a) => a.type === 'worker.approval').map((a) => a.data)).toEqual([
+      { kind: 'command', approved: true, via: 'owner' },
+      { kind: 'permissions', approved: false, via: 'timeout' },
+    ]);
+    expect(JSON.stringify(t.store.auditLog())).not.toContain('git push');
+    worker.finish({ report: 'r' });
+  });
+
+  it('ignores clicks on a worker approval card by anyone but the owner or with a wrong nonce', async () => {
+    const worker = new FakeWorker();
+    const t = setup([delegate()], {}, [worker]);
+    await t.receive('om_1');
+    let answered: boolean | null = null;
+    void worker.tasks[0]?.approve?.({ kind: 'command', command: 'curl example.com', cwd: null, reason: null, detail: null }).then((ok) => { answered = ok; });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const sent = t.channel.cards.find((c) => c.card.title.startsWith('Codex 想要执行命令'));
+    const value = sent?.card.buttons[0]?.value ?? {};
+    await t.engine.handle({ type: 'card_action', action: { eventId: 'ev-1', operatorId: 'ou_test_colleague', cardMessageId: sent?.messageId ?? '', value, formValue: {} } });
+    await t.engine.handle({ type: 'card_action', action: { eventId: 'ev-2', operatorId: owner, cardMessageId: sent?.messageId ?? '', value: { ...value, nonce: 'forged' }, formValue: {} } });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(answered).toBeNull();
+    expect(t.store.auditLog().filter((a) => a.type === 'card.rejected')).toHaveLength(2);
+    worker.finish({ report: 'r' });
+  });
+
   it('still stops quietly when a pause cancels the worker', async () => {
     const worker = new FakeWorker();
     const t = setup([delegate()], {}, [worker]);

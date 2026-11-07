@@ -144,6 +144,31 @@ function turnErrorDetail(turn: JsonObject): string | null {
   return [...parts.join(' · ')].slice(0, 300).join('');
 }
 
+/** What Codex asks to do beyond its sandbox; the command and reason are Codex's own words (untrusted). */
+export interface CodexApprovalRequest {
+  kind: 'command' | 'file' | 'permissions';
+  command: string | null;
+  cwd: string | null;
+  reason: string | null;
+  /** For file writes the extra root asked for; for permissions the requested profile as JSON. */
+  detail: string | null;
+}
+
+export interface AppServerContract {
+  gatewayServer: string;
+  enabledTools: readonly string[];
+  sandbox: 'read-only' | 'workspace-write';
+  /**
+   * False for a full-environment run: calls to the owner's own MCP servers and
+   * item types this client does not know are recorded instead of failing the run.
+   */
+  strict?: boolean;
+  /** Decides Codex's approval requests (the owner, through a card); without it every request is declined. */
+  approve?: (request: CodexApprovalRequest) => Promise<boolean>;
+}
+
+const text = (value: unknown, max: number): string | null => (typeof value === 'string' && value.length > 0 ? [...value].slice(0, max).join('') : null);
+
 export class AppServerProtocolClient {
   private nextRequestId = 1;
   private fatalError: Error | undefined;
@@ -154,12 +179,9 @@ export class AppServerProtocolClient {
   private readonly agentMessages = new Map<string, string>();
   private readonly enabledTools: ReadonlySet<string>;
   private readonly connection: AppServerConnection;
-  private readonly contract: { gatewayServer: string; enabledTools: readonly string[]; sandbox: 'read-only' | 'workspace-write' };
+  private readonly contract: AppServerContract;
 
-  constructor(
-    connection: AppServerConnection,
-    contract: { gatewayServer: string; enabledTools: readonly string[]; sandbox: 'read-only' | 'workspace-write' },
-  ) {
+  constructor(connection: AppServerConnection, contract: AppServerContract) {
     this.connection = connection;
     this.contract = contract;
     this.enabledTools = new Set(contract.enabledTools);
@@ -333,7 +355,7 @@ export class AppServerProtocolClient {
     const id = responseId(value.id);
     const method = typeof value.method === 'string' ? value.method : undefined;
     if (id !== undefined && method !== undefined) {
-      this.handleServerRequest(id, method);
+      this.handleServerRequest(id, method, isObject(value.params) ? value.params : {});
       return;
     }
     if (id !== undefined) {
@@ -366,7 +388,23 @@ export class AppServerProtocolClient {
     }
   }
 
-  private handleServerRequest(id: RequestId, method: string): void {
+  private handleServerRequest(id: RequestId, method: string, params: JsonObject): void {
+    const approve = this.contract.approve;
+    if (approve !== undefined && (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval' || method === 'item/permissions/requestApproval')) {
+      const request: CodexApprovalRequest = method === 'item/commandExecution/requestApproval'
+        ? { kind: 'command', command: text(params.command, 2_000), cwd: text(params.cwd, 500), reason: text(params.reason, 500), detail: null }
+        : method === 'item/fileChange/requestApproval'
+          ? { kind: 'file', command: null, cwd: null, reason: text(params.reason, 500), detail: text(params.grantRoot, 500) }
+          : { kind: 'permissions', command: null, cwd: text(params.cwd, 500), reason: text(params.reason, 500), detail: isObject(params.permissions) ? [...JSON.stringify(params.permissions)].slice(0, 500).join('') : null };
+      void approve(request).catch(() => false).then((approved) => {
+        if (method === 'item/permissions/requestApproval') {
+          this.connection.send({ id, result: { permissions: approved && isObject(params.permissions) ? params.permissions : {}, scope: 'turn' } });
+        } else {
+          this.connection.send({ id, result: { decision: approved ? 'accept' : 'decline' } });
+        }
+      });
+      return;
+    }
     if (
       method === 'item/commandExecution/requestApproval' ||
       method === 'item/fileChange/requestApproval'
@@ -416,19 +454,24 @@ export class AppServerProtocolClient {
       const server = safeName(item.server);
       const tool = safeName(item.tool);
       // Another MCP server means the config was bypassed: stop. Names only, for diagnosis.
-      if (item.server !== this.contract.gatewayServer || typeof item.tool !== 'string' || typeof item.status !== 'string') {
+      // A full-environment run uses the owner's own Codex setup, so its servers are fine there.
+      const strict = this.contract.strict !== false;
+      if (!strict && item.server !== this.contract.gatewayServer) {
+        safe = { method, itemType: item.type, ...(typeof item.status === 'string' ? { status: item.status } : {}), server, tool };
+      } else if (item.server !== this.contract.gatewayServer || typeof item.tool !== 'string' || typeof item.status !== 'string') {
         this.failAll(new Error(`gateway MCP contract violation (server: ${server}, tool: ${tool})`));
         return;
+      } else {
+        // A gateway tool that is not enabled cannot run (Codex is configured with the
+        // enabled list): note the refused call and let the turn go on.
+        safe = {
+          method,
+          itemType: item.type,
+          status: this.enabledTools.has(item.tool) ? item.status : 'refused',
+          server: item.server,
+          tool: item.tool,
+        };
       }
-      // A gateway tool that is not enabled cannot run (Codex is configured with the
-      // enabled list): note the refused call and let the turn go on.
-      safe = {
-        method,
-        itemType: item.type,
-        status: this.enabledTools.has(item.tool) ? item.status : 'refused',
-        server: item.server,
-        tool: item.tool,
-      };
     } else if (LOCAL_ITEM_TYPES.has(item.type)) {
       safe = { method, itemType: item.type, ...(typeof item.status === 'string' ? { status: item.status } : {}) };
     } else if (PASSIVE_ITEM_TYPES.has(item.type)) {
@@ -436,6 +479,8 @@ export class AppServerProtocolClient {
       if (item.type === 'agentMessage' && typeof item.text === 'string') {
         this.agentMessages.set(key, item.text);
       }
+    } else if (this.contract.strict === false) {
+      safe = { method, itemType: safeName(item.type) };
     } else {
       this.failAll(new Error(`Codex local tool contract violation: ${safeName(item.type)}`));
       return;

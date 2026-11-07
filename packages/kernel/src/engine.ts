@@ -49,6 +49,7 @@ import type {
   RouteDecision,
   TicketContext,
   Worker,
+  WorkerApprovalRequest,
 } from './types.ts';
 
 export interface WatchedConversation {
@@ -100,6 +101,8 @@ export interface EngineConfig {
   ticketIdleMs?: number;
   /** How often GitHub is polled (notifications and followed pull requests); absent: never (M7). */
   githubPollMs?: number;
+  /** How long a worker's approval request waits for the owner before it counts as refused (default 10 min). */
+  workerApprovalTimeoutMs?: number;
   /** How often each open condition wait is checked (default 2 min). */
   probeIntervalMs?: number;
   /** URLs a wait may check for 2xx: exact, or prefixes ending in `/`; none by default (M7). */
@@ -231,6 +234,8 @@ export class Engine {
   readonly #runner: KeyedRunner;
   readonly #abort = new AbortController();
   readonly #workerRuns = new Map<string, { controller: AbortController; done: Promise<void> }>();
+  /** Worker approval cards waiting for the owner, by card message ID. */
+  readonly #workerApprovals = new Map<string, { nonce: string; deadline: number; settle: (approved: boolean, via: 'owner' | 'timeout' | 'stopped') => void }>();
 
   constructor(deps: EngineDeps) {
     this.#d = deps;
@@ -429,6 +434,7 @@ export class Engine {
     if (!isPaused(store)) await this.#remindOwedAnswers(now);
     if (!isPaused(store)) await this.#digest(now);
     if (!isPaused(store)) await this.#pollGitHub(now);
+    this.#expireWorkerApprovals(now);
     if (!isPaused(store)) await this.#checkWaits(now);
     if (!isPaused(store)) this.#dailyRules(now);
     this.#startRuleRuns();
@@ -1705,7 +1711,8 @@ export class Engine {
     const done = (async () => {
       try {
         const ownerTrusted = task.conversationId === store.getSetting(ownerChatKey);
-        const result = await worker.run({ taskId: task.id, ticketId: task.ticketId, mode: decision.mode, brief: decision.brief, repo, ownerTrusted, capabilities, signal });
+        const approve = async (request: WorkerApprovalRequest) => await this.#askWorkerApproval(task, label, request, signal);
+        const result = await worker.run({ taskId: task.id, ticketId: task.ticketId, mode: decision.mode, brief: decision.brief, repo, ownerTrusted, capabilities, signal, approve });
         const report = [...result.report].slice(0, 8_000).join('');
         store.finishWorkerRun(runId, { status: 'succeeded', report }, this.#d.now());
         store.audit('worker.succeeded', task.id, { worker: worker.name, report, change: result.change === undefined ? 0 : result.change.files.length }, this.#d.now());
@@ -1736,6 +1743,77 @@ export class Engine {
       }
     })();
     this.#workerRuns.set(runId, { controller, done });
+  }
+
+  /**
+   * A worker wants to go beyond its sandbox (a command, a write, network): the
+   * owner decides on a card, as in the Codex desktop app. No answer within the
+   * timeout, a stop or a failed card all count as refused.
+   */
+  async #askWorkerApproval(task: TaskRecord, label: ConversationLabel, request: WorkerApprovalRequest, signal: AbortSignal): Promise<boolean> {
+    const { store, config } = this.#d;
+    if (signal.aborted || isPaused(store)) return false;
+    const now = this.#d.now();
+    const timeout = config.workerApprovalTimeoutMs ?? 10 * 60_000;
+    const titles: Record<WorkerApprovalRequest['kind'], string> = { command: '执行命令', file: '写入文件', permissions: '更多权限' };
+    const nonce = this.#d.newId();
+    const card: OwnerCard = {
+      title: `Codex 想要${titles[request.kind]} · ${label.name}`,
+      tone: 'warning',
+      sections: [
+        { label: `${label.requester} 的请求`, text: label.requestPreview },
+        ...(request.command === null ? [] : [{ label: '命令', text: request.command }]),
+        ...(request.cwd === null ? [] : [{ label: '目录', text: request.cwd }]),
+        ...(request.reason === null ? [] : [{ label: '原因', text: request.reason }]),
+        ...(request.detail === null ? [] : [{ label: request.kind === 'file' ? '要写入的范围' : '申请的权限', text: request.detail }]),
+      ],
+      buttons: [
+        { label: '允许', style: 'primary', value: { verb: 'approve', nonce } },
+        { label: '拒绝', style: 'danger', value: { verb: 'reject', nonce } },
+      ],
+      footnote: `${Math.round(timeout / 60_000)} 分钟内不回复视为拒绝。命令和原因是 Codex 自己写的，请看清再允许。`,
+    };
+    store.audit('worker.approval_requested', task.id, { kind: request.kind }, now);
+    let messageId: string;
+    try {
+      messageId = (await this.#d.channel.sendOwnerCard({ card, idempotencyKey: nonce, signal: this.#abort.signal })).messageId;
+    } catch (error) {
+      this.#d.log.error('worker.approval_card_failed', { error: String(error) });
+      store.audit('worker.approval', task.id, { kind: request.kind, approved: false, via: 'card_failed' }, this.#d.now());
+      return false;
+    }
+    return await new Promise<boolean>((resolve) => {
+      const settle = (approved: boolean, via: 'owner' | 'timeout' | 'stopped') => {
+        if (!this.#workerApprovals.delete(messageId)) return;
+        store.audit('worker.approval', task.id, { kind: request.kind, approved, via }, this.#d.now());
+        resolve(approved);
+        const footnote = approved ? '已允许' : via === 'owner' ? '已拒绝' : via === 'timeout' ? '超时，已拒绝' : '任务已结束，已拒绝';
+        void this.#d.channel.updateOwnerCard({ messageId, card: { ...card, buttons: [], tone: approved ? 'success' : 'neutral', footnote }, signal: this.#abort.signal })
+          .catch((error: unknown) => this.#d.log.warn('worker.approval_card_update_failed', { error: String(error) }));
+      };
+      this.#workerApprovals.set(messageId, { nonce, deadline: now + timeout, settle });
+      signal.addEventListener('abort', () => settle(false, 'stopped'), { once: true });
+    });
+  }
+
+  /** Refuses worker approval requests the owner did not answer in time. */
+  #expireWorkerApprovals(now: number): void {
+    for (const pending of [...this.#workerApprovals.values()]) {
+      if (now >= pending.deadline) pending.settle(false, 'timeout');
+    }
+  }
+
+  /** The owner's answer on a worker approval card: only the owner, only with the card's nonce (R2). */
+  #handleWorkerApproval(action: CardAction): boolean {
+    const pending = this.#workerApprovals.get(action.cardMessageId);
+    if (pending === undefined) return false;
+    const verb = action.value.verb;
+    if (action.operatorId !== this.#d.config.owner.id || action.value.nonce !== pending.nonce || (verb !== 'approve' && verb !== 'reject')) {
+      this.#d.store.audit('card.rejected', null, { reason: action.operatorId !== this.#d.config.owner.id ? 'not_owner' : 'binding_mismatch', card: 'worker_approval' }, this.#d.now());
+      return true;
+    }
+    pending.settle(verb === 'approve', 'owner');
+    return true;
   }
 
   /**
@@ -1884,6 +1962,7 @@ export class Engine {
       await this.#handleFollowUpAction(action, followUp);
       return;
     }
+    if (this.#handleWorkerApproval(action)) return;
     const ruleCard = store.getSetting(`rule.card.${action.cardMessageId}`);
     if (ruleCard !== null && ruleCard !== '') {
       await this.#handleRuleCard(action, JSON.parse(ruleCard) as RuleCardData & { card: OwnerCard });
