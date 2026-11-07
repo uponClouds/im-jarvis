@@ -325,8 +325,9 @@ export class LarkChannel implements Channel {
   }
 
   /**
-   * The owner's private chat with the bot, read as the bot (the user identity
-   * would not tell the bot's own cards apart any better, and the bot is a member).
+   * The owner's private chat with the bot, read as the owner (a member, and the
+   * bot's own cards come back the same). Not as the bot: lark-cli mints a new
+   * tenant token per bot call, and Lark rate-limits that endpoint.
    */
   async #pollOwnerChat(signal: AbortSignal): Promise<Message[]> {
     const chatId = this.#o.cursors.get(ownerChatKey);
@@ -335,7 +336,7 @@ export class LarkChannel implements Channel {
     const key = `lark.cursor.owner.${chatId}`;
     const stored = this.#o.cursors.get(key);
     const since = (stored === null ? now - (this.#o.initialLookbackMs ?? 10 * 60_000) : Number(stored)) - (this.#o.overlapMs ?? 2 * 60_000);
-    const messages = await this.#history(chatId, since, now, signal, 'bot');
+    const messages = await this.#history(chatId, since, now, signal);
     this.#o.cursors.set(key, String(now));
     return messages;
   }
@@ -703,8 +704,27 @@ export class LarkChannel implements Channel {
     }
   }
 
+  /**
+   * A bot call, retried when Lark rate-limits it (429: the platform refused and
+   * did nothing, so a retry cannot double-send; sends also carry an idempotency
+   * key). Each bot call mints a tenant token, which is what gets limited.
+   */
+  async #botCall(args: string[], signal: AbortSignal): Promise<Record<string, unknown>> {
+    const sleep = this.#o.sleep ?? defaultSleep;
+    const waits = [2_000, 6_000];
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await this.#o.cli.call(args, signal);
+      } catch (error) {
+        const wait = waits[attempt];
+        if (!(error instanceof LarkApiError) || !/\b429\b/u.test(error.message) || wait === undefined || signal.aborted) throw error;
+        await sleep(wait, signal);
+      }
+    }
+  }
+
   async sendOwnerCard(input: { card: OwnerCard; idempotencyKey: string; signal: AbortSignal }) {
-    const data = await this.#o.cli.call(
+    const data = await this.#botCall(
       ['im', '+messages-send', '--as', 'bot', '--user-id', this.#o.ownerId, '--msg-type', 'interactive',
         '--content', JSON.stringify(renderOwnerCard(input.card)), '--idempotency-key', input.idempotencyKey, '--format', 'json'],
       input.signal,
@@ -737,7 +757,7 @@ export class LarkChannel implements Channel {
    * read a local file for values starting with `@`, and `--markdown` fetches image URLs.
    */
   async replyToOwner(input: { text: string; replyToMessageId: string; idempotencyKey: string; signal: AbortSignal }) {
-    const data = await this.#o.cli.call(
+    const data = await this.#botCall(
       ['im', '+messages-reply', '--as', 'bot', '--message-id', input.replyToMessageId, '--msg-type', 'text',
         '--content', JSON.stringify({ text: input.text }), '--idempotency-key', input.idempotencyKey, '--format', 'json'],
       input.signal,
@@ -746,7 +766,7 @@ export class LarkChannel implements Channel {
   }
 
   async updateOwnerCard(input: { messageId: string; card: OwnerCard; signal: AbortSignal }) {
-    await this.#o.cli.call(
+    await this.#botCall(
       ['api', 'PATCH', `/open-apis/im/v1/messages/${encodeURIComponent(input.messageId)}`, '--as', 'bot',
         '--data', JSON.stringify({ content: JSON.stringify(renderOwnerCard(input.card)) }), '--format', 'json'],
       input.signal,

@@ -244,7 +244,7 @@ describe('parseCardAction', () => {
   });
 });
 
-function channel(respond: (args: readonly string[]) => { stdout: string; failed?: boolean }) {
+function channel(respond: (args: readonly string[]) => { stdout: string; failed?: boolean }, extra: { sleep?: (ms: number, signal: AbortSignal) => Promise<void> } = {}) {
   const { calls, cli } = fakeCli(respond);
   const cursors = new Map<string, string>();
   let now = 1_000_000;
@@ -256,6 +256,7 @@ function channel(respond: (args: readonly string[]) => { stdout: string; failed?
     cursors: { get: (k) => cursors.get(k) ?? null, set: (k, v) => { cursors.set(k, v); } },
     now: () => now,
     warn: () => {},
+    ...(extra.sleep === undefined ? {} : { sleep: extra.sleep }),
   });
   return { calls, cursors, instance, advance: (ms: number) => { now += ms; } };
 }
@@ -652,11 +653,12 @@ describe('LarkChannel', () => {
     expect(events.filter((event) => event.type === 'owner_message').map((event) => event.message?.id)).toEqual(['om_o1', 'om_card']);
     const ownerPolls = calls.filter((call) => call.join(' ').includes('oc_test_owner_bot'));
     expect(ownerPolls.length).toBeGreaterThan(0);
-    expect(ownerPolls.every((call) => call[call.indexOf('--as') + 1] === 'bot')).toBe(true);
+    // As the owner (a member of that chat): the bot identity would need a new tenant token on every poll.
+    expect(ownerPolls.every((call) => call[call.indexOf('--as') + 1] === 'user')).toBe(true);
     expect(calls.some((call) => call.join(' ').includes('oc_test_stranger'))).toBe(false);
   });
 
-  it('polls the bot chat as the bot at most once per owner poll interval unless an event wakes it', async () => {
+  it('polls the bot chat at most once per owner poll interval unless an event wakes it', async () => {
     const controller = new AbortController();
     const calls: string[][] = [];
     let now = 1_000_000;
@@ -809,6 +811,26 @@ describe('LarkChannel', () => {
     const t = channel(() => ({ stdout: '{"ok":false,"error":{"code":1}}', failed: true }));
     await expect(t.instance.reply({ conversationId: 'oc_test_dm', text: 'x', idempotencyKey: 'k', signal }))
       .rejects.toBeInstanceOf(DeliveryRejectedError);
+  });
+
+  it('retries bot calls the platform rate-limits (it did nothing), with backoff, and gives up after three tries', async () => {
+    let attempts = 0;
+    const waits: number[] = [];
+    const limited = { stdout: '{"ok":false,"error":{"type":"api","code":429,"message":"TAT endpoint rate limited (HTTP 429)"}}', failed: true };
+    const t = channel(() => (attempts += 1) < 3 ? limited : ok({ message_id: 'om_c' }), { sleep: async (ms: number) => { waits.push(ms); } });
+    await expect(t.instance.sendOwnerCard({ card: { title: 't', tone: 'info', sections: [], buttons: [] }, idempotencyKey: 'k', signal })).resolves.toMatchObject({ messageId: 'om_c' });
+    expect(attempts).toBe(3);
+    expect(waits).toEqual([2_000, 6_000]);
+
+    attempts = 0;
+    const always = channel(() => { attempts += 1; return limited; }, { sleep: async () => {} });
+    await expect(always.instance.updateOwnerCard({ messageId: 'om_c', card: { title: 't', tone: 'info', sections: [], buttons: [] }, signal })).rejects.toThrow(/429/u);
+    expect(attempts).toBe(3);
+
+    attempts = 0;
+    const refused = channel(() => { attempts += 1; return { stdout: '{"ok":false,"error":{"type":"api","code":230002,"message":"no permission"}}', failed: true }; }, { sleep: async () => {} });
+    await expect(refused.instance.sendOwnerCard({ card: { title: 't', tone: 'info', sections: [], buttons: [] }, idempotencyKey: 'k', signal })).rejects.toThrow();
+    expect(attempts).toBe(1);
   });
 
   it('sends owner cards from the bot to the owner', async () => {
