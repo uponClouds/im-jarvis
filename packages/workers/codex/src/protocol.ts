@@ -76,6 +76,12 @@ const SAFE_CODEX_ERROR_OBJECT_KINDS = new Set([
   'activeTurnNotSteerable',
 ]);
 
+/** A server or tool name fit for an error message and the local log: short, plain characters only. */
+function safeName(value: unknown): string {
+  if (typeof value !== 'string' || value.length === 0) return '?';
+  return value.replace(/[^A-Za-z0-9_.-]/gu, '_').slice(0, 64);
+}
+
 function isObject(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -336,8 +342,11 @@ export class AppServerProtocolClient {
       this.pending.delete(id);
       clearTimeout(pending.timer);
       if (value.error !== undefined) {
+        const message = isObject(value.error) && typeof value.error.message === 'string'
+          ? [...value.error.message.replace(/"?https?:\/\/[^\s"]+"?/gu, '<url>').replace(/\s+/gu, ' ').trim()].slice(0, 200).join('')
+          : '';
         pending.reject(
-          new Error(`app-server request returned an error: ${pending.method}`),
+          new Error(`app-server request returned an error: ${pending.method}${message === '' ? '' : ` (${message})`}`),
         );
       } else {
         pending.resolve(value.result);
@@ -404,19 +413,19 @@ export class AppServerProtocolClient {
     const key = turnKey(threadId, turnId);
     let safe: SafeCodexEvent;
     if (item.type === 'mcpToolCall') {
-      if (
-        item.server !== this.contract.gatewayServer ||
-        typeof item.tool !== 'string' ||
-        typeof item.status !== 'string' ||
-        !this.enabledTools.has(item.tool)
-      ) {
-        this.failAll(new Error('gateway MCP contract violation'));
+      const server = safeName(item.server);
+      const tool = safeName(item.tool);
+      // Another MCP server means the config was bypassed: stop. Names only, for diagnosis.
+      if (item.server !== this.contract.gatewayServer || typeof item.tool !== 'string' || typeof item.status !== 'string') {
+        this.failAll(new Error(`gateway MCP contract violation (server: ${server}, tool: ${tool})`));
         return;
       }
+      // A gateway tool that is not enabled cannot run (Codex is configured with the
+      // enabled list): note the refused call and let the turn go on.
       safe = {
         method,
         itemType: item.type,
-        status: item.status,
+        status: this.enabledTools.has(item.tool) ? item.status : 'refused',
         server: item.server,
         tool: item.tool,
       };
@@ -428,7 +437,7 @@ export class AppServerProtocolClient {
         this.agentMessages.set(key, item.text);
       }
     } else {
-      this.failAll(new Error(`Codex local tool contract violation: ${item.type}`));
+      this.failAll(new Error(`Codex local tool contract violation: ${safeName(item.type)}`));
       return;
     }
     const events = this.events.get(key) ?? [];

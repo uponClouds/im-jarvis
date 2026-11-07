@@ -1637,14 +1637,28 @@ describe('Engine delegation', () => {
     expect(t.channel.cards[0]?.card.sections.at(-1)?.text).toContain('不在白名单');
   });
 
-  it('notifies the owner and stops when the worker fails, e.g. on a failed self-test', async () => {
+  it('when the worker fails, lets the brain think again with the failure instead of handing the request back', async () => {
     const worker = new FakeWorker();
-    const t = setup([delegate()], {}, [worker]);
+    const t = setup([delegate(), reply('我这边暂时查不了，稍后给你答复')], {}, [worker]);
     await t.receive('om_1');
     worker.finish(new Error('sandbox self-test failed: network_blocked'));
     await t.engine.idle();
-    expect(t.channel.cards.at(-1)?.card.title).toContain('委派失败');
-    expect(t.channel.cards.at(-1)?.card.sections.find((s) => s.label === '原因')?.text).toContain('network_blocked');
+    expect(t.channel.cards.some((c) => c.card.title.includes('委派失败'))).toBe(false);
+    expect(t.brain.inputs).toHaveLength(2);
+    const failure = t.brain.inputs[1]?.workerReports[0];
+    expect(failure).toMatchObject({ worker: 'codex', brief: '查一下登录接口为什么 500' });
+    expect(failure?.report).toContain('[委派失败]');
+    expect(failure?.report).toContain('network_blocked');
+    expect(t.channel.cards.at(-1)?.card.title).toContain('回复审批');
+  });
+
+  it('still stops quietly when a pause cancels the worker', async () => {
+    const worker = new FakeWorker();
+    const t = setup([delegate()], {}, [worker]);
+    await t.receive('om_1');
+    pause(t.store, 10_000);
+    await t.engine.tick();
+    await t.engine.idle();
     expect(t.brain.inputs).toHaveLength(1);
     expect(t.store.activeTask(dm)).toBeNull();
   });

@@ -130,6 +130,14 @@ describe('AppServerProtocolClient lifecycle', () => {
     await interrupt;
   });
 
+  it('says why a request failed, without URLs, for the local log', async () => {
+    const state = client();
+    const resumed = state.client.resumeThread('thread-1', '/work', 1_000);
+    const request = state.connection.sent.at(-1);
+    state.connection.emit({ id: request?.id, error: { code: -32600, message: 'no rollout found for thread id thread-1 at https://example.com/x' } });
+    await expect(resumed).rejects.toThrow('app-server request returned an error: thread/resume (no rollout found for thread id thread-1 at <url>)');
+  });
+
   it('rejects malformed response shapes', async () => {
     const state = client();
     const start = state.client.startThread('/synthetic/task', 1_000);
@@ -303,33 +311,34 @@ describe('AppServerProtocolClient event contract', () => {
     },
   );
 
-  it('rejects MCP calls outside the gateway server or explicit tool list', async () => {
-    for (const item of [
-      {
-        type: 'mcpToolCall',
-        server: 'other',
-        tool: 'gateway_read',
-        status: 'completed',
-      },
-      {
-        type: 'mcpToolCall',
-        server: 'gateway',
-        tool: 'unknown_tool',
-        status: 'completed',
-      },
-    ]) {
-      const state = client();
-      const completed = state.client.waitForTurn('thread-1', 'turn-1', 1_000);
-      state.connection.emit({
-        method: 'item/completed',
-        params: {
-          threadId: 'thread-1',
-          turnId: 'turn-1',
-          item: { id: 'item-1', ...item },
-        },
-      });
-      await expect(completed).rejects.toThrow(/gateway MCP contract/u);
-    }
+  it('fails on MCP calls to any server but the gateway, naming the server and tool', async () => {
+    const state = client();
+    const completed = state.client.waitForTurn('thread-1', 'turn-1', 1_000);
+    state.connection.emit({
+      method: 'item/completed',
+      params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'item-1', type: 'mcpToolCall', server: 'other', tool: 'gateway_read', status: 'completed' } },
+    });
+    await expect(completed).rejects.toThrow('gateway MCP contract violation (server: other, tool: gateway_read)');
+  });
+
+  it('records a gateway call to a tool that is not enabled and lets the turn go on', async () => {
+    const state = client();
+    const completed = state.client.waitForTurn('thread-1', 'turn-1', 1_000);
+    state.connection.emit({
+      method: 'item/completed',
+      params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'item-1', type: 'mcpToolCall', server: 'gateway', tool: 'unknown_tool', status: 'failed' } },
+    });
+    state.connection.emit({
+      method: 'item/completed',
+      params: { threadId: 'thread-1', turnId: 'turn-1', item: { id: 'item-2', type: 'agentMessage', text: '{"summary":"ok"}' } },
+    });
+    state.connection.emit({
+      method: 'turn/completed',
+      params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed', items: [] } },
+    });
+    const result = await completed;
+    expect(result.status).toBe('completed');
+    expect(result.events).toContainEqual({ method: 'item/completed', itemType: 'mcpToolCall', status: 'refused', server: 'gateway', tool: 'unknown_tool' });
   });
 
   it('declines every approval request without executing a local tool', () => {

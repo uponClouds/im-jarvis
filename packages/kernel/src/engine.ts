@@ -177,6 +177,17 @@ export function threadKey(message: Pick<Message, 'conversationId' | 'threadId' |
   return `lark:${message.conversationId}@${message.senderId}`;
 }
 
+/** What the brain sees of a worker run: its report, or why it failed and what to do instead. */
+function workerReportOf(run: { worker: string; brief: string | null; status: string; report: string | null; error: string | null }): { worker: string; brief: string; report: string }[] {
+  if (run.status === 'succeeded' && run.report !== null) return [{ worker: run.worker, brief: run.brief ?? '', report: run.report }];
+  if (run.status !== 'failed') return [];
+  return [{
+    worker: run.worker,
+    brief: run.brief ?? '',
+    report: `[委派失败] ${run.error ?? '原因不明'}。不要原样再委派同一件事：能根据已有信息回答就回答，需要主人时就问主人，必要时换个更具体的说法再委派一次。`,
+  }];
+}
+
 function clipTitle(text: string): string {
   const chars = [...text.replace(/\s+/gu, ' ').trim()];
   return chars.length > 80 ? `${chars.slice(0, 80).join('')}…` : chars.join('');
@@ -755,9 +766,7 @@ export class Engine {
         history: context.history,
         requests: context.requests,
         conversations: [...config.conversations.entries()].map(([, conversation]) => ({ name: conversation.name, kind: conversation.kind })),
-        workerReports: runs.flatMap((run) => (run.status === 'succeeded' && run.report !== null
-          ? [{ worker: run.worker, brief: run.brief ?? '', report: run.report }]
-          : [])),
+        workerReports: runs.flatMap(workerReportOf),
         workers: (this.#d.workers ?? []).map((worker) => ({ name: worker.name, description: worker.description })),
         repos: [...config.repos],
         canDelegate: runs.length < config.maxDelegations && (this.#d.workers ?? []).length > 0,
@@ -1462,9 +1471,7 @@ export class Engine {
         history: context.history,
         requests: context.requests,
         ownerNotes: task.ownerNotes,
-        workerReports: runs.flatMap((run) => (run.status === 'succeeded' && run.report !== null
-          ? [{ worker: run.worker, brief: run.brief ?? '', report: run.report }]
-          : [])),
+        workerReports: runs.flatMap(workerReportOf),
         workers: (this.#d.workers ?? []).map((worker) => ({ name: worker.name, description: worker.description })),
         repos: [...config.repos],
         canDelegate: runs.length < config.maxDelegations && (this.#d.workers ?? []).length > 0,
@@ -1715,13 +1722,14 @@ export class Engine {
           : [...String(error instanceof Error ? error.message : error)].slice(0, 300).join('');
         store.finishWorkerRun(runId, { status: 'failed', error: reason }, this.#d.now());
         store.audit('worker.failed', task.id, { worker: worker.name, reason }, this.#d.now());
-        store.updateTask(task.id, { state: 'done', outcome: 'worker_failed' }, this.#d.now());
-        if (!this.#abort.signal.aborted) {
-          await this.#notify(`委派失败 · ${conversation.name}`, [
-            { label: `${label.requester} 的请求`, text: label.requestPreview },
-            { label: '原因', text: reason },
-            { text: '这条请求需要你亲自处理。' },
-          ], 'danger');
+        if (controller.signal.aborted || this.#abort.signal.aborted) {
+          // Paused or stopping: nothing more happens on this task.
+          store.updateTask(task.id, { state: 'done', outcome: 'worker_failed' }, this.#d.now());
+        } else {
+          // The brain thinks again with the failure (answer itself, ask, or try otherwise)
+          // instead of dropping the request on the owner.
+          store.updateTask(task.id, { state: 'open' }, this.#d.now());
+          if (!isPaused(store)) this.#runner.request(task.conversationId, 'background');
         }
       } finally {
         this.#workerRuns.delete(runId);

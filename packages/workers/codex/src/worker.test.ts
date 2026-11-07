@@ -276,9 +276,10 @@ describe('CodexWorker', () => {
     expect((await worker({ toolsFail: true }).instance.selfTest({ fix: true })).tools).toEqual([{ name: 'npm', ok: false }]);
   });
 
-  it('rejects reports that are not the expected JSON', async () => {
-    const t = worker({ reply: 'just text' });
-    await expect(t.instance.run({ taskId: 't1', ownerTrusted: false, mode: 'investigate', brief: 'b', repo: null, capabilities, signal: new AbortController().signal })).rejects.toThrow(/valid JSON/);
+  it('takes a report that is not the expected JSON as plain text', async () => {
+    const t = worker({ reply: '空指针在 src/a.ts:12，建议先判空' });
+    await expect(t.instance.run({ taskId: 't1', ownerTrusted: false, mode: 'investigate', brief: 'b', repo: null, capabilities, signal: new AbortController().signal }))
+      .resolves.toEqual({ report: '空指针在 src/a.ts:12，建议先判空' });
   });
 
   it('fix mode: write sandbox, registry egress, staged npm, and a change collected against the pre-run manifest', async () => {

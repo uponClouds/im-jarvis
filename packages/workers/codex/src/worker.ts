@@ -528,13 +528,12 @@ export class CodexWorker implements Worker {
         });
         throw new Error(`Codex turn did not complete: ${completion.errorKind ?? completion.status}`);
       }
-      let parsed: unknown;
+      // A report that is not the agreed JSON is still a report: its text becomes the summary.
+      let parsed: unknown = null;
       try {
         parsed = JSON.parse(completion.agentMessage) as unknown;
-      } catch {
-        throw new Error('Codex report was not valid JSON');
-      }
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('Codex report was not a JSON object');
+      } catch { /* plain text */ }
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { summary: completion.agentMessage };
       return parsed as Record<string, unknown>;
     } finally {
       signal.removeEventListener('abort', interrupt);
