@@ -78,6 +78,8 @@ class FakeAppServer implements AppServerConnection {
   #onMessage: (message: unknown) => void = () => {};
   readonly #reply: string;
   readonly #error: JsonObject | undefined;
+  /** A command approval Codex asks for during the turn, before it completes. */
+  approval: JsonObject | null = null;
 
   constructor(reply: string, error?: JsonObject) {
     this.#reply = reply;
@@ -92,6 +94,10 @@ class FakeAppServer implements AppServerConnection {
     if (message.method === 'thread/resume') respond({ thread: { id: (message.params as { threadId: string }).threadId } });
     if (message.method === 'turn/start') {
       respond({ turn: { id: 'tu' } });
+      if (this.approval !== null) {
+        const params = this.approval;
+        setTimeout(() => this.#onMessage({ id: 'approval-1', method: 'item/commandExecution/requestApproval', params: { threadId: 'th', turnId: 'tu', itemId: 'it', ...params } }), 1);
+      }
       setTimeout(() => this.#onMessage({
         method: 'turn/completed',
         params: {
@@ -124,7 +130,8 @@ describe('CodexWorker', () => {
     };
   }
 
-  function worker(overrides: { observations?: (r: ProbeRequest) => ProbeObservations; reply?: string | (() => string); edit?: (cwd: string) => void; toolsFail?: boolean; turnError?: JsonObject; denied?: EgressDecision[]; ownerTrusted?: CodexWorkerOptions['ownerTrusted']; workdirRoot?: string } = {}) {
+  function worker(overrides: { observations?: (r: ProbeRequest) => ProbeObservations; reply?: string | (() => string); edit?: (cwd: string) => void; toolsFail?: boolean; turnError?: JsonObject; denied?: EgressDecision[]; ownerTrusted?: CodexWorkerOptions['ownerTrusted']; workdirRoot?: string; fullEnvironment?: CodexWorkerOptions['fullEnvironment']; approval?: JsonObject } = {}) {
+    const worktrees: [string, string][] = [];
     const servers: FakeAppServer[] = [];
     const profiles: string[] = [];
     const localSnapshots: [string, string][] = [];
@@ -187,13 +194,21 @@ describe('CodexWorker', () => {
         overrides.edit?.(launch.cwd);
         const reply = typeof overrides.reply === 'function' ? overrides.reply() : overrides.reply;
         const server = new FakeAppServer(reply ?? JSON.stringify({ summary: '空指针在 src/a.ts:12' }), overrides.turnError);
+        if (overrides.approval !== undefined) server.approval = overrides.approval;
         servers.push(server);
         return server;
       },
       warn: (event, data) => warnings.push([event, data]),
       ...(overrides.workdirRoot === undefined ? {} : { workdirRoot: overrides.workdirRoot }),
+      ...(overrides.fullEnvironment === undefined ? {} : { fullEnvironment: overrides.fullEnvironment }),
+      environment: { HOME: '/Users/example', PATH: '/usr/bin:/opt/homebrew/bin', DEEPSEEK_API_KEY: 'synthetic-key', GITHUB_TOKEN: 'synthetic-token', LANG: 'zh_CN.UTF-8' },
+      addWorktree: async (checkout, dir) => {
+        worktrees.push([checkout, dir]);
+        mkdirSync(join(dir, 'src'), { recursive: true });
+        writeFileSync(join(dir, 'src', 'login.ts'), 'old');
+      },
     });
-    return { instance, revoke, launches, snapshot, proxyHosts, warnings, profiles, localSnapshots, servers };
+    return { instance, revoke, launches, snapshot, proxyHosts, warnings, profiles, localSnapshots, servers, worktrees };
   }
 
   it('widens tools, egress and the repo snapshot only for owner-trusted runs', async () => {
@@ -350,6 +365,57 @@ describe('CodexWorker', () => {
     await run('example/app', 'k2');
     await t.instance.prune((ticketId) => ticketId === 'k2');
     expect(readdirSync(root)).toEqual(['k2']);
+  });
+
+  describe('full environment', () => {
+    const fullEnvironment = { localRepos: { 'example/app': '/Volumes/code/app' } };
+
+    it('runs the owner\'s own Codex in the local checkout, asks the owner for anything beyond its sandbox, and keeps model keys out', async () => {
+      const asked: unknown[] = [];
+      const t = worker({ fullEnvironment, approval: { command: 'git fetch origin', cwd: '/Volumes/code/app', reason: '需要联网取最新分支' } });
+      const result = await t.instance.run({
+        taskId: 't1', ownerTrusted: true, environment: 'full', mode: 'investigate', brief: '查登录崩溃', repo: 'example/app', capabilities,
+        signal: new AbortController().signal,
+        approve: async (request) => { asked.push(request); return true; },
+      });
+      expect(result).toEqual({ report: '空指针在 src/a.ts:12' });
+      const launch = t.launches[0];
+      expect(launch?.command).toMatch(/codex$/u);
+      expect(launch?.args).not.toContain('--strict-config');
+      expect(launch?.args).toContain('approval_policy="on-request"');
+      expect(launch?.cwd).toBe('/Volumes/code/app');
+      expect(launch?.env.HOME).toBe('/Users/example');
+      expect(launch?.env.PATH).toBe('/usr/bin:/opt/homebrew/bin');
+      expect(Object.keys(launch?.env ?? {})).not.toContain('DEEPSEEK_API_KEY');
+      expect(Object.keys(launch?.env ?? {})).not.toContain('GITHUB_TOKEN');
+      expect(t.profiles).toEqual([]);
+      expect(t.servers[0]?.sent.find((m) => m.method === 'thread/start')?.params).toMatchObject({ approvalPolicy: 'on-request', sandbox: 'read-only', cwd: '/Volumes/code/app' });
+      expect(asked).toEqual([{ kind: 'command', command: 'git fetch origin', cwd: '/Volumes/code/app', reason: '需要联网取最新分支', detail: null }]);
+      expect(t.servers[0]?.sent).toContainEqual({ id: 'approval-1', result: { decision: 'accept' } });
+      expect(t.snapshot).not.toHaveBeenCalled();
+    });
+
+    it('fixes in a per-ticket git worktree it keeps, with the repo\'s git directory writable, and resumes the thread', async () => {
+      const root = join(dir, 'workdirs');
+      const t = worker({ fullEnvironment, workdirRoot: root, reply: JSON.stringify({ summary: '已修复并提交' }) });
+      const run = async () => await t.instance.run({ taskId: 't', ticketId: 'k1', ownerTrusted: true, environment: 'full', mode: 'fix', brief: '修复', repo: 'example/app', capabilities, signal: new AbortController().signal });
+      expect(await run()).toEqual({ report: '已修复并提交' });
+      await run();
+      expect(t.worktrees).toEqual([['/Volumes/code/app', join(root, 'k1', 'worktree')]]);
+      expect(t.launches[0]?.cwd).toBe(join(root, 'k1', 'worktree'));
+      expect(t.launches[0]?.args).toContain('sandbox_workspace_write.writable_roots=["/Volumes/code/app/.git"]');
+      expect(t.servers[0]?.sent.find((m) => m.method === 'thread/start')?.params).toMatchObject({ sandbox: 'workspace-write' });
+      expect(t.servers[1]?.sent.find((m) => m.method === 'thread/resume')?.params).toMatchObject({ threadId: 'th', approvalPolicy: 'on-request' });
+    });
+
+    it('declines what Codex asks when no approver is given, and refuses to run when not enabled', async () => {
+      const t = worker({ fullEnvironment, approval: { command: 'rm -rf /tmp/x' } });
+      await t.instance.run({ taskId: 't1', ownerTrusted: true, environment: 'full', mode: 'investigate', brief: 'b', repo: null, capabilities, signal: new AbortController().signal });
+      expect(t.servers[0]?.sent).toContainEqual({ id: 'approval-1', result: { decision: 'decline' } });
+      const off = worker();
+      await expect(off.instance.run({ taskId: 't1', ownerTrusted: true, environment: 'full', mode: 'investigate', brief: 'b', repo: null, capabilities, signal: new AbortController().signal }))
+        .rejects.toThrow(/full environment is not enabled/u);
+    });
   });
 
   it('frames the brief as data in the prompt', () => {

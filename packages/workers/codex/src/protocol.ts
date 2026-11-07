@@ -165,6 +165,8 @@ export interface AppServerContract {
   strict?: boolean;
   /** Decides Codex's approval requests (the owner, through a card); without it every request is declined. */
   approve?: (request: CodexApprovalRequest) => Promise<boolean>;
+  /** `on-request` lets Codex ask (full environment); `never` (default) keeps it inside its sandbox. */
+  approvalPolicy?: 'never' | 'on-request';
 }
 
 const text = (value: unknown, max: number): string | null => (typeof value === 'string' && value.length > 0 ? [...value].slice(0, max).join('') : null);
@@ -212,7 +214,7 @@ export class AppServerProtocolClient {
     const result = await this.request(
       'thread/start',
       {
-        approvalPolicy: 'never',
+        approvalPolicy: this.contract.approvalPolicy ?? 'never',
         approvalsReviewer: 'user',
         cwd,
         ephemeral: true,
@@ -238,7 +240,7 @@ export class AppServerProtocolClient {
     const result = await this.request(
       'thread/resume',
       {
-        approvalPolicy: 'never',
+        approvalPolicy: this.contract.approvalPolicy ?? 'never',
         approvalsReviewer: 'user',
         cwd,
         sandbox: this.contract.sandbox,

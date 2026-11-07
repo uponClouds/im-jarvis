@@ -54,3 +54,32 @@ export function buildAppServerArgs(input: {
   ];
   return ['app-server', '--listen', 'stdio://', '--strict-config', ...config.flatMap((value) => ['-c', value])];
 }
+
+/**
+ * `codex app-server` arguments for a full-environment run: the owner's own
+ * Codex config and login, asking (through the approver) whenever it needs to go
+ * beyond its sandbox, plus the hub for Jarvis's tools. No `--strict-config`:
+ * the owner's config may use keys this version does not know.
+ */
+export function buildFullEnvironmentArgs(input: {
+  bridgeCommand: string;
+  bridgeArgs: readonly string[];
+  bridgeEnv: Readonly<Record<string, string>>;
+  enabledTools: readonly string[];
+  writableRoots: readonly string[];
+}): string[] {
+  if (!input.enabledTools.every((tool) => /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(tool))) {
+    throw new Error('invalid hub tool name');
+  }
+  const config = [
+    'approval_policy="on-request"',
+    ...(input.writableRoots.length === 0 ? [] : [`sandbox_workspace_write.writable_roots=${inlineArray(input.writableRoots)}`]),
+    `mcp_servers.${hubServerName}.command=${tomlString(input.bridgeCommand)}`,
+    `mcp_servers.${hubServerName}.args=${inlineArray(input.bridgeArgs)}`,
+    `mcp_servers.${hubServerName}.env=${inlineEnv(input.bridgeEnv)}`,
+    `mcp_servers.${hubServerName}.required=false`,
+    `mcp_servers.${hubServerName}.enabled_tools=${inlineArray([...new Set(input.enabledTools)].sort())}`,
+    `mcp_servers.${hubServerName}.default_tools_approval_mode="approve"`,
+  ];
+  return ['app-server', '--listen', 'stdio://', ...config.flatMap((value) => ['-c', value])];
+}

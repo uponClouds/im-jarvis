@@ -231,6 +231,12 @@ export interface WorkerTask {
   ownerTrusted: boolean;
   /** The ticket this run is part of; a worker may keep a workdir per ticket and pick it up again. */
   ticketId?: string | null;
+  /**
+   * `full`: run in the owner's own environment (R5 exception: the owner gave or
+   * approved this run); anything beyond the worker's own sandbox goes to `approve`.
+   * Absent or `sandbox`: the isolated sandbox.
+   */
+  environment?: 'sandbox' | 'full';
   /** Asks the owner (a card) whether the worker may go beyond its sandbox; false on refusal or timeout. */
   approve?: (request: WorkerApprovalRequest) => Promise<boolean>;
   capabilities: CapabilitySession;
