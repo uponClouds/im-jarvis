@@ -1,4 +1,5 @@
 import type { Static, TSchema } from 'typebox';
+import type { PlaybookEdit, PlaybookNote } from './playbook.ts';
 import type { RuleMode, RuleTrigger } from './rules.ts';
 import type { WaitSpec } from './waits.ts';
 
@@ -315,6 +316,8 @@ export interface BrainInput {
   images?: BrainImage[];
   /** The owner's playbook: where to find what, working conventions (owner-written, trusted). */
   playbook?: string;
+  /** Notes Jarvis learned and the owner accepted (trusted; the owner's playbook wins on conflict). */
+  learned?: PlaybookNote[];
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;
@@ -339,7 +342,11 @@ export type BrainDecision = (
   | { kind: 'ignore'; summary: string }
   /** `fullEnvironment`: ask the owner to let this run use their full environment (M8). */
   | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string; fullEnvironment?: boolean }
-) & { ticket?: TicketUpdate };
+) & {
+  ticket?: TicketUpdate;
+  /** Suggested changes to the learned playbook; from a colleague round they are only proposals for the owner's card. */
+  playbook?: PlaybookEdit[];
+};
 
 /** The ticket a colleague task is a round of, as the brain sees it. */
 export interface TicketContext {
@@ -388,6 +395,8 @@ export interface OwnerTaskInput {
   images?: BrainImage[];
   /** The owner's playbook: where to find what, working conventions (owner-written, trusted). */
   playbook?: string;
+  /** Notes Jarvis learned and the owner accepted (trusted; the owner's playbook wins on conflict). */
+  learned?: PlaybookNote[];
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;
@@ -415,6 +424,8 @@ export type OwnerDecision =
   | { kind: 'watch_group'; query: string; summary: string }
   /** Stop watching a listed conversation, after the owner confirms on a card. */
   | { kind: 'unwatch_conversation'; conversation: string; summary: string }
+  /** Learned playbook edits: applied at once when the round is the owner's own words, else proposed on a card. */
+  | { kind: 'edit_playbook'; edits: PlaybookEdit[]; summary: string }
   | { kind: 'ignore'; summary: string };
 
 /** What the router sees: the new request and the open tickets it might belong to. */

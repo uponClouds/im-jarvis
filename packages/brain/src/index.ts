@@ -2,7 +2,7 @@ import { Agent } from '@earendil-works/pi-agent-core';
 import type { AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
 import type { Api, Model } from '@earendil-works/pi-ai';
 import { capabilityToolName } from '@im-jarvis/kernel';
-import type { Brain, BrainDecision, BrainInput, CapabilityDescriptor, CapabilitySession, OwnerDecision, OwnerTaskInput, RiskLevel, RouteDecision, RouteInput, TicketUpdate, WaitSpec } from '@im-jarvis/kernel';
+import type { Brain, BrainDecision, BrainInput, CapabilityDescriptor, CapabilitySession, OwnerDecision, OwnerTaskInput, PlaybookEdit, RiskLevel, RouteDecision, RouteInput, TicketUpdate, WaitSpec } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 import type { Static } from 'typebox';
 import { imagesNote, ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
@@ -41,6 +41,32 @@ const waitFor = Type.Optional(Type.Union([
   }, { additionalProperties: false }),
 ], { description: '需要等某个外部条件（PR 合并、CI 跑完、服务恢复）再继续时填写；Jarvis 会自己检查，满足或超时后带着结果再叫你处理一轮。等待期间工单不会结束' }));
 
+const playbookEdit = Type.Object({
+  id: Type.Optional(Type.String({ maxLength: 16, description: '要修改或删除的条目编号（<learned_playbook> 方括号里的，如 n3）；新增时不写' })),
+  text: Type.Optional(Type.String({ maxLength: 300, description: '条目内容，一行：什么事 → 去哪查 / 怎么查；删除时不写' })),
+  remove: Type.Optional(Type.Boolean({ description: '删除编号为 id 的条目时为 true' })),
+}, { additionalProperties: false });
+
+const playbookSuggestions = Type.Optional(Type.Array(playbookEdit, {
+  maxItems: 3,
+  description: '这一轮弄清的「去哪查什么」、以后还用得上时提议写进学习手册（会发卡片请主人采纳）；没有就不写',
+}));
+
+/** Tool-call playbook edits as kernel edits; malformed ones (no text to add, nothing to remove) are dropped. */
+function playbookEdits(edits: readonly Static<typeof playbookEdit>[] | undefined): PlaybookEdit[] {
+  return (edits ?? []).flatMap((edit): PlaybookEdit[] => {
+    const id = edit.id?.trim() || null;
+    const text = edit.text?.trim() || null;
+    if (edit.remove === true) return id === null ? [] : [{ id, text: null }];
+    return text === null ? [] : [{ id, text }];
+  });
+}
+
+function playbookField(edits: readonly Static<typeof playbookEdit>[] | undefined): { playbook?: PlaybookEdit[] } {
+  const converted = playbookEdits(edits);
+  return converted.length === 0 ? {} : { playbook: converted };
+}
+
 const decisionTools = {
   reply: Type.Object({
     draft: Type.String({ minLength: 1, maxLength: 4_000, description: '以主人口吻写的回复正文' }),
@@ -52,6 +78,7 @@ const decisionTools = {
     ticket_done: ticketDone,
     remember,
     wait_for: waitFor,
+    playbook: playbookSuggestions,
   }, { additionalProperties: false }),
   ask_owner: Type.Object({
     question: Type.String({ minLength: 1, maxLength: 1_000, description: '要私下问主人的具体问题' }),
@@ -69,8 +96,9 @@ const decisionTools = {
     ticket_done: ticketDone,
     remember,
     wait_for: waitFor,
+    playbook: playbookSuggestions,
   }, { additionalProperties: false }),
-  ignore: Type.Object({ summary, ticket_note: ticketNote, ticket_done: ticketDone, remember, wait_for: waitFor }, { additionalProperties: false }),
+  ignore: Type.Object({ summary, ticket_note: ticketNote, ticket_done: ticketDone, remember, wait_for: waitFor, playbook: playbookSuggestions }, { additionalProperties: false }),
   delegate: Type.Object({
     worker: Type.String({ minLength: 1, maxLength: 64, description: '要委派的助手名称' }),
     mode: Type.Optional(Type.Union([Type.Literal('investigate'), Type.Literal('fix')], {
@@ -152,6 +180,10 @@ const ownerDecisionTools = {
     conversation: Type.String({ minLength: 1, maxLength: 100, description: '要停止监听的会话名称（<conversations> 里的）' }),
     summary,
   }, { additionalProperties: false }),
+  edit_playbook: Type.Object({
+    edits: Type.Array(playbookEdit, { minItems: 1, maxItems: 20, description: '新增（只写 text）、修改（id + text）或删除（id + remove）' }),
+    summary,
+  }, { additionalProperties: false }),
   ignore: Type.Object({ summary }, { additionalProperties: false }),
 };
 
@@ -172,6 +204,7 @@ const ownerDecisionDescriptions: Record<keyof typeof ownerDecisionTools, string>
   delete_rule: '删除一条规则。',
   watch_group: '主人要 Jarvis 开始读取某个群时，按群名搜索；系统发卡片让主人选定后才写入配置。',
   unwatch_conversation: '主人要 Jarvis 不再读取某个监听会话时用；系统发卡片请主人确认后才从配置里移除。',
+  edit_playbook: '新增、修改或删除学习手册（<learned_playbook>）里的条目：「去哪查什么」。',
   ignore: '主人的消息不需要答复（例如只是道谢）。',
 };
 
@@ -314,6 +347,7 @@ export class PiBrain implements Brain {
         summary: args.summary,
         ...(args.defer_minutes === undefined ? {} : { deferMinutes: args.defer_minutes }),
         ...ticketUpdate(args),
+        ...playbookField(args.playbook),
       })),
       this.#decisionTool('ask_owner', async (args) => decide({
         kind: 'ask_owner',
@@ -321,8 +355,8 @@ export class PiBrain implements Brain {
         ...(args.options === undefined ? {} : { options: args.options }),
         summary: args.summary,
       })),
-      this.#decisionTool('notify_owner', async (args) => decide({ kind: 'notify_owner', notice: args.notice, summary: args.summary, ...ticketUpdate(args) })),
-      this.#decisionTool('ignore', async (args) => decide({ kind: 'ignore', summary: args.summary, ...ticketUpdate(args) })),
+      this.#decisionTool('notify_owner', async (args) => decide({ kind: 'notify_owner', notice: args.notice, summary: args.summary, ...ticketUpdate(args), ...playbookField(args.playbook) })),
+      this.#decisionTool('ignore', async (args) => decide({ kind: 'ignore', summary: args.summary, ...ticketUpdate(args), ...playbookField(args.playbook) })),
       ...(input.canDelegate
         ? [this.#decisionTool('delegate', async (args) => decide({
           kind: 'delegate',
@@ -404,6 +438,7 @@ export class PiBrain implements Brain {
       tool('delete_rule', (args) => decide({ kind: 'delete_rule', ruleId: args.rule_id, summary: args.summary })),
       tool('watch_group', (args) => decide({ kind: 'watch_group', query: args.query, summary: args.summary })),
       tool('unwatch_conversation', (args) => decide({ kind: 'unwatch_conversation', conversation: args.conversation, summary: args.summary })),
+      tool('edit_playbook', (args) => decide({ kind: 'edit_playbook', edits: playbookEdits(args.edits), summary: args.summary })),
       tool('ignore', (args) => decide({ kind: 'ignore', summary: args.summary })),
     ].filter((candidate) => input.rule === undefined || ruleTools.has(candidate.name));
     tools.push(...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities)));

@@ -11,7 +11,7 @@ import type { GitHubNotice, GitHubWatch, PullState } from './github.ts';
 import type { HttpProbe } from './waits.ts';
 import type { ConfigEditor, EngineConfig } from './engine.ts';
 import { Store } from './store.ts';
-import { FakeChannel, emptyHub, fakeSecrets, makeMessage } from './testing.ts';
+import { FakeChannel, MemoryLearnedPlaybook, emptyHub, fakeSecrets, makeMessage } from './testing.ts';
 import { DeliveryRejectedError } from './types.ts';
 import type { Brain, BrainDecision, BrainInput, RouteDecision, RouteInput, CapabilityContext, CapabilityHub, CardAction, Message, OwnerDecision, OwnerTaskInput, ProposedChange, Worker, WorkerTask } from './types.ts';
 
@@ -589,7 +589,7 @@ describe('Engine owner requests', () => {
     }
   }
 
-  function ownerSetup(decisions: (OwnerDecision | Error)[], options: { store?: Store; workers?: Worker[]; config?: Partial<EngineConfig>; editor?: ConfigEditor } = {}) {
+  function ownerSetup(decisions: (OwnerDecision | Error)[], options: { store?: Store; workers?: Worker[]; config?: Partial<EngineConfig>; editor?: ConfigEditor; learned?: MemoryLearnedPlaybook } = {}) {
     const grants: string[][] = [];
     const hub: CapabilityHub = {
       session: (_ctx, grant) => {
@@ -605,6 +605,7 @@ describe('Engine owner requests', () => {
       store, channel: t.channel, brain, hub, workers: options.workers ?? [], now: () => 10_000, newId: (() => { let i = 0; return () => `o${(i += 1)}`; })(),
       log: { info() {}, warn() {}, error() {} }, config: { ...t.engine.config, ...options.config },
       ...(options.editor === undefined ? {} : { configEditor: options.editor }),
+      ...(options.learned === undefined ? {} : { learnedPlaybook: options.learned }),
     });
     const send = async (id: string, overrides: Partial<Message> = {}) => {
       await engine.handle({ type: 'owner_message', message: makeMessage({ id, conversationId: ownerChat, senderId: owner, senderName: '主人', createdAt: 10_000, ...overrides }) });
@@ -873,6 +874,70 @@ describe('Engine owner requests', () => {
     });
   });
 
+  describe('learning the playbook', () => {
+    const playbookCard = (t: ReturnType<typeof ownerSetup>) => t.channel.cards.find((c) => c.card.title.startsWith('手册提议'));
+
+    it('writes what the owner tells it to remember straight into the learned playbook, and shows it to later rounds', async () => {
+      const learned = new MemoryLearnedPlaybook();
+      const t = ownerSetup([
+        { kind: 'edit_playbook', edits: [{ id: null, text: '国内站指标看监控面板「国内站总览」' }], summary: 's' },
+        { kind: 'respond', text: '好', summary: 's' },
+      ], { learned });
+      await t.send('om_o1', { text: '记住：国内站指标看监控面板「国内站总览」' });
+      expect(learned.list).toEqual([{ id: 'n1', text: '国内站指标看监控面板「国内站总览」' }]);
+      expect(t.channel.ownerReplies.at(-1)?.text).toContain('已记入手册');
+      expect(t.channel.ownerReplies.at(-1)?.text).toContain('[n1]');
+      expect(playbookCard(t)).toBeUndefined();
+      expect(t.store.auditLog().map((a) => a.type)).toContain('playbook.edited');
+      expect(JSON.stringify(t.store.auditLog())).not.toContain('国内站总览');
+      await t.send('om_o2', { text: '谢谢' });
+      expect(t.brain.inputs[1]?.learned).toEqual([{ id: 'n1', text: '国内站指标看监控面板「国内站总览」' }]);
+    });
+
+    it('only proposes on a card what came with an image or a worker report, and applies it once the owner approves', async () => {
+      const learned = new MemoryLearnedPlaybook();
+      const t = ownerSetup([{ kind: 'edit_playbook', edits: [{ id: null, text: '压测报告在 example/perf 的 reports 目录' }], summary: 's' }], { learned });
+      await t.send('om_o1', { text: '把截图里的位置记下来', images: ['img_test_1'] });
+      expect(learned.list).toEqual([]);
+      expect(t.channel.ownerReplies.at(-1)?.text).toContain('卡片');
+      const card = playbookCard(t);
+      expect(card?.card.sections.map((section) => section.text).join('\n')).toContain('新增：压测报告在 example/perf 的 reports 目录');
+      const press = async (operatorId: string, eventId: string) => {
+        await t.engine.handle({ type: 'card_action', action: { eventId, operatorId, cardMessageId: card?.messageId ?? '', value: card?.card.buttons[0]?.value ?? {}, formValue: {} } });
+        await t.engine.idle();
+      };
+      await press('ou_test_colleague', 'ev-pb-1');
+      expect(learned.list).toEqual([]);
+      await press(owner, 'ev-pb-2');
+      expect(learned.list).toEqual([{ id: 'n1', text: '压测报告在 example/perf 的 reports 目录' }]);
+      expect(t.channel.updates.filter((u) => u.messageId === card?.messageId).at(-1)?.card.footnote).toContain('已采纳 1 条');
+      expect(t.store.auditLog().map((a) => a.type)).toEqual(expect.arrayContaining(['playbook.proposed', 'playbook.edited', 'card.rejected']));
+    });
+
+    it('proposes rather than writes when the round carries a worker report', async () => {
+      const learned = new MemoryLearnedPlaybook();
+      const worker: Worker = { name: 'codex', description: '查事实', run: async () => ({ report: '指标在监控面板「国内站总览」。查找方法：打开面板' }) };
+      const t = ownerSetup([
+        { kind: 'delegate', worker: 'codex', mode: 'investigate', brief: '整理手册', repo: null, summary: 's' },
+        { kind: 'edit_playbook', edits: [{ id: null, text: '国内站指标看监控面板「国内站总览」' }], summary: 's' },
+      ], { workers: [worker], learned });
+      await t.send('om_o1', { text: '去熟悉一下我的环境，整理一份手册' });
+      await t.engine.idle();
+      expect(learned.list).toEqual([]);
+      expect(playbookCard(t)).toBeDefined();
+    });
+
+    it('says why when nothing can be written, or when there is no learned playbook', async () => {
+      const learned = new MemoryLearnedPlaybook();
+      const t = ownerSetup([{ kind: 'edit_playbook', edits: [{ id: 'n7', text: null }], summary: 's' }], { learned });
+      await t.send('om_o1', { text: '删掉 n7' });
+      expect(t.channel.ownerReplies.at(-1)?.text).toContain('没有更新手册');
+      const bare = ownerSetup([{ kind: 'edit_playbook', edits: [{ id: null, text: '一条' }], summary: 's' }]);
+      await bare.send('om_o1', { text: '记住一条' });
+      expect(bare.channel.ownerReplies.at(-1)?.text).toContain('没有更新手册');
+    });
+  });
+
   describe('proactive rules', () => {
     const daily = { kind: 'daily' as const, at: '00:00' };
     const cardsTitled = (t: { channel: FakeChannel }, prefix: string) => t.channel.cards.filter((c) => c.card.title.startsWith(prefix));
@@ -959,6 +1024,54 @@ describe('Engine owner requests', () => {
       expect(t.store.getRule('r1')?.mode).toBe('shadow');
       expect(cardsTitled(t, '规则已降回影子模式')).toHaveLength(1);
     });
+  });
+});
+
+describe('Engine playbook learning from colleague rounds', () => {
+  it('turns suggestions into one owner card that grows with a fresh binding, and applies them only on the owner\'s approval', async () => {
+    const t = setup([
+      { kind: 'ignore', summary: 's', playbook: [{ id: null, text: '发布状态看 example/app 的 Actions' }] },
+      { kind: 'ignore', summary: 's', playbook: [{ id: null, text: '测试环境日志用 kubectl logs 查' }, { id: null, text: '发布状态看 example/app 的 Actions' }] },
+    ]);
+    const learned = new MemoryLearnedPlaybook();
+    learned.list.push({ id: 'n1', text: '已有的一条' });
+    const engine = new Engine({ ...engineDeps(t), learnedPlaybook: learned });
+    const receive = async (id: string, text: string) => {
+      await engine.handle({ type: 'message', message: makeMessage({ id, conversationId: dm, createdAt: 10_000, text }) });
+      await engine.idle({ workers: false });
+    };
+    await receive('om_1', '发布了吗');
+    expect(t.brain.inputs[0]?.learned).toEqual([{ id: 'n1', text: '已有的一条' }]);
+    const first = t.channel.cards.find((c) => c.card.title.startsWith('手册提议'));
+    expect(first?.card.title).toBe('手册提议 · 1 条');
+    await receive('om_2', '测试环境日志在哪看');
+    expect(t.channel.cards.filter((c) => c.card.title.startsWith('手册提议'))).toHaveLength(1);
+    const grown = t.channel.updates.filter((u) => u.messageId === first?.messageId).at(-1)?.card;
+    expect(grown?.title).toBe('手册提议 · 2 条');
+    const press = async (value: Record<string, string>, eventId: string) => {
+      await engine.handle({ type: 'card_action', action: { eventId, operatorId: owner, cardMessageId: first?.messageId ?? '', value, formValue: {} } });
+      await engine.idle();
+    };
+    await press(first?.card.buttons[0]?.value ?? {}, 'ev-old');
+    expect(learned.list).toHaveLength(1);
+    await press(grown?.buttons[0]?.value ?? {}, 'ev-new');
+    expect(learned.list.map((note) => note.text)).toEqual(['已有的一条', '发布状态看 example/app 的 Actions', '测试环境日志用 kubectl logs 查']);
+  });
+
+  it('drops the suggestions when the owner says no', async () => {
+    const t = setup([{ kind: 'ignore', summary: 's', playbook: [{ id: null, text: '一条' }] }, { kind: 'ignore', summary: 's', playbook: [{ id: null, text: '二条' }] }]);
+    const learned = new MemoryLearnedPlaybook();
+    const engine = new Engine({ ...engineDeps(t), learnedPlaybook: learned });
+    await engine.handle({ type: 'message', message: makeMessage({ id: 'om_1', conversationId: dm, createdAt: 10_000, text: '你好' }) });
+    await engine.idle({ workers: false });
+    const card = t.channel.cards.find((c) => c.card.title.startsWith('手册提议'));
+    await engine.handle({ type: 'card_action', action: { eventId: 'ev-no', operatorId: owner, cardMessageId: card?.messageId ?? '', value: card?.card.buttons[1]?.value ?? {}, formValue: {} } });
+    await engine.idle();
+    expect(learned.list).toEqual([]);
+    expect(t.channel.updates.at(-1)?.card.footnote).toContain('已丢弃');
+    await engine.handle({ type: 'message', message: makeMessage({ id: 'om_2', conversationId: dm, createdAt: 10_000, text: '再问' }) });
+    await engine.idle({ workers: false });
+    expect(t.channel.cards.filter((c) => c.card.title.startsWith('手册提议')).map((c) => c.card.title)).toEqual(['手册提议 · 1 条', '手册提议 · 1 条']);
   });
 });
 

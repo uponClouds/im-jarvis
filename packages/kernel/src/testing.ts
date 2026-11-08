@@ -1,4 +1,5 @@
 import type { CapabilityHub, Channel, ChannelEvent, Message, OwnerCard } from './types.ts';
+import type { LearnedPlaybook, PlaybookEdit, PlaybookNote } from './playbook.ts';
 
 /** Synthetic message factory for tests. */
 export function makeMessage(overrides: Partial<Message> & Pick<Message, 'id'>): Message {
@@ -121,3 +122,27 @@ export const fakeSecrets = {
   openAiKey: ['sk', 'abcdefghijklmnopqrstuvwx'].join('-'),
   githubToken: ['ghp', 'abcdefghijklmnopqrstuvwx'].join('_'),
 };
+
+/** A learned playbook in memory, numbering notes like the file does. */
+export class MemoryLearnedPlaybook implements LearnedPlaybook {
+  readonly list: PlaybookNote[] = [];
+
+  notes(): PlaybookNote[] {
+    return this.list.map((note) => ({ ...note }));
+  }
+
+  async apply(edits: readonly PlaybookEdit[]): Promise<PlaybookNote[]> {
+    for (const edit of edits) {
+      if (edit.id !== null && !this.list.some((note) => note.id === edit.id)) throw new Error(`no note ${edit.id}`);
+    }
+    for (const edit of edits) {
+      const index = this.list.findIndex((note) => note.id === edit.id);
+      if (edit.id === null) {
+        const next = Math.max(0, ...this.list.map((note) => Number(note.id.slice(1)))) + 1;
+        this.list.push({ id: `n${next}`, text: edit.text ?? '' });
+      } else if (edit.text === null) this.list.splice(index, 1);
+      else this.list[index] = { id: edit.id, text: edit.text };
+    }
+    return this.notes();
+  }
+}

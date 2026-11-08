@@ -160,6 +160,9 @@ export function buildFixPrompt(input: { brief: string; snapshot: { repo: string;
   ].join('\n');
 }
 
+/** Asks for the way the facts were found, so Jarvis can learn where to look next time. */
+const howFoundLine = 'summary 最后另起一段，以「查找方法：」开头，逐条写这次查到事实用的途径（命令、仓库路径、监控面板、服务地址），以后同类问题可以照着查；不写密钥、令牌，没有可复用的途径就写「无」。';
+
 export function buildCodexPrompt(input: { brief: string; snapshot: { repo: string; head: string } | null; tools: readonly string[]; fullHistory?: boolean }): string {
   // Investigation is read-only: Codex runs in its own read-only sandbox mode.
   return [
@@ -179,6 +182,7 @@ export function buildCodexPrompt(input: { brief: string; snapshot: { repo: strin
     '</brief>',
     '',
     '输出 JSON：{"summary": "..."}。summary 用中文写：结论、关键证据（文件:行号或 issue 编号）、建议的下一步；不确定的地方明确说明。',
+    howFoundLine,
   ].join('\n');
 }
 
@@ -218,6 +222,7 @@ export function buildFullEnvironmentPrompt(input: { brief: string; repo: string 
     '</brief>',
     '',
     '完成后输出 JSON：{"summary": "..."}。summary 用中文写：结论、关键证据（文件:行号、命令输出要点）、做了哪些改动或操作、建议的下一步；不确定的地方明确说明。',
+    ...(input.mode === 'investigate' ? [howFoundLine] : []),
   ].join('\n');
 }
 

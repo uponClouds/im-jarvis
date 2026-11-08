@@ -7,7 +7,7 @@ import { LarkChannel, LarkCli } from '@im-jarvis/channel-lark';
 import type { LarkChannelSettings } from '@im-jarvis/channel-lark';
 import { Hub, HubMcpServer, mcpBridgePath } from '@im-jarvis/hub';
 import { eraseCapability, Engine, jarvisStatusCapability } from '@im-jarvis/kernel';
-import type { Brain, Capability, Channel, ConfigEditor, EngineConfig, Logger, ProposedChange, Store, Worker } from '@im-jarvis/kernel';
+import type { Brain, Capability, Channel, ConfigEditor, EngineConfig, LearnedPlaybook, Logger, ProposedChange, Store, Worker } from '@im-jarvis/kernel';
 import {
   GhCli,
   GhWatch,
@@ -25,7 +25,7 @@ import { codexEgressHosts, probeWorkerPath } from '@im-jarvis/sandbox';
 import { CodexLogin, CodexWorker } from '@im-jarvis/worker-codex';
 import type { JarvisConfig } from './config.ts';
 import { fileConfigEditor } from './configEdit.ts';
-import { playbookReader } from './playbook.ts';
+import { learnedPlaybookFile, playbookReader } from './playbook.ts';
 import { ConfigReloader } from './reload.ts';
 
 /** Capabilities the brain may use; github only when repositories are configured. */
@@ -105,6 +105,8 @@ export interface Components {
   configEditor?: ConfigEditor;
   /** The owner's playbook, read each round. */
   playbook?: () => string | null;
+  /** Notes Jarvis learned, kept next to the playbook. */
+  learnedPlaybook?: LearnedPlaybook;
 }
 
 /** Wires the kernel to its plugins. The only place that knows every package. */
@@ -171,6 +173,7 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
     ...(github === undefined ? {} : { github }),
     ...(components.configEditor === undefined ? {} : { configEditor: components.configEditor }),
     ...(components.playbook === undefined ? {} : { playbook: components.playbook }),
+    ...(components.learnedPlaybook === undefined ? {} : { learnedPlaybook: components.learnedPlaybook }),
     ...(config.probes.httpUrls.length === 0 ? {} : { http: { status: async (url: string, signal: AbortSignal) => await httpStatus(url, signal) } }),
     config: engineConfig(config),
     now,
@@ -302,6 +305,7 @@ export async function runJarvis(input: {
     if (store.topicByName(seed.name) === null) store.upsertTopic({ id: randomUUID(), ...seed }, Date.now());
   }
   let current = input.config;
+  const playbookFile = input.configFile === undefined ? null : input.config.owner.playbookFile ?? join(dirname(input.configFile), 'playbook.md');
   const engine = createEngine(input.config, {
     store,
     channel: input.channel,
@@ -310,7 +314,10 @@ export async function runJarvis(input: {
     workers,
     currentConfig: () => current,
     ...(input.configFile === undefined ? {} : { configEditor: fileConfigEditor(input.configFile) }),
-    ...(input.configFile === undefined ? {} : { playbook: playbookReader(input.config.owner.playbookFile ?? join(dirname(input.configFile), 'playbook.md')) }),
+    ...(playbookFile === null ? {} : {
+      playbook: playbookReader(playbookFile),
+      learnedPlaybook: learnedPlaybookFile(join(dirname(playbookFile), 'playbook.learned.md')),
+    }),
   });
   const reload = input.reload;
   const reloader = reload === undefined ? null : new ConfigReloader({

@@ -21,6 +21,8 @@ import { githubKey, larkConversationOf, noticeLabels, parseGithubKey, pullChange
 import type { GitHubEventKind } from './github.ts';
 import type { GitHubNotice, GitHubWatch, PullState } from './github.ts';
 import { describeWait, normalizeWait } from './waits.ts';
+import { checkPlaybookEdits, describePlaybookEdit, playbookLimits } from './playbook.ts';
+import type { LearnedPlaybook, PlaybookEdit, PlaybookNote } from './playbook.ts';
 import { describeOwnerDecision, describeTrigger, isUpgrade, localClock, minutesOf, normalizeTrigger, ruleActions, ruleDailyLimit, ruleModeLabels } from './rules.ts';
 import type { RuleMode, RuleTrigger } from './rules.ts';
 import type { HttpProbe, WaitSpec } from './waits.ts';
@@ -157,6 +159,8 @@ export interface EngineDeps {
   configEditor?: ConfigEditor;
   /** The owner's playbook (where to find what), read each round so edits apply at once; null when there is none. */
   playbook?: () => string | null;
+  /** Notes Jarvis learned (a file next to the playbook); absent: no learning. */
+  learnedPlaybook?: LearnedPlaybook;
   config: EngineConfig;
   now: () => number;
   newId: () => string;
@@ -181,6 +185,15 @@ type RuleCardData =
   | { kind: 'create'; nonce: string; text: string; trigger: RuleTrigger }
   | { kind: 'mode'; nonce: string; ruleId: string; mode: RuleMode }
   | { kind: 'run'; nonce: string; runId: string; decision: OwnerDecision };
+
+/** Learned-playbook proposals waiting on the owner's one card; `nonce` changes whenever the card does. */
+interface PlaybookProposals {
+  messageId: string | null;
+  nonce: string;
+  items: { edit: PlaybookEdit; source: string }[];
+}
+
+const playbookProposalsKey = 'playbook.proposals';
 
 /** A topic proposal waiting for the owner, stored by its card message ID. */
 interface TopicProposal {
@@ -829,6 +842,7 @@ export class Engine {
         ...(ruleRun === null || firing === null ? {} : { rule: { text: firing.text, trigger: describeTrigger(firing.trigger), event: ruleRun.event ?? '' } }),
         ...await this.#imagesOf(requests, context.refs),
         ...this.#playbookInput(),
+        ...this.#learnedInput(),
         contextIncomplete: context.contextIncomplete,
         capabilities,
         signal,
@@ -1088,6 +1102,48 @@ export class Engine {
           return;
         }
         await this.#answerOwner(task, requests, `已发确认卡片：停止监听「${target.name}」。`, 'unwatch_proposed');
+        return;
+      }
+      case 'edit_playbook': {
+        const learned = this.#d.learnedPlaybook;
+        if (learned === undefined) {
+          await this.#answerOwner(task, requests, '没有更新手册：这里没有可写的学习手册（需要从配置文件启动）。你可以直接编辑 playbook.md。', 'playbook_unavailable');
+          return;
+        }
+        let notes: PlaybookNote[];
+        try {
+          notes = learned.notes();
+        } catch (error) {
+          this.#d.log.warn('playbook.learned_unreadable', { error: String(error instanceof Error ? error.message : error) });
+          await this.#answerOwner(task, requests, '没有更新手册：读不了学习手册文件。', 'playbook_failed');
+          return;
+        }
+        const checked = checkPlaybookEdits(decision.edits, notes);
+        const refused = checked.refused.length === 0 ? '' : `\n没有采用：${checked.refused.join('；')}`;
+        if (checked.edits.length === 0) {
+          await this.#answerOwner(task, requests, `没有更新手册：${checked.refused.join('；') || '没有要改的内容'}。`, 'playbook_refused');
+          return;
+        }
+        // R2: only the owner's own words go in directly; a worker report or an image in the round is data.
+        const ownWords = store.workerRuns(task.id).length === 0 && requests.every((message) => (message.images ?? []).length === 0);
+        if (!ownWords) {
+          const queued = await this.#proposePlaybook(task.id, checked.edits, '你在私聊里交代的整理（含助手报告或图片）');
+          await this.#answerOwner(task, requests, queued > 0
+            ? `整理出 ${queued} 条手册条目，放在「手册提议」卡片上，请确认后采纳。${refused}`
+            : `没有新的手册条目要提议。${refused}`, 'playbook_proposed');
+          return;
+        }
+        try {
+          const after = await learned.apply(checked.edits);
+          store.audit('playbook.edited', task.id, { count: checked.edits.length, via: 'owner_chat' }, this.#d.now());
+          const before = new Set(notes.map((note) => note.id));
+          const lines = checked.edits.map((edit) => edit.id === null ? '' : describePlaybookEdit(edit, notes)).filter((line) => line !== '');
+          for (const note of after) if (!before.has(note.id)) lines.push(`新增 [${note.id}]：${note.text}`);
+          await this.#answerOwner(task, requests, `已记入手册：\n${lines.join('\n')}\n（要撤销就说「删掉手册 n…」）${refused}`, 'playbook_edited');
+        } catch (error) {
+          this.#d.log.error('playbook.write_failed', { error: String(error instanceof Error ? error.message : error) });
+          await this.#answerOwner(task, requests, '没有更新手册：写入学习手册文件失败。', 'playbook_failed');
+        }
         return;
       }
       case 'delete_rule': {
@@ -1650,6 +1706,7 @@ export class Engine {
         ...(task.events.length === 0 ? {} : { events: task.events }),
         ...await this.#imagesOf(requests, context.refs),
         ...this.#playbookInput(),
+        ...this.#learnedInput(),
         record: (entry: string) => {
           const log = [...entry.trim()].slice(0, 3_000).join('');
           if (log.length > 0) store.updateTask(task.id, { log }, this.#d.now());
@@ -1684,6 +1741,7 @@ export class Engine {
     }
     if (ticket !== null && decision.ticket?.wait !== undefined) this.#addWait(ticket.id, task.id, decision.ticket.wait);
     await this.#apply(task, conversation, requests, decision);
+    if (decision.playbook !== undefined && decision.playbook.length > 0) await this.#proposePlaybook(task.id, decision.playbook, conversation.name);
     // A reply that only promises a later answer never finishes the ticket.
     const deferred = decision.kind === 'reply' && decision.deferMinutes !== undefined;
     if (ticket !== null && decision.ticket?.done === true && !deferred) this.#ticketDone(ticket.id, task.id, decision.kind);
@@ -2174,6 +2232,11 @@ export class Engine {
       return;
     }
     if (this.#handleWorkerApproval(action)) return;
+    const proposals = this.#playbookProposals();
+    if (proposals.messageId !== null && proposals.messageId === action.cardMessageId) {
+      await this.#handlePlaybookCard(action, proposals);
+      return;
+    }
     const watchCard = store.getSetting(`watch.card.${action.cardMessageId}`);
     if (watchCard !== null && watchCard !== '') {
       await this.#handleWatchCard(action, JSON.parse(watchCard) as WatchCardData);
@@ -2552,6 +2615,117 @@ export class Engine {
       await this.#d.channel.removeReaction({ messageId, reactionId, signal: this.#abort.signal });
     } catch (error) {
       this.#d.log.warn('ack.remove_failed', { error: String(error) });
+    }
+  }
+
+  #learnedInput(): { learned?: PlaybookNote[] } {
+    try {
+      const notes = this.#d.learnedPlaybook?.notes() ?? [];
+      return notes.length === 0 ? {} : { learned: notes };
+    } catch (error) {
+      this.#d.log.warn('playbook.learned_unreadable', { error: String(error instanceof Error ? error.message : error) });
+      return {};
+    }
+  }
+
+  #playbookProposals(): PlaybookProposals {
+    const saved = this.#d.store.getSetting(playbookProposalsKey);
+    if (saved === null || saved === '') return { messageId: null, nonce: '', items: [] };
+    return JSON.parse(saved) as PlaybookProposals;
+  }
+
+  #playbookCard(proposals: PlaybookProposals, notes: readonly PlaybookNote[]): OwnerCard {
+    return {
+      title: `手册提议 · ${proposals.items.length} 条`,
+      tone: 'info',
+      sections: [
+        { label: '提议', text: proposals.items.map((item, index) => `${index + 1}. ${describePlaybookEdit(item.edit, notes)}\n　来自：${item.source}`).join('\n') },
+        { text: '这些是 Jarvis 从同事会话、助手报告或图片里整理的「去哪查什么」。采纳后写进学习手册（playbook.learned.md），之后每轮都会参考，请确认内容无误。只想要其中几条：全部采纳后，在私聊里说「删掉手册 n…」。' },
+      ],
+      buttons: [
+        { label: '全部采纳', style: 'primary', value: { verb: 'approve', nonce: proposals.nonce } },
+        { label: '全部丢弃', style: 'default', value: { verb: 'reject', nonce: proposals.nonce } },
+      ],
+    };
+  }
+
+  /**
+   * Queues learned-playbook edits for the owner's approval on one card, which
+   * grows as more come (with a fresh nonce, so a click on an older version
+   * binds to nothing). Returns how many were queued.
+   */
+  async #proposePlaybook(taskId: string, edits: readonly PlaybookEdit[], source: string): Promise<number> {
+    const { store } = this.#d;
+    const learned = this.#d.learnedPlaybook;
+    if (learned === undefined) return 0;
+    let notes: PlaybookNote[];
+    try {
+      notes = learned.notes();
+    } catch (error) {
+      this.#d.log.warn('playbook.learned_unreadable', { error: String(error instanceof Error ? error.message : error) });
+      return 0;
+    }
+    const proposals = this.#playbookProposals();
+    const same = (a: PlaybookEdit, b: PlaybookEdit) => a.id === b.id && a.text === b.text;
+    const fresh = checkPlaybookEdits(edits, notes).edits
+      .filter((edit) => !proposals.items.some((item) => same(item.edit, edit)))
+      .slice(0, Math.max(0, playbookLimits.maxPending - proposals.items.length));
+    if (fresh.length === 0) return 0;
+    const sourceLabel = [...source].slice(0, 60).join('');
+    const next: PlaybookProposals = { ...proposals, nonce: this.#d.newId(), items: [...proposals.items, ...fresh.map((edit) => ({ edit, source: sourceLabel }))] };
+    const card = this.#playbookCard(next, notes);
+    try {
+      if (next.messageId === null) throw new Error('no card yet');
+      await this.#d.channel.updateOwnerCard({ messageId: next.messageId, card, signal: this.#abort.signal });
+    } catch {
+      try {
+        const sent = await this.#d.channel.sendOwnerCard({ card, idempotencyKey: next.nonce, signal: this.#abort.signal });
+        next.messageId = sent.messageId;
+      } catch (error) {
+        this.#d.log.error('playbook.card_failed', { error: String(error) });
+        return 0;
+      }
+    }
+    store.setSetting(playbookProposalsKey, JSON.stringify(next));
+    store.audit('playbook.proposed', taskId, { count: fresh.length }, this.#d.now());
+    return fresh.length;
+  }
+
+  /** The owner's answer on the playbook card: only the owner, only with the card's current nonce (R2). */
+  async #handlePlaybookCard(action: CardAction, proposals: PlaybookProposals): Promise<void> {
+    const { store, config } = this.#d;
+    const now = this.#d.now();
+    const verb = action.value.verb;
+    if (action.operatorId !== config.owner.id || action.value.nonce !== proposals.nonce || (verb !== 'approve' && verb !== 'reject')) {
+      store.audit('card.rejected', null, { reason: action.operatorId !== config.owner.id ? 'not_owner' : 'binding_mismatch', card: 'playbook' }, now);
+      return;
+    }
+    store.setSetting(playbookProposalsKey, '');
+    const learned = this.#d.learnedPlaybook;
+    let notes: PlaybookNote[] = [];
+    let footnote = '已丢弃';
+    let tone: OwnerCard['tone'] = 'neutral';
+    if (verb === 'approve' && learned !== undefined) {
+      try {
+        notes = learned.notes();
+        // The file may have changed since the card went out: check again against it.
+        const checked = checkPlaybookEdits(proposals.items.map((item) => item.edit), notes);
+        if (checked.edits.length > 0) await learned.apply(checked.edits);
+        store.audit('playbook.edited', null, { count: checked.edits.length, via: 'owner_card' }, now);
+        footnote = `已采纳 ${checked.edits.length} 条${checked.refused.length === 0 ? '' : `；没有采用：${checked.refused.join('；')}`}`;
+        tone = 'success';
+      } catch (error) {
+        this.#d.log.error('playbook.write_failed', { error: String(error instanceof Error ? error.message : error) });
+        footnote = '没有写入：学习手册文件读写失败';
+        tone = 'danger';
+      }
+    } else {
+      store.audit('playbook.discarded', null, { count: proposals.items.length }, now);
+    }
+    try {
+      await this.#d.channel.updateOwnerCard({ messageId: action.cardMessageId, card: { ...this.#playbookCard(proposals, notes), buttons: [], tone, footnote }, signal: this.#abort.signal });
+    } catch (error) {
+      this.#d.log.error('playbook.card_update_failed', { error: String(error) });
     }
   }
 

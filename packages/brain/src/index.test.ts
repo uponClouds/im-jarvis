@@ -132,7 +132,7 @@ describe('PiBrain owner mode', () => {
     expect(request).toContain('<rule>');
     expect(request).toContain('每天总结开着的工单');
     for (const name of ['respond_to_owner', 'propose_message', 'add_follow_up', 'ignore']) expect(request).toContain(`"${name}"`);
-    for (const name of ['close_ticket', 'add_rule', 'set_rule_mode', 'attach_thread']) expect(request).not.toContain(`"${name}"`);
+    for (const name of ['close_ticket', 'add_rule', 'set_rule_mode', 'attach_thread', 'edit_playbook']) expect(request).not.toContain(`"${name}"`);
   });
 
   it('asks to watch a group by name or to stop watching a conversation', async () => {
@@ -298,6 +298,35 @@ describe('PiBrain', () => {
     expect(seen[0]).toContain('先查');
     await brain.runOwnerTask({ ...ownerInput(), playbook });
     expect(seen[1]).toContain('CN 概览');
+  });
+
+  it('suggests playbook notes from a colleague round and edits the playbook for the owner, seeing the learned notes', async () => {
+    const { faux, brain } = harness();
+    const seen: string[] = [];
+    faux.setResponses([
+      (context) => {
+        seen.push(JSON.stringify(context));
+        return fauxAssistantMessage([fauxToolCall('reply', { draft: '达标了', confidence: 0.9, risk: 0, summary: 's', playbook: [{ text: '国内站指标看监控面板「国内站总览」' }, { id: 'n1', text: '压测报告在 example/perf' }] })], { stopReason: 'toolUse' });
+      },
+      (context) => {
+        seen.push(JSON.stringify(context));
+        return fauxAssistantMessage([fauxToolCall('edit_playbook', { edits: [{ text: '日志用 kubectl logs 查' }, { id: 'n1', remove: true }], summary: 's' })], { stopReason: 'toolUse' });
+      },
+    ]);
+    const learned = [{ id: 'n1', text: '压测报告在 example/loadtest' }];
+    await expect(brain.run({ ...input(), learned })).resolves.toMatchObject({
+      kind: 'reply',
+      playbook: [{ id: null, text: '国内站指标看监控面板「国内站总览」' }, { id: 'n1', text: '压测报告在 example/perf' }],
+    });
+    expect(seen[0]).toContain('<learned_playbook>');
+    expect(seen[0]).toContain('[n1] 压测报告在 example/loadtest');
+    await expect(brain.runOwnerTask({ ...ownerInput(), learned })).resolves.toEqual({
+      kind: 'edit_playbook',
+      edits: [{ id: null, text: '日志用 kubectl logs 查' }, { id: 'n1', text: null }],
+      summary: 's',
+    });
+    expect(seen[1]).toContain('[n1] 压测报告在 example/loadtest');
+    expect(seen[1]).toContain('edit_playbook');
   });
 
   it('shows outside events as data in the prompt', async () => {
