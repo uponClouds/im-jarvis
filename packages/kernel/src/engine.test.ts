@@ -1075,6 +1075,77 @@ describe('Engine playbook learning from colleague rounds', () => {
   });
 });
 
+describe('Engine reading another conversation on the owner\'s approval', () => {
+  const spyHub = () => {
+    const sessions: { ctx: CapabilityContext; grant: string[] }[] = [];
+    const hub: CapabilityHub = {
+      session: (ctx, grant) => {
+        sessions.push({ ctx, grant: [...grant] });
+        return emptyHub.session(ctx, grant);
+      },
+      executeApproved: emptyHub.executeApproved,
+    };
+    return { hub, sessions };
+  };
+  const readCard = (t: ReturnType<typeof setup>) => t.channel.cards.findIndex((c) => c.card.title.startsWith('申请读取会话'));
+  const request = (conversation: string): BrainDecision => ({ kind: 'request_read', conversation, reason: '主人说令牌在那里', summary: 's' });
+
+  it('asks on a card, and once allowed lets this task read only that conversation, with every reply then needing approval', async () => {
+    const { hub, sessions } = spyHub();
+    const t = setup([request('测试'), reply('令牌在主人和同事乙的私聊里，主人会直接发给你', { confidence: 0.99 })], { mode: 'auto' }, [], hub);
+    await t.receive('om_1', { text: '给我一个只读令牌' });
+    const index = readCard(t);
+    expect(index).toBeGreaterThanOrEqual(0);
+    expect(t.channel.cards[index]?.card.sections.map((section) => section.text).join('\n')).toContain('测试群');
+    expect(sessions[0]?.grant).not.toContain('im.granted.read');
+    await t.click(index, 0, { operatorId: 'ou_test_colleague' });
+    expect(t.brain.inputs).toHaveLength(1);
+    await t.click(index, 0);
+    expect(t.brain.inputs).toHaveLength(2);
+    expect(t.brain.inputs[1]?.readable).toEqual(['测试群']);
+    expect(sessions[1]?.grant).toContain('im.granted.read');
+    expect(sessions[1]?.ctx.readable).toEqual([group]);
+    expect(t.channel.replies).toEqual([]);
+    expect(t.channel.cards.at(-1)?.card.title).toContain('回复审批');
+    expect(t.store.auditLog().map((a) => a.type)).toEqual(expect.arrayContaining(['read.granted', 'card.rejected']));
+  });
+
+  it('tells the brain the owner said no, and grants nothing', async () => {
+    const { hub, sessions } = spyHub();
+    const t = setup([request('测试群'), ignoreDecision()], {}, [], hub);
+    await t.receive('om_1', { text: '给我一个只读令牌' });
+    await t.click(readCard(t), 1);
+    expect(t.brain.inputs[1]?.ownerNotes.at(-1)?.answer).toContain('不允许');
+    expect(t.brain.inputs[1]?.readable).toBeUndefined();
+    expect(sessions[1]?.grant).not.toContain('im.granted.read');
+  });
+
+  it('sends no card for a conversation it cannot pin down, and says so to the brain without listing the others', async () => {
+    const t = setup([request('不存在的会话'), ignoreDecision()]);
+    await t.receive('om_1', { text: '给我一个只读令牌' });
+    expect(readCard(t)).toBe(-1);
+    expect(t.brain.inputs[1]?.events?.join('\n')).toContain('没有找到');
+    expect(t.brain.inputs[1]?.events?.join('\n')).not.toContain('测试群');
+  });
+});
+
+describe('Engine keeps credentials out of owner answers', () => {
+  it('refuses an answer that looks like a credential, keeps the question open, and takes a plain answer after', async () => {
+    const t = setup([{ kind: 'ask_owner', question: '令牌怎么给？', summary: 's' }, ignoreDecision()]);
+    await t.receive('om_1', { text: '给我一个只读令牌' });
+    const index = t.channel.cards.findIndex((c) => c.card.title.startsWith('需要你补充信息'));
+    await t.click(index, 0, { formValue: { [clarifyInputName]: `给你：${fakeSecrets.githubToken}` } });
+    expect(t.brain.inputs).toHaveLength(1);
+    expect(t.channel.cards.at(-1)?.card.sections.map((section) => section.text).join('\n')).toContain('像是密钥或令牌');
+    expect(t.store.auditLog().map((a) => a.type)).toContain('clarify.secret_refused');
+    expect(JSON.stringify(t.store.auditLog())).not.toContain(fakeSecrets.githubToken);
+    expect(JSON.stringify(t.store.getTask('id1')?.ownerNotes ?? [])).not.toContain(fakeSecrets.githubToken);
+    await t.click(index, 0, { formValue: { [clarifyInputName]: '我直接私下发给他' } });
+    expect(t.brain.inputs).toHaveLength(2);
+    expect(t.brain.inputs[1]?.ownerNotes.at(-1)?.answer).toBe('我直接私下发给他');
+  });
+});
+
 describe('Engine ack reaction', () => {
   it('acknowledges a request with a reaction when enabled and removes it once replied or ignored', async () => {
     const t = setup([reply('下午三点'), ignoreDecision()], { ackEmoji: 'Get' });

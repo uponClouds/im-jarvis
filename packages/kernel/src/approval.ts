@@ -1,5 +1,5 @@
 import { hashOf } from './canonical.ts';
-import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, ReplyPayload } from './store.ts';
+import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, ReadPayload, ReplyPayload } from './store.ts';
 import type { CardAction, OwnerCard, RiskLevel } from './types.ts';
 
 export type CardVerb = 'approve' | 'reject' | 'answer' | 'cancel';
@@ -8,6 +8,7 @@ const verbsByKind: Record<ApprovalRecord['kind'], readonly CardVerb[]> = {
   reply: ['approve', 'reject'],
   clarify: ['answer', 'cancel'],
   action: ['approve', 'reject'],
+  read: ['approve', 'reject'],
 };
 
 export const clarifyInputName = 'owner_answer';
@@ -33,6 +34,11 @@ export function clarifyHash(input: { taskId: string; question: string; options?:
 /** Binds an action approval to the exact capability call (R4). */
 export function actionHash(input: { taskId: string; capability: string; args: unknown }): string {
   return hashOf({ kind: 'action', taskId: input.taskId, capability: input.capability, args: input.args });
+}
+
+/** Binds a read approval to the task and the one conversation (the owner allows exactly that). */
+export function readHash(input: { taskId: string; conversationId: string }): string {
+  return hashOf({ kind: 'read', taskId: input.taskId, conversationId: input.conversationId });
 }
 
 /**
@@ -106,13 +112,35 @@ export function buildClarifyCard(
     buttons: [
       { label: '补充并继续', style: 'primary', value: buttonValue(approval, 'answer') },
       ...(payload.options ?? []).map((option, index) => ({
-        label: [...option].slice(0, 30).join(''),
+        label: [...option].slice(0, 60).join(''),
         style: 'default' as const,
         value: { ...buttonValue(approval, 'answer'), option: String(index) },
       })),
       { label: '不处理', style: 'default', value: buttonValue(approval, 'cancel') },
     ],
     footnote: '补充内容只用于拟稿，最终回复仍需你审批。',
+  };
+}
+
+export function buildReadCard(
+  approval: Pick<ApprovalRecord, 'nonce'>,
+  payload: ReadPayload,
+  label: ConversationLabel,
+): OwnerCard {
+  return {
+    title: `申请读取会话 · ${label.name}`,
+    tone: 'warning',
+    sections: [
+      { label: `${label.requester} 的请求`, text: label.requestPreview },
+      { label: 'Jarvis 的理解', text: payload.summary },
+      { label: '想读取', text: `${payload.conversationName}（近 7 天的记录）` },
+      { label: '理由', text: payload.reason },
+      { text: '允许后，只有这件事能读取这一个会话，读到的内容只用于这件事；之后的回复不会自动发出，仍要你审批。Jarvis 不会转交令牌、密码等凭据。' },
+    ],
+    buttons: [
+      { label: '允许读取', style: 'primary', value: buttonValue(approval, 'approve') },
+      { label: '不允许', style: 'default', value: buttonValue(approval, 'reject') },
+    ],
   };
 }
 

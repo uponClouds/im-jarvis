@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildClarifyCard, buildReplyApprovalCard, buildResolvedCard, clarifyInputName, replyHash, verifyCardAction } from './approval.ts';
+import { buildClarifyCard, buildReadCard, buildReplyApprovalCard, buildResolvedCard, clarifyInputName, readHash, replyHash, verifyCardAction } from './approval.ts';
 import type { ApprovalRecord } from './store.ts';
 import type { CardAction } from './types.ts';
 
@@ -93,5 +93,30 @@ describe('cards', () => {
     expect(replyHash(base)).not.toBe(replyHash({ ...base, replyToMessageId: 'm1' }));
     expect(replyHash(base)).not.toBe(replyHash({ ...base, inThread: true }));
     expect(replyHash(base)).toBe(replyHash({ ...base, inThread: false }));
+  });
+});
+
+describe('read approvals', () => {
+  const label = { name: '与同事甲的私聊', requester: '同事甲', requestPreview: '给我个只读令牌' };
+
+  it('asks to read one named conversation, saying the reply still needs approval', () => {
+    const card = buildReadCard({ nonce: 'n1' }, { conversationId: 'oc_test_other', conversationName: '与同事乙的私聊', reason: '主人说令牌在那里', summary: 's' }, label);
+    expect(card.title).toBe('申请读取会话 · 与同事甲的私聊');
+    expect(card.sections.map((section) => section.text).join('\n')).toContain('与同事乙的私聊');
+    expect(card.sections.map((section) => section.text).join('\n')).toContain('仍要你审批');
+    expect(card.buttons.map((button) => [button.label, button.value.verb])).toEqual([['允许读取', 'approve'], ['不允许', 'reject']]);
+  });
+
+  it('binds the task and the conversation, and takes only approve or reject', () => {
+    expect(readHash({ taskId: 't1', conversationId: 'oc_a' })).not.toBe(readHash({ taskId: 't1', conversationId: 'oc_b' }));
+    const pending = approval({ kind: 'read', payload: { conversationId: 'oc_a', conversationName: 'A', reason: 'r', summary: 's' } });
+    expect(verifyCardAction({ action: action({}, { verb: 'approve', nonce: 'n1' }), approval: pending, ownerId: owner, now: 1 })).toEqual({ ok: true, verb: 'approve', answer: null });
+    expect(verifyCardAction({ action: action({}, { verb: 'answer', nonce: 'n1' }), approval: pending, ownerId: owner, now: 1 })).toEqual({ ok: false, reason: 'invalid_verb' });
+  });
+
+  it('shows clarify options up to 60 characters', () => {
+    const option = '不给令牌，让 Kai 走南京 voice_calls 表的只读库账号申请';
+    const card = buildClarifyCard({ nonce: 'n1' }, { question: 'q', options: [option, '不处理这件事'], summary: 's' }, label);
+    expect(card.buttons[1]?.label).toBe(option);
   });
 });

@@ -3,6 +3,7 @@ import {
   assessReply,
   decideCapability,
   decideReply,
+  looksLikeCredential,
   maxRisk,
   sanitizeDraft,
 } from './policy.ts';
@@ -87,5 +88,24 @@ describe('sanitizeDraft', () => {
 
   it('returns null when nothing remains', () => {
     expect(sanitizeDraft('  agent reply ', 'Agent Reply')).toBeNull();
+  });
+});
+
+describe('looksLikeCredential', () => {
+  it('spots known secret formats, labelled values and long mixed-case tokens', () => {
+    expect(looksLikeCredential(`就是这个 ${fakeSecrets.openAiKey}`)).toBe(true);
+    expect(looksLikeCredential('token: abcd1234efgh')).toBe(true);
+    expect(looksLikeCredential('令牌：q1w2e3r4t5y6')).toBe(true);
+    expect(looksLikeCredential('密码是 hunter2hunter2')).toBe(true);
+    expect(looksLikeCredential(`拿去用 ${['Zx9', 'Qw8', 'Er7', 'Ty6', 'Ui5', 'Op4', 'As3', 'Df2', 'Gh1', 'Jk0', 'Lm'].join('')}`)).toBe(true);
+  });
+
+  it('leaves ordinary answers alone, including commit hashes, UUIDs and links', () => {
+    expect(looksLikeCredential('令牌就在和 Matthew 的私聊里')).toBe(false);
+    expect(looksLikeCredential('我直接找 Matthew 再要一份，你先回 Kai：稍后给')).toBe(false);
+    expect(looksLikeCredential('见提交 3f2a9c0d1e4b5a6978c0d1e2f3a4b5c6d7e8f901')).toBe(false);
+    expect(looksLikeCredential('工单号 123e4567-e89b-12d3-a456-426614174000')).toBe(false);
+    expect(looksLikeCredential('看 https://example.com/dashboards/voice-service-overview')).toBe(false);
+    expect(looksLikeCredential('走 token 申请流程')).toBe(false);
   });
 });

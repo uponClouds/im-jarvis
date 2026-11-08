@@ -4,10 +4,12 @@ import {
   buildClarifyCard,
   buildControlCard,
   buildNoticeCard,
+  buildReadCard,
   buildReplyApprovalCard,
   buildResolvedCard,
   clarifyHash,
   describeReasons,
+  readHash,
   replyHash,
   verifyCardAction,
 } from './approval.ts';
@@ -27,10 +29,10 @@ import { describeOwnerDecision, describeTrigger, isUpgrade, localClock, minutesO
 import type { RuleMode, RuleTrigger } from './rules.ts';
 import type { HttpProbe, WaitSpec } from './waits.ts';
 import type { ConversationDirectory } from './conversations.ts';
-import { assessReply, decideReply, sanitizeDraft } from './policy.ts';
+import { assessReply, decideReply, looksLikeCredential, sanitizeDraft } from './policy.ts';
 import { KeyedRunner } from './queue.ts';
 import { redact } from './redact.ts';
-import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, FollowUpRecord, ReplyPayload, Store, TaskRecord, TicketRecord } from './store.ts';
+import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, FollowUpRecord, ReadPayload, ReplyPayload, Store, TaskRecord, TicketRecord } from './store.ts';
 import {
   DeliveryRejectedError,
 } from './types.ts';
@@ -166,6 +168,9 @@ export interface EngineDeps {
   newId: () => string;
   log: Logger;
 }
+
+/** Reads a conversation the owner allowed for the task (`CapabilityContext.readable`); granted only then. */
+export const grantedReadCapability = 'im.granted.read';
 
 const pausedKey = 'jarvis.paused';
 /** The owner's private chat with the bot, learned from the owner's own messages there. */
@@ -623,7 +628,7 @@ export class Engine {
     if (task !== null && task.state === 'waiting_owner') {
       if (fresh.length === 0) return;
       const pending = store.pendingApprovals(task.id);
-      if (pending.some((approval) => approval.kind === 'clarify')) {
+      if (pending.some((approval) => approval.kind === 'clarify' || approval.kind === 'read')) {
         // A question to the owner stands: new messages wait with it and are seen with the answer.
         store.assignMessages(task.id, fresh.map((message) => message.id));
         return;
@@ -1674,15 +1679,17 @@ export class Engine {
       earlier: earlierTasks.map((other) => ({ at: other.createdAt, outcome: other.outcome ?? other.state, summary: other.summary ?? '' })),
     };
     const signal = this.#abort.signal;
+    const readable = this.#readable(task.id);
     const capabilities = this.#d.hub.session(
       {
         taskId: task.id,
         conversationId: task.conversationId,
         caller: 'brain',
         signal,
+        ...(readable.length === 0 ? {} : { readable: readable.map((entry) => entry.id) }),
         requestApproval: async (intent) => await this.#requestActionApproval(task.id, intent, false),
       },
-      config.brainGrant,
+      readable.length === 0 ? config.brainGrant : [...config.brainGrant, grantedReadCapability],
     );
 
     const runs = store.workerRuns(task.id);
@@ -1707,6 +1714,7 @@ export class Engine {
         ...await this.#imagesOf(requests, context.refs),
         ...this.#playbookInput(),
         ...this.#learnedInput(),
+        ...(readable.length === 0 ? {} : { readable: readable.map((entry) => entry.name) }),
         record: (entry: string) => {
           const log = [...entry.trim()].slice(0, 3_000).join('');
           if (log.length > 0) store.updateTask(task.id, { log }, this.#d.now());
@@ -1795,6 +1803,42 @@ export class Engine {
         await this.#delegate(task, conversation, label, decision);
         return;
       }
+      case 'request_read': {
+        if (task.clarifyRounds >= config.maxClarifyRounds) {
+          store.updateTask(task.id, { state: 'done', outcome: 'clarify_limit' }, now);
+          await this.#notify(`需要你亲自处理 · ${conversation.name}`, [
+            { label: `${label.requester} 的请求`, text: label.requestPreview },
+            { text: `已追问 ${config.maxClarifyRounds} 轮仍无法拟稿，请直接处理。` },
+          ], 'warning');
+          return;
+        }
+        const entries = [...config.conversations.entries()]
+          .filter(([id]) => id !== task.conversationId)
+          .map(([id, watched]) => ({ id, name: watched.name, kind: watched.kind }));
+        const found = findConversation(entries, decision.conversation);
+        if (!found.ok) {
+          // The brain never sees the other conversation names: they are not this colleague's business.
+          const wanted = [...decision.conversation.trim()].slice(0, 40).join('');
+          store.updateTask(task.id, {
+            state: 'open',
+            clarifyRounds: task.clarifyRounds + 1,
+            events: [...task.events, `申请读取「${wanted}」没有发出：没有找到唯一匹配的监听会话。需要的话用 ask_owner 请主人说明是哪个会话。`],
+          }, now);
+          store.audit('read.unresolved', task.id, {}, now);
+          this.#runner.request(task.conversationId);
+          return;
+        }
+        store.updateTask(task.id, { clarifyRounds: task.clarifyRounds + 1 }, now);
+        const payload: ReadPayload = {
+          conversationId: found.entry.id,
+          conversationName: found.entry.name,
+          reason: [...decision.reason.trim()].slice(0, 300).join(''),
+          summary: decision.summary,
+        };
+        await this.#requestApproval(task, 'read', readHash({ taskId: task.id, conversationId: found.entry.id }), payload, label);
+        await this.#report(label, '申请读取会话', decision.summary);
+        return;
+      }
       case 'ignore': {
         store.updateTask(task.id, { state: 'done', outcome: 'ignored' }, now);
         await this.#unack(task.id);
@@ -1848,7 +1892,8 @@ export class Engine {
           confidence: decision.confidence,
           threshold: config.autoConfidenceThreshold,
           ownerActive: lastOwnerAt !== null && lastOwnerAt >= now - config.ownerActiveWindowMs,
-          ownerClarified: task.ownerNotes.length > 0,
+          // After reading another conversation, nothing goes out without the owner's approval.
+          ownerClarified: task.ownerNotes.length > 0 || this.#readable(task.id).length > 0,
         });
         store.audit('reply.assessed', task.id, { level: assessment.level, reasons: assessment.reasons, verdict, mode }, now);
         const lastRequest = requests.at(-1);
@@ -2166,7 +2211,7 @@ export class Engine {
     task: TaskRecord,
     kind: ApprovalRecord['kind'],
     hash: string,
-    payload: ReplyPayload | ClarifyPayload | ActionPayload,
+    payload: ReplyPayload | ClarifyPayload | ActionPayload | ReadPayload,
     label: ConversationLabel,
     blocksTask = true,
   ): Promise<string> {
@@ -2188,14 +2233,16 @@ export class Engine {
     });
     store.audit('approval.requested', task.id, {
       kind,
-      level: kind === 'clarify' ? null : (payload as ReplyPayload | ActionPayload).level,
+      level: kind === 'clarify' || kind === 'read' ? null : (payload as ReplyPayload | ActionPayload).level,
       ...(kind === 'action' ? { capability: (payload as ActionPayload).capability } : {}),
     }, now);
     const card = kind === 'reply'
       ? buildReplyApprovalCard(approval, payload as ReplyPayload, label)
       : kind === 'clarify'
         ? buildClarifyCard(approval, payload as ClarifyPayload, label)
-        : buildActionApprovalCard(approval, payload as ActionPayload, label);
+        : kind === 'read'
+          ? buildReadCard(approval, payload as ReadPayload, label)
+          : buildActionApprovalCard(approval, payload as ActionPayload, label);
     try {
       const sent = await this.#d.channel.sendOwnerCard({ card, idempotencyKey: approval.id, signal: this.#abort.signal });
       store.setApprovalCard(approval.id, sent.messageId);
@@ -2207,7 +2254,7 @@ export class Engine {
       store.markApprovalSynced(approval.id);
       if (blocksTask) store.updateTask(task.id, { state: 'done', outcome: 'card_failed' }, failedAt);
       store.audit('approval.card_failed', task.id, { kind }, failedAt);
-      const what = kind === 'reply' ? '回复审批' : kind === 'clarify' ? '补充信息' : '操作审批';
+      const what = kind === 'reply' ? '回复审批' : kind === 'clarify' ? '补充信息' : kind === 'read' ? '读取申请' : '操作审批';
       await this.#notify(`需要你亲自处理 · ${label.name}`, [
         { label: `${label.requester} 的请求`, text: label.requestPreview },
         { text: `Jarvis 无法发送${what}卡片，${kind === 'action' ? '该操作不会执行' : '这条请求已取消'}，请直接处理。` },
@@ -2277,6 +2324,10 @@ export class Engine {
       await this.#decideAction(approval, verdict.verb === 'approve', now);
       return;
     }
+    if (approval.kind === 'read') {
+      await this.#decideRead(approval, verdict.verb === 'approve', now);
+      return;
+    }
     switch (verdict.verb) {
       case 'approve': {
         const payload = approval.payload as ReplyPayload | null;
@@ -2327,7 +2378,17 @@ export class Engine {
       store.audit('card.rejected', task.id, { reason: 'payload_mismatch' }, now);
       return;
     }
-    if (now >= approval.expiresAt || !store.resolveApproval(approval.id, 'approved', now)) return;
+    if (now >= approval.expiresAt) return;
+    if (looksLikeCredential(answer)) {
+      // Credentials never go into the store or the model: the question stays open for another answer.
+      store.audit('clarify.secret_refused', task.id, { via }, now);
+      await this.#notify('补充没有收下 · 疑似凭据', [
+        { text: '你补充的内容像是密钥或令牌，Jarvis 没有收下，也没有交给模型。凭据请你直接私下发给对方。' },
+        { text: '原来的问题仍然有效，可以换个说法再补充（例如「我直接发给他」），或选择卡片上的选项。' },
+      ], 'warning');
+      return;
+    }
+    if (!store.resolveApproval(approval.id, 'approved', now)) return;
     store.updateTask(task.id, {
       state: 'open',
       clarifyRounds: task.clarifyRounds + 1,
@@ -2351,6 +2412,44 @@ export class Engine {
     const first = (approval?.payload as ClarifyPayload | null | undefined)?.options?.[0];
     if (approval === null || approval.kind !== 'clarify' || first === undefined) return;
     await this.#answerClarify(approval, first, 'reaction', now);
+  }
+
+  /** Conversations the owner allowed this task to read that are still watched, with their current names. */
+  #readable(taskId: string): { id: string; name: string }[] {
+    const saved = this.#d.store.getSetting(`read.grant.${taskId}`);
+    if (saved === null || saved === '') return [];
+    return (JSON.parse(saved) as string[]).flatMap((id) => {
+      const watched = this.#d.config.conversations.get(id);
+      return watched === undefined ? [] : [{ id, name: watched.name }];
+    });
+  }
+
+  /** The owner's answer on a read card: grants exactly the bound conversation to this task, then the task thinks again. */
+  async #decideRead(approval: ApprovalRecord, approved: boolean, now: number): Promise<void> {
+    const { store } = this.#d;
+    const payload = approval.payload as ReadPayload | null;
+    const task = store.getTask(approval.taskId);
+    if (payload === null || task === null) return;
+    if (readHash({ taskId: task.id, conversationId: payload.conversationId }) !== approval.hash) {
+      store.audit('card.rejected', task.id, { reason: 'payload_mismatch' }, now);
+      return;
+    }
+    if (!store.resolveApproval(approval.id, approved ? 'approved' : 'rejected', now)) return;
+    if (approved) {
+      const saved = store.getSetting(`read.grant.${task.id}`);
+      const ids = saved === null || saved === '' ? [] : JSON.parse(saved) as string[];
+      if (!ids.includes(payload.conversationId)) store.setSetting(`read.grant.${task.id}`, JSON.stringify([...ids, payload.conversationId]));
+      store.updateTask(task.id, { state: 'open' }, now);
+      store.audit('read.granted', task.id, { conversation: payload.conversationId }, now);
+    } else {
+      store.updateTask(task.id, {
+        state: 'open',
+        ownerNotes: [...task.ownerNotes, { question: `可以读取「${payload.conversationName}」吗？`, answer: '不允许读取这个会话。' }],
+      }, now);
+      store.audit('read.refused', task.id, { conversation: payload.conversationId }, now);
+    }
+    await this.#syncCard(store.getApproval(approval.id) ?? approval);
+    this.#runner.request(task.conversationId);
   }
 
   /** Executes exactly the approved call through the hub, or records the refusal (R4). */
@@ -2501,7 +2600,9 @@ export class Engine {
         ? buildReplyApprovalCard(approval, approval.payload as ReplyPayload, label)
         : approval.kind === 'clarify'
           ? buildClarifyCard(approval, approval.payload as ClarifyPayload, label)
-          : buildActionApprovalCard(approval, approval.payload as ActionPayload, label);
+          : approval.kind === 'read'
+            ? buildReadCard(approval, approval.payload as ReadPayload, label)
+            : buildActionApprovalCard(approval, approval.payload as ActionPayload, label);
     try {
       await this.#d.channel.updateOwnerCard({
         messageId: approval.cardMessageId,
@@ -2970,9 +3071,11 @@ export class Engine {
       return this.#labelFor(task, store.taskMessages(task.id), target).name;
     };
     const pending = store.pendingApprovals();
-    const questions = pending.filter((approval) => approval.kind === 'clarify')
-      .map((approval) => `${labelOf(approval)}：${clip((approval.payload as ClarifyPayload | null)?.question ?? '（问题已过保留期）')}`);
-    const approvals = pending.filter((approval) => approval.kind !== 'clarify').map((approval) => {
+    const questions = pending.filter((approval) => approval.kind === 'clarify' || approval.kind === 'read')
+      .map((approval) => `${labelOf(approval)}：${clip(approval.kind === 'read'
+        ? `可以读取「${(approval.payload as ReadPayload | null)?.conversationName ?? '另一个会话'}」吗？`
+        : (approval.payload as ClarifyPayload | null)?.question ?? '（问题已过保留期）')}`);
+    const approvals = pending.filter((approval) => approval.kind !== 'clarify' && approval.kind !== 'read').map((approval) => {
       const text = approval.kind === 'reply'
         ? (approval.payload as ReplyPayload | null)?.draft
         : (approval.payload as ActionPayload | null)?.description;

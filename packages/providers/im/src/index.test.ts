@@ -1,7 +1,7 @@
 import type { CapabilityContext } from '@im-jarvis/kernel';
 import { makeMessage } from '@im-jarvis/kernel/testing';
 import { describe, expect, it, vi } from 'vitest';
-import { imConversationReadCapability, imConversationsCapability, imHistoryCapability } from './index.ts';
+import { imConversationReadCapability, imConversationsCapability, imGrantedReadCapability, imHistoryCapability } from './index.ts';
 
 const ctx: CapabilityContext = { taskId: 't1', conversationId: 'oc_test_dm', caller: 'brain', signal: new AbortController().signal };
 
@@ -51,5 +51,24 @@ describe('im.conversation.read', () => {
   it('refuses unknown or ambiguous names and lists what exists', async () => {
     await expect(capability.execute({ conversation: '运营群', days: 1, limit: 5 }, ctx)).rejects.toThrow(/找不到.*后端测试群/u);
     await expect(capability.execute({ conversation: '测试群', days: 1, limit: 5 }, ctx)).rejects.toThrow(/多个.*后端测试群.*前端测试群/u);
+  });
+});
+
+describe('im.granted.read', () => {
+  const source = () => [makeMessage({ id: 'om_1', senderId: 'ou_test_peer', senderName: '同事乙', text: '令牌在系统里申请', createdAt: 0 })];
+  const capability = () => imGrantedReadCapability({ conversations: directory, source, ownerId: 'ou_test_owner', now: () => 86_400_000 });
+
+  it('reads a conversation the owner allowed for this task, by name', async () => {
+    const allowed = { ...ctx, readable: ['oc_test_group'] };
+    await expect(capability().execute({ conversation: '后端', days: 1, limit: 10 }, allowed)).resolves.toEqual([
+      { sender: '同事乙', role: 'member', at: '1970-01-01T00:00:00.000Z', text: '令牌在系统里申请' },
+    ]);
+    expect(capability().risk({ conversation: '后端', days: 1, limit: 10 }, allowed)).toBe(0);
+  });
+
+  it('refuses conversations the owner did not allow, without naming the others', async () => {
+    await expect(capability().execute({ conversation: '前端', days: 1, limit: 10 }, { ...ctx, readable: ['oc_test_group'] })).rejects.toThrow('没有允许');
+    await expect(capability().execute({ conversation: '后端', days: 1, limit: 10 }, ctx)).rejects.toThrow('没有允许');
+    await expect(capability().execute({ conversation: '前端', days: 1, limit: 10 }, { ...ctx, readable: ['oc_test_group'] })).rejects.not.toThrow('后端');
   });
 });

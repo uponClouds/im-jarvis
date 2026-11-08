@@ -105,3 +105,32 @@ export function imHistoryCapability(options: {
     },
   };
 }
+
+/**
+ * `im.granted.read`: a conversation the owner allowed this task to read on a
+ * card (`ctx.readable`), picked by name. Granted to a colleague task only after
+ * that approval; any other conversation is refused without naming the rest.
+ */
+export function imGrantedReadCapability(options: {
+  conversations: () => ConversationEntry[];
+  source: HistorySource;
+  ownerId: string;
+  now: () => number;
+  maxCharsPerMessage?: number;
+}): Capability<typeof conversationReadParameters> {
+  const maxChars = options.maxCharsPerMessage ?? 1_000;
+  return {
+    name: 'im.granted.read',
+    description: '读取主人已允许这件事读取的会话（见 <readable>）最近的聊天记录（只读）。',
+    parameters: conversationReadParameters,
+    risk: () => 0,
+    targets: (args) => [`conversation:${args.conversation}`],
+    async execute(args, ctx) {
+      const allowed = new Set(ctx.readable ?? []);
+      const found = findConversation(options.conversations().filter((entry) => allowed.has(entry.id)), args.conversation);
+      if (!found.ok) throw new Error(`主人没有允许这件事读取「${args.conversation.trim()}」`);
+      const since = options.now() - args.days * 86_400_000;
+      return toEntries(options.source(found.entry.id, since, args.limit), options.ownerId, maxChars);
+    },
+  };
+}

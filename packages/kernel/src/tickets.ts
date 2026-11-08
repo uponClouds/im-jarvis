@@ -66,6 +66,7 @@ export function ticketReport(store: Store, ticketId: string, exceptTaskId?: stri
   const pending = tasks.flatMap((task) => store.pendingApprovals(task.id));
   if (pending.some((approval) => approval.kind === 'reply')) return report('ready', '草稿待你审批');
   if (pending.some((approval) => approval.kind === 'action')) return report('ready', '操作待你批准');
+  if (pending.some((approval) => approval.kind === 'read')) return report('waiting', '等你允许读取另一个会话');
   const question = pending.find((approval) => approval.kind === 'clarify');
   if (question !== undefined) {
     return report('waiting', `等你回答：${clip((question.payload as ClarifyPayload | null)?.question ?? '', 40)}`);

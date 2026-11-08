@@ -68,6 +68,11 @@ function playbookField(edits: readonly Static<typeof playbookEdit>[] | undefined
 }
 
 const decisionTools = {
+  request_read: Type.Object({
+    conversation: Type.String({ minLength: 1, maxLength: 100, description: '要读取的会话名称（主人说的，如「与 Matthew 的私聊」或群名）' }),
+    reason: Type.String({ minLength: 1, maxLength: 300, description: '为什么这件事需要读它，给主人看' }),
+    summary,
+  }, { additionalProperties: false }),
   reply: Type.Object({
     draft: Type.String({ minLength: 1, maxLength: 4_000, description: '以主人口吻写的回复正文' }),
     confidence: Type.Number({ minimum: 0, maximum: 1 }),
@@ -209,6 +214,7 @@ const ownerDecisionDescriptions: Record<keyof typeof ownerDecisionTools, string>
 };
 
 const decisionDescriptions: Record<keyof typeof decisionTools, string> = {
+  request_read: '这件事需要的信息在主人的另一个会话里（例如主人说「在我和某人的私聊里」）时，申请读取那个会话；主人在卡片上允许后你会被再次唤醒，并可用 im_granted_read 读取。',
   reply: '起草一条以主人身份发出的回复（发送前会经过审核）。',
   ask_owner: '私下向主人提一个问题，等主人补充后再处理。',
   notify_owner: '只告诉主人一声（report，主人不需要回复），不回复对方。需要主人拿主意时用 ask_owner。',
@@ -355,6 +361,7 @@ export class PiBrain implements Brain {
         ...(args.options === undefined ? {} : { options: args.options }),
         summary: args.summary,
       })),
+      this.#decisionTool('request_read', async (args) => decide({ kind: 'request_read', conversation: args.conversation, reason: args.reason, summary: args.summary })),
       this.#decisionTool('notify_owner', async (args) => decide({ kind: 'notify_owner', notice: args.notice, summary: args.summary, ...ticketUpdate(args), ...playbookField(args.playbook) })),
       this.#decisionTool('ignore', async (args) => decide({ kind: 'ignore', summary: args.summary, ...ticketUpdate(args), ...playbookField(args.playbook) })),
       ...(input.canDelegate

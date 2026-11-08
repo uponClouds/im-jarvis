@@ -20,7 +20,7 @@ import {
   RepoAllowlist,
   snapshotRepo,
 } from '@im-jarvis/provider-github';
-import { imConversationReadCapability, imConversationsCapability, imHistoryCapability } from '@im-jarvis/provider-im';
+import { imConversationReadCapability, imConversationsCapability, imGrantedReadCapability, imHistoryCapability } from '@im-jarvis/provider-im';
 import { codexEgressHosts, probeWorkerPath } from '@im-jarvis/sandbox';
 import { CodexLogin, CodexWorker } from '@im-jarvis/worker-codex';
 import type { JarvisConfig } from './config.ts';
@@ -125,6 +125,13 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
   capabilities.push(
     eraseCapability(imConversationsCapability({ conversations: directory })),
     eraseCapability(imConversationReadCapability({
+      conversations: directory,
+      source: (conversationId, sinceMs, limit) => store.recentMessages(conversationId, sinceMs, limit),
+      ownerId: config.owner.openId,
+      now,
+    })),
+    // Granted by the kernel only to a task the owner allowed on a card, and only for those conversations.
+    eraseCapability(imGrantedReadCapability({
       conversations: directory,
       source: (conversationId, sinceMs, limit) => store.recentMessages(conversationId, sinceMs, limit),
       ownerId: config.owner.openId,

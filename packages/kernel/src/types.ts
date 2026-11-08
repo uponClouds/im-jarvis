@@ -138,6 +138,8 @@ export interface CapabilityContext {
   conversationId: string;
   caller: 'brain' | 'worker' | 'kernel';
   signal: AbortSignal;
+  /** Other conversations the owner allowed this task to read (IDs); absent: none. */
+  readable?: readonly string[];
   /** Registers an L2 call for owner approval; returns the approval ID. Absent: L2 calls are just refused. */
   requestApproval?: (intent: CapabilityIntent) => Promise<string>;
 }
@@ -318,6 +320,8 @@ export interface BrainInput {
   playbook?: string;
   /** Notes Jarvis learned and the owner accepted (trusted; the owner's playbook wins on conflict). */
   learned?: PlaybookNote[];
+  /** Other conversations the owner allowed this task to read, by name. */
+  readable?: string[];
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;
@@ -342,6 +346,8 @@ export type BrainDecision = (
   | { kind: 'ignore'; summary: string }
   /** `fullEnvironment`: ask the owner to let this run use their full environment (M8). */
   | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string; fullEnvironment?: boolean }
+  /** Ask the owner on a card to let this task read another watched conversation, named as the brain knows it. */
+  | { kind: 'request_read'; conversation: string; reason: string; summary: string }
 ) & {
   ticket?: TicketUpdate;
   /** Suggested changes to the learned playbook; from a colleague round they are only proposals for the owner's card. */

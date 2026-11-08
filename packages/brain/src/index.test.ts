@@ -329,6 +329,22 @@ describe('PiBrain', () => {
     expect(seen[1]).toContain('edit_playbook');
   });
 
+  it('asks to read another conversation, shows what the owner allowed, and keeps credentials out of its hands', async () => {
+    const { faux, brain } = harness();
+    let seen = '';
+    faux.setResponses([
+      (context) => {
+        seen = JSON.stringify(context);
+        return fauxAssistantMessage([fauxToolCall('request_read', { conversation: '与同事乙的私聊', reason: '主人说令牌在那里', summary: 's' })], { stopReason: 'toolUse' });
+      },
+    ]);
+    await expect(brain.run({ ...input(), readable: ['测试群'] })).resolves.toEqual({ kind: 'request_read', conversation: '与同事乙的私聊', reason: '主人说令牌在那里', summary: 's' });
+    expect(seen).toContain('<readable>');
+    expect(seen).toContain('测试群');
+    expect(seen).toContain('request_read');
+    expect(seen).toContain('凭据');
+  });
+
   it('shows outside events as data in the prompt', async () => {
     const { faux, brain } = harness();
     let request = '';

@@ -26,7 +26,7 @@ export interface TaskRecord {
   events: string[];
 }
 
-export type ApprovalKind = 'reply' | 'clarify' | 'action';
+export type ApprovalKind = 'reply' | 'clarify' | 'action' | 'read';
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled' | 'superseded';
 
 export interface ReplyPayload {
@@ -50,6 +50,15 @@ export interface ClarifyPayload {
   summary: string;
 }
 
+/** The brain asks to read another watched conversation for this task; the owner allows or not. */
+export interface ReadPayload {
+  conversationId: string;
+  conversationName: string;
+  /** The brain's words (untrusted), shown to the owner. */
+  reason: string;
+  summary: string;
+}
+
 export interface ActionPayload {
   capability: string;
   args: unknown;
@@ -68,7 +77,7 @@ export interface ApprovalRecord {
   hash: string;
   nonce: string;
   /** Null once purged by retention. */
-  payload: ReplyPayload | ClarifyPayload | ActionPayload | null;
+  payload: ReplyPayload | ClarifyPayload | ActionPayload | ReadPayload | null;
   cardMessageId: string | null;
   cardSynced: boolean;
   createdAt: number;

@@ -10,6 +10,23 @@ export const secretPatterns: readonly RegExp[] = [
   /\bxox[abprs]-[A-Za-z0-9-]{10,}/u,
 ];
 
+/** A credential named and given: `token: …`, `密码是 …`. */
+const labelledSecret = /(?:token|password|passwd|secret|api[_ -]?key|令牌|密码|口令|密钥)\s*(?:[:：=]|是|为)\s*\S{8,}/iu;
+/** A long run of token characters with upper case, lower case and digits (hex hashes and UUIDs are single-case). */
+const tokenRun = /[A-Za-z0-9_+/=-]{32,}/gu;
+
+/**
+ * Whether text seems to carry a credential: a known secret format, a labelled
+ * value, or a long mixed-case token. Errs on the side of refusing.
+ */
+export function looksLikeCredential(text: string): boolean {
+  if (secretPatterns.some((pattern) => pattern.test(text)) || labelledSecret.test(text)) return true;
+  for (const run of text.match(tokenRun) ?? []) {
+    if (/[A-Z]/u.test(run) && /[a-z]/u.test(run) && /[0-9]/u.test(run)) return true;
+  }
+  return false;
+}
+
 const commitmentPattern =
   /(付款|转账|打款|汇款|报销|合同|签约|报价|offer|薪资|薪水|工资|调薪|裁员|辞退|录用|晋升|payment|contract|salary)/iu;
 
