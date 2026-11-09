@@ -165,3 +165,85 @@ describe('Store', () => {
     expect(store.getMessage('om_i')).not.toHaveProperty('images');
   });
 });
+
+describe('Store for the read-only panel', () => {
+  it('opens an existing database read-only: reads work, writes fail', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jarvis-store-ro-'));
+    try {
+      const file = join(dir, 'state.db');
+      const writer = Store.open(file);
+      writer.setSetting('k', 'v');
+      const reader = Store.openReadOnly(file);
+      expect(reader.getSetting('k')).toBe('v');
+      expect(() => reader.setSetting('k', 'w')).toThrow();
+      reader.close();
+      writer.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a database that was never set up instead of creating it', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jarvis-store-ro-'));
+    try {
+      expect(() => Store.openReadOnly(join(dir, 'missing.db'))).toThrow();
+      const file = join(dir, 'empty.db');
+      new DatabaseSync(file).close();
+      expect(() => Store.openReadOnly(file)).toThrow(/jarvis run/u);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('counts messages and requests per conversation since a time', () => {
+    const store = Store.open(':memory:');
+    store.upsertMessage(makeMessage({ id: 'm1', createdAt: 5_000 }), 0, true);
+    store.upsertMessage(makeMessage({ id: 'm2', createdAt: 6_000, senderId: owner }), 0, false);
+    store.upsertMessage(makeMessage({ id: 'm3', createdAt: 100 }), 0, true);
+    store.upsertMessage(makeMessage({ id: 'm4', conversationId: 'oc_test_group', createdAt: 7_000 }), 0, true);
+    expect(store.conversationActivity(1_000)).toEqual([
+      { conversationId: 'oc_test_dm', messages: 2, requests: 1, lastAt: 6_000 },
+      { conversationId: 'oc_test_group', messages: 1, requests: 1, lastAt: 7_000 },
+    ]);
+  });
+
+  it('lists settings by prefix, literally', () => {
+    const store = Store.open(':memory:');
+    store.setSetting('read.grant.t1', '["a"]');
+    store.setSetting('read.grant.t2', '["b"]');
+    store.setSetting('readXgrant.t3', 'no');
+    store.setSetting('other', 'no');
+    expect(store.settingsWithPrefix('read.grant.')).toEqual([
+      { key: 'read.grant.t1', value: '["a"]' },
+      { key: 'read.grant.t2', value: '["b"]' },
+    ]);
+  });
+
+  it('counts tasks by state and approvals by kind and status since a time', () => {
+    const store = Store.open(':memory:');
+    store.createTask('t0', 'oc_test_dm', 10);
+    store.createTask('t1', 'oc_test_dm', 2_000);
+    store.createTask('t2', 'oc_test_dm', 3_000);
+    store.updateTask('t2', { state: 'done' }, 3_000);
+    expect(store.taskStateCounts(1_000)).toEqual({ open: 1, done: 1 });
+    store.insertApproval({ id: 'a0', taskId: 't0', kind: 'reply', hash: 'h', nonce: 'n', payload: null, createdAt: 10, expiresAt: 99 });
+    store.insertApproval({ id: 'a1', taskId: 't1', kind: 'reply', hash: 'h', nonce: 'n', payload: null, createdAt: 2_000, expiresAt: 9_000 });
+    store.insertApproval({ id: 'a2', taskId: 't2', kind: 'reply', hash: 'h', nonce: 'n', payload: null, createdAt: 3_000, expiresAt: 9_000 });
+    store.insertApproval({ id: 'a3', taskId: 't2', kind: 'clarify', hash: 'h', nonce: 'n', payload: null, createdAt: 3_000, expiresAt: 9_000 });
+    store.resolveApproval('a2', 'approved', 3_500);
+    expect(store.approvalStats(1_000)).toEqual([
+      { kind: 'clarify', status: 'pending', count: 1 },
+      { kind: 'reply', status: 'approved', count: 1 },
+      { kind: 'reply', status: 'pending', count: 1 },
+    ]);
+  });
+
+  it('lists the latest worker runs, newest first', () => {
+    const store = Store.open(':memory:');
+    store.createTask('t1', 'oc_test_dm', 0);
+    store.insertWorkerRun({ id: 'w1', taskId: 't1', worker: 'codex', repo: null, brief: 'b', createdAt: 1 });
+    store.insertWorkerRun({ id: 'w2', taskId: 't1', worker: 'codex', repo: 'example/repo', brief: 'b', createdAt: 2 });
+    store.insertWorkerRun({ id: 'w3', taskId: 't1', worker: 'codex', repo: null, brief: 'b', createdAt: 3 });
+    expect(store.recentWorkerRuns(2).map((run) => run.id)).toEqual(['w3', 'w2']);
+  });
+});

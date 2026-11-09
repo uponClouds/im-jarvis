@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Jarvis 面板</title>
+<link rel="stylesheet" href="/panel.css">
+<script src="/panel.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Jarvis 面板</h1>
+  <span id="status" class="muted">加载中…</span>
+  <span class="spacer"></span>
+  <label class="muted"><input type="checkbox" id="auto" checked> 每 15 秒刷新</label>
+  <button id="refresh" type="button">刷新</button>
+</header>
+<nav id="tabs"></nav>
+<main id="main"></main>
+<footer class="muted">只读面板：要修改，请编辑文件或在 Bot 私聊里说。不展示消息正文、草稿和凭据。</footer>
+</body>
+</html>

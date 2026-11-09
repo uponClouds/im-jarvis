@@ -635,6 +635,21 @@ export class Store {
     return store;
   }
 
+  /**
+   * Opens an existing, set-up database without writing to it (the local
+   * panel). Never creates the file and never migrates.
+   */
+  static openReadOnly(path: string): Store {
+    const db = new DatabaseSync(path, { readOnly: true });
+    db.exec('PRAGMA busy_timeout = 5000;');
+    const version = num(db.prepare('PRAGMA user_version').get() as Row, 'user_version');
+    if (version === 0) {
+      db.close();
+      throw new Error('状态库还没有初始化：先运行一次 jarvis run');
+    }
+    return new Store(db);
+  }
+
   close(): void {
     this.#db.close();
   }
@@ -678,6 +693,12 @@ export class Store {
   getSetting(key: string): string | null {
     const row = this.#get('SELECT value FROM settings WHERE key = ?', key);
     return row === undefined ? null : str(row, 'value');
+  }
+
+  /** Settings whose key starts with `prefix` (literally), by key. */
+  settingsWithPrefix(prefix: string): { key: string; value: string }[] {
+    return this.#all('SELECT key, value FROM settings WHERE substr(key, 1, length(?)) = ? ORDER BY key', prefix, prefix)
+      .map((row) => ({ key: str(row, 'key'), value: str(row, 'value') }));
   }
 
   setSetting(key: string, value: string): void {
@@ -762,6 +783,14 @@ export class Store {
       message.id,
     );
     return 'updated';
+  }
+
+  /** Per conversation since `sinceMs`: messages kept, how many were requests, and the latest. */
+  conversationActivity(sinceMs: number): { conversationId: string; messages: number; requests: number; lastAt: number }[] {
+    return this.#all(
+      'SELECT conversation_id, COUNT(*) AS messages, SUM(is_request) AS requests, MAX(created_at) AS last_at FROM messages WHERE created_at >= ? GROUP BY conversation_id ORDER BY conversation_id',
+      sinceMs,
+    ).map((row) => ({ conversationId: str(row, 'conversation_id'), messages: num(row, 'messages'), requests: num(row, 'requests'), lastAt: num(row, 'last_at') }));
   }
 
   getMessage(id: string): Message | null {
@@ -1183,6 +1212,12 @@ export class Store {
     return this.#all('SELECT * FROM tasks WHERE state = ? ORDER BY created_at ASC', state).map(toTask);
   }
 
+  /** Tasks created since `sinceMs`, counted by state (states with none are left out). */
+  taskStateCounts(sinceMs: number): Partial<Record<TaskState, number>> {
+    return Object.fromEntries(this.#all('SELECT state, COUNT(*) AS n FROM tasks WHERE created_at >= ? GROUP BY state ORDER BY state', sinceMs)
+      .map((row) => [str(row, 'state'), num(row, 'n')]));
+  }
+
   updateTask(
     id: string,
     patch: Partial<Pick<TaskRecord, 'state' | 'clarifyRounds' | 'ownerNotes' | 'outcome' | 'summary' | 'log' | 'events'>>,
@@ -1241,6 +1276,12 @@ export class Store {
       ? this.#all("SELECT * FROM approvals WHERE status = 'pending' ORDER BY created_at ASC")
       : this.#all("SELECT * FROM approvals WHERE status = 'pending' AND task_id = ? ORDER BY created_at ASC", taskId);
     return rows.map(toApproval);
+  }
+
+  /** Approvals created since `sinceMs`, counted by kind and status. */
+  approvalStats(sinceMs: number): { kind: ApprovalKind; status: ApprovalStatus; count: number }[] {
+    return this.#all('SELECT kind, status, COUNT(*) AS n FROM approvals WHERE created_at >= ? GROUP BY kind, status ORDER BY kind, status', sinceMs)
+      .map((row) => ({ kind: str(row, 'kind') as ApprovalKind, status: str(row, 'status') as ApprovalStatus, count: num(row, 'n') }));
   }
 
   unsyncedApprovals(): ApprovalRecord[] {
@@ -1341,6 +1382,11 @@ export class Store {
 
   workerRuns(taskId: string): WorkerRunRecord[] {
     return this.#all('SELECT * FROM worker_runs WHERE task_id = ? ORDER BY created_at ASC', taskId).map(toWorkerRun);
+  }
+
+  /** The latest worker runs, newest first. */
+  recentWorkerRuns(limit: number): WorkerRunRecord[] {
+    return this.#all('SELECT * FROM worker_runs ORDER BY created_at DESC LIMIT ?', limit).map(toWorkerRun);
   }
 
   runningWorkerRuns(): WorkerRunRecord[] {
