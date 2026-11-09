@@ -1,5 +1,6 @@
 import { request } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
+import { PanelEditError } from './panelEdit.ts';
 import { startPanel } from './panelServer.ts';
 
 interface Reply {
@@ -8,7 +9,7 @@ interface Reply {
   body: string;
 }
 
-function call(port: number, path: string, options: { method?: string; headers?: Record<string, string> } = {}): Promise<Reply> {
+function call(port: number, path: string, options: { method?: string; headers?: Record<string, string>; body?: string } = {}): Promise<Reply> {
   return new Promise((resolve, reject) => {
     const req = request({ host: '127.0.0.1', port, path, method: options.method ?? 'GET', headers: { host: `127.0.0.1:${port}`, ...options.headers } }, (res) => {
       let body = '';
@@ -17,7 +18,7 @@ function call(port: number, path: string, options: { method?: string; headers?: 
       res.on('end', () => { resolve({ status: res.statusCode ?? 0, headers: res.headers, body }); });
     });
     req.on('error', reject);
-    req.end();
+    req.end(options.body);
   });
 }
 
@@ -30,8 +31,8 @@ describe('startPanel', () => {
     close = undefined;
   });
 
-  async function start(load: () => unknown = () => ({ ok: true })) {
-    const panel = await startPanel({ port: 0, token, load });
+  async function start(load: () => unknown = () => ({ ok: true }), actions: Record<string, (body: unknown) => Promise<void>> = {}) {
+    const panel = await startPanel({ port: 0, token, load, actions });
     close = panel.close;
     return panel;
   }
@@ -81,6 +82,33 @@ describe('startPanel', () => {
     const reply = await call(panel.port, '/api/panel', { headers: { authorization: `Bearer ${token}` } });
     expect(reply.status).toBe(500);
     expect(reply.body).not.toContain('/x');
+  });
+
+  it('runs an edit only with the token, a JSON body of sane size, from this origin', async () => {
+    const seen: unknown[] = [];
+    const panel = await start(undefined, {
+      '/api/playbook': async (body) => { seen.push(body); },
+      '/api/config': async () => { throw new PanelEditError(409, '文件改过了'); },
+      '/api/learned': async () => { throw new Error('secret path /x'); },
+    });
+    const json = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+    const body = JSON.stringify({ version: 'missing', text: '- 一条' });
+    expect((await call(panel.port, '/api/playbook', { method: 'POST', headers: { 'content-type': 'application/json' }, body })).status).toBe(401);
+    expect((await call(panel.port, '/api/playbook', { method: 'POST', headers: { ...json, 'content-type': 'text/plain' }, body })).status).toBe(415);
+    expect((await call(panel.port, '/api/playbook', { method: 'POST', headers: { ...json, origin: 'https://evil.example' }, body })).status).toBe(403);
+    expect((await call(panel.port, '/api/playbook', { method: 'POST', headers: json, body: 'not json' })).status).toBe(400);
+    expect((await call(panel.port, '/api/playbook', { method: 'POST', headers: json, body: 'x'.repeat(300_000) })).status).toBe(413);
+    expect(seen).toEqual([]);
+    const ok = await call(panel.port, '/api/playbook', { method: 'POST', headers: { ...json, origin: `http://127.0.0.1:${panel.port}` }, body });
+    expect(ok.status).toBe(200);
+    expect(seen).toEqual([{ version: 'missing', text: '- 一条' }]);
+    const conflict = await call(panel.port, '/api/config', { method: 'POST', headers: json, body: '{}' });
+    expect(conflict.status).toBe(409);
+    expect(JSON.parse(conflict.body)).toEqual({ error: '文件改过了' });
+    const failed = await call(panel.port, '/api/learned', { method: 'POST', headers: json, body: '{}' });
+    expect(failed.status).toBe(500);
+    expect(failed.body).not.toContain('/x');
+    expect((await call(panel.port, '/api/playbook', { method: 'GET', headers: json })).status).toBe(405);
   });
 
   it('refuses a short token', async () => {

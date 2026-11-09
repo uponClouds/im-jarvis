@@ -11,6 +11,7 @@ import { resolvePaths } from './paths.ts';
 import { parseConfig } from './config.ts';
 import { healthCommand } from './health.ts';
 import { createPanelLoader } from './panel.ts';
+import { createPanelEditor } from './panelEdit.ts';
 import { startPanel } from './panelServer.ts';
 import { formatReplayReport, parseReplayDataset, runReplay } from './replay.ts';
 import { createBrain, createLarkChannel, larkChannelSettings, runJarvis } from './runtime.ts';
@@ -26,7 +27,7 @@ const usage = `用法：jarvis <命令>
   resolve <task>   确认一个结果不明的任务已由你处理
   doctor           检查运行环境
   selftest         运行 Codex 沙箱自检（不启动 Codex）
-  ui [--port N]    打开本机只读面板（配置、手册、会话、规则、事项、审计），Ctrl-C 退出
+  ui [--port N]    打开本机面板：查看状态与审计，修改手册和实时生效的配置；Ctrl-C 退出
   health           零 token 健康检查：ok / stalled / lost（退出码 0 / 1 / 2），状态变化时通知你
   service install  用 launchd 托管 Jarvis（开机自启、崩溃重启）并每 5 分钟跑一次 health
   service uninstall 移除 launchd 托管
@@ -101,16 +102,19 @@ export async function main(argv: string[], output: Output): Promise<number> {
         output.err('用法：jarvis ui [--port N]');
         return 2;
       }
-      // Read-only: the panel never writes the state database.
+      // Reads go through a read-only connection; the only database write is the audit of an owner's edit.
       const store = Store.openReadOnly(paths.database);
+      const auditStore = Store.open(paths.database);
       try {
+        const editor = createPanelEditor({ configFile: paths.configFile, audit: (type, data) => { auditStore.audit(type, null, { ...data, via: 'panel' }, Date.now()); } });
         const panel = await startPanel({
           port,
           token: randomBytes(24).toString('base64url'),
           load: createPanelLoader(store, paths.configFile),
+          actions: { '/api/config': editor.config, '/api/playbook': editor.playbook, '/api/learned': editor.learned },
           onError: (error) => { output.err(`面板读取失败：${error instanceof Error ? error.message : String(error)}`); },
         });
-        output.out('Jarvis 只读面板已启动（只监听本机），在浏览器打开：');
+        output.out('Jarvis 面板已启动（只监听本机），在浏览器打开：');
         output.out(`  ${panel.url}`);
         output.out('地址里带一次性令牌，别发给别人；按 Ctrl-C 退出。');
         await new Promise<void>((resolve) => {
@@ -120,6 +124,7 @@ export async function main(argv: string[], output: Output): Promise<number> {
         await panel.close();
       } finally {
         store.close();
+        auditStore.close();
       }
       return 0;
     }

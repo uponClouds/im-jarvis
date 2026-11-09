@@ -16,7 +16,31 @@ export interface PanelServerOptions {
   port: number;
   token: string;
   load: () => unknown;
+  /** Edits by path (`/api/...`), each given the parsed JSON body; may throw `PanelEditError`. */
+  actions?: Readonly<Record<string, (body: unknown) => Promise<void>>>;
   onError?: (error: unknown) => void;
+}
+
+const maxBody = 256 * 1024;
+
+/** The body as text, or null when it is larger than allowed (it is still drained). */
+function readBody(req: IncomingMessage): Promise<string | null> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size <= maxBody) chunks.push(chunk);
+    });
+    req.on('end', () => { resolve(size > maxBody ? null : Buffer.concat(chunks).toString('utf8')); });
+    req.on('error', reject);
+  });
+}
+
+function editStatus(error: unknown): 400 | 409 | null {
+  if (!(error instanceof Error) || error.name !== 'PanelEditError') return null;
+  const status = (error as Error & { status?: unknown }).status;
+  return status === 400 || status === 409 ? status : null;
 }
 
 export interface PanelServer {
@@ -64,8 +88,16 @@ export async function startPanel(options: PanelServerOptions): Promise<PanelServ
     if (site !== undefined && site !== 'same-origin' && site !== 'none') return send(res, 403, text, 'cross-site');
     const origin = req.headers.origin;
     if (origin !== undefined && !allowedHosts().has(origin.replace(/^http:\/\//u, ''))) return send(res, 403, text, 'cross-origin');
-    if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, text, 'read-only');
     const path = (req.url ?? '/').split('?')[0] ?? '/';
+    const action = options.actions?.[path];
+    if (action !== undefined) {
+      if (req.method !== 'POST') return send(res, 405, text, 'POST only');
+      if (!sameToken(req.headers.authorization, options.token)) return send(res, 401, text, 'unauthorized');
+      if ((req.headers['content-type'] ?? '').split(';')[0]?.trim() !== 'application/json') return send(res, 415, text, 'JSON only');
+      void runAction(req, res, action);
+      return;
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, text, 'read-only');
     const asset = assets[path];
     if (asset !== undefined) return send(res, 200, asset.type, asset.body);
     if (path !== '/api/panel') return send(res, 404, text, 'not found');
@@ -75,6 +107,32 @@ export async function startPanel(options: PanelServerOptions): Promise<PanelServ
     } catch (error) {
       options.onError?.(error);
       return send(res, 500, text, '读取失败，详见终端');
+    }
+  };
+
+  const runAction = async (req: IncomingMessage, res: ServerResponse, action: (body: unknown) => Promise<void>) => {
+    const json = 'application/json; charset=utf-8';
+    let raw: string | null;
+    try {
+      raw = await readBody(req);
+    } catch {
+      return send(res, 400, json, JSON.stringify({ error: '请求读取失败' }));
+    }
+    if (raw === null) return send(res, 413, json, JSON.stringify({ error: '内容太大' }));
+    let body: unknown;
+    try {
+      body = JSON.parse(raw) as unknown;
+    } catch {
+      return send(res, 400, json, JSON.stringify({ error: '请求不是 JSON' }));
+    }
+    try {
+      await action(body);
+      return send(res, 200, json, JSON.stringify({ ok: true }));
+    } catch (error) {
+      const status = editStatus(error);
+      if (status !== null) return send(res, status, json, JSON.stringify({ error: (error as Error).message }));
+      options.onError?.(error);
+      return send(res, 500, json, JSON.stringify({ error: '保存失败，详见终端' }));
     }
   };
 

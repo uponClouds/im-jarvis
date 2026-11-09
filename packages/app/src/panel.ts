@@ -1,10 +1,10 @@
 import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { parse } from 'yaml';
+import { parse, parseDocument } from 'yaml';
 import { describePlaybookEdit, isPaused, looksLikeCredential, playbookLimits, redact } from '@im-jarvis/kernel';
 import type { PlaybookEdit, PlaybookNote, RuleTrigger, Store, WaitSpec } from '@im-jarvis/kernel';
 import { parseConfig } from './config.ts';
-import { learnedPlaybookFile, playbookReader } from './playbook.ts';
+import { editableSettings, playbookPaths, versionOf } from './panelEdit.ts';
+import { learnedPlaybookFile } from './playbook.ts';
 import type { JarvisConfig } from './config.ts';
 import { assessHealth } from './health.ts';
 import type { HealthReport } from './health.ts';
@@ -36,6 +36,8 @@ export interface PanelInput {
   configText: string | null;
   playbook: { file: string; text: string | null };
   learned: { file: string; notes: PlaybookNote[] };
+  /** Versions of the files as read, so edits can be refused when a file changed since. */
+  versions?: { config: string; playbook: string; learned: string };
   now: number;
 }
 
@@ -108,6 +110,16 @@ export function panelData(input: PanelInput) {
     } catch { /* the parse error is already in configError */ }
   }
   const raw = input.configText === null ? null : input.configText.trim().split('\n').map(safe).join('\n');
+  let editable: { path: string; label: string; type: unknown; value: unknown; fallback: unknown; optional: boolean }[] = [];
+  if (input.configText !== null && configError === null) {
+    const doc = parseDocument(input.configText);
+    editable = editableSettings.map((setting) => {
+      const value = doc.getIn(setting.path.split('.')) as unknown;
+      const shown = typeof value === 'string' ? safe(value) : Array.isArray(value) ? value.map((item) => (typeof item === 'string' ? safe(item) : item) as unknown) : value;
+      return { path: setting.path, label: setting.label, type: setting.type, value: shown ?? null, fallback: setting.fallback, optional: setting.optional };
+    });
+  }
+  const playbookText = input.playbook.text === null ? null : input.playbook.text.split('\n').map(safe).join('\n');
 
   const names = new Map<string, string>();
   for (const [id, entry] of config?.conversations.listed ?? []) names.set(id, entry.name);
@@ -116,7 +128,7 @@ export function panelData(input: PanelInput) {
   const activity = new Map(store.conversationActivity(since).map((row) => [row.conversationId, row]));
   const listed = [...(config?.conversations.listed ?? [])].map(([id, entry]) => {
     const seen = activity.get(id);
-    return { id, name: entry.name, kind: entry.kind, mode: entry.mode ?? config?.mode ?? 'ask', messages: seen?.messages ?? 0, requests: seen?.requests ?? 0, lastAt: seen?.lastAt ?? null };
+    return { id, name: entry.name, kind: entry.kind, mode: entry.mode ?? config?.mode ?? 'ask', ownMode: entry.mode ?? null, messages: seen?.messages ?? 0, requests: seen?.requests ?? 0, lastAt: seen?.lastAt ?? null };
   });
   const others = [...activity.values()].filter((row) => !names.has(row.conversationId));
 
@@ -151,12 +163,15 @@ export function panelData(input: PanelInput) {
       openTickets: store.openTickets().length,
       lease: store.leaseInfo(),
     },
-    config: { file: input.configFile, error: configError, raw, settings },
+    versions: input.versions ?? null,
+    config: { file: input.configFile, error: configError, raw, settings, editable },
     playbook: {
       file: input.playbook.file,
-      text: input.playbook.text === null ? null : input.playbook.text.split('\n').map(safe).join('\n'),
+      text: playbookText,
+      /** False when a line had to be hidden: saving the shown text would lose it. */
+      editable: playbookText === input.playbook.text,
       learnedFile: input.learned.file,
-      learned: input.learned.notes.map((note) => ({ id: note.id, text: safe(note.text) })),
+      learned: input.learned.notes.map((note) => ({ id: note.id, text: safe(note.text), hidden: looksLikeCredential(note.text) })),
       proposals: proposals.map((item) => ({ text: safe(describePlaybookEdit(item.edit, input.learned.notes)), source: item.source })),
       limits: playbookLimits,
     },
@@ -196,26 +211,30 @@ export function panelData(input: PanelInput) {
 export type PanelData = ReturnType<typeof panelData>;
 
 /**
- * Reads the config and both playbooks afresh for each panel request; the
- * playbook lives where the config says, else next to the config file.
+ * Reads the config and both playbooks afresh for each panel request, with
+ * their versions; the playbook lives where the config says, else next to the
+ * config file.
  */
 export function createPanelLoader(store: Store, configFile: string, clock: () => number = Date.now): () => PanelData {
+  const read = (path: string): string | null => {
+    try {
+      return readFileSync(path, 'utf8');
+    } catch {
+      return null;
+    }
+  };
   return () => {
-    let configText: string | null = null;
-    try {
-      configText = readFileSync(configFile, 'utf8');
-    } catch { /* shown as missing */ }
-    let playbookFile = join(dirname(configFile), 'playbook.md');
-    try {
-      if (configText !== null) playbookFile = parseConfig(configText).owner.playbookFile ?? playbookFile;
-    } catch { /* invalid config: the default place */ }
-    const learnedFile = join(dirname(playbookFile), 'playbook.learned.md');
+    const configText = read(configFile);
+    const paths = playbookPaths(configFile);
+    const playbookRaw = read(paths.playbook);
+    const learnedRaw = read(paths.learned);
     return panelData({
       store,
       configFile,
       configText,
-      playbook: { file: playbookFile, text: playbookReader(playbookFile)() },
-      learned: { file: learnedFile, notes: learnedPlaybookFile(learnedFile).notes() },
+      playbook: { file: paths.playbook, text: playbookRaw === null || playbookRaw.trim() === '' ? null : playbookRaw.replace(/\n$/u, '') },
+      learned: { file: paths.learned, notes: learnedPlaybookFile(paths.learned).notes() },
+      versions: { config: versionOf(configText), playbook: versionOf(playbookRaw), learned: versionOf(learnedRaw) },
       now: clock(),
     });
   };

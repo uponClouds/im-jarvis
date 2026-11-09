@@ -1,0 +1,143 @@
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { parseConfig } from './config.ts';
+import { applySettingEdits, createPanelEditor, PanelEditError, versionOf } from './panelEdit.ts';
+
+const config = `# 主人的配置
+owner:
+  open_id: ou_test_owner
+  name: 测试主人
+mode: ask # 先用 ask
+conversations:
+  - id: oc_test_dm
+    kind: p2p
+    name: 与测试同事的私聊
+  - id: oc_test_group
+    kind: group
+    name: 测试群
+    mode: auto
+brain:
+  model: test-model
+`;
+
+const fakeKey = ['sk', 'ABCDEFGHIJKLMNOPQRSTUV'].join('-');
+
+describe('applySettingEdits', () => {
+  it('edits live settings in place, keeping comments and the rest', () => {
+    const next = applySettingEdits(config, [
+      { path: 'mode', value: 'auto' },
+      { path: 'reply.approval_ttl_minutes', value: 30 },
+      { path: 'report_all_decisions', value: false },
+      { path: 'owner.aliases', value: ['主人', '老板'] },
+    ]);
+    expect(next).toContain('# 主人的配置');
+    expect(next).toContain('# 先用 ask');
+    expect(next).toContain("aliases: [主人, 老板]");
+    const parsed = parseConfig(next);
+    expect(parsed.mode).toBe('auto');
+    expect(parsed.reply.approvalTtlMs).toBe(30 * 60_000);
+    expect(parsed.reportAllDecisions).toBe(false);
+    expect(parsed.owner.aliases).toEqual(['主人', '老板']);
+    expect(parsed.brain.model).toBe('test-model');
+  });
+
+  it('sets or clears one conversation\'s mode', () => {
+    const next = applySettingEdits(config, [
+      { path: 'conversations.oc_test_dm.mode', value: 'auto' },
+      { path: 'conversations.oc_test_group.mode', value: null },
+    ]);
+    const parsed = parseConfig(next);
+    expect(parsed.conversations.listed.get('oc_test_dm')?.mode).toBe('auto');
+    expect(parsed.conversations.listed.get('oc_test_group')?.mode).toBeUndefined();
+    expect(() => applySettingEdits(config, [{ path: 'conversations.oc_test_none.mode', value: 'auto' }])).toThrow(PanelEditError);
+  });
+
+  it('clears optional settings back to their default with null', () => {
+    const withZone = applySettingEdits(config, [{ path: 'owner.time_zone', value: 'Asia/Shanghai' }]);
+    expect(parseConfig(withZone).owner.timeZone).toBe('Asia/Shanghai');
+    expect(parseConfig(applySettingEdits(withZone, [{ path: 'owner.time_zone', value: null }])).owner.timeZone).toBeNull();
+  });
+
+  it('refuses restart-only or unknown settings, wrong types, out-of-range values and credentials', () => {
+    const refused = (path: string, value: unknown) => expect(() => applySettingEdits(config, [{ path, value }])).toThrow(PanelEditError);
+    refused('brain.model', 'other');
+    refused('owner.open_id', 'ou_test_other');
+    refused('workers.codex.enabled', true);
+    refused('conversations', []);
+    refused('mode', 'yolo');
+    refused('report_all_decisions', 'yes');
+    refused('reply.approval_ttl_minutes', '30');
+    refused('reply.approval_ttl_minutes', 0);
+    refused('reply.auto_confidence_threshold', 2);
+    refused('owner.aliases', [1]);
+    refused('reply.mark', fakeKey);
+    refused('owner.name', '');
+  });
+});
+
+describe('createPanelEditor', () => {
+  let dir: string;
+  let configFile: string;
+  let audits: { type: string; data: Record<string, unknown> }[];
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'jarvis-panel-edit-'));
+    configFile = join(dir, 'config.yaml');
+    writeFileSync(configFile, config, { mode: 0o640 });
+    audits = [];
+  });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  const editor = () => createPanelEditor({ configFile, audit: (type, data) => { audits.push({ type, data }); } });
+
+  it('writes settings only against the version the owner saw, keeps permissions, and audits paths only', async () => {
+    await expect(editor().config({ version: versionOf('older'), edits: [{ path: 'mode', value: 'auto' }] })).rejects.toMatchObject({ status: 409 });
+    expect(readFileSync(configFile, 'utf8')).toBe(config);
+    await editor().config({ version: versionOf(config), edits: [{ path: 'mode', value: 'auto' }] });
+    expect(parseConfig(readFileSync(configFile, 'utf8')).mode).toBe('auto');
+    expect(statSync(configFile).mode & 0o777).toBe(0o640);
+    expect(audits).toEqual([{ type: 'panel.config_edited', data: { paths: ['mode'] } }]);
+  });
+
+  it('writes the owner playbook, refusing credentials and overlong text', async () => {
+    const file = join(dir, 'playbook.md');
+    await editor().playbook({ version: versionOf(null), text: '# 去哪查\n- 指标看面板\n' });
+    expect(readFileSync(file, 'utf8')).toBe('# 去哪查\n- 指标看面板\n');
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    await expect(editor().playbook({ version: versionOf(null), text: 'x' })).rejects.toMatchObject({ status: 409 });
+    const current = readFileSync(file, 'utf8');
+    await expect(editor().playbook({ version: versionOf(current), text: `token: ${fakeKey}` })).rejects.toMatchObject({ status: 400 });
+    await expect(editor().playbook({ version: versionOf(current), text: '字'.repeat(8_001) })).rejects.toMatchObject({ status: 400 });
+    expect(audits).toEqual([{ type: 'panel.playbook_edited', data: { chars: 14 } }]);
+  });
+
+  it('applies learned-playbook edits through the same checks as Jarvis', async () => {
+    const file = join(dir, 'playbook.learned.md');
+    writeFileSync(file, '- [n1] 旧条目\n<!-- jarvis-next: 2 -->\n');
+    const version = versionOf(readFileSync(file, 'utf8'));
+    await expect(editor().learned({ version, edits: [{ id: 'n9', text: null }] })).rejects.toMatchObject({ status: 400 });
+    await expect(editor().learned({ version, edits: [{ id: null, text: `密码是 ${fakeKey}` }] })).rejects.toMatchObject({ status: 400 });
+    await editor().learned({ version, edits: [{ id: 'n1', text: '新条目' }, { id: null, text: '另一条' }] });
+    expect(readFileSync(file, 'utf8')).toContain('- [n1] 新条目');
+    expect(readFileSync(file, 'utf8')).toContain('- [n2] 另一条');
+    await expect(editor().learned({ version, edits: [{ id: 'n1', text: null }] })).rejects.toMatchObject({ status: 409 });
+    expect(audits).toEqual([{ type: 'panel.learned_edited', data: { count: 2 } }]);
+  });
+
+  it('follows owner.playbook_file from the config', async () => {
+    const elsewhere = join(dir, 'sub');
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(elsewhere);
+    writeFileSync(configFile, config.replace('  name: 测试主人', `  name: 测试主人\n  playbook_file: ${join(elsewhere, 'my.md')}`));
+    await editor().playbook({ version: versionOf(null), text: '- 一条' });
+    expect(readFileSync(join(elsewhere, 'my.md'), 'utf8')).toBe('- 一条');
+  });
+
+  it('refuses malformed requests', async () => {
+    await expect(editor().config({ edits: [] })).rejects.toMatchObject({ status: 400 });
+    await expect(editor().config({ version: versionOf(config), edits: [] })).rejects.toMatchObject({ status: 400 });
+    await expect(editor().playbook({ version: versionOf(null), text: 3 })).rejects.toMatchObject({ status: 400 });
+    await expect(editor().learned({ version: versionOf(null), edits: 'x' })).rejects.toMatchObject({ status: 400 });
+  });
+});

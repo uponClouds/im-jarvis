@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { Store } from '@im-jarvis/kernel';
 import { configApplies, createPanelLoader, panelData } from './panel.ts';
+import { versionOf } from './panelEdit.ts';
 
 const fakeKey = ['sk', 'ABCDEFGHIJKLMNOPQRSTUV'].join('-');
 
@@ -59,9 +60,12 @@ describe('panelData', () => {
     expect(data.config.settings).toContainEqual({ path: 'mode', value: 'ask', applies: 'live' });
     expect(data.config.settings).toContainEqual({ path: 'brain.model', value: 'test-model', applies: 'restart' });
     expect(data.playbook.text).toContain('指标看面板');
-    expect(data.playbook.learned).toEqual([{ id: 'n1', text: '日志在 test-cluster' }]);
+    expect(data.playbook.learned).toEqual([{ id: 'n1', text: '日志在 test-cluster', hidden: false }]);
+    expect(data.playbook.editable).toBe(true);
+    expect(data.config.editable).toContainEqual(expect.objectContaining({ path: 'mode', value: 'ask', fallback: 'ask' }));
+    expect(data.config.editable).toContainEqual(expect.objectContaining({ path: 'retention_days', value: null, fallback: 7 }));
     expect(data.playbook.proposals).toEqual([{ text: '新增：新条目', source: '测试群' }]);
-    expect(data.conversations.listed).toContainEqual({ id: 'oc_test_dm', name: '与测试同事的私聊', kind: 'p2p', mode: 'ask', messages: 1, requests: 1, lastAt: 9_000 });
+    expect(data.conversations.listed).toContainEqual({ id: 'oc_test_dm', name: '与测试同事的私聊', kind: 'p2p', mode: 'ask', ownMode: null, messages: 1, requests: 1, lastAt: 9_000 });
     expect(data.conversations.listed).toContainEqual(expect.objectContaining({ id: 'oc_test_group', mode: 'auto', messages: 0 }));
     expect(data.rules[0]).toMatchObject({ text: '每天九点汇总', trigger: '每天 09:00', mode: 'confirm' });
     expect(data.work.approvals).toEqual([{ kind: 'reply', conversation: '与测试同事的私聊', taskId: 't1', createdAt: 9_000, expiresAt: 99_000 }]);
@@ -75,6 +79,11 @@ describe('panelData', () => {
     expect(text).not.toContain('草稿正文');
     expect(text).not.toContain(fakeKey);
     expect(text).toContain('test-model\\n[疑似凭据，已隐藏]');
+  });
+
+  it('marks the playbook read-only on the panel when a line had to be hidden', () => {
+    const data = panelData({ ...input(seeded()), playbook: { file: '/test/playbook.md', text: `- 指标看面板\n- token: ${fakeKey}` } });
+    expect(data.playbook.editable).toBe(false);
   });
 
   it('still shows the rest when the config is missing or invalid', () => {
@@ -113,7 +122,9 @@ describe('createPanelLoader', () => {
       expect(data.config.error).toBeNull();
       expect(data.playbook.file).toBe(join(dir, 'playbook.md'));
       expect(data.playbook.text).toBe('- 指标看面板');
-      expect(data.playbook.learned).toEqual([{ id: 'n4', text: '日志在 test-cluster' }]);
+      expect(data.versions?.playbook).toBe(versionOf('- 指标看面板\n'));
+      expect(data.versions?.config).toBe(versionOf(config));
+      expect(data.playbook.learned).toEqual([{ id: 'n4', text: '日志在 test-cluster', hidden: false }]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
