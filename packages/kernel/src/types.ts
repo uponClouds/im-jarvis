@@ -449,8 +449,32 @@ export type RouteDecision =
   /** Allowed only beside a live ticket on the thread (thanks, OK); the kernel enforces it. */
   | { kind: 'ignore'; reason: string };
 
+/**
+ * A local action the brain may judge (owner opted in, R4 as amended): running
+ * a colleague's delegation in the owner's full environment, or one of Codex's
+ * requests to go beyond its sandbox. Everything here is untrusted.
+ */
+export interface LocalActionCheck {
+  kind: 'environment' | WorkerApprovalRequest['kind'];
+  brief: string;
+  repo: string | null;
+  command: string | null;
+  cwd: string | null;
+  reason: string | null;
+  detail: string | null;
+  signal: AbortSignal;
+}
+
+export interface LocalActionVerdict {
+  /** True only when the brain is confident it cannot harm the machine or leak anything. */
+  safe: boolean;
+  reason: string;
+}
+
 export interface Brain {
   run(input: BrainInput): Promise<BrainDecision>;
+  /** Judges a local action; brains without it leave every such action to the owner. */
+  readonly judgeLocal?: ((input: LocalActionCheck) => Promise<LocalActionVerdict>) | undefined;
   /** A fast model's routing call; brains without it leave routing to the thread rules. */
   readonly route?: ((input: RouteInput) => Promise<RouteDecision>) | undefined;
   /** Owner mode; brains without it leave owner requests unanswered. */

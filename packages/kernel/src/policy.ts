@@ -1,4 +1,56 @@
-import type { ConversationKind, Mode, RiskLevel } from './types.ts';
+import type { ConversationKind, Mode, RiskLevel, WorkerApprovalRequest } from './types.ts';
+
+/** Paths that hold credentials or keys; any mention means the owner decides. */
+const credentialPath = /(?:^|[\s'"=/~])\.(?:ssh|aws|kube|gnupg|docker\/config|netrc|npmrc|pypirc|git-credentials|password-store|codex\/auth|config\/gcloud|config\/gh|azure)\b|\bid_(?:rsa|ed25519|ecdsa|dsa)\b|(?:^|[\s/'"])\.env(?:\.[\w-]+)?\b|\bkeychain\b|\b1password\b/iu;
+
+/** Commands that read secrets, reach out, change remote state, destroy, or run downloaded code. */
+const askCommands: readonly RegExp[] = [
+  /\bsecurity\s+(?:find|dump|export)/u,
+  /^\s*(?:printenv|env|set|export\s+-p)\s*$/u,
+  /\bgit\s+(?:push|reset\s+--hard|clean\s+-\w*f\w*|branch\s+-D|tag\s+-d|checkout\s+--\s|filter-branch|update-ref)\b/u,
+  /\brm\s+-\w*[rf]/u,
+  /\bsudo\b|\bsu\s/u,
+  /\bkubectl\s+(?:apply|delete|patch|scale|edit|exec|cp|rollout|replace|create|drain|cordon|uncordon|label|annotate|set|port-forward)\b/u,
+  /\bhelm\s+(?:install|upgrade|uninstall|delete|rollback)\b/u,
+  /\bterraform\s+(?:apply|destroy|import|state|taint)\b/u,
+  /\bdocker\s+(?:push|rm|rmi|system\s+prune|login|volume\s+rm)\b/u,
+  /\bgh\s+(?:pr\s+(?:merge|close|comment|create|review|edit)|release|secret|auth|repo\s+(?:delete|edit|create)|issue\s+(?:create|close|comment|edit))\b/u,
+  /\bgh\s+api\b.*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--method\s+(?:POST|PUT|PATCH|DELETE)|\s-[fF]\s)/iu,
+  /\bcurl\b.*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|\s(?:-d|--data[\w-]*|-F|--form|-T|--upload-file)\b)/iu,
+  /\bwget\b.*--post/u,
+  /\b(?:ssh|scp|sftp|rsync|nc|ncat|netcat|telnet|socat)\b/u,
+  /\b(?:npm|pnpm|yarn)\s+publish\b|\bcargo\s+publish\b|\btwine\s+upload\b/u,
+  /\|\s*(?:sudo\s+)?(?:sh|bash|zsh|python3?|node|perl|ruby)\b/u,
+  /\b(?:mkfs|diskutil|launchctl|crontab|osascript|systemctl)\b|\bdefaults\s+write\b|\bdd\s+if=/u,
+  /\bchmod\s+-R|\bchown\b/u,
+  />\s*\/(?:etc|usr|bin|sbin|System|Library|private)\b/u,
+];
+
+const systemRoot = /^\/(?:$|(?:etc|usr|bin|sbin|System|Library|private|var|opt|Applications)(?:\/|$))/u;
+const homeRoot = /^\/(?:Users|home)\/[^/]+\/?$/u;
+
+/**
+ * Codex requests in the owner's full environment that the owner always decides,
+ * whatever the brain thinks (R4 as amended): credentials, outbound and
+ * destructive commands, writes to the home directory or system paths, full
+ * disk access. Returns why, or null when the brain may judge it.
+ */
+export function alwaysAskLocal(request: WorkerApprovalRequest): string | null {
+  const text = [request.command, request.detail].filter((part): part is string => part !== null).join('\n');
+  if (credentialPath.test(text)) return '涉及凭据或密钥';
+  if (request.kind === 'command') {
+    if (request.command === null || request.command.trim() === '') return '命令为空';
+    if (askCommands.some((pattern) => pattern.test(request.command ?? ''))) return '对外、改远端、破坏性或运行下载的代码';
+    return null;
+  }
+  if (request.kind === 'file') {
+    const root = (request.detail ?? '').trim();
+    if (root === '' || systemRoot.test(root) || homeRoot.test(root)) return '写入家目录或系统目录';
+    return null;
+  }
+  if (/fullDiskAccess|full_disk|"\/"/iu.test(request.detail ?? '')) return '申请整盘访问';
+  return null;
+}
 
 export const secretPatterns: readonly RegExp[] = [
   /\bsk-[A-Za-z0-9_-]{16,}/u,

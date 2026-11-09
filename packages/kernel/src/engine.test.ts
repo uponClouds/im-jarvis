@@ -13,7 +13,7 @@ import type { ConfigEditor, EngineConfig } from './engine.ts';
 import { Store } from './store.ts';
 import { FakeChannel, MemoryLearnedPlaybook, emptyHub, fakeSecrets, makeMessage } from './testing.ts';
 import { DeliveryRejectedError } from './types.ts';
-import type { Brain, BrainDecision, BrainInput, RouteDecision, RouteInput, CapabilityContext, CapabilityHub, CardAction, Message, OwnerDecision, OwnerTaskInput, ProposedChange, Worker, WorkerTask } from './types.ts';
+import type { Brain, BrainDecision, BrainInput, LocalActionCheck, LocalActionVerdict, RouteDecision, RouteInput, CapabilityContext, CapabilityHub, CardAction, Message, OwnerDecision, OwnerTaskInput, ProposedChange, Worker, WorkerTask } from './types.ts';
 
 const owner = 'ou_test_owner';
 const dm = 'oc_test_dm';
@@ -38,6 +38,22 @@ class ScriptedBrain implements Brain {
       this.routeInputs.push(input);
       const next = routes.shift();
       if (next === undefined) throw new Error('no scripted route');
+      if (next instanceof Error) throw next;
+      return next;
+    };
+  }
+
+  /** Set to let this brain judge local actions; each call takes the next verdict. */
+  judgements: (LocalActionVerdict | Error)[] | null = null;
+  readonly judgeInputs: LocalActionCheck[] = [];
+
+  get judgeLocal(): ((input: LocalActionCheck) => Promise<LocalActionVerdict>) | undefined {
+    const judgements = this.judgements;
+    if (judgements === null) return undefined;
+    return async (input: LocalActionCheck) => {
+      this.judgeInputs.push(input);
+      const next = judgements.shift();
+      if (next === undefined) throw new Error('no scripted verdict');
       if (next instanceof Error) throw next;
       return next;
     };
@@ -2009,6 +2025,83 @@ describe('Engine delegation', () => {
     await choose(second, 1);
     expect(worker.tasks[1]?.environment).toBe('sandbox');
     worker.finish({ report: 'r2' });
+  });
+
+  describe('brain-judged local runs (owner opted in)', () => {
+    const safe: LocalActionVerdict = { safe: true, reason: '只读查看日志' };
+    const unsafe: LocalActionVerdict = { safe: false, reason: '会改动仓库外的文件' };
+    const tick = async () => { await new Promise((resolve) => setTimeout(resolve, 0)); };
+
+    it('runs a colleague\'s full-environment delegation without a card when the brain judges it safe', async () => {
+      const worker = new FakeWorker();
+      const t = setup([delegate({ fullEnvironment: true })], { fullEnvironment: true, autoLocal: true }, [worker]);
+      t.brain.judgements = [safe];
+      await t.receive('om_1', { text: '帮忙看下本地构建为什么挂' });
+      expect(worker.tasks[0]?.environment).toBe('full');
+      expect(t.channel.cards.some((c) => c.card.title.startsWith('用完整环境运行？'))).toBe(false);
+      expect(t.brain.judgeInputs[0]).toMatchObject({ kind: 'environment', brief: '查一下登录接口为什么 500', repo: 'example/app' });
+      expect(t.store.auditLog().filter((a) => a.type === 'worker.environment').map((a) => a.data)).toEqual([{ worker: 'codex', environment: 'full', via: 'brain' }]);
+      worker.finish({ report: 'r' });
+    });
+
+    it('still asks on a card when the brain says unsafe, fails, or the owner has not opted in', async () => {
+      for (const [judgement, autoLocal] of [[unsafe, true], [new Error('model down'), true], [safe, false]] as const) {
+        const worker = new FakeWorker();
+        const t = setup([delegate({ fullEnvironment: true })], { fullEnvironment: true, autoLocal }, [worker]);
+        t.brain.judgements = [judgement];
+        await t.receive('om_1');
+        expect(worker.tasks).toEqual([]);
+        expect(t.channel.cards.some((c) => c.card.title.startsWith('用完整环境运行？'))).toBe(true);
+        if (!autoLocal) expect(t.brain.judgeInputs).toEqual([]);
+      }
+    });
+
+    it('lets the brain approve Codex\'s requests, but never those that always need the owner', async () => {
+      const worker = new FakeWorker();
+      const t = setup([delegate()], { autoLocal: true }, [worker]);
+      t.brain.judgements = [safe, unsafe];
+      await t.receive('om_1');
+      const approve = worker.tasks[0]?.approve;
+      expect(await approve?.({ kind: 'command', command: 'git log --oneline -20', cwd: '/work/app', reason: '看最近提交', detail: null })).toBe(true);
+      expect(t.channel.cards.some((c) => c.card.title.startsWith('Codex 想要'))).toBe(false);
+      expect(t.brain.judgeInputs[0]).toMatchObject({ kind: 'command', command: 'git log --oneline -20', brief: '查一下登录接口为什么 500' });
+
+      void approve?.({ kind: 'command', command: 'cat ~/.ssh/id_ed25519', cwd: '/work/app', reason: '看配置', detail: null });
+      await tick();
+      expect(t.brain.judgeInputs).toHaveLength(1);
+      expect(t.channel.cards.filter((c) => c.card.title.startsWith('Codex 想要执行命令'))).toHaveLength(1);
+
+      void approve?.({ kind: 'command', command: 'npm run build', cwd: '/work/app', reason: '复现', detail: null });
+      await tick();
+      expect(t.channel.cards.filter((c) => c.card.title.startsWith('Codex 想要执行命令'))).toHaveLength(2);
+      expect(t.store.auditLog().filter((a) => a.type === 'worker.approval').map((a) => a.data)).toEqual([{ kind: 'command', approved: true, via: 'brain' }]);
+      worker.finish({ report: 'r' });
+    });
+
+    it('stops judging after the daily limit and asks the owner again', async () => {
+      const worker = new FakeWorker();
+      const t = setup([delegate()], { autoLocal: true, autoLocalDailyLimit: 1 }, [worker]);
+      t.brain.judgements = [safe, safe];
+      await t.receive('om_1');
+      const approve = worker.tasks[0]?.approve;
+      expect(await approve?.({ kind: 'command', command: 'ls', cwd: null, reason: null, detail: null })).toBe(true);
+      void approve?.({ kind: 'command', command: 'ls -la', cwd: null, reason: null, detail: null });
+      await tick();
+      expect(t.brain.judgeInputs).toHaveLength(1);
+      expect(t.channel.cards.some((c) => c.card.title.startsWith('Codex 想要执行命令'))).toBe(true);
+      worker.finish({ report: 'r' });
+    });
+
+    it('needs the owner\'s approval for the reply after anything ran on the brain\'s word, even in auto mode', async () => {
+      const worker = new FakeWorker();
+      const t = setup([delegate({ fullEnvironment: true }), reply('查到了：是配置写错了')], { mode: 'auto', fullEnvironment: true, autoLocal: true }, [worker]);
+      t.brain.judgements = [safe];
+      await t.receive('om_1');
+      worker.finish({ report: 'r' });
+      await t.engine.idle();
+      expect(t.channel.replies).toEqual([]);
+      expect(t.channel.cards.at(-1)?.card.title).toContain('回复审批');
+    });
   });
 
   it('runs an unrequested colleague delegation in the sandbox without asking', async () => {

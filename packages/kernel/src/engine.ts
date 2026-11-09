@@ -29,7 +29,7 @@ import { describeOwnerDecision, describeTrigger, isUpgrade, localClock, minutesO
 import type { RuleMode, RuleTrigger } from './rules.ts';
 import type { HttpProbe, WaitSpec } from './waits.ts';
 import type { ConversationDirectory } from './conversations.ts';
-import { assessReply, decideReply, looksLikeCredential, sanitizeDraft } from './policy.ts';
+import { alwaysAskLocal, assessReply, decideReply, looksLikeCredential, sanitizeDraft } from './policy.ts';
 import { KeyedRunner } from './queue.ts';
 import { redact } from './redact.ts';
 import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, FollowUpRecord, ReadPayload, ReplyPayload, Store, TaskRecord, TicketRecord } from './store.ts';
@@ -54,6 +54,8 @@ import type {
   TicketContext,
   Worker,
   WorkerApprovalRequest,
+  LocalActionCheck,
+  LocalActionVerdict,
   BrainImage,
 } from './types.ts';
 
@@ -111,6 +113,15 @@ export interface EngineConfig {
    * delegations always, a colleague's only when the owner approves it on a card.
    */
   fullEnvironment?: boolean;
+  /**
+   * R4 as amended at the owner's request: the brain may approve local actions
+   * it judges harmless (a colleague's full-environment run, Codex's requests
+   * beyond its sandbox), except those `alwaysAskLocal` keeps for the owner.
+   * Off by default.
+   */
+  autoLocal?: boolean;
+  /** Brain approvals per day before everything goes back to the owner (default 50). */
+  autoLocalDailyLimit?: number;
   /** How long a worker's approval request waits for the owner before it counts as refused (default 10 min). */
   workerApprovalTimeoutMs?: number;
   /** How often each open condition wait is checked (default 2 min). */
@@ -199,6 +210,10 @@ interface PlaybookProposals {
 }
 
 const playbookProposalsKey = 'playbook.proposals';
+
+/** Tasks where the brain approved a local action (value `1`), and the day's count of such approvals. */
+const autoLocalKey = 'worker.auto_local.';
+const autoLocalCountKey = 'worker.auto_local_count';
 
 /** A topic proposal waiting for the owner, stored by its card message ID. */
 interface TopicProposal {
@@ -1893,7 +1908,8 @@ export class Engine {
           threshold: config.autoConfidenceThreshold,
           ownerActive: lastOwnerAt !== null && lastOwnerAt >= now - config.ownerActiveWindowMs,
           // After reading another conversation, nothing goes out without the owner's approval.
-          ownerClarified: task.ownerNotes.length > 0 || this.#readable(task.id).length > 0,
+          // Likewise after anything ran on the brain's word in the owner's environment.
+          ownerClarified: task.ownerNotes.length > 0 || this.#readable(task.id).length > 0 || store.getSetting(`${autoLocalKey}${task.id}`) !== null,
         });
         store.audit('reply.assessed', task.id, { level: assessment.level, reasons: assessment.reasons, verdict, mode }, now);
         const lastRequest = requests.at(-1);
@@ -1981,12 +1997,21 @@ export class Engine {
         const ownerTrusted = task.conversationId === store.getSetting(ownerChatKey);
         // The owner's own tasks use the full environment; a colleague's only with the owner's yes on a card.
         let environment: 'sandbox' | 'full' = 'sandbox';
+        let byBrain = false;
+        const check = { brief: decision.brief, repo, signal };
         if (config.fullEnvironment === true && ownerTrusted) environment = 'full';
         else if (config.fullEnvironment === true && 'fullEnvironment' in decision && decision.fullEnvironment === true) {
-          environment = await this.#askFullEnvironment(task, label, decision.brief, repo, signal) ? 'full' : 'sandbox';
+          byBrain = await this.#judgeLocal(task, { ...check, kind: 'environment', command: null, cwd: null, reason: null, detail: null });
+          environment = byBrain || await this.#askFullEnvironment(task, label, decision.brief, repo, signal) ? 'full' : 'sandbox';
         }
-        store.audit('worker.environment', task.id, { worker: worker.name, environment }, this.#d.now());
-        const approve = async (request: WorkerApprovalRequest) => await this.#askWorkerApproval(task, label, request, signal);
+        store.audit('worker.environment', task.id, { worker: worker.name, environment, ...(byBrain ? { via: 'brain' } : {}) }, this.#d.now());
+        const approve = async (request: WorkerApprovalRequest) => {
+          if (alwaysAskLocal(request) === null && await this.#judgeLocal(task, { ...check, ...request })) {
+            store.audit('worker.approval', task.id, { kind: request.kind, approved: true, via: 'brain' }, this.#d.now());
+            return true;
+          }
+          return await this.#askWorkerApproval(task, label, request, signal);
+        };
         const result = await worker.run({ taskId: task.id, ticketId: task.ticketId, mode: decision.mode, brief: decision.brief, repo, ownerTrusted, environment, capabilities, signal, approve });
         const report = [...result.report].slice(0, 8_000).join('');
         store.finishWorkerRun(runId, { status: 'succeeded', report }, this.#d.now());
@@ -2041,6 +2066,40 @@ export class Engine {
       note: '命令和原因是 Codex 自己写的，请看清再允许。',
       answered: { yes: '已允许', no: '已拒绝' },
     }, signal);
+  }
+
+  /**
+   * The brain's verdict on a local action, when the owner opted in (R4 as
+   * amended): true only for a confident "safe" within the daily limit. A
+   * failure or anything else is false, and the owner decides as before. A task
+   * with any such approval needs the owner's approval for its reply.
+   */
+  async #judgeLocal(task: TaskRecord, check: Omit<LocalActionCheck, 'signal'> & { signal: AbortSignal }): Promise<boolean> {
+    const { store, config, brain } = this.#d;
+    const judge = brain.judgeLocal;
+    if (config.autoLocal !== true || judge === undefined) return false;
+    const now = this.#d.now();
+    const day = new Date(now).toISOString().slice(0, 10);
+    const [countedDay, countedRaw] = (store.getSetting(autoLocalCountKey) ?? '').split(':');
+    const count = countedDay === day ? Number(countedRaw ?? '0') : 0;
+    if (count >= (config.autoLocalDailyLimit ?? 50)) {
+      store.audit('worker.judge_limit', task.id, { kind: check.kind }, now);
+      return false;
+    }
+    let verdict: LocalActionVerdict;
+    try {
+      verdict = await judge(check);
+    } catch (error) {
+      store.audit('worker.judge_failed', task.id, { kind: check.kind, error: String(error) }, this.#d.now());
+      return false;
+    }
+    const safe = verdict.safe === true;
+    store.audit('worker.judged', task.id, { kind: check.kind, safe }, this.#d.now());
+    if (safe) {
+      store.setSetting(autoLocalCountKey, `${day}:${count + 1}`);
+      store.setSetting(`${autoLocalKey}${task.id}`, '1');
+    }
+    return safe;
   }
 
   /** A colleague's delegation asks for the owner's full environment: the owner chooses, the sandbox otherwise. */

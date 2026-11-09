@@ -49,6 +49,12 @@ export interface JarvisConfig {
      * from `ownerTrusted.localRepos`). Off by default.
      */
     fullEnvironment: boolean;
+    /**
+     * R4 as amended (owner's request): the brain approves local actions it
+     * judges harmless, within a daily limit; some always go to the owner. Off by default.
+     */
+    autoApprove: boolean;
+    autoApproveDailyLimit: number;
   };
   /** `watchMs`: how often GitHub is polled as a source (M7); 0 is off. */
   github: { ghPath: string; repos: string[]; autoDraftRepos: string[]; watchMs: number };
@@ -349,6 +355,8 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       egressHosts: egress,
       ownerTrusted: { toolPaths, egressHosts: trustedEgress, localRepos },
       fullEnvironment: r.boolean(codex, 'full_environment', 'workers.codex.full_environment', false),
+      autoApprove: r.boolean(codex, 'auto_approve', 'workers.codex.auto_approve', false),
+      autoApproveDailyLimit: r.number(codex, 'auto_approve_daily_limit', 'workers.codex.auto_approve_daily_limit', 50, 1, 500),
       packageRegistries: codex.package_registries === undefined
         ? ['registry.npmjs.org']
         : stringList(codex.package_registries, 'workers.codex.package_registries', /^[a-z0-9.-]+\.[a-z]{2,}$/u, '域名'),

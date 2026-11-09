@@ -102,6 +102,12 @@ conversations:
     expect(() => parseConfig(`${minimal}\nworkers: { codex: { reasoning_effort: 'Very High' } }\n`)).toThrow(/workers.codex.reasoning_effort/u);
   });
 
+  it('leaves local approvals to the owner unless the brain is explicitly allowed', () => {
+    expect(parseConfig(minimal).codex).toMatchObject({ autoApprove: false, autoApproveDailyLimit: 50 });
+    expect(parseConfig(`${minimal}\nworkers: { codex: { auto_approve: true, auto_approve_daily_limit: 20 } }\n`).codex).toMatchObject({ autoApprove: true, autoApproveDailyLimit: 20 });
+    expect(() => parseConfig(`${minimal}\nworkers: { codex: { auto_approve_daily_limit: 0 } }\n`)).toThrow(/auto_approve_daily_limit/u);
+  });
+
   it('keeps Codex out of the full environment unless asked', () => {
     expect(parseConfig(minimal).codex.fullEnvironment).toBe(false);
     expect(parseConfig(`${minimal}\nworkers: { codex: { enabled: true, full_environment: true } }\n`).codex.fullEnvironment).toBe(true);

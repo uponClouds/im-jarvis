@@ -2,10 +2,10 @@ import { Agent } from '@earendil-works/pi-agent-core';
 import type { AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
 import type { Api, Model } from '@earendil-works/pi-ai';
 import { capabilityToolName } from '@im-jarvis/kernel';
-import type { Brain, BrainDecision, BrainInput, CapabilityDescriptor, CapabilitySession, OwnerDecision, OwnerTaskInput, PlaybookEdit, RiskLevel, RouteDecision, RouteInput, TicketUpdate, WaitSpec } from '@im-jarvis/kernel';
+import type { Brain, BrainDecision, BrainInput, CapabilityDescriptor, LocalActionCheck, LocalActionVerdict, CapabilitySession, OwnerDecision, OwnerTaskInput, PlaybookEdit, RiskLevel, RouteDecision, RouteInput, TicketUpdate, WaitSpec } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 import type { Static } from 'typebox';
-import { imagesNote, ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
+import { imagesNote, judgeSystemPrompt, judgeUserPrompt, ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
 
 export { ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
 
@@ -287,6 +287,11 @@ const routeTool = Type.Object({
   reason: Type.String({ minLength: 1, maxLength: 200, description: '一句话理由' }),
 }, { additionalProperties: false });
 
+const verdictTool = Type.Object({
+  safe: Type.Boolean({ description: '确定无害才为 true；不确定为 false' }),
+  reason: Type.String({ minLength: 1, maxLength: 300, description: '一句话理由' }),
+}, { additionalProperties: false });
+
 export class PiBrain implements Brain {
   readonly #options: PiBrainOptions;
   /** Present only with a router model (5.1). */
@@ -335,6 +340,43 @@ export class PiBrain implements Brain {
     if (decision === null) throw new Error('router made no decision');
     return decision;
   }
+
+  /** One strict call with the main model; no verdict is an error, which the kernel treats as "ask the owner". */
+  judgeLocal = async (input: LocalActionCheck): Promise<LocalActionVerdict> => {
+    let verdict: LocalActionVerdict | null = null;
+    const tools: AgentTool[] = [{
+      name: 'verdict',
+      label: 'verdict',
+      description: '给出判断：safe 与理由。',
+      parameters: verdictTool,
+      executionMode: 'sequential',
+      execute: async (_id, params) => {
+        const args = params as Static<typeof verdictTool>;
+        verdict = { safe: args.safe === true, reason: args.reason };
+        return { ...text('已记录'), terminate: true };
+      },
+    }];
+    const agent = new Agent({
+      initialState: { systemPrompt: judgeSystemPrompt(), model: this.#options.model, thinkingLevel: 'off', tools },
+      streamFn: this.#options.streamFn,
+      sessionId: `judge-${Date.now()}`,
+      identity: { attribution: null, userAgent: 'short' },
+      toolExecution: 'sequential',
+      finishTurn: async () => ({ action: 'end' }),
+    });
+    const timeout = AbortSignal.timeout(60_000);
+    const stop = () => agent.abort();
+    input.signal.addEventListener('abort', stop, { once: true });
+    timeout.addEventListener('abort', stop, { once: true });
+    try {
+      await agent.prompt(judgeUserPrompt(input));
+    } finally {
+      input.signal.removeEventListener('abort', stop);
+      timeout.removeEventListener('abort', stop);
+    }
+    if (verdict === null) throw new Error('judge gave no verdict');
+    return verdict;
+  };
 
   async run(input: BrainInput): Promise<BrainDecision> {
     let decision: BrainDecision | null = null;

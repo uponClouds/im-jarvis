@@ -83,6 +83,7 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     repos: config.github.repos,
     ...(config.github.watchMs > 0 ? { githubPollMs: config.github.watchMs } : {}),
     ...(config.codex.enabled && config.codex.fullEnvironment ? { fullEnvironment: true } : {}),
+    ...(config.codex.enabled && config.codex.autoApprove ? { autoLocal: true, autoLocalDailyLimit: config.codex.autoApproveDailyLimit } : {}),
     probeIntervalMs: config.probes.intervalMs,
     probeUrls: config.probes.httpUrls,
     maxDelegations: 2,

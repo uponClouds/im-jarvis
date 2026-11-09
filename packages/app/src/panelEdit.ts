@@ -103,6 +103,8 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'workers.codex.reasoning_effort', group: 'Codex', label: '思考强度（例如 low、medium、high；空则跟随你本机 Codex 客户端）', type: str, fallback: null, optional: true, applies: restart },
   { path: 'workers.codex.timeout_minutes', group: 'Codex', label: '每次运行超时分钟（1–120）', type: num, fallback: 15, optional: true, applies: restart },
   { path: 'workers.codex.full_environment', group: 'Codex', label: '完整环境（你的委派在你本机环境里运行）', type: bool, fallback: false, optional: true, applies: restart, sensitive: '这是 R5 的例外：打开后，你的委派和你批准的同事委派会在你的完整环境里运行' },
+  { path: 'workers.codex.auto_approve', group: 'Codex', label: '大脑判断无害就放行（同事任务用完整环境、Codex 越界请求）', type: bool, fallback: false, optional: true, applies: restart, sensitive: '修改 R4：改由大脑判断是否放行。凭据、推送、部署、删除等仍永远问你，这类任务的回复一律要你审批；但被诱导时，大脑可能把有风险的操作判为无害' },
+  { path: 'workers.codex.auto_approve_daily_limit', group: 'Codex', label: '大脑每天最多放行次数（1–500）', type: num, fallback: 50, optional: true, applies: restart },
   { path: 'workers.codex.egress_hosts', group: 'Codex', label: '沙箱可访问的域名（空为默认）', type: list, fallback: null, optional: true, applies: restart, sensitive: sandboxWarning },
   { path: 'workers.codex.package_registries', group: 'Codex', label: '包仓库域名', type: list, fallback: ['registry.npmjs.org'], optional: true, applies: restart, sensitive: sandboxWarning },
   { path: 'workers.codex.allow_fake_ip', group: 'Codex', label: '允许代理的 Fake IP（198.18.0.0/15）', type: bool, fallback: false, optional: true, applies: restart, sensitive: sandboxWarning },
