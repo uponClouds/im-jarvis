@@ -15,6 +15,11 @@ function inlineEnv(env: Readonly<Record<string, string>>): string {
 
 export const hubServerName = 'hub';
 
+/** A model name: letters, digits and `._:/-`. */
+export const codexModelPattern = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/u;
+/** A reasoning effort as Codex names them (minimal, low, medium, high, …). */
+export const codexEffortPattern = /^[a-z][a-z_-]{0,19}$/u;
+
 /**
  * `codex app-server` arguments. The shell stays available (bounded by the
  * outer Seatbelt profile and Codex's own sandbox mode); every other optional
@@ -25,12 +30,19 @@ export function buildAppServerArgs(input: {
   bridgeArgs: readonly string[];
   bridgeEnv: Readonly<Record<string, string>>;
   enabledTools: readonly string[];
+  /** Unset: Codex's own default. */
+  model?: string;
+  reasoningEffort?: string;
 }): string[] {
   if (!input.enabledTools.every((tool) => /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(tool))) {
     throw new Error('invalid hub tool name');
   }
+  if (input.model !== undefined && !codexModelPattern.test(input.model)) throw new Error('invalid Codex model');
+  if (input.reasoningEffort !== undefined && !codexEffortPattern.test(input.reasoningEffort)) throw new Error('invalid Codex reasoning effort');
   const config = [
     'approval_policy="never"',
+    ...(input.model === undefined ? [] : [`model=${tomlString(input.model)}`]),
+    ...(input.reasoningEffort === undefined ? [] : [`model_reasoning_effort=${tomlString(input.reasoningEffort)}`]),
     'history.persistence="none"',
     'web_search="disabled"',
     'tools.web_search=false',

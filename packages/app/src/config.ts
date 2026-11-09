@@ -35,6 +35,9 @@ export interface JarvisConfig {
     binary: string;
     authFile: string | null;
     timeoutMs: number;
+    /** Sandboxed runs only; null means Codex's own default. */
+    model: string | null;
+    reasoningEffort: string | null;
     allowFakeIp: boolean;
     egressHosts: string[] | null;
     packageRegistries: string[];
@@ -180,6 +183,17 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       }
     }
   }
+  const optionalName = (key: string, pattern: RegExp, hint: string): string | null => {
+    const value = codex[key];
+    if (value === undefined || value === null) return null;
+    if (typeof value !== 'string' || !pattern.test(value.trim())) {
+      r.errors.push(`workers.codex.${key} ${hint}`);
+      return null;
+    }
+    return value.trim();
+  };
+  const codexModel = optionalName('model', /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/u, '必须是模型名（字母、数字和 ._:/-）');
+  const codexEffort = optionalName('reasoning_effort', /^[a-z][a-z_-]{0,19}$/u, '必须是思考强度名，例如 low、medium、high');
   const authFile = codex.auth_file;
   if (authFile !== undefined && (typeof authFile !== 'string' || !authFile.startsWith('/'))) r.errors.push('workers.codex.auth_file 必须是绝对路径');
   const lark = r.section(raw, 'lark');
@@ -329,6 +343,8 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       binary: r.string(codex, 'binary', 'workers.codex.binary', 'codex'),
       authFile: typeof authFile === 'string' && authFile.startsWith('/') ? authFile : null,
       timeoutMs: r.number(codex, 'timeout_minutes', 'workers.codex.timeout_minutes', 15, 1, 120) * minute,
+      model: codexModel,
+      reasoningEffort: codexEffort,
       allowFakeIp: r.boolean(codex, 'allow_fake_ip', 'workers.codex.allow_fake_ip', false),
       egressHosts: egress,
       ownerTrusted: { toolPaths, egressHosts: trustedEgress, localRepos },

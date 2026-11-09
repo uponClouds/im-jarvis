@@ -24,6 +24,17 @@ describe('buildAppServerArgs', () => {
     expect(config.filter((line) => line.startsWith('mcp_servers.') && !line.startsWith('mcp_servers.hub.'))).toEqual([]);
   });
 
+  it('sets the model and reasoning effort only when given', () => {
+    const base = { bridgeCommand: 'n', bridgeArgs: [], bridgeEnv: {}, enabledTools: [] };
+    const plain = buildAppServerArgs(base);
+    expect(plain.some((arg) => arg.startsWith('model'))).toBe(false);
+    const set = buildAppServerArgs({ ...base, model: 'test-model', reasoningEffort: 'high' });
+    expect(set).toContain('model="test-model"');
+    expect(set).toContain('model_reasoning_effort="high"');
+    expect(() => buildAppServerArgs({ ...base, model: 'a"b' })).toThrow();
+    expect(() => buildAppServerArgs({ ...base, reasoningEffort: 'very high' })).toThrow();
+  });
+
   it('rejects unsafe tool names and env keys', () => {
     expect(() => buildAppServerArgs({ bridgeCommand: 'n', bridgeArgs: [], bridgeEnv: {}, enabledTools: ['a"b'] })).toThrow();
     expect(() => buildAppServerArgs({ bridgeCommand: 'n', bridgeArgs: [], bridgeEnv: { 'bad key': 'x' }, enabledTools: [] })).toThrow();
@@ -130,7 +141,7 @@ describe('CodexWorker', () => {
     };
   }
 
-  function worker(overrides: { observations?: (r: ProbeRequest) => ProbeObservations; reply?: string | (() => string); edit?: (cwd: string) => void; toolsFail?: boolean; turnError?: JsonObject; denied?: EgressDecision[]; ownerTrusted?: CodexWorkerOptions['ownerTrusted']; workdirRoot?: string; fullEnvironment?: CodexWorkerOptions['fullEnvironment']; approval?: JsonObject } = {}) {
+  function worker(overrides: { observations?: (r: ProbeRequest) => ProbeObservations; reply?: string | (() => string); edit?: (cwd: string) => void; toolsFail?: boolean; turnError?: JsonObject; denied?: EgressDecision[]; ownerTrusted?: CodexWorkerOptions['ownerTrusted']; workdirRoot?: string; fullEnvironment?: CodexWorkerOptions['fullEnvironment']; approval?: JsonObject; model?: string; reasoningEffort?: string } = {}) {
     const worktrees: [string, string][] = [];
     const servers: FakeAppServer[] = [];
     const profiles: string[] = [];
@@ -201,6 +212,8 @@ describe('CodexWorker', () => {
       warn: (event, data) => warnings.push([event, data]),
       ...(overrides.workdirRoot === undefined ? {} : { workdirRoot: overrides.workdirRoot }),
       ...(overrides.fullEnvironment === undefined ? {} : { fullEnvironment: overrides.fullEnvironment }),
+      ...(overrides.model === undefined ? {} : { model: overrides.model }),
+      ...(overrides.reasoningEffort === undefined ? {} : { reasoningEffort: overrides.reasoningEffort }),
       environment: { HOME: '/Users/example', PATH: '/usr/bin:/opt/homebrew/bin', DEEPSEEK_API_KEY: 'synthetic-key', GITHUB_TOKEN: 'synthetic-token', LANG: 'zh_CN.UTF-8' },
       addWorktree: async (checkout, dir) => {
         worktrees.push([checkout, dir]);
@@ -251,6 +264,16 @@ describe('CodexWorker', () => {
     await expect(t.instance.run({ taskId: 't1', ownerTrusted: false, mode: 'investigate', brief: '排查', repo: 'example/app', capabilities, signal: new AbortController().signal }))
       .rejects.toThrow(/^Codex turn did not complete: other$/u);
     expect(t.warnings).toContainEqual(['codex.turn_failed', { status: 'failed', kind: 'other', detail: 'synthetic odd failure' }]);
+  });
+
+  it('passes the configured model and reasoning effort to the sandboxed Codex, and nothing when unset', async () => {
+    const set = worker({ model: 'test-model', reasoningEffort: 'high' });
+    await set.instance.run({ taskId: 't1', ownerTrusted: false, mode: 'investigate', brief: '排查崩溃', repo: 'example/app', capabilities, signal: new AbortController().signal });
+    expect(set.launches[0]?.args).toContain('model="test-model"');
+    expect(set.launches[0]?.args).toContain('model_reasoning_effort="high"');
+    const unset = worker();
+    await unset.instance.run({ taskId: 't2', ownerTrusted: false, mode: 'investigate', brief: '排查崩溃', repo: 'example/app', capabilities, signal: new AbortController().signal });
+    expect(unset.launches[0]?.args.some((arg) => arg.startsWith('model'))).toBe(false);
   });
 
   it('self-tests, snapshots the repo, runs Codex under sandbox-exec and returns its summary', async () => {
@@ -391,6 +414,7 @@ describe('CodexWorker', () => {
       expect(launch?.command).toMatch(/codex$/u);
       expect(launch?.args).not.toContain('--strict-config');
       expect(launch?.args).toContain('approval_policy="on-request"');
+      expect(launch?.args.some((arg) => arg.startsWith('model'))).toBe(false);
       expect(launch?.cwd).toBe('/Volumes/code/app');
       expect(launch?.env.HOME).toBe('/Users/example');
       expect(launch?.env.PATH).toBe('/usr/bin:/opt/homebrew/bin');

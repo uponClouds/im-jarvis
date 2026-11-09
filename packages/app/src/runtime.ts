@@ -253,6 +253,8 @@ export function createCodexWorker(config: JarvisConfig, hub: { port: number; ser
     ownerTrusted: config.codex.ownerTrusted,
     localSnapshot: async (repo, source, dir, signal) => await localRepoSnapshot({ gh, repos, repo, source, dir, signal }),
     timeoutMs: config.codex.timeoutMs,
+    ...(config.codex.model === null ? {} : { model: config.codex.model }),
+    ...(config.codex.reasoningEffort === null ? {} : { reasoningEffort: config.codex.reasoningEffort }),
     packageRegistries: config.codex.packageRegistries,
     // Each ticket's clone and Codex thread, kept between delegations (M5.4).
     ...(workdirRoot === undefined ? {} : { workdirRoot }),

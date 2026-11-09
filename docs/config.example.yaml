@@ -76,6 +76,8 @@ workers:
     binary: codex                  # 命令名或绝对路径
     # auth_file: /Users/example/.codex/auth.json   # 默认是家目录下的 .codex/auth.json；每次复制进沙箱，用完销毁
     timeout_minutes: 15
+    # model: gpt-5-codex             # 沙箱里 Codex 用的模型；不写则用 Codex 默认（沙箱不读你的 ~/.codex/config.toml）
+    # reasoning_effort: high         # 思考强度，例如 low / medium / high；不写则用 Codex 默认
     allow_fake_ip: false           # 系统代理使用 fake-IP（198.18.0.0/15）时设为 true
     package_registries: [registry.npmjs.org]   # 修复模式下沙箱可访问的包源
     # 仅你在 Bot 私聊里下达的委派可用，仍在沙箱内、家目录与凭据仍不可读；默认全空。

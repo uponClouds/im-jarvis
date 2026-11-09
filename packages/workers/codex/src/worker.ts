@@ -60,6 +60,9 @@ export interface CodexWorkerOptions {
   /** Clones a local checkout's committed history (no working files, no config) into `dir`. */
   localSnapshot?: (repo: string, source: string, dir: string, signal: AbortSignal) => Promise<{ head: string; branch: string }>;
   timeoutMs: number;
+  /** Sandboxed runs only; unset means Codex's own default. Full-environment runs use the owner's Codex config. */
+  model?: string;
+  reasoningEffort?: string;
   /** Package registries reachable in fix mode (e.g. registry.npmjs.org). */
   packageRegistries?: readonly string[];
   /** Node's lib/node_modules holding npm and corepack; derived from the node binary by default. */
@@ -589,6 +592,8 @@ export class CodexWorker implements Worker {
       bridgeArgs: [prepared.bridge],
       bridgeEnv: { JARVIS_HUB_PORT: String(o.hub.port), JARVIS_HUB_SESSION: session.key },
       enabledTools: tools,
+      ...(o.model === undefined ? {} : { model: o.model }),
+      ...(o.reasoningEffort === undefined ? {} : { reasoningEffort: o.reasoningEffort }),
     });
     const launch = { command: '/usr/bin/sandbox-exec', args: ['-f', sandbox.profilePath, prepared.codex, ...args], cwd, env: prepared.env };
     const prompt = fixing && snapshot !== null

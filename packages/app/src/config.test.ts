@@ -95,6 +95,13 @@ conversations:
     expect(() => parseConfig(`${minimal}\nservice: { keychain_env: ['bad name'] }\n`)).toThrow(/service.keychain_env/u);
   });
 
+  it('reads the sandboxed Codex model and reasoning effort, unset by default', () => {
+    expect(parseConfig(minimal).codex).toMatchObject({ model: null, reasoningEffort: null });
+    expect(parseConfig(`${minimal}\nworkers: { codex: { model: test-model, reasoning_effort: high } }\n`).codex).toMatchObject({ model: 'test-model', reasoningEffort: 'high' });
+    expect(() => parseConfig(`${minimal}\nworkers: { codex: { model: 'a b' } }\n`)).toThrow(/workers.codex.model/u);
+    expect(() => parseConfig(`${minimal}\nworkers: { codex: { reasoning_effort: 'Very High' } }\n`)).toThrow(/workers.codex.reasoning_effort/u);
+  });
+
   it('keeps Codex out of the full environment unless asked', () => {
     expect(parseConfig(minimal).codex.fullEnvironment).toBe(false);
     expect(parseConfig(`${minimal}\nworkers: { codex: { enabled: true, full_environment: true } }\n`).codex.fullEnvironment).toBe(true);
