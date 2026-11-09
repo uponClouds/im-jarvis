@@ -379,3 +379,14 @@ details summary:hover { color: var(--ink); }
 }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 .toast.error { background: var(--danger); }
+
+.field.block { grid-template-columns: 1fr; }
+.field.block .field-control { justify-content: stretch; }
+.field-warn { margin-top: 4px; font-size: 12px; color: var(--warn); }
+textarea.small-area { min-height: 0; padding: 9px 12px; border-radius: 10px; font-size: 13px; }
+textarea.mono { font: 12.5px/1.6 var(--font-mono); }
+.banner.restart { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.service-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.service-row .note { margin: 2px 0 0; }
+.bar { position: fixed; left: calc(232px + 48px); right: 48px; max-width: 1084px; bottom: 22px; z-index: 5; }
+@media (max-width: 860px) { .bar { left: 18px; right: 18px; } }

@@ -10,12 +10,13 @@ import { learnedPlaybookFile } from './playbook.ts';
 
 /**
  * Edits the owner makes on the local panel (R2, fourth source): the owner's
- * playbook, learned-playbook notes, and config settings that apply while
- * Jarvis runs. Nothing else: no cards, no sending, no grants, no restart-only
- * settings. Each edit names the file version the owner saw and is refused if
- * the file changed since; the result must still be valid, credentials are
- * refused, files are replaced atomically, and every edit is audited (what
- * changed, never the text).
+ * playbook, learned-playbook notes, every config setting except the list of
+ * watched conversations (one conversation's mode is allowed), and a restart of
+ * the launchd service. Nothing else: no cards, no sending, no grants. Each
+ * edit names the file version the owner saw and is refused if the file changed
+ * since; the result must still be a valid config, credentials are refused,
+ * files are replaced atomically, and every edit is audited (what changed,
+ * never the text).
  */
 
 export class PanelEditError extends Error {
@@ -32,35 +33,96 @@ type SettingType =
   | { kind: 'boolean' }
   | { kind: 'number' }
   | { kind: 'string' }
-  | { kind: 'list' };
+  /** Several lines of text. */
+  | { kind: 'text' }
+  | { kind: 'list' }
+  /** `key: value` pairs, both strings. */
+  | { kind: 'map' }
+  /** Any YAML, given as text (topic seeds). */
+  | { kind: 'yaml' };
 
 export interface EditableSetting {
   path: string;
   label: string;
+  group: string;
   type: SettingType;
   /** The value when the key is absent; null when there is none to show. */
   fallback: unknown;
   /** Removing the key (value null) is allowed and means the default. */
   optional: boolean;
+  /** Whether Jarvis picks it up while running (`reload.ts`) or only after a restart. */
+  applies: 'live' | 'restart';
+  /** Why changing it deserves care; shown before saving. */
+  sensitive?: string;
 }
 
-/** Settings the panel may change: the live ones (`reload.ts`), except conversation lists. */
+const live = 'live' as const;
+const restart = 'restart' as const;
+const str = { kind: 'string' } as const;
+const num = { kind: 'number' } as const;
+const bool = { kind: 'boolean' } as const;
+const list = { kind: 'list' } as const;
+
+const sandboxWarning = '会改变 Codex 沙箱能碰到的范围（R5）';
+const programWarning = '决定 Jarvis 运行哪个程序；指向别的程序，它就会以你的身份运行';
+
+/** Settings the panel may change: all of the config except the watched-conversation list. */
 export const editableSettings: readonly EditableSetting[] = [
-  { path: 'mode', label: '全局模式（auto 会在把握足够时以你的身份自动发送）', type: { kind: 'enum', options: ['ask', 'auto'] }, fallback: 'ask', optional: true },
-  { path: 'report_all_decisions', label: '每个决策都私聊告诉你', type: { kind: 'boolean' }, fallback: false, optional: true },
-  { path: 'owner.name', label: '你的名字', type: { kind: 'string' }, fallback: null, optional: false },
-  { path: 'owner.aliases', label: '别名（群里提到即算找你，逗号分隔）', type: { kind: 'list' }, fallback: [], optional: true },
-  { path: 'owner.time_zone', label: '时区（IANA，例如 Asia/Shanghai；空为本机）', type: { kind: 'string' }, fallback: null, optional: true },
-  { path: 'reply.mark', label: '回复右下角的小字', type: { kind: 'string' }, fallback: 'Agent Reply', optional: true },
-  { path: 'reply.approval_ttl_minutes', label: '审批卡片有效分钟（1–1440）', type: { kind: 'number' }, fallback: 60, optional: true },
-  { path: 'reply.auto_confidence_threshold', label: 'auto 自动发送的把握下限（0.5–1）', type: { kind: 'number' }, fallback: 0.85, optional: true },
-  { path: 'reply.owner_active_minutes', label: '你刚发言后多少分钟内不自动发送（0–1440）', type: { kind: 'number' }, fallback: 15, optional: true },
-  { path: 'reply.ack_reaction', label: '接下同事请求时以你的身份加表情', type: { kind: 'boolean' }, fallback: false, optional: true },
-  { path: 'reply.ack_emoji', label: '表情类型（飞书 emoji_type）', type: { kind: 'string' }, fallback: 'Get', optional: true },
-  { path: 'retention_days', label: '消息与草稿保留天数（1–90）', type: { kind: 'number' }, fallback: 7, optional: true },
-  { path: 'groups.follow_up_minutes', label: '群里有人找你后，跟进他补充的分钟数（1–120）', type: { kind: 'number' }, fallback: 15, optional: true },
-  { path: 'groups.debounce_seconds', label: '群消息静默多少秒后再处理（0–600）', type: { kind: 'number' }, fallback: 30, optional: true },
-  { path: 'digest.interval_minutes', label: '话题汇总间隔分钟（0 为关闭）', type: { kind: 'number' }, fallback: 120, optional: true },
+  { path: 'mode', group: '回复', label: '全局模式（auto 会在把握足够时以你的身份自动发送）', type: { kind: 'enum', options: ['ask', 'auto'] }, fallback: 'ask', optional: true, applies: live },
+  { path: 'report_all_decisions', group: '回复', label: '每个决策都私聊告诉你', type: bool, fallback: false, optional: true, applies: live },
+  { path: 'reply.mark', group: '回复', label: '回复右下角的小字', type: str, fallback: 'Agent Reply', optional: true, applies: live },
+  { path: 'reply.approval_ttl_minutes', group: '回复', label: '审批卡片有效分钟（1–1440）', type: num, fallback: 60, optional: true, applies: live },
+  { path: 'reply.auto_confidence_threshold', group: '回复', label: 'auto 自动发送的把握下限（0.5–1）', type: num, fallback: 0.85, optional: true, applies: live },
+  { path: 'reply.owner_active_minutes', group: '回复', label: '你刚发言后多少分钟内不自动发送（0–1440）', type: num, fallback: 15, optional: true, applies: live },
+  { path: 'reply.ack_reaction', group: '回复', label: '接下同事请求时以你的身份加表情', type: bool, fallback: false, optional: true, applies: live },
+  { path: 'reply.ack_emoji', group: '回复', label: '表情类型（飞书 emoji_type）', type: str, fallback: 'Get', optional: true, applies: live },
+  { path: 'groups.follow_up_minutes', group: '回复', label: '群里有人找你后，跟进他补充的分钟数（1–120）', type: num, fallback: 15, optional: true, applies: live },
+  { path: 'groups.debounce_seconds', group: '回复', label: '群消息静默多少秒后再处理（0–600）', type: num, fallback: 30, optional: true, applies: live },
+  { path: 'digest.interval_minutes', group: '回复', label: '话题汇总间隔分钟（0 为关闭）', type: num, fallback: 120, optional: true, applies: live },
+  { path: 'retention_days', group: '回复', label: '消息与草稿保留天数（1–90）', type: num, fallback: 7, optional: true, applies: live },
+
+  { path: 'owner.name', group: '你', label: '你的名字', type: str, fallback: null, optional: false, applies: live },
+  { path: 'owner.aliases', group: '你', label: '别名（群里提到即算找你，逗号分隔）', type: list, fallback: [], optional: true, applies: live },
+  { path: 'owner.time_zone', group: '你', label: '时区（IANA，例如 Asia/Shanghai；空为本机）', type: str, fallback: null, optional: true, applies: live },
+  { path: 'owner.profile', group: '你', label: '你的简介（交给大脑，帮它理解你的工作）', type: { kind: 'text' }, fallback: '', optional: true, applies: restart },
+  { path: 'owner.open_id', group: '你', label: '你的飞书 open_id', type: str, fallback: null, optional: false, applies: restart, sensitive: '决定谁是主人：填错会把 Jarvis 的控制权交给别人，你自己也会被锁在外面' },
+  { path: 'owner.playbook_file', group: '你', label: '手册文件（绝对路径；空为配置旁的 playbook.md）', type: str, fallback: null, optional: true, applies: restart, sensitive: '决定大脑读哪个文件作为可信手册' },
+
+  { path: 'brain.model', group: '大脑', label: '模型', type: str, fallback: 'deepseek/deepseek-flash', optional: true, applies: restart },
+  { path: 'brain.max_turns', group: '大脑', label: '每轮最多调用工具次数（1–20）', type: num, fallback: 6, optional: true, applies: restart },
+  { path: 'brain.timeout_seconds', group: '大脑', label: '每轮超时秒数（10–900）', type: num, fallback: 120, optional: true, applies: restart },
+  { path: 'brain.router_model', group: '大脑', label: '路由模型（空为关闭）', type: str, fallback: null, optional: true, applies: restart },
+
+  { path: 'lark.poll_interval_seconds', group: '飞书', label: '轮询间隔秒数（5–600）', type: num, fallback: 30, optional: true, applies: restart },
+  { path: 'lark.reactions', group: '飞书', label: '用 👍 回答带选项的问题', type: bool, fallback: false, optional: true, applies: restart },
+  { path: 'lark.profile', group: '飞书', label: 'lark-cli 的 profile', type: str, fallback: null, optional: true, applies: restart, sensitive: '决定 Jarvis 用哪套飞书登录身份' },
+  { path: 'lark.cli_path', group: '飞书', label: 'lark-cli 程序', type: str, fallback: 'lark-cli', optional: true, applies: restart, sensitive: programWarning },
+
+  { path: 'workers.codex.enabled', group: 'Codex', label: '启用 Codex', type: bool, fallback: false, optional: true, applies: restart, sensitive: '允许 Jarvis 委派 Codex 在沙箱里排查和改代码' },
+  { path: 'workers.codex.timeout_minutes', group: 'Codex', label: '每次运行超时分钟（1–120）', type: num, fallback: 15, optional: true, applies: restart },
+  { path: 'workers.codex.full_environment', group: 'Codex', label: '完整环境（你的委派在你本机环境里运行）', type: bool, fallback: false, optional: true, applies: restart, sensitive: '这是 R5 的例外：打开后，你的委派和你批准的同事委派会在你的完整环境里运行' },
+  { path: 'workers.codex.egress_hosts', group: 'Codex', label: '沙箱可访问的域名（空为默认）', type: list, fallback: null, optional: true, applies: restart, sensitive: sandboxWarning },
+  { path: 'workers.codex.package_registries', group: 'Codex', label: '包仓库域名', type: list, fallback: ['registry.npmjs.org'], optional: true, applies: restart, sensitive: sandboxWarning },
+  { path: 'workers.codex.allow_fake_ip', group: 'Codex', label: '允许代理的 Fake IP（198.18.0.0/15）', type: bool, fallback: false, optional: true, applies: restart, sensitive: sandboxWarning },
+  { path: 'workers.codex.owner_trusted.tool_paths', group: 'Codex', label: '你的任务里额外可用的工具目录', type: list, fallback: [], optional: true, applies: restart, sensitive: sandboxWarning },
+  { path: 'workers.codex.owner_trusted.egress_hosts', group: 'Codex', label: '你的任务里额外可访问的域名', type: list, fallback: [], optional: true, applies: restart, sensitive: sandboxWarning },
+  { path: 'workers.codex.owner_trusted.local_repos', group: 'Codex', label: '本地仓库（每行：owner/repo = 绝对路径）', type: { kind: 'map' }, fallback: {}, optional: true, applies: restart, sensitive: sandboxWarning },
+  { path: 'workers.codex.binary', group: 'Codex', label: 'codex 程序', type: str, fallback: 'codex', optional: true, applies: restart, sensitive: programWarning },
+  { path: 'workers.codex.auth_file', group: 'Codex', label: 'Codex 登录文件（绝对路径）', type: str, fallback: null, optional: true, applies: restart, sensitive: '决定交给 Codex 哪个登录凭据' },
+
+  { path: 'github.repos', group: 'GitHub', label: '可读的仓库（owner/repo）', type: list, fallback: [], optional: true, applies: restart, sensitive: '决定 Jarvis 能读哪些仓库' },
+  { path: 'github.auto_draft_repos', group: 'GitHub', label: '可以自动开 Draft PR 的仓库', type: list, fallback: [], optional: true, applies: restart, sensitive: '决定 Jarvis 能在哪些仓库开 Draft PR' },
+  { path: 'github.watch_minutes', group: 'GitHub', label: '把 GitHub 通知当来源的轮询分钟（0 为关闭）', type: num, fallback: 0, optional: true, applies: restart },
+  { path: 'github.gh_path', group: 'GitHub', label: 'gh 程序', type: str, fallback: 'gh', optional: true, applies: restart, sensitive: programWarning },
+
+  { path: 'probes.http_urls', group: '条件等待', label: '可检查的地址（完整地址，或以 / 结尾的前缀）', type: list, fallback: [], optional: true, applies: restart, sensitive: '决定条件等待能访问哪些地址' },
+  { path: 'probes.interval_minutes', group: '条件等待', label: '检查间隔分钟（1–60）', type: num, fallback: 2, optional: true, applies: restart },
+
+  { path: 'log.retention_days', group: '日志与服务', label: '日志保留天数（1–90）', type: num, fallback: 7, optional: true, applies: restart },
+  { path: 'log.dir', group: '日志与服务', label: '日志目录（绝对路径；空为状态目录下的 logs）', type: str, fallback: null, optional: true, applies: restart, sensitive: '决定日志写到哪里' },
+  { path: 'service.keychain_env', group: '日志与服务', label: '启动时从钥匙串读取的变量名', type: list, fallback: ['DEEPSEEK_API_KEY'], optional: true, applies: restart, sensitive: '决定 Jarvis 启动时从钥匙串取出哪些密钥' },
+
+  { path: 'topics', group: '话题', label: '话题种子（YAML：每项 name、conversations、repos、keywords）', type: { kind: 'yaml' }, fallback: [], optional: true, applies: restart },
 ];
 
 const conversationMode = /^conversations\.(oc_[A-Za-z0-9_-]{1,64})\.mode$/u;
@@ -72,6 +134,7 @@ export function versionOf(text: string | null): string {
 }
 
 const bad = (message: string) => new PanelEditError(400, message);
+const credential = (path: string) => bad(`${path} 像是凭据，没有写入`);
 
 function checkValue(setting: EditableSetting, value: unknown): unknown {
   if (value === null) {
@@ -83,14 +146,35 @@ function checkValue(setting: EditableSetting, value: unknown): unknown {
   if (type.kind === 'boolean' && typeof value !== 'boolean') throw bad(`${setting.path} 必须是开或关`);
   if (type.kind === 'number' && (typeof value !== 'number' || !Number.isFinite(value))) throw bad(`${setting.path} 必须是数字`);
   if (type.kind === 'string') {
-    if (typeof value !== 'string' || value.trim() === '' || /[\r\n]/u.test(value) || [...value].length > 200) throw bad(`${setting.path} 必须是一行非空文字（最多 200 字）`);
-    if (looksLikeCredential(value)) throw bad(`${setting.path} 像是凭据，没有写入`);
+    if (typeof value !== 'string' || value.trim() === '' || /[\r\n]/u.test(value) || [...value].length > 300) throw bad(`${setting.path} 必须是一行非空文字（最多 300 字）`);
+    if (looksLikeCredential(value)) throw credential(setting.path);
+    return value.trim();
+  }
+  if (type.kind === 'text') {
+    if (typeof value !== 'string' || [...value].length > 4_000) throw bad(`${setting.path} 最多 4000 字`);
+    if (value.split('\n').some((line) => looksLikeCredential(line))) throw credential(setting.path);
     return value.trim();
   }
   if (type.kind === 'list') {
-    if (!Array.isArray(value) || value.length > 20 || !value.every((item) => typeof item === 'string' && item.trim() !== '' && [...item].length <= 50)) throw bad(`${setting.path} 必须是文字列表`);
-    if (value.some((item) => looksLikeCredential(item as string))) throw bad(`${setting.path} 像是凭据，没有写入`);
+    if (!Array.isArray(value) || value.length > 100 || !value.every((item) => typeof item === 'string' && item.trim() !== '' && [...item].length <= 300)) throw bad(`${setting.path} 必须是文字列表`);
+    if (value.some((item) => looksLikeCredential(item as string))) throw credential(setting.path);
     return (value as string[]).map((item) => item.trim());
+  }
+  if (type.kind === 'map') {
+    if (typeof value !== 'object' || Array.isArray(value)) throw bad(`${setting.path} 必须是「键 = 值」的列表`);
+    const entries = Object.entries(value as Record<string, unknown>);
+    if (entries.length > 100 || !entries.every(([key, item]) => key.trim() !== '' && typeof item === 'string' && item.trim() !== '')) throw bad(`${setting.path} 必须是「键 = 值」的列表`);
+    if (entries.some(([key, item]) => looksLikeCredential(key) || looksLikeCredential(item as string))) throw credential(setting.path);
+    return Object.fromEntries(entries.map(([key, item]) => [key.trim(), (item as string).trim()]));
+  }
+  if (type.kind === 'yaml') {
+    if (typeof value !== 'string' || [...value].length > 20_000) throw bad(`${setting.path} 必须是 YAML 文字`);
+    if (value.split('\n').some((line) => looksLikeCredential(line))) throw credential(setting.path);
+    const doc = parseDocument(value);
+    if (doc.errors.length > 0) throw bad(`${setting.path} 不是合法的 YAML：${doc.errors[0]?.message ?? ''}`);
+    const parsed = doc.toJS() as unknown;
+    if (parsed === null || parsed === undefined) return null;
+    return Array.isArray(parsed) ? parsed : [parsed];
   }
   return value;
 }
@@ -110,17 +194,18 @@ export function applySettingEdits(text: string, edits: readonly { path: string; 
       continue;
     }
     const setting = editableSettings.find((candidate) => candidate.path === edit.path);
-    if (setting === undefined) throw bad(`面板不能修改 ${edit.path}（需重启的设置请直接编辑文件）`);
+    if (setting === undefined) throw bad(`面板不能修改 ${edit.path}`);
     const value = checkValue(setting, edit.value);
     const keys = setting.path.split('.');
     if (value === null) {
       doc.deleteIn(keys);
-    } else if (!Array.isArray(value) && isScalar(doc.getIn(keys, true))) {
+    } else if ((typeof value !== 'object' || value === null) && isScalar(doc.getIn(keys, true))) {
       // In place, so a comment on the same line stays.
       (doc.getIn(keys, true) as { value: unknown }).value = value;
     } else {
       const node = doc.createNode(value);
-      if (Array.isArray(value)) (node as { flow?: boolean }).flow = true;
+      // Short lists of words read best on one line; maps and topic objects as blocks.
+      if (Array.isArray(value) && value.every((item) => typeof item === 'string')) (node as { flow?: boolean }).flow = true;
       doc.setIn(keys, node);
     }
   }
@@ -164,6 +249,7 @@ function checkVersion(current: string | null, version: unknown): void {
 }
 
 export interface PanelEditor {
+  restart(body: unknown): Promise<void>;
   config(body: unknown): Promise<void>;
   playbook(body: unknown): Promise<void>;
   learned(body: unknown): Promise<void>;
@@ -182,8 +268,21 @@ export function playbookPaths(configFile: string): { playbook: string; learned: 
   return { playbook, learned: join(dirname(playbook), 'playbook.learned.md') };
 }
 
-export function createPanelEditor(options: { configFile: string; audit: (type: string, data: Record<string, unknown>) => void }): PanelEditor {
+export function createPanelEditor(options: {
+  configFile: string;
+  audit: (type: string, data: Record<string, unknown>) => void;
+  /** Restarts the running Jarvis; throws with a message for the owner when it cannot. */
+  restart: () => Promise<void>;
+}): PanelEditor {
   return {
+    restart: async () => {
+      try {
+        await options.restart();
+      } catch (error) {
+        throw bad(error instanceof Error ? error.message : String(error));
+      }
+      options.audit('panel.restarted', {});
+    },
     config: async (body) => {
       const request = record(body);
       const edits = request.edits;

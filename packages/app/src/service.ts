@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export const serviceLabels = { run: 'com.im-jarvis.run', health: 'com.im-jarvis.health' } as const;
@@ -113,4 +113,17 @@ export async function fillFromKeychain(names: readonly string[], env: NodeJS.Pro
     filled.push(name);
   }
   return filled;
+}
+
+/** Restarts the launchd-run Jarvis (`kickstart -k`); refuses when Jarvis is not installed as a service. */
+export async function restartService(input: { agentsDir: string; uid: number; exec?: Exec }): Promise<void> {
+  const exec = input.exec ?? nodeExec;
+  const plist = join(input.agentsDir, `${serviceLabels.run}.plist`);
+  try {
+    await stat(plist);
+  } catch {
+    throw new Error('Jarvis 不是由 launchd 托管的（没有运行 jarvis service install）：请在运行它的终端里 Ctrl-C 后重新 jarvis run');
+  }
+  const result = await exec(launchctl, ['kickstart', '-k', `gui/${input.uid}/${serviceLabels.run}`]);
+  if (!result.ok) throw new Error('重启失败：launchctl kickstart 没有成功，请在终端运行 launchctl kickstart -k gui/$(id -u)/com.im-jarvis.run 查看原因');
 }

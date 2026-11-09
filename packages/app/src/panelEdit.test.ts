@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parseConfig } from './config.ts';
-import { applySettingEdits, createPanelEditor, PanelEditError, versionOf } from './panelEdit.ts';
+import { applySettingEdits, createPanelEditor, editableSettings, PanelEditError, versionOf } from './panelEdit.ts';
 
 const config = `# 主人的配置
 owner:
@@ -60,12 +60,45 @@ describe('applySettingEdits', () => {
     expect(parseConfig(applySettingEdits(withZone, [{ path: 'owner.time_zone', value: null }])).owner.timeZone).toBeNull();
   });
 
-  it('refuses restart-only or unknown settings, wrong types, out-of-range values and credentials', () => {
+  it('edits restart-only settings too, including lists, maps, multi-line text and topics', () => {
+    const next = applySettingEdits(config, [
+      { path: 'brain.model', value: 'other-model' },
+      { path: 'workers.codex.enabled', value: true },
+      { path: 'github.repos', value: ['example/repo'] },
+      { path: 'workers.codex.owner_trusted.local_repos', value: { 'example/repo': '/srv/example-repo' } },
+      { path: 'owner.profile', value: '负责国内站。\n周末不回消息。' },
+      { path: 'topics', value: 'name: 发版\nkeywords: [发版, 上线]' },
+    ]);
+    const parsed = parseConfig(next);
+    expect(parsed.brain.model).toBe('other-model');
+    expect(parsed.codex.enabled).toBe(true);
+    expect(parsed.github.repos).toEqual(['example/repo']);
+    expect(parsed.codex.ownerTrusted.localRepos).toEqual({ 'example/repo': '/srv/example-repo' });
+    expect(parsed.owner.profile).toBe('负责国内站。\n周末不回消息。');
+    expect(parsed.topics).toEqual([{ name: '发版', conversations: [], repos: [], keywords: ['发版', '上线'] }]);
+    expect(applySettingEdits(config, [{ path: 'topics', value: '- name: 甲\n- name: 乙' }])).toContain('name: 乙');
+  });
+
+  it('knows which settings need a restart and which are sensitive', () => {
+    const find = (path: string) => editableSettings.find((setting) => setting.path === path);
+    expect(find('mode')?.applies).toBe('live');
+    expect(find('brain.model')?.applies).toBe('restart');
+    expect(find('brain.model')?.sensitive).toBeUndefined();
+    expect(find('owner.open_id')?.sensitive).toBeDefined();
+    expect(find('workers.codex.full_environment')?.sensitive).toBeDefined();
+    expect(find('lark.cli_path')?.sensitive).toBeDefined();
+    expect(editableSettings.some((setting) => setting.path.startsWith('conversations'))).toBe(false);
+  });
+
+  it('refuses unknown settings, wrong types, out-of-range values, invalid results and credentials', () => {
     const refused = (path: string, value: unknown) => expect(() => applySettingEdits(config, [{ path, value }])).toThrow(PanelEditError);
-    refused('brain.model', 'other');
-    refused('owner.open_id', 'ou_test_other');
-    refused('workers.codex.enabled', true);
+    refused('brain.unknown', 'other');
     refused('conversations', []);
+    refused('workers.codex.owner_trusted.local_repos', { 'example/other': '/srv/x' });
+    refused('workers.codex.owner_trusted.local_repos', ['x']);
+    refused('topics', 'name: [');
+    refused('owner.open_id', '');
+    refused('owner.profile', `token: ${fakeKey}`);
     refused('mode', 'yolo');
     refused('report_all_decisions', 'yes');
     refused('reply.approval_ttl_minutes', '30');
@@ -89,7 +122,20 @@ describe('createPanelEditor', () => {
   });
   afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
-  const editor = () => createPanelEditor({ configFile, audit: (type, data) => { audits.push({ type, data }); } });
+  let restarts = 0;
+  const editor = (restart?: () => Promise<void>) => createPanelEditor({
+    configFile,
+    audit: (type, data) => { audits.push({ type, data }); },
+    restart: restart ?? (async () => { restarts += 1; }),
+  });
+
+  it('restarts Jarvis on request and audits it; a failed restart is reported', async () => {
+    restarts = 0;
+    await editor().restart({});
+    expect(restarts).toBe(1);
+    expect(audits).toEqual([{ type: 'panel.restarted', data: {} }]);
+    await expect(editor(async () => { throw new Error('Jarvis 不是由 launchd 托管的'); }).restart({})).rejects.toMatchObject({ status: 400, message: expect.stringContaining('launchd') });
+  });
 
   it('writes settings only against the version the owner saw, keeps permissions, and audits paths only', async () => {
     await expect(editor().config({ version: versionOf('older'), edits: [{ path: 'mode', value: 'auto' }] })).rejects.toMatchObject({ status: 409 });

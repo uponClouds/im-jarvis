@@ -3,7 +3,7 @@
 
 const tabs = [
   ['overview', '概览', 'Jarvis 现在怎么样、有什么等你。'],
-  ['config', '配置', '实时生效的设置可以在这里改；其余的在 config.yaml 里改，改完重启。'],
+  ['config', '配置', '在这里改 config.yaml。标着「需重启」的，保存后点重启生效。'],
   ['playbook', '手册', '告诉 Jarvis 去哪查什么。你的手册和它学到的条目，每一轮都会交给大脑。'],
   ['conversations', '会话', '监听哪些会话、每个会话用什么模式，以及最近 7 天的活跃度。'],
   ['rules', '规则', '你在 Bot 私聊里定下的主动规则，以及它们最近的触发。'],
@@ -156,6 +156,7 @@ function overview(d) {
   const o = d.overview;
   const tone = { ok: 'good', stalled: 'warn', lost: 'bad' }[o.health.status];
   return [
+    restartBanner(),
     sheet('运行', null,
       h('div', { class: 'tiles' },
         tile('健康', label('health', o.health.status), tone),
@@ -198,6 +199,34 @@ function setDraft(setting, value) {
   render();
 }
 
+function textValue(setting, shown) {
+  const kind = setting.type.kind;
+  if (shown === null || shown === undefined) return '';
+  if (kind === 'list') return shown.join(kind === 'list' && shown.some((item) => item.length > 30) ? '\n' : ', ');
+  if (kind === 'map') return Object.entries(shown).map(([key, value]) => `${key} = ${value}`).join('\n');
+  return String(shown);
+}
+
+function parseText(setting, raw) {
+  const kind = setting.type.kind;
+  const text = raw.trim();
+  if (text === '') return setting.optional ? null : kind === 'list' ? [] : '';
+  if (kind === 'list') return text.split(/[,，\n]/u).map((item) => item.trim()).filter(Boolean);
+  if (kind === 'map') {
+    const out = {};
+    for (const line of text.split('\n')) {
+      if (line.trim() === '') continue;
+      const at = line.indexOf('=');
+      if (at < 0) throw new Error(`「${line.trim()}」缺少 =`);
+      out[line.slice(0, at).trim()] = line.slice(at + 1).trim();
+    }
+    return out;
+  }
+  return kind === 'text' || kind === 'yaml' ? raw : text;
+}
+
+const wide = (setting) => ['text', 'map', 'yaml'].includes(setting.type.kind) || (setting.type.kind === 'list' && (settingValue(setting) || setting.fallback || []).some((item) => String(item).length > 30));
+
 function control(setting) {
   const value = settingValue(setting);
   const shown = value === null ? setting.fallback : value;
@@ -218,52 +247,113 @@ function control(setting) {
       setDraft(setting, n);
     } });
   }
-  const text = Array.isArray(shown) ? shown.join(', ') : shown === null ? '' : String(shown);
-  return h('input', { type: 'text', value: text, placeholder: setting.optional ? '留空为默认' : '', onchange: (e) => {
-    const raw = e.target.value.trim();
-    if (type.kind === 'list') setDraft(setting, raw === '' ? (setting.optional ? null : []) : raw.split(/[,，]/u).map((s) => s.trim()).filter(Boolean));
-    else setDraft(setting, raw === '' && setting.optional ? null : raw);
-  } });
+  const onchange = (e) => {
+    try {
+      setDraft(setting, parseText(setting, e.target.value));
+    } catch (error) {
+      toast(error.message, true);
+    }
+  };
+  const text = textValue(setting, value === null ? (setting.type.kind === 'list' || setting.type.kind === 'map' ? null : setting.fallback) : value);
+  const placeholder = value === null && setting.fallback !== null ? `默认：${textValue(setting, setting.fallback) || '空'}` : setting.optional ? '留空为默认' : '';
+  if (wide(setting)) {
+    return h('textarea', { class: `small-area ${setting.type.kind === 'yaml' || setting.type.kind === 'map' ? 'mono' : ''}`, value: text, placeholder, rows: Math.min(12, Math.max(3, text.split('\n').length + 1)), onchange });
+  }
+  return h('input', { type: 'text', value: text, placeholder, onchange });
+}
+
+function pendingRestart() {
+  try { return JSON.parse(sessionStorage.getItem('jarvis-panel-restart') || '[]'); } catch { return []; }
+}
+function setPendingRestart(paths) {
+  sessionStorage.setItem('jarvis-panel-restart', JSON.stringify(paths));
+}
+
+async function restartJarvis() {
+  if (!window.confirm('重启 Jarvis？\n\n正在进行的处理会中断，launchd 会立刻把它拉起来，几秒后恢复。')) return;
+  if (await save('/api/restart', {}, '已请求重启，几秒后恢复')) {
+    setPendingRestart([]);
+    render();
+    setTimeout(() => load(), 6000);
+  }
+}
+
+function restartBanner() {
+  const paths = pendingRestart();
+  if (paths.length === 0) return null;
+  return h('div', { class: 'banner warn restart' },
+    h('span', {}, `已保存，但这些设置要重启后才生效：${paths.join('、')}`),
+    h('button', { type: 'button', class: 'btn primary small', onclick: restartJarvis }, '重启 Jarvis'));
+}
+
+async function saveSettings(d) {
+  const edits = [...draft].map(([path, value]) => ({ path, value }));
+  const settings = new Map(d.config.editable.map((s) => [s.path, s]));
+  const risky = edits.map((e) => settings.get(e.path)).filter((s) => s && s.sensitive);
+  if (risky.length > 0 && !window.confirm(`这些是敏感设置，确认要改？\n\n${risky.map((s) => `· ${s.label}：${s.sensitive}`).join('\n')}`)) return;
+  if (draft.has('owner.open_id')) {
+    const again = window.prompt('改 open_id 会改变谁是主人。请再输入一遍新的 open_id 确认：');
+    if (again === null) return;
+    if (again.trim() !== draft.get('owner.open_id')) { toast('两次输入的 open_id 不一致，没有保存', true); return; }
+  }
+  const restartPaths = edits.filter((e) => settings.get(e.path)?.applies === 'restart').map((e) => e.path);
+  const message = restartPaths.length > 0 ? '已保存。其中有需重启的设置，点「重启 Jarvis」后生效' : '已保存。Jarvis 约 10 秒内读取新配置，并在 Bot 私聊告诉你结果';
+  if (await save('/api/config', { version: d.versions.config, edits }, message)) {
+    if (restartPaths.length > 0) setPendingRestart([...new Set([...pendingRestart(), ...restartPaths])]);
+    draft = new Map();
+    await load();
+  }
 }
 
 function config(d) {
   const c = d.config;
   const editable = c.editable;
-  const fields = editable.map((setting) => {
+  const field = (setting) => {
     const value = settingValue(setting);
     const isDefault = value === null;
-    return h('div', { class: `field ${draft.has(setting.path) ? 'dirty' : ''}` },
+    return h('div', { class: `field ${draft.has(setting.path) ? 'dirty' : ''} ${wide(setting) ? 'block' : ''}` },
       h('div', {},
         h('div', { class: 'field-label' }, setting.label),
-        h('div', { class: 'field-path' }, h('code', { class: 'id' }, setting.path),
-          isDefault ? badge('默认', '') : setting.optional ? h('button', { type: 'button', class: 'link', onclick: () => setDraft(setting, null) }, '恢复默认') : null)),
+        h('div', { class: 'field-path' },
+          h('code', { class: 'id' }, setting.path),
+          setting.applies === 'restart' ? badge('需重启', '') : null,
+          setting.sensitive ? h('span', { class: 'badge warn', title: setting.sensitive }, '敏感') : null,
+          isDefault ? badge('默认', '') : setting.optional ? h('button', { type: 'button', class: 'link', onclick: () => setDraft(setting, null) }, '恢复默认') : null),
+        setting.sensitive ? h('div', { class: 'field-warn' }, setting.sensitive) : null),
       h('div', { class: 'field-control' }, control(setting)));
-  });
+  };
+  const groups = [];
+  for (const setting of editable) {
+    let group = groups.find((g) => g.name === setting.group);
+    if (!group) { group = { name: setting.group, items: [] }; groups.push(group); }
+    group.items.push(setting);
+  }
+  const notes = {
+    '回复': '保存后 Jarvis 约 10 秒内读取，并在 Bot 私聊告诉你是否生效。',
+    '你': '名字、别名、时区实时生效；其余要重启。',
+    'Codex': 'Codex 的沙箱边界。改动前想清楚它能碰到什么。',
+  };
   const bar = h('div', { class: 'bar', hidden: draft.size === 0 },
     h('span', {}, `${draft.size} 项改动未保存`),
     h('div', { class: 'bar-actions' },
       h('button', { type: 'button', class: 'btn ghost small', onclick: () => { draft = new Map(); render(); } }, '放弃'),
-      h('button', { type: 'button', class: 'btn primary small', onclick: async () => {
-        const edits = [...draft].map(([path, value]) => ({ path, value }));
-        if (await save('/api/config', { version: d.versions.config, edits }, '已保存。Jarvis 约 10 秒内读取新配置，并在 Bot 私聊告诉你结果')) {
-          draft = new Map();
-          await load();
-        }
-      } }, '保存')));
+      h('button', { type: 'button', class: 'btn primary small', onclick: () => saveSettings(d) }, '保存')));
   const editableSet = new Set(editable.map((s) => s.path));
-  const others = c.settings.filter((s) => !editableSet.has(s.path));
+  const others = c.settings.filter((s) => !editableSet.has(s.path) && !editable.some((e) => s.path.startsWith(`${e.path}.`) || s.path.startsWith(`${e.path}[`)));
   return [
     c.error ? h('div', { class: 'banner bad' }, `配置有问题：${c.error}`) : null,
-    sheet('可以在这里改', editable.length,
-      note('都是实时生效的设置：保存后 Jarvis 自动读取，并通过 Bot 私聊告诉你是否生效。'),
-      editable.length === 0 ? empty('配置文件读不了或有错误，先在文件里改对。') : fields,
-      bar),
-    sheet('文件里的其他设置', others.length,
-      note('「需重启」的改完运行 launchctl kickstart -k gui/$(id -u)/com.im-jarvis.run。'),
-      table(['设置', '值', '生效'], others.map((s) => [h('code', {}, s.path), h('span', { class: 'wrap' }, s.value), badge(label('applies', s.applies), s.applies === 'live' ? 'good' : '')]))),
+    restartBanner(),
+    sheet('服务', null,
+      h('div', { class: 'service-row' },
+        h('div', {}, h('div', { class: 'field-label' }, '重启 Jarvis'), h('div', { class: 'note' }, '让「需重启」的设置生效。只在 Jarvis 由 launchd 托管时可用（jarvis service install）。')),
+        h('button', { type: 'button', class: 'btn ghost', onclick: restartJarvis }, '重启'))),
+    editable.length === 0 ? sheet('设置', null, empty('配置文件读不了或有错误，先在文件里改对。')) : null,
+    groups.map((g) => sheet(g.name, g.items.length, notes[g.name] ? note(notes[g.name]) : null, g.items.map(field))),
+    others.length === 0 ? null : sheet('文件里的其他设置', others.length, table(['设置', '值'], others.map((s) => [h('code', {}, s.path), h('span', { class: 'wrap' }, s.value)]))),
     c.raw === null ? null : sheet('原文', null,
       h('span', { class: 'path' }, c.file),
       h('details', {}, h('summary', {}, '展开 config.yaml（像凭据的行已隐藏）'), h('pre', {}, c.raw))),
+    bar,
   ];
 }
 
@@ -444,7 +534,7 @@ function render() {
   renderTabs();
   if (data === null) return;
   const y = window.scrollY;
-  document.getElementById('main').replaceChildren(...renderers[current](data).filter(Boolean));
+  document.getElementById('main').replaceChildren(...renderers[current](data).flat(2).filter(Boolean));
   window.scrollTo(0, y);
 }
 

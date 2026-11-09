@@ -22,7 +22,7 @@ pnpm jarvis status
 pnpm jarvis resolve <task-id>   # 确认一个「结果不明」的发送已由你核实
 pnpm jarvis selftest   # Codex 沙箱自检（不启动 Codex）
 pnpm jarvis control    # 让 Jarvis 发一张新的控制面板卡片
-pnpm jarvis ui         # 本机面板：查看状态，修改手册与实时配置（见下文「本机面板」）
+pnpm jarvis ui         # 本机面板：查看状态，修改手册与配置、重启（见下文「本机面板」）
 ```
 
 状态库在 `~/.local/state/im-jarvis/jarvis.db`；可用 `IM_JARVIS_CONFIG`、`IM_JARVIS_STATE_DIR`
@@ -395,16 +395,20 @@ pnpm jarvis ui --port 7461  # 固定端口
 - **能修改**：
   - 你的手册（整篇编辑）；
   - 学习手册（新增、修改、删除条目）；
-  - 实时生效的配置项：全局模式、决策播报、名字和别名、时区、`reply.*`、保留天数、群聊节奏、话题汇总间隔；
-  - 单个会话的模式（跟随全局 / ask / auto）。
+  - 配置文件里除监听列表外的全部设置，按「回复 / 你 / 大脑 / 飞书 / Codex / GitHub / 条件等待 / 日志与服务 / 话题」分组；
+  - 单个会话的模式（跟随全局 / ask / auto）；
+  - 重启 Jarvis（页面上的「重启」按钮）。
 
-  改成 auto 前会再确认一次。配置保存后，Jarvis 约 10 秒内读取，并在 Bot 私聊告诉你是否生效；手册下一轮起生效。
-- **不能修改**：需重启的配置（模型、Lark、Codex、GitHub 等）、监听列表的增减、规则。审批也不能在这里做，仍在飞书卡片上处理。
+  标着「需重启」的设置，保存后点「重启 Jarvis」才生效；其余的 Jarvis 约 10 秒内读取，并在 Bot 私聊告诉你是否生效。手册下一轮起生效。
+
+  - **敏感项**（标「敏感」）：Codex 沙箱范围、完整环境、仓库、条件等待地址、程序路径、钥匙串变量、open_id、手册路径、日志目录。保存前会逐项列出风险让你确认；改 open_id 还要再输入一遍。改成 auto 前也会确认。
+  - **重启**：用 `launchctl kickstart -k`，只在 Jarvis 由 launchd 托管时可用（`jarvis service install`）；如果你是在终端里跑的 `jarvis run`，会提示你自己重启。
+- **不能修改**：监听列表的增减（在 Bot 私聊里说，确认卡片后生效）、规则。审批也不能在这里做，仍在飞书卡片上处理。
 - **防误改**：
   - 页面打开之后，如果文件被 Jarvis 或你在别处改过，保存会被拒绝，请刷新后再改；
   - 修改后的配置无效就不写入；
   - 像凭据的内容不收；
-  - 每次修改都写进审计（`panel.config_edited` / `panel.playbook_edited` / `panel.learned_edited`），只记改了哪些项，不记内容。
+  - 每次修改和重启都写进审计（`panel.config_edited` / `panel.playbook_edited` / `panel.learned_edited` / `panel.restarted`），只记改了哪些项，不记内容。
 - **看不到**：消息正文、回复草稿、Codex 的任务说明和报告；像凭据的内容显示为「[疑似凭据，已隐藏]」。手册里有这样的行时，面板上不能编辑手册，请直接改文件。
 - **安全**：
   - 只监听 127.0.0.1，只认 `127.0.0.1` / `localhost` 这两个 Host；

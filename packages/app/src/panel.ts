@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { parse, parseDocument } from 'yaml';
+import { parse, stringify } from 'yaml';
 import { describePlaybookEdit, isPaused, looksLikeCredential, playbookLimits, redact } from '@im-jarvis/kernel';
 import type { PlaybookEdit, PlaybookNote, RuleTrigger, Store, WaitSpec } from '@im-jarvis/kernel';
 import { parseConfig } from './config.ts';
@@ -22,11 +22,11 @@ const hidden = '[疑似凭据，已隐藏]';
 /** Free text shown on the panel, with credentials hidden. */
 const safe = (text: string): string => (looksLikeCredential(text) ? hidden : text);
 
-const liveSettings = ['owner.name', 'owner.aliases', 'owner.time_zone', 'mode', 'report_all_decisions', 'conversations', 'reply', 'retention_days', 'groups', 'digest'];
-
 /** Whether a config path takes effect while Jarvis runs, or only after a restart (mirrors `reload.ts`). */
 export function configApplies(path: string): 'live' | 'restart' {
-  return liveSettings.some((live) => path === live || path.startsWith(`${live}.`)) ? 'live' : 'restart';
+  if (path === 'conversations' || path.startsWith('conversations.')) return 'live';
+  const setting = editableSettings.find((candidate) => path === candidate.path || path.startsWith(`${candidate.path}.`));
+  return setting?.applies ?? 'restart';
 }
 
 export interface PanelInput {
@@ -110,13 +110,20 @@ export function panelData(input: PanelInput) {
     } catch { /* the parse error is already in configError */ }
   }
   const raw = input.configText === null ? null : input.configText.trim().split('\n').map(safe).join('\n');
-  let editable: { path: string; label: string; type: unknown; value: unknown; fallback: unknown; optional: boolean }[] = [];
+  let editable: (Omit<(typeof editableSettings)[number], 'type'> & { type: unknown; value: unknown })[] = [];
   if (input.configText !== null && configError === null) {
-    const doc = parseDocument(input.configText);
+    const js = parse(input.configText) as unknown;
+    const at = (path: string): unknown => path.split('.').reduce<unknown>((node, key) => (typeof node === 'object' && node !== null ? (node as Record<string, unknown>)[key] : undefined), js);
+    const clean = (value: unknown): unknown => {
+      if (typeof value === 'string') return value.split('\n').map(safe).join('\n');
+      if (Array.isArray(value)) return value.map(clean);
+      if (typeof value === 'object' && value !== null) return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, clean(item)]));
+      return value;
+    };
     editable = editableSettings.map((setting) => {
-      const value = doc.getIn(setting.path.split('.')) as unknown;
-      const shown = typeof value === 'string' ? safe(value) : Array.isArray(value) ? value.map((item) => (typeof item === 'string' ? safe(item) : item) as unknown) : value;
-      return { path: setting.path, label: setting.label, type: setting.type, value: shown ?? null, fallback: setting.fallback, optional: setting.optional };
+      const value = at(setting.path);
+      const shown = value === undefined ? null : setting.type.kind === 'yaml' ? clean(stringify(value).trimEnd()) : clean(value);
+      return { ...setting, value: shown };
     });
   }
   const playbookText = input.playbook.text === null ? null : input.playbook.text.split('\n').map(safe).join('\n');

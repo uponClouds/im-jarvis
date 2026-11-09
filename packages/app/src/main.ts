@@ -15,7 +15,7 @@ import { createPanelEditor } from './panelEdit.ts';
 import { startPanel } from './panelServer.ts';
 import { formatReplayReport, parseReplayDataset, runReplay } from './replay.ts';
 import { createBrain, createLarkChannel, larkChannelSettings, runJarvis } from './runtime.ts';
-import { fillFromKeychain, installService, serviceLabels, servicePlists, uninstallService } from './service.ts';
+import { fillFromKeychain, installService, restartService, serviceLabels, servicePlists, uninstallService } from './service.ts';
 
 const usage = `用法：jarvis <命令>
 
@@ -27,7 +27,7 @@ const usage = `用法：jarvis <命令>
   resolve <task>   确认一个结果不明的任务已由你处理
   doctor           检查运行环境
   selftest         运行 Codex 沙箱自检（不启动 Codex）
-  ui [--port N]    打开本机面板：查看状态与审计，修改手册和实时生效的配置；Ctrl-C 退出
+  ui [--port N]    打开本机面板：查看状态与审计，修改手册和配置、重启 Jarvis；Ctrl-C 退出
   health           零 token 健康检查：ok / stalled / lost（退出码 0 / 1 / 2），状态变化时通知你
   service install  用 launchd 托管 Jarvis（开机自启、崩溃重启）并每 5 分钟跑一次 health
   service uninstall 移除 launchd 托管
@@ -106,12 +106,16 @@ export async function main(argv: string[], output: Output): Promise<number> {
       const store = Store.openReadOnly(paths.database);
       const auditStore = Store.open(paths.database);
       try {
-        const editor = createPanelEditor({ configFile: paths.configFile, audit: (type, data) => { auditStore.audit(type, null, { ...data, via: 'panel' }, Date.now()); } });
+        const editor = createPanelEditor({
+          configFile: paths.configFile,
+          audit: (type, data) => { auditStore.audit(type, null, { ...data, via: 'panel' }, Date.now()); },
+          restart: async () => { await restartService({ agentsDir: join(process.env.HOME ?? homedir(), 'Library', 'LaunchAgents'), uid: process.getuid?.() ?? -1 }); },
+        });
         const panel = await startPanel({
           port,
           token: randomBytes(24).toString('base64url'),
           load: createPanelLoader(store, paths.configFile),
-          actions: { '/api/config': editor.config, '/api/playbook': editor.playbook, '/api/learned': editor.learned },
+          actions: { '/api/config': editor.config, '/api/playbook': editor.playbook, '/api/learned': editor.learned, '/api/restart': editor.restart },
           onError: (error) => { output.err(`面板读取失败：${error instanceof Error ? error.message : String(error)}`); },
         });
         output.out('Jarvis 面板已启动（只监听本机），在浏览器打开：');

@@ -1,8 +1,8 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { fillFromKeychain, installService, servicePlists, uninstallService } from './service.ts';
+import { fillFromKeychain, installService, restartService, servicePlists, uninstallService } from './service.ts';
 
 describe('servicePlists', () => {
   it('runs Jarvis kept alive and the health check every 5 minutes, passing only safe variables', () => {
@@ -57,6 +57,29 @@ describe('installService', () => {
     const exec = async () => ({ ok: false });
     await expect(installService({ agentsDir: join(dir, 'LaunchAgents'), plists: [{ label: 'com.im-jarvis.run', xml: '<plist/>' }], uid: 501, exec }))
       .rejects.toThrow(/launchctl bootstrap com.im-jarvis.run/);
+  });
+});
+
+describe('restartService', () => {
+  let dir: string;
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'jarvis-service-')); });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  it('kickstarts the launchd service when it is installed', async () => {
+    const calls: string[][] = [];
+    const exec = async (file: string, args: readonly string[]) => { calls.push([file, ...args]); return { ok: true }; };
+    mkdirSync(join(dir, 'LaunchAgents'));
+    writeFileSync(join(dir, 'LaunchAgents', 'com.im-jarvis.run.plist'), '<plist/>');
+    await restartService({ agentsDir: join(dir, 'LaunchAgents'), uid: 501, exec });
+    expect(calls).toEqual([['/bin/launchctl', 'kickstart', '-k', 'gui/501/com.im-jarvis.run']]);
+  });
+
+  it('says so when Jarvis is not run by launchd, or the restart fails', async () => {
+    const exec = async () => ({ ok: false });
+    await expect(restartService({ agentsDir: join(dir, 'LaunchAgents'), uid: 501, exec })).rejects.toThrow(/launchd/u);
+    mkdirSync(join(dir, 'LaunchAgents'));
+    writeFileSync(join(dir, 'LaunchAgents', 'com.im-jarvis.run.plist'), '<plist/>');
+    await expect(restartService({ agentsDir: join(dir, 'LaunchAgents'), uid: 501, exec })).rejects.toThrow(/重启失败/u);
   });
 });
 
