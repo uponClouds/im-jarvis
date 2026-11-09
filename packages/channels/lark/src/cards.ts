@@ -26,6 +26,71 @@ export function escapeMarkdown(value: string): string {
     .join('');
 }
 
+/** Code stays literal; angle brackets become full-width so no tag can form inside it. */
+const codeSafe = (value: string) => escapeMarkdown(value.replace(/</gu, '＜').replace(/>/gu, '＞')).replace(/&#(?:42|126|91|93|40|41|35|95|96);/gu, (entity) => String.fromCodePoint(Number(entity.slice(2, -1))));
+
+const inlinePattern = /(`[^`\n]+`)|(\*\*(?=\S)[^*\n]*?\S\*\*)|(~~(?=\S)[^~\n]*?\S~~)|(!?\[[^\]\n]+\]\([^)\s]+\))|(\*(?=[^\s*])[^*\n]*?[^\s*]\*)/gu;
+
+/** One line of the safe subset: bold, italic, strikethrough, inline code; links shown as text with their address. */
+function inline(line: string): string {
+  let out = '';
+  let last = 0;
+  for (const match of line.matchAll(inlinePattern)) {
+    const [token] = match;
+    const index = match.index;
+    out += escapeMarkdown(line.slice(last, index));
+    last = index + token.length;
+    if (match[1] !== undefined) out += `\`${codeSafe(token.slice(1, -1))}\``;
+    else if (match[2] !== undefined) out += `**${escapeMarkdown(token.slice(2, -2))}**`;
+    else if (match[3] !== undefined) out += `~~${escapeMarkdown(token.slice(2, -2))}~~`;
+    else if (match[4] !== undefined) {
+      const link = /^!?\[([^\]]+)\]\(([^)]+)\)$/u.exec(token);
+      out += `${escapeMarkdown(link?.[1] ?? '')}（${escapeMarkdown(link?.[2] ?? '')}）`;
+    } else out += `*${escapeMarkdown(token.slice(1, -1))}*`;
+  }
+  return out + escapeMarkdown(line.slice(last));
+}
+
+/**
+ * Lark markdown for text that may carry others' words (R2): bold, italic,
+ * strikethrough, code, lists and headings render; links show as text with
+ * their real address; mentions, colours, images and any other tag stay
+ * literal, as does anything that does not pair up.
+ */
+export function safeMarkdown(value: string): string {
+  const out: string[] = [];
+  let fenced = false;
+  for (const line of value.split('\n')) {
+    if (/^\s*```/u.test(line)) {
+      fenced = !fenced;
+      out.push('```');
+      continue;
+    }
+    if (fenced) {
+      out.push(codeSafe(line));
+      continue;
+    }
+    const heading = /^#{1,6}\s+(.+)$/u.exec(line);
+    if (heading !== null) {
+      out.push(`**${escapeMarkdown(heading[1] ?? '')}**`);
+      continue;
+    }
+    const bullet = /^(\s*)[-*+]\s+(.*)$/u.exec(line);
+    if (bullet !== null) {
+      out.push(`${bullet[1] ?? ''}- ${inline(bullet[2] ?? '')}`);
+      continue;
+    }
+    const ordered = /^(\s*)(\d{1,3})[.)]\s+(.*)$/u.exec(line);
+    if (ordered !== null) {
+      out.push(`${ordered[1] ?? ''}${ordered[2] ?? ''}. ${inline(ordered[3] ?? '')}`);
+      continue;
+    }
+    out.push(inline(line));
+  }
+  if (fenced) out.push('```');
+  return out.join('\n');
+}
+
 function plain(content: string) {
   return { tag: 'plain_text', content: content.slice(0, 200) };
 }
@@ -79,8 +144,8 @@ export function renderOwnerCard(card: OwnerCard): Record<string, unknown> {
   const elements: unknown[] = card.sections.map((section) => ({
     tag: 'markdown',
     content: section.label === undefined
-      ? escapeMarkdown(section.text)
-      : `**${escapeMarkdown(section.label)}**\n${escapeMarkdown(section.text)}`,
+      ? safeMarkdown(section.text)
+      : `**${escapeMarkdown(section.label)}**\n${safeMarkdown(section.text)}`,
   }));
   if (card.input !== undefined) {
     const [submit, ...rest] = card.buttons;
@@ -129,7 +194,7 @@ export function renderReplyCard(text: string, mark: string): Record<string, unkn
     body: {
       direction: 'vertical',
       elements: [
-        { tag: 'markdown', content: escapeMarkdown(text) },
+        { tag: 'markdown', content: safeMarkdown(text) },
         {
           tag: 'column_set',
           flex_mode: 'none',

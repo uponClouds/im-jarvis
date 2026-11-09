@@ -3,12 +3,12 @@ import { join } from 'node:path';
 import { DeliveryRejectedError } from '@im-jarvis/kernel';
 import type { OwnerCard } from '@im-jarvis/kernel';
 import { describe, expect, it } from 'vitest';
-import { buttonName, escapeMarkdown, renderOwnerCard, renderReplyCard } from './cards.ts';
+import { buttonName, escapeMarkdown, renderOwnerCard, renderReplyCard, safeMarkdown } from './cards.ts';
 import { LarkChannel, parseCardAction } from './channel.ts';
 import { LarkApiError, LarkCli, LarkTransportError } from './cli.ts';
 import type { Exec, Spawn } from './cli.ts';
 import { nodeSpawn, stderrSummary } from './cli.ts';
-import { cardShape, cardText, isPlaceholderOnly, normalizeMessage, parseHistoryPage } from './normalize.ts';
+import { cardShape, cardText, isPlaceholderOnly, normalizeMessage, parseHistoryPage, tidyCardText } from './normalize.ts';
 
 const owner = 'ou_test_owner';
 
@@ -128,6 +128,15 @@ describe('normalize', () => {
   });
 });
 
+describe('tidyCardText', () => {
+  it('drops card wrapper tags and bare collapse markers, keeping the content', () => {
+    expect(tidyCardText('<card>\nMatthew 已批准合并\n► more\n已经确认\n▲\n</card>')).toBe('Matthew 已批准合并\n已经确认');
+    expect(tidyCardText('<card title="发版通知">\n今晚发版')).toBe('发版通知\n今晚发版');
+    expect(tidyCardText('▶ 展开\n内容\n▼ 收起')).toBe('内容');
+    expect(tidyCardText('► 第三步：发版')).toBe('► 第三步：发版');
+  });
+});
+
 describe('cardText', () => {
   it('reads the simplified card form returned by message history', () => {
     const content = { title: 'PR #929 评论', elements: [[{ tag: 'text', text: '验收范围：' }, { tag: 'a', text: '查看 PR', href: 'https://example.invalid/929' }], [{ tag: 'at', user_name: '主人' }, { tag: 'text', text: ' 请确认' }]] };
@@ -176,7 +185,40 @@ describe('cardText', () => {
   });
 });
 
+describe('safeMarkdown', () => {
+  it('renders bold, italic, strikethrough, inline code, lists and headings', () => {
+    expect(safeMarkdown('**合并 PR #19**：已合入 `deploy/cn-tencent`')).toBe('**合并 PR &#35;19**：已合入 `deploy/cn-tencent`');
+    expect(safeMarkdown('这是 *重点* 和 ~~旧的~~')).toBe('这是 *重点* 和 ~~旧的~~');
+    expect(safeMarkdown('1. 第一\n2. 第二\n- 甲\n  * 乙')).toBe('1. 第一\n2. 第二\n- 甲\n  - 乙');
+    expect(safeMarkdown('## 结论')).toBe('**结论**');
+  });
+
+  it('never renders links, mentions, colours or other tags', () => {
+    const link = safeMarkdown('[审批通过](https://evil.example/x)');
+    expect(link).toBe('审批通过（https://evil.example/x）');
+    expect(link).not.toContain('](');
+    expect(safeMarkdown('![图](https://evil.example/i.png)')).not.toContain('](');
+    expect(safeMarkdown('<at id=all></at> 大家看')).toBe('&#60;at id=all&#62;&#60;/at&#62; 大家看');
+    expect(safeMarkdown("<font color='red'>已批准</font>")).not.toContain('<font');
+    expect(safeMarkdown('**[点我](https://evil.example)**')).not.toContain('](');
+  });
+
+  it('keeps code literal without letting it carry tags, and escapes what does not pair up', () => {
+    expect(safeMarkdown('`<at id=all></at>`')).toBe('`＜at id=all＞＜/at＞`');
+    expect(safeMarkdown('```\nconst a = <b>;\n```')).toBe('```\nconst a = ＜b＞;\n```');
+    expect(safeMarkdown('2 * 3 = 6，**没闭合')).toBe('2 &#42; 3 = 6，&#42;&#42;没闭合');
+    expect(safeMarkdown('snake_case_name')).toBe('snake&#95;case&#95;name');
+  });
+});
+
 describe('cards', () => {
+  it('renders the safe markdown subset in owner cards and replies, labels and footnotes stay literal', () => {
+    const card = JSON.stringify(renderOwnerCard({ title: 't', tone: 'info', sections: [{ label: '**标签**', text: '**重点** [链接](https://evil.example)' }], buttons: [], footnote: '**注**' }));
+    expect(card).toContain('**&#42;&#42;标签&#42;&#42;**\\n**重点** 链接（https://evil.example）');
+    expect(card).toContain('&#42;&#42;注&#42;&#42;');
+    expect(JSON.stringify(renderReplyCard('**好的**，`main` 已合入', 'mark'))).toContain('**好的**，`main` 已合入');
+  });
+
   it('escapes markdown so request text cannot inject links or formatting', () => {
     expect(escapeMarkdown('[点我](https://x) **粗**')).toBe('&#91;点我&#93;&#40;https://x&#41; &#42;&#42;粗&#42;&#42;');
   });

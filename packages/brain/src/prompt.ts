@@ -229,7 +229,7 @@ export function ownerSystemPrompt(owner: OwnerTaskInput['owner'], profile: strin
     '- 不在答复中包含密钥、令牌、密码。',
     '',
     '## 答复',
-    '- 与主人使用同一种语言，简洁直接，先给结论。纯文本，可用短列表，不要用 Markdown 标题或表格。',
+    '- 与主人使用同一种语言，简洁直接，先给结论。可用短列表、**加粗**、`代码`；不要用标题、表格，链接直接写网址，不用 [文字](链接) 写法。',
     '- 提到会话时用会话名称；时间写成具体时间或「今天上午」这类说法。',
     '- `summary` 用一句话说明你对任务的理解和做法。',
     profile.trim().length === 0 ? '' : `\n## 关于主人\n${profile.trim()}`,

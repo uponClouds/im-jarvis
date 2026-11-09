@@ -121,6 +121,29 @@ const textTags = new Set(['text', 'plain_text', 'lark_md', 'markdown', 'md', 'a'
  * link text and @mentions, in document order. Callback values, URLs and
  * styling are skipped.
  */
+const collapseMarker = /^[▲▼▶►◀◄▸▾▴▹]\s*(?:more|less|展开|收起|更多|折叠|展开更多)?$/iu;
+
+/**
+ * Card text without rendering leftovers: `<card …>` wrappers (a title kept
+ * as a line) and lines that are only a collapse arrow.
+ */
+export function tidyCardText(text: string): string {
+  const lines: string[] = [];
+  for (const raw of text.split('\n')) {
+    let line = raw.trim();
+    const open = /^<card\b([^>]*)>\s*/u.exec(line);
+    if (open !== null) {
+      const title = /\btitle="([^"]*)"/u.exec(open[1] ?? '')?.[1]?.trim();
+      if (title !== undefined && title !== '') lines.push(title);
+      line = line.slice(open[0].length);
+    }
+    line = line.replace(/\s*<\/card>$/u, '').trim();
+    if (line === '' || collapseMarker.test(line)) continue;
+    lines.push(line);
+  }
+  return lines.join('\n');
+}
+
 export function cardText(content: unknown): string {
   const lines: string[] = [];
   const push = (text: unknown) => {
@@ -170,7 +193,7 @@ export function cardText(content: unknown): string {
     }
   };
   walk(content, 0);
-  return lines.join('\n').slice(0, maxText);
+  return tidyCardText(lines.join('\n')).slice(0, maxText);
 }
 
 const imageKeyPattern = /^img_[A-Za-z0-9_-]{1,200}$/u;

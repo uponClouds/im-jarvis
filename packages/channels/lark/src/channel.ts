@@ -6,7 +6,7 @@ import type { CardAction, Channel, ChannelEvent, Message, OwnerCard } from '@im-
 import { renderOwnerCard, renderReplyCard, parseButtonName } from './cards.ts';
 import { LarkApiError } from './cli.ts';
 import type { LarkCli } from './cli.ts';
-import { cardText, isPlaceholderOnly, mergeForwardPlaceholder, normalizeMessage, parseHistoryPage } from './normalize.ts';
+import { cardText, isPlaceholderOnly, mergeForwardPlaceholder, normalizeMessage, parseHistoryPage, tidyCardText } from './normalize.ts';
 
 function isCard(message: Message): boolean {
   return message.text === '[卡片消息]' || (message.text ?? '').startsWith('[卡片] ');
@@ -19,10 +19,10 @@ function renderedCardText(content: string): string {
     try {
       return cardText(JSON.parse(trimmed) as unknown);
     } catch {
-      return trimmed;
+      return tidyCardText(trimmed);
     }
   }
-  return trimmed;
+  return tidyCardText(trimmed);
 }
 
 export interface CursorStore {
