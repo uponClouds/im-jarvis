@@ -19,7 +19,7 @@ import {
 import type { EgressDecision, SandboxRunner, SelfTestReport, TaskSandbox } from '@im-jarvis/sandbox';
 import { buildManifest, collectChange } from './change.ts';
 import type { Manifest, ManifestEntry } from './change.ts';
-import { buildAppServerArgs, buildFullEnvironmentArgs, hubServerName } from './config.ts';
+import { buildAppServerArgs, buildFullEnvironmentArgs, codexEffortPattern, codexModelPattern, hubServerName } from './config.ts';
 import type { CodexLogin } from './login.ts';
 import { createNodeAppServerConnection } from './process.ts';
 import { AppServerProtocolClient } from './protocol.ts';
@@ -60,9 +60,15 @@ export interface CodexWorkerOptions {
   /** Clones a local checkout's committed history (no working files, no config) into `dir`. */
   localSnapshot?: (repo: string, source: string, dir: string, signal: AbortSignal) => Promise<{ head: string; branch: string }>;
   timeoutMs: number;
-  /** Sandboxed runs only; unset means Codex's own default. Full-environment runs use the owner's Codex config. */
+  /**
+   * Sandboxed runs only. Unset falls back to `localModelSettings` (the owner's
+   * own Codex client), then to Codex's default. Full-environment runs use the
+   * owner's Codex config as it is.
+   */
   model?: string;
   reasoningEffort?: string;
+  /** The owner's Codex client settings, read at each sandboxed run. */
+  localModelSettings?: () => { model?: string; reasoningEffort?: string };
   /** Package registries reachable in fix mode (e.g. registry.npmjs.org). */
   packageRegistries?: readonly string[];
   /** Node's lib/node_modules holding npm and corepack; derived from the node binary by default. */
@@ -587,13 +593,19 @@ export class CodexWorker implements Worker {
     const { task, prepared, sandbox, session, snapshot, cwd, fullHistory, manifest, registries, thread } = input;
     const fixing = task.mode === 'fix';
     const tools = task.capabilities.capabilities.map((capability) => capabilityToolName(capability.name));
+    let local: { model?: string; reasoningEffort?: string } = {};
+    try {
+      local = o.localModelSettings?.() ?? {};
+    } catch { /* unreadable: Codex's default */ }
+    const model = o.model ?? (local.model !== undefined && codexModelPattern.test(local.model) ? local.model : undefined);
+    const reasoningEffort = o.reasoningEffort ?? (local.reasoningEffort !== undefined && codexEffortPattern.test(local.reasoningEffort) ? local.reasoningEffort : undefined);
     const args = buildAppServerArgs({
       bridgeCommand: prepared.node,
       bridgeArgs: [prepared.bridge],
       bridgeEnv: { JARVIS_HUB_PORT: String(o.hub.port), JARVIS_HUB_SESSION: session.key },
       enabledTools: tools,
-      ...(o.model === undefined ? {} : { model: o.model }),
-      ...(o.reasoningEffort === undefined ? {} : { reasoningEffort: o.reasoningEffort }),
+      ...(model === undefined ? {} : { model }),
+      ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
     });
     const launch = { command: '/usr/bin/sandbox-exec', args: ['-f', sandbox.profilePath, prepared.codex, ...args], cwd, env: prepared.env };
     const prompt = fixing && snapshot !== null

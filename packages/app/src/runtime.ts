@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { accessSync, constants } from 'node:fs';
+import { accessSync, constants, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { resolveModel, PiBrain } from '@im-jarvis/brain';
@@ -22,7 +22,7 @@ import {
 } from '@im-jarvis/provider-github';
 import { imConversationReadCapability, imConversationsCapability, imGrantedReadCapability, imHistoryCapability } from '@im-jarvis/provider-im';
 import { codexEgressHosts, probeWorkerPath } from '@im-jarvis/sandbox';
-import { CodexLogin, CodexWorker } from '@im-jarvis/worker-codex';
+import { codexModelSettings, CodexLogin, CodexWorker } from '@im-jarvis/worker-codex';
 import type { JarvisConfig } from './config.ts';
 import { fileConfigEditor } from './configEdit.ts';
 import { learnedPlaybookFile, playbookReader } from './playbook.ts';
@@ -239,9 +239,19 @@ export function createCodexWorker(config: JarvisConfig, hub: { port: number; ser
   const home = process.env.HOME ?? homedir();
   const gh = new GhCli({ path: config.github.ghPath });
   const repos = new RepoAllowlist(config.github.repos);
+  const authFile = config.codex.authFile ?? join(home, '.codex', 'auth.json');
+  // The owner's own Codex client settings sit next to its login; only model and effort are read.
+  const localCodexConfig = join(dirname(authFile), 'config.toml');
   return new CodexWorker({
     codexBinary: binary,
-    login: new CodexLogin(config.codex.authFile ?? join(home, '.codex', 'auth.json')),
+    login: new CodexLogin(authFile),
+    localModelSettings: () => {
+      try {
+        return codexModelSettings(readFileSync(localCodexConfig, 'utf8'));
+      } catch {
+        return {};
+      }
+    },
     egressHosts: config.codex.egressHosts ?? [...codexEgressHosts],
     allowFakeIp: config.codex.allowFakeIp,
     ownerHome: home,

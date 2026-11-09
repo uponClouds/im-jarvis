@@ -20,6 +20,64 @@ export const codexModelPattern = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/u;
 /** A reasoning effort as Codex names them (minimal, low, medium, high, …). */
 export const codexEffortPattern = /^[a-z][a-z_-]{0,19}$/u;
 
+export interface CodexModelSettings {
+  model?: string;
+  reasoningEffort?: string;
+}
+
+/** A one-line TOML string value (`"…"` or `'…'`, optional trailing comment), or undefined. */
+function tomlLineString(raw: string): string | undefined {
+  const match = /^(?:"((?:[^"\\]|\\.)*)"|'([^']*)')\s*(?:#.*)?$/u.exec(raw.trim());
+  if (match === null) return undefined;
+  if (match[2] !== undefined) return match[2];
+  try {
+    return JSON.parse(`"${match[1] ?? ''}"`) as string;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The model and reasoning effort the owner's own Codex client uses, read from
+ * its `config.toml`: the top-level keys, overridden by the active profile's.
+ * Only these two keys are read; anything else in the file never reaches the
+ * sandbox. Values that are not plain names are ignored.
+ */
+export function codexModelSettings(text: string): CodexModelSettings {
+  const top: Record<string, string> = {};
+  const profiles = new Map<string, Record<string, string>>();
+  let table: Record<string, string> | null = top;
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed === '' || trimmed.startsWith('#')) continue;
+    const header = /^\[\s*([^\]]+?)\s*\]\s*(?:#.*)?$/u.exec(trimmed);
+    if (header !== null) {
+      const profile = /^profiles\.(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))$/u.exec(header[1] ?? '');
+      if (profile === null) {
+        table = null;
+      } else {
+        const name = profile[1] ?? profile[2] ?? profile[3] ?? '';
+        table = profiles.get(name) ?? {};
+        profiles.set(name, table);
+      }
+      continue;
+    }
+    const pair = /^([A-Za-z_]+)\s*=\s*(.+)$/u.exec(trimmed);
+    if (pair === null || table === null) continue;
+    const key = pair[1] ?? '';
+    if (key !== 'model' && key !== 'model_reasoning_effort' && key !== 'profile') continue;
+    const value = tomlLineString(pair[2] ?? '');
+    if (value !== undefined) table[key] = value;
+  }
+  const active = top.profile === undefined ? undefined : profiles.get(top.profile);
+  const model = active?.model ?? top.model;
+  const effort = active?.model_reasoning_effort ?? top.model_reasoning_effort;
+  return {
+    ...(model !== undefined && codexModelPattern.test(model) ? { model } : {}),
+    ...(effort !== undefined && codexEffortPattern.test(effort) ? { reasoningEffort: effort } : {}),
+  };
+}
+
 /**
  * `codex app-server` arguments. The shell stays available (bounded by the
  * outer Seatbelt profile and Codex's own sandbox mode); every other optional

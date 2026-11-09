@@ -99,8 +99,8 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'lark.cli_path', group: '飞书', label: 'lark-cli 程序', type: str, fallback: 'lark-cli', optional: true, applies: restart, sensitive: programWarning },
 
   { path: 'workers.codex.enabled', group: 'Codex', label: '启用 Codex', type: bool, fallback: false, optional: true, applies: restart, sensitive: '允许 Jarvis 委派 Codex 在沙箱里排查和改代码' },
-  { path: 'workers.codex.model', group: 'Codex', label: '模型（沙箱运行用；空为 Codex 默认，完整环境用你本机的设置）', type: str, fallback: null, optional: true, applies: restart },
-  { path: 'workers.codex.reasoning_effort', group: 'Codex', label: '思考强度（例如 low、medium、high；空为 Codex 默认）', type: str, fallback: null, optional: true, applies: restart },
+  { path: 'workers.codex.model', group: 'Codex', label: '模型（沙箱运行用；空则跟随你本机 Codex 客户端）', type: str, fallback: null, optional: true, applies: restart },
+  { path: 'workers.codex.reasoning_effort', group: 'Codex', label: '思考强度（例如 low、medium、high；空则跟随你本机 Codex 客户端）', type: str, fallback: null, optional: true, applies: restart },
   { path: 'workers.codex.timeout_minutes', group: 'Codex', label: '每次运行超时分钟（1–120）', type: num, fallback: 15, optional: true, applies: restart },
   { path: 'workers.codex.full_environment', group: 'Codex', label: '完整环境（你的委派在你本机环境里运行）', type: bool, fallback: false, optional: true, applies: restart, sensitive: '这是 R5 的例外：打开后，你的委派和你批准的同事委派会在你的完整环境里运行' },
   { path: 'workers.codex.egress_hosts', group: 'Codex', label: '沙箱可访问的域名（空为默认）', type: list, fallback: null, optional: true, applies: restart, sensitive: sandboxWarning },

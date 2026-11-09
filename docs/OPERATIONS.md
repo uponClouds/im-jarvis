@@ -112,9 +112,15 @@ Jarvis 遇到需要看代码的问题时，可以把它交给 Codex 在沙箱里
 
 ### 模型与思考强度
 
-沙箱里的 Codex 只借用你的登录，不读你的 `~/.codex/config.toml`，所以默认用的是 Codex 自带的模型和思考强度。要指定的话，
-在配置里写 `workers.codex.model` 和 `workers.codex.reasoning_effort`（面板「配置 → Codex」里也能改），重启后生效。
-填写的值按 Codex 的命名，当前 Codex 版本不认识的值会让委派失败。完整环境下不受这两项影响，仍用你本机 Codex 的设置。
+沙箱里的 Codex 用的模型和思考强度，按这个顺序决定：
+
+1. 配置里的 `workers.codex.model` / `workers.codex.reasoning_effort`（面板「配置 → Codex」里也能改，改完重启）；
+2. 没填就跟随你本机 Codex 客户端：读登录文件旁边 `config.toml` 里的 `model` 和 `model_reasoning_effort`（设置了 `profile`
+   时以该 profile 里的为准）。每次委派时重新读，你改了客户端设置不用重启 Jarvis；
+3. 本机也没设，就用 Codex 自带的默认值。
+
+只读这两个值：`config.toml` 里的其他内容（MCP 服务器、沙箱设置等）不会带进沙箱。填写的值按 Codex 的命名，当前 Codex
+版本不认识的值会让委派失败。完整环境下不受这两项影响，直接用你本机 Codex 的全部设置。
 
 ### 完整环境（M8，可选）
 

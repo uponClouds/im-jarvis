@@ -10,6 +10,23 @@ import { CodexLogin } from './login.ts';
 import type { CodexWorkerOptions } from './worker.ts';
 import type { AppServerConnection, JsonObject } from './protocol.ts';
 import { buildCodexPrompt, buildFullEnvironmentPrompt, CodexWorker, SandboxSelfTestFailed } from './worker.ts';
+import { codexModelSettings } from './config.ts';
+
+describe('codexModelSettings', () => {
+  it('reads the model and reasoning effort from a Codex config, with the active profile overriding', () => {
+    expect(codexModelSettings('model = "test-model"\nmodel_reasoning_effort = "high" # 注释\n[mcp_servers.x]\nmodel = "not-this"\n')).toEqual({ model: 'test-model', reasoningEffort: 'high' });
+    expect(codexModelSettings('profile = \'deep\'\nmodel = "a"\n[profiles.deep]\nmodel_reasoning_effort = "xhigh"\n[profiles.other]\nmodel = "b"\n')).toEqual({ model: 'a', reasoningEffort: 'xhigh' });
+    expect(codexModelSettings('[profiles."deep"]\nmodel = "c"\n')).toEqual({});
+    expect(codexModelSettings('profile = "deep"\n[profiles."deep"]\nmodel = "c"\n')).toEqual({ model: 'c' });
+  });
+
+  it('ignores what it cannot read safely', () => {
+    const triple = '"'.repeat(3);
+    expect(codexModelSettings('')).toEqual({});
+    expect(codexModelSettings('model = "a b"\nmodel_reasoning_effort = 3\n')).toEqual({});
+    expect(codexModelSettings(`model = ${triple}\nx\n${triple}\n`)).toEqual({});
+  });
+});
 
 describe('buildAppServerArgs', () => {
   it('keeps the shell, disables other tool surfaces and wires only the hub bridge', () => {
@@ -141,7 +158,7 @@ describe('CodexWorker', () => {
     };
   }
 
-  function worker(overrides: { observations?: (r: ProbeRequest) => ProbeObservations; reply?: string | (() => string); edit?: (cwd: string) => void; toolsFail?: boolean; turnError?: JsonObject; denied?: EgressDecision[]; ownerTrusted?: CodexWorkerOptions['ownerTrusted']; workdirRoot?: string; fullEnvironment?: CodexWorkerOptions['fullEnvironment']; approval?: JsonObject; model?: string; reasoningEffort?: string } = {}) {
+  function worker(overrides: { observations?: (r: ProbeRequest) => ProbeObservations; reply?: string | (() => string); edit?: (cwd: string) => void; toolsFail?: boolean; turnError?: JsonObject; denied?: EgressDecision[]; ownerTrusted?: CodexWorkerOptions['ownerTrusted']; workdirRoot?: string; fullEnvironment?: CodexWorkerOptions['fullEnvironment']; approval?: JsonObject; model?: string; reasoningEffort?: string; local?: { model?: string; reasoningEffort?: string } } = {}) {
     const worktrees: [string, string][] = [];
     const servers: FakeAppServer[] = [];
     const profiles: string[] = [];
@@ -214,6 +231,7 @@ describe('CodexWorker', () => {
       ...(overrides.fullEnvironment === undefined ? {} : { fullEnvironment: overrides.fullEnvironment }),
       ...(overrides.model === undefined ? {} : { model: overrides.model }),
       ...(overrides.reasoningEffort === undefined ? {} : { reasoningEffort: overrides.reasoningEffort }),
+      ...(overrides.local === undefined ? {} : { localModelSettings: () => overrides.local ?? {} }),
       environment: { HOME: '/Users/example', PATH: '/usr/bin:/opt/homebrew/bin', DEEPSEEK_API_KEY: 'synthetic-key', GITHUB_TOKEN: 'synthetic-token', LANG: 'zh_CN.UTF-8' },
       addWorktree: async (checkout, dir) => {
         worktrees.push([checkout, dir]);
@@ -274,6 +292,20 @@ describe('CodexWorker', () => {
     const unset = worker();
     await unset.instance.run({ taskId: 't2', ownerTrusted: false, mode: 'investigate', brief: '排查崩溃', repo: 'example/app', capabilities, signal: new AbortController().signal });
     expect(unset.launches[0]?.args.some((arg) => arg.startsWith('model'))).toBe(false);
+  });
+
+  it('falls back to the owner\'s local Codex settings for what Jarvis leaves unset', async () => {
+    const local = worker({ local: { model: 'local-model', reasoningEffort: 'xhigh' } });
+    await local.instance.run({ taskId: 't1', ownerTrusted: false, mode: 'investigate', brief: '排查', repo: 'example/app', capabilities, signal: new AbortController().signal });
+    expect(local.launches[0]?.args).toContain('model="local-model"');
+    expect(local.launches[0]?.args).toContain('model_reasoning_effort="xhigh"');
+    const mixed = worker({ model: 'jarvis-model', local: { model: 'local-model', reasoningEffort: 'xhigh' } });
+    await mixed.instance.run({ taskId: 't2', ownerTrusted: false, mode: 'investigate', brief: '排查', repo: 'example/app', capabilities, signal: new AbortController().signal });
+    expect(mixed.launches[0]?.args).toContain('model="jarvis-model"');
+    expect(mixed.launches[0]?.args).toContain('model_reasoning_effort="xhigh"');
+    const broken = worker({ local: { model: 'bad model' } });
+    await broken.instance.run({ taskId: 't3', ownerTrusted: false, mode: 'investigate', brief: '排查', repo: 'example/app', capabilities, signal: new AbortController().signal });
+    expect(broken.launches[0]?.args.some((arg) => arg.startsWith('model'))).toBe(false);
   });
 
   it('self-tests, snapshots the repo, runs Codex under sandbox-exec and returns its summary', async () => {
