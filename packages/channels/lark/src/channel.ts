@@ -33,6 +33,12 @@ export interface CursorStore {
 /** Cursor key for the owner's private chat with the bot. */
 const ownerChatKey = 'lark.owner_chat';
 
+/** When the user login was found lost (ms), or empty once it works again; read by `jarvis health`. */
+export const authFailedKey = 'lark.auth_failed_at';
+
+/** lark-cli's error when the user login (token) is gone or expired. */
+export const isLoginLost = (error: unknown): boolean => /lark authentication\b|need_user_authorization/u.test(String(error instanceof Error ? error.message : error));
+
 /** The options a config reload may change while the channel runs. */
 export type LarkChannelSettings = Pick<LarkChannelOptions, 'conversations' | 'replyMark' | 'allP2p' | 'unnamed' | 'atMeSearch'>;
 
@@ -180,6 +186,8 @@ class EventQueue<T> {
  * cards to the owner come from the bot.
  */
 export class LarkChannel implements Channel {
+  /** The last bot-chat read needed the bot's identity because the user login was lost. */
+  #ownerLoginLost = false;
   #o: LarkChannelOptions;
   readonly #names = new Map<string, { name: string | null; at: number }>();
   /** Message detail lookups for quotes and merged forwards; failures are retried after an hour. */
@@ -252,6 +260,13 @@ export class LarkChannel implements Channel {
           } catch (error) {
             failures.push(String(error instanceof Error ? error.message : error));
           }
+        }
+        if (!signal.aborted) {
+          // Remember the first cycle the user login failed; clear it once user reads work again.
+          const lost = failures.some((failure) => isLoginLost(failure)) || this.#ownerLoginLost;
+          const userOk = targets.length > failures.length || (pollOwner && !this.#ownerLoginLost);
+          if (lost && (this.#o.cursors.get(authFailedKey) ?? '') === '') this.#o.cursors.set(authFailedKey, String(this.#o.now()));
+          else if (!lost && userOk && (this.#o.cursors.get(authFailedKey) ?? '') !== '') this.#o.cursors.set(authFailedKey, '');
         }
         if (failures.length > 0 && !signal.aborted) {
           this.#o.warn('lark.poll_failed', { failed: failures.length, of: targets.length + (pollOwner ? 1 : 0), error: failures[0] });
@@ -351,7 +366,16 @@ export class LarkChannel implements Channel {
     const key = `lark.cursor.owner.${chatId}`;
     const stored = this.#o.cursors.get(key);
     const since = (stored === null ? now - (this.#o.initialLookbackMs ?? 10 * 60_000) : Number(stored)) - (this.#o.overlapMs ?? 2 * 60_000);
-    const messages = await this.#history(chatId, since, now, signal);
+    let messages: Message[];
+    try {
+      messages = await this.#history(chatId, since, now, signal);
+      this.#ownerLoginLost = false;
+    } catch (error) {
+      if (!isLoginLost(error)) throw error;
+      // The bot is in its own chat with the owner: the owner can still reach Jarvis while the user login is gone.
+      this.#ownerLoginLost = true;
+      messages = await this.#history(chatId, since, now, signal, 'bot');
+    }
     this.#o.cursors.set(key, String(now));
     return messages;
   }

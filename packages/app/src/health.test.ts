@@ -29,6 +29,19 @@ describe('assessHealth', () => {
     expect(report.facts).toEqual(['上次心跳：1 分钟前', '最近一次发出回复：10 分钟前', '最近一次工具调用：3 分钟前']);
   });
 
+  it('is stalled while the Lark user login is lost, saying how to fix it', () => {
+    const s = store();
+    s.acquireLease('h', now, 30_000);
+    s.setSetting('jarvis.tick_at', String(now));
+    s.setSetting('lark.auth_failed_at', String(now - 12 * minute));
+    const report = assessHealth(s, now);
+    expect(report.status).toBe('stalled');
+    expect(report.reasons[0]).toContain('飞书用户登录失效 12 分钟');
+    expect(report.reasons[0]).toContain('lark-cli auth login');
+    s.setSetting('lark.auth_failed_at', '');
+    expect(assessHealth(s, now).status).toBe('ok');
+  });
+
   it('is stalled when ticks stop, a round hangs, or work waits too long to start', () => {
     const s = store();
     s.acquireLease('h', now, 30_000);

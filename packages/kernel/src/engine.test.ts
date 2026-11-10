@@ -704,6 +704,8 @@ describe('Engine owner requests', () => {
     expect(t.brain.inputs[0]?.canDelegate).toBe(true);
     expect(t.brain.inputs[1]?.workerReports).toEqual([{ worker: 'codex', brief: '查登录崩溃', report: '空指针在 src/a.ts:12' }]);
     expect(t.channel.ownerReplies.map((reply) => reply.text)).toEqual(['查到了：空指针在 src/a.ts:12']);
+    // The owner hears at once that Codex took it, before the result.
+    expect(t.channel.cards.some((c) => c.card.title.startsWith('已委派 codex 排查'))).toBe(true);
   });
 
   it('records a follow-up the owner asked for and confirms the stored time', async () => {

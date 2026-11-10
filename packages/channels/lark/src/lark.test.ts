@@ -843,6 +843,36 @@ describe('LarkChannel', () => {
     await expect(attempt).rejects.not.toBeInstanceOf(DeliveryRejectedError);
   });
 
+  it('reads the bot chat as the bot while the user login is lost, and records when the login was lost until it works again', async () => {
+    let loginLost = true;
+    const lost = { stdout: JSON.stringify({ ok: false, error: { type: 'authentication', message: 'need_user_authorization (user: ou_test_owner)' } }), failed: true };
+    const { cli, calls } = fakeCli((args) => (loginLost && args.includes('user') ? lost : ok({ items: [], has_more: false })));
+    let now = 1_000_000;
+    const cursors = new Map([['lark.owner_chat', 'oc_test_owner_bot']]);
+    const controller = new AbortController();
+    let cycles = 0;
+    const instance = new LarkChannel({
+      cli, ownerId: owner, conversations: ['oc_test_a'], replyMark: 'Agent Reply',
+      cursors: { get: (k) => cursors.get(k) ?? null, set: (k, v) => { cursors.set(k, v); } }, now: () => now,
+      warn: () => {},
+      ownerPollIntervalMs: 1,
+      sleep: async () => {
+        cycles += 1;
+        if (cycles === 1) {
+          expect(cursors.get('lark.auth_failed_at')).toBe('1000000');
+          const ownerCalls = calls.filter((call) => call.join(' ').includes('oc_test_owner_bot'));
+          expect(ownerCalls.map((call) => call[call.indexOf('--as') + 1])).toEqual(['user', 'bot']);
+          expect(cursors.has('lark.cursor.owner.oc_test_owner_bot')).toBe(true);
+          loginLost = false;
+        }
+        now += 30_000;
+        if (cycles >= 2) controller.abort();
+      },
+    });
+    for await (const event of instance.events(controller.signal)) void event;
+    expect(cursors.get('lark.auth_failed_at')).toBe('');
+  });
+
   it('logs one poll warning per cycle and keeps the cursor of failed conversations', async () => {
     const warnings: Record<string, unknown>[] = [];
     const { cli } = fakeCli((args) => (args.join(' ').includes('oc_test_b')

@@ -33,6 +33,10 @@ export function assessHealth(store: Store, now: number): HealthReport {
     return { status: 'lost', reasons: ['没有在运行的 Jarvis（单实例锁已过期）'], facts };
   }
   const reasons: string[] = [];
+  const loginLost = store.getSetting('lark.auth_failed_at') ?? '';
+  if (loginLost !== '') {
+    reasons.push(`飞书用户登录失效 ${Math.max(0, Math.round((now - Number(loginLost)) / minute))} 分钟：读不到同事的会话（Bot 私聊仍可用）。请在终端运行 lark-cli auth login 重新登录`);
+  }
   if (tickAt === null || now - tickAt > 5 * minute) reasons.push(tickAt === null ? '还没有心跳' : `${Math.round((now - tickAt) / minute)} 分钟没有心跳`);
   // A delegated round waits on its worker, which has its own timeout.
   if (store.tasksInState('working').some((task) => task.outcome !== 'delegated' && now - task.updatedAt > 30 * minute)) reasons.push('有一轮处理卡住超过 30 分钟');
