@@ -223,6 +223,13 @@ describe('cards', () => {
     expect(escapeMarkdown('[点我](https://x) **粗**')).toBe('&#91;点我&#93;&#40;https://x&#41; &#42;&#42;粗&#42;&#42;');
   });
 
+  it('renders links as buttons that open the page', () => {
+    const card = JSON.stringify(renderOwnerCard({ title: 't', tone: 'warning', sections: [], buttons: [], links: [{ label: '去飞书授权', url: 'https://accounts.feishu.cn/x' }] }));
+    expect(card).toContain('"type":"open_url"');
+    expect(card).toContain('"default_url":"https://accounts.feishu.cn/x"');
+    expect(card).toContain('去飞书授权');
+  });
+
   it('renders inputs as a form whose submit button carries verb and nonce in its name', () => {
     const card: OwnerCard = {
       title: '需要你补充信息',
@@ -1032,5 +1039,63 @@ describe('nodeSpawn', () => {
   it('turns a missing executable into a stream error instead of crashing', async () => {
     const lines = nodeSpawn('jarvis-test-missing-binary', [], { env: { PATH: '' }, signal: new AbortController().signal });
     await expect((async () => { for await (const line of lines) void line; })()).rejects.toThrow(/ENOENT/);
+  });
+});
+
+describe('LarkChannel user login', () => {
+  const signal = new AbortController().signal;
+  const status = (openId: string, extra: Record<string, unknown> = {}) => ({ stdout: JSON.stringify({
+    identities: { user: { available: true, openId, scope: 'im:message:readonly contact:user.base:readonly docs:doc', refreshExpiresAt: '2026-11-20T00:00:00Z', ...extra } },
+  }) });
+  const pending = { stdout: JSON.stringify({ verification_uri_complete: 'https://accounts.feishu.cn/oauth/v1/device/verify?user_code=TEST-CODE', device_code: 'secret-device-code', expires_in: 600, interval: 5 }) };
+
+  it('reads the login state and remembers the granted scopes', async () => {
+    const t = channel((args) => (args.join(' ') === 'auth status --json' ? status(owner) : ok({})));
+    expect(await t.instance.userLogin.status(signal)).toEqual({ available: true, refreshExpiresAt: Date.parse('2026-11-20T00:00:00Z') });
+    expect(t.cursors.get('lark.user_scope')).toBe('im:message:readonly contact:user.base:readonly docs:doc');
+  });
+
+  it('asks for the same scopes again, hands out only the page, and finishes with the device code it keeps', async () => {
+    let completed = false;
+    const t = channel((args) => {
+      const line = args.join(' ');
+      if (line === 'auth status --json') return completed ? status(owner) : status(owner, { available: false });
+      if (line.startsWith('auth login --no-wait')) return pending;
+      if (line.startsWith('auth login --device-code')) { completed = true; return { stdout: '{"ok":true}' }; }
+      return ok({});
+    });
+    const started = await t.instance.userLogin.start(signal);
+    expect(started.url).toBe('https://accounts.feishu.cn/oauth/v1/device/verify?user_code=TEST-CODE');
+    expect(JSON.stringify(started)).not.toContain('secret-device-code');
+    expect(started.expiresAt).toBe(1_000_000 + 600_000);
+    expect(await started.result).toBe('renewed');
+    expect(t.calls.find((call) => call.includes('--no-wait'))).toEqual(['auth', 'login', '--no-wait', '--json', '--scope', 'im:message:readonly contact:user.base:readonly docs:doc']);
+    expect(t.calls.find((call) => call.includes('--device-code'))).toEqual(['auth', 'login', '--device-code', 'secret-device-code', '--json']);
+  });
+
+  it('logs out an account that is not the owner\'s, and reports an expired or failed authorization', async () => {
+    const other = channel((args) => {
+      const line = args.join(' ');
+      if (line === 'auth status --json') return status('ou_test_someone_else');
+      if (line.startsWith('auth login --no-wait')) return pending;
+      if (line.startsWith('auth login --device-code')) return { stdout: '{"ok":true}' };
+      return { stdout: '{"ok":true}' };
+    });
+    other.cursors.set('lark.user_scope', 'im:message:readonly');
+    expect(await (await other.instance.userLogin.start(signal)).result).toBe('wrong_user');
+    expect(other.calls).toContainEqual(['auth', 'logout']);
+
+    const expired = channel((args) => {
+      const line = args.join(' ');
+      if (line.startsWith('auth login --no-wait')) return pending;
+      if (line.startsWith('auth login --device-code')) return { stdout: '{"ok":false,"error":{"type":"authentication","message":"expired_token: device code expired"}}', failed: true };
+      return status(owner);
+    });
+    expect(await (await expired.instance.userLogin.start(signal)).result).toBe('expired');
+  });
+
+  it('refuses to start when lark-cli gives no page', async () => {
+    const t = channel((args) => (args.join(' ').startsWith('auth login --no-wait') ? { stdout: '{}' } : status(owner)));
+    await expect(t.instance.userLogin.start(signal)).rejects.toThrow();
   });
 });

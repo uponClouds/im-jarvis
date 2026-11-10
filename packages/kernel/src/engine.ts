@@ -213,6 +213,21 @@ const playbookProposalsKey = 'playbook.proposals';
 
 /** Tasks where the brain approved a local action (value `1`), and the day's count of such approvals. */
 const autoLocalKey = 'worker.auto_local.';
+
+const loginPromptedKey = 'lark.login_prompted_at';
+const loginCheckedKey = 'lark.login_checked_at';
+
+/** Only Feishu's or Lark's own pages may be offered for the owner's login. */
+export function officialLoginPage(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    return parsed.protocol === 'https:' && parsed.username === '' && parsed.password === ''
+      && ['feishu.cn', 'larksuite.com', 'feishu.net', 'larkoffice.com'].some((domain) => host === domain || host.endsWith(`.${domain}`));
+  } catch {
+    return false;
+  }
+}
 const autoLocalCountKey = 'worker.auto_local_count';
 
 /** A topic proposal waiting for the owner, stored by its card message ID. */
@@ -287,6 +302,8 @@ export class Engine {
   #d: EngineDeps;
   readonly #runner: KeyedRunner;
   readonly #abort = new AbortController();
+  /** A user-login renewal is waiting on the owner. */
+  #loginPending = false;
   readonly #workerRuns = new Map<string, { controller: AbortController; done: Promise<void> }>();
   /** Worker approval cards waiting for the owner, by card message ID. */
   readonly #workerApprovals = new Map<string, { nonce: string; deadline: number; settle: (approved: boolean, via: 'owner' | 'timeout' | 'stopped') => void }>();
@@ -493,6 +510,7 @@ export class Engine {
     if (!isPaused(store)) await this.#digest(now);
     if (!isPaused(store)) await this.#pollGitHub(now);
     this.#expireWorkerApprovals(now);
+    await this.#checkLogin(now);
     if (!isPaused(store)) await this.#checkWaits(now);
     if (!isPaused(store)) this.#dailyRules(now);
     this.#startRuleRuns();
@@ -898,6 +916,14 @@ export class Engine {
       case 'respond':
         await this.#answerOwner(task, requests, decision.text, 'owner_answered');
         return;
+      case 'renew_login': {
+        const text = this.#d.channel.userLogin === undefined
+          ? '这里不能重新授权飞书，请在终端运行 lark-cli auth login。'
+          : this.#loginPending ? '授权卡片已经发出，点那张卡片上的「去飞书授权」即可。' : '已发授权卡片，点卡片上的「去飞书授权」，用你自己的账号确认。';
+        if (this.#d.channel.userLogin !== undefined && !this.#loginPending) void this.#renewLogin('你在 Bot 私聊里要求重新授权飞书。', 'asked');
+        await this.#answerOwner(task, requests, text, 'login_renewal');
+        return;
+      }
       case 'delegate':
         await this.#delegate(task, { kind: 'p2p', name: label.name }, label, decision);
         return;
@@ -2100,6 +2126,89 @@ export class Engine {
       store.setSetting(`${autoLocalKey}${task.id}`, '1');
     }
     return safe;
+  }
+
+  /**
+   * Keeps the channel's user login alive through the owner: when it is lost
+   * (at most every half hour) or runs out within a day (at most twice a day),
+   * a card links to the official authorization page.
+   */
+  async #checkLogin(now: number): Promise<void> {
+    const { store } = this.#d;
+    const login = this.#d.channel.userLogin;
+    if (login === undefined || this.#loginPending) return;
+    const since = (key: string) => {
+      const at = store.getSetting(key);
+      return at === null || at === '' ? Number.POSITIVE_INFINITY : now - Number(at);
+    };
+    const prompted = since(loginPromptedKey);
+    if ((store.getSetting('lark.auth_failed_at') ?? '') !== '') {
+      if (prompted >= 30 * 60_000) void this.#renewLogin('飞书用户登录失效了：Jarvis 现在读不到同事的会话。', 'lost');
+      return;
+    }
+    if (since(loginCheckedKey) < 30 * 60_000) return;
+    store.setSetting(loginCheckedKey, String(now));
+    let status: { available: boolean; refreshExpiresAt: number | null };
+    try {
+      status = await login.status(this.#abort.signal);
+    } catch (error) {
+      this.#d.log.warn('login.status_failed', { error: String(error) });
+      return;
+    }
+    const left = status.refreshExpiresAt === null ? null : status.refreshExpiresAt - now;
+    if (left !== null && left < 86_400_000 && prompted >= 12 * 3_600_000) {
+      void this.#renewLogin(`飞书登录将在约 ${Math.max(1, Math.round(left / 3_600_000))} 小时后过期，过期后 Jarvis 读不到同事的会话。`, 'expiring');
+    }
+  }
+
+  async #renewLogin(why: string, kind: 'lost' | 'expiring' | 'asked'): Promise<void> {
+    const { store } = this.#d;
+    const login = this.#d.channel.userLogin;
+    if (login === undefined || this.#loginPending) return;
+    this.#loginPending = true;
+    store.setSetting(loginPromptedKey, String(this.#d.now()));
+    try {
+      const started = await login.start(this.#abort.signal);
+      if (!officialLoginPage(started.url)) {
+        store.audit('lark.login_refused', null, { reason: 'unofficial_url' }, this.#d.now());
+        await this.#notify('飞书重新授权没有发出', [{ text: 'lark-cli 给出的授权链接不是飞书或 Lark 的官方地址，Jarvis 没有转发。请在终端运行 lark-cli auth login。' }], 'danger');
+        return;
+      }
+      store.audit('lark.login_started', null, { why: kind }, this.#d.now());
+      const minutes = Math.max(1, Math.round((started.expiresAt - this.#d.now()) / 60_000));
+      const titles = { lost: '飞书登录失效 · 点此重新授权', expiring: '飞书登录即将过期 · 点此续期', asked: '飞书重新授权' } as const;
+      await this.#d.channel.sendOwnerCard({
+        card: {
+          title: titles[kind],
+          tone: 'warning',
+          sections: [
+            { text: why },
+            { text: `点「去飞书授权」，用你自己的飞书账号确认。链接 ${minutes} 分钟内有效，申请的权限和之前一样；授权完成后 Jarvis 自动恢复。` },
+          ],
+          buttons: [],
+          links: [{ label: '去飞书授权', url: started.url }],
+        },
+        idempotencyKey: this.#d.newId(),
+        signal: this.#abort.signal,
+      });
+      const result = await started.result;
+      store.audit(`lark.login_${result}`, null, {}, this.#d.now());
+      if (result === 'renewed') {
+        store.setSetting('lark.auth_failed_at', '');
+        await this.#notify('飞书登录已恢复', [{ text: 'Jarvis 会补读失效期间的消息。' }], 'success');
+      } else if (result === 'expired') {
+        await this.#notify('飞书授权链接已过期', [{ text: '还需要时，在 Bot 私聊里说「重新登录飞书」。' }], 'warning');
+      } else if (result === 'wrong_user') {
+        await this.#notify('飞书授权的不是你的账号', [{ text: 'Jarvis 已退出这个账号。请用你自己的飞书账号重新授权。' }], 'danger');
+      } else {
+        await this.#notify('飞书重新授权失败', [{ text: '请在终端运行 lark-cli auth login。' }], 'warning');
+      }
+    } catch (error) {
+      store.audit('lark.login_failed', null, { error: String(error) }, this.#d.now());
+      await this.#notify('飞书重新授权失败', [{ text: '请在终端运行 lark-cli auth login。' }], 'warning');
+    } finally {
+      this.#loginPending = false;
+    }
   }
 
   /** A colleague's delegation asks for the owner's full environment: the owner chooses, the sandbox otherwise. */

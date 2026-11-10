@@ -174,6 +174,16 @@ export function renderOwnerCard(card: OwnerCard): Record<string, unknown> {
       columns: card.buttons.map((spec) => ({ tag: 'column', elements: [button(spec, false)] })),
     });
   }
+  if (card.links !== undefined && card.links.length > 0) {
+    elements.push({
+      tag: 'column_set',
+      flex_mode: 'bisect',
+      columns: card.links.map((link) => ({
+        tag: 'column',
+        elements: [{ tag: 'button', text: plain(link.label), type: 'primary_filled', width: 'fill', behaviors: [{ type: 'open_url', default_url: link.url }] }],
+      })),
+    });
+  }
   if (card.footnote !== undefined) {
     elements.push({ tag: 'markdown', content: `<font color='grey'>${escapeMarkdown(card.footnote)}</font>`, text_size: 'notation' });
   }

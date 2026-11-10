@@ -106,6 +106,12 @@ describe('PiBrain local-action judge', () => {
 });
 
 describe('PiBrain owner mode', () => {
+  it('turns the owner\'s ask to log in to Lark again into a renewal', async () => {
+    const { faux, brain } = harness();
+    faux.setResponses([() => fauxAssistantMessage([fauxToolCall('renew_lark_login', { summary: '主人要重新登录飞书' })], { stopReason: 'toolUse' })]);
+    expect(await brain.runOwnerTask?.(ownerInput())).toEqual({ kind: 'renew_login', summary: '主人要重新登录飞书' });
+  });
+
   it('lists tickets and can close one or attach a conversation to it', async () => {
     const { faux, brain } = harness();
     let request = '';

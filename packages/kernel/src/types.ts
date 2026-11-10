@@ -67,7 +67,21 @@ export interface OwnerCard {
   sections: { label?: string; text: string }[];
   input?: { name: string; placeholder: string };
   buttons: CardButton[];
+  /** Buttons that open a web page; the kernel only sets vetted URLs. */
+  links?: { label: string; url: string }[];
   footnote?: string;
+}
+
+export type UserLoginResult = 'renewed' | 'expired' | 'wrong_user' | 'failed';
+
+/**
+ * The user login a channel reads with, renewed through the owner (Lark's
+ * device authorization). The channel keeps the device code to itself; the
+ * kernel only sees the page the owner opens.
+ */
+export interface UserLogin {
+  status(signal: AbortSignal): Promise<{ available: boolean; refreshExpiresAt: number | null }>;
+  start(signal: AbortSignal): Promise<{ url: string; expiresAt: number; result: Promise<UserLoginResult> }>;
 }
 
 export interface Channel {
@@ -93,6 +107,8 @@ export interface Channel {
     idempotencyKey: string;
     signal: AbortSignal;
   }): Promise<{ messageId: string }>;
+  /** Renewing the user login through the owner; channels without one leave it to the terminal. */
+  readonly userLogin?: UserLogin | undefined;
   /** Send a card to the owner as the bot. */
   sendOwnerCard(input: {
     card: OwnerCard;
@@ -410,6 +426,8 @@ export interface OwnerTaskInput {
 
 export type OwnerDecision =
   | { kind: 'respond'; text: string; summary: string }
+  /** Renew the channel's user login: a card with the official authorization page. */
+  | { kind: 'renew_login'; summary: string }
   /** A message for a watched conversation, sent as the owner only after the owner approves the card. */
   | { kind: 'propose_message'; conversation: string; text: string; summary: string }
   | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string }

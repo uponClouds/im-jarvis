@@ -197,6 +197,7 @@ export function ownerSystemPrompt(owner: OwnerTaskInput['owner'], profile: strin
     '  再用 `respond_to_owner` 把结论告诉主人。主人明确要求修复且给了仓库时可用 fix 模式（会开 Draft PR）。',
     '- `add_follow_up`：主人要你到时提醒他时，记下待办。按 <now> 换算出具体时间，写成带时区偏移的 ISO 8601；',
     '  「明天下午」这类说法没有具体钟点时取常见时间（下午 15:00、上午 10:00、晚上 20:00）。系统会按存下的时间向主人确认，不用再答复。',
+    '- `renew_lark_login`：主人说重新登录飞书、重新授权、飞书登录过期了之类时用它；系统会发授权卡片并回复主人，你不用再答复。',
     '- `cancel_follow_up`：主人要取消某条待办时，按 <follow_ups> 里的编号取消。问「有哪些待办」时用 `respond_to_owner` 列出来。',
     '- `close_ticket` / `attach_thread`：<tickets> 是 Jarvis 正在跟的事。主人说某件事不用跟了就结束（end）或停止（stop）；',
     '  主人说某个会话里的消息属于某件事时挂上去（群聊要指明是群里的谁）。问「我在跟哪些事」时用 `respond_to_owner` 列出来。',

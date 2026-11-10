@@ -132,6 +132,7 @@ const ownerDecisionTools = {
     due_at: Type.String({ minLength: 16, maxLength: 40, description: '提醒时间，ISO 8601 并带时区偏移，例如 2026-11-04T15:00:00+08:00' }),
     summary,
   }, { additionalProperties: false }),
+  renew_lark_login: Type.Object({ summary }, { additionalProperties: false }),
   cancel_follow_up: Type.Object({
     follow_up_id: Type.String({ minLength: 1, maxLength: 64, description: '<follow_ups> 里方括号中的编号' }),
     summary,
@@ -200,6 +201,7 @@ const ownerDecisionDescriptions: Record<keyof typeof ownerDecisionTools, string>
   propose_message: '替主人起草一条发到某个监听会话的消息；一定会先发审批卡片，主人同意后才以主人身份发送。',
   delegate: '把需要看代码或深入排查的任务委派给专业助手。助手完成后你会带着报告被再次唤醒，再答复主人。',
   add_follow_up: '记下一条到时提醒主人的待办；系统会按存下的时间向主人确认。',
+  renew_lark_login: '主人要重新登录或授权飞书时：系统发一张带官方授权链接的卡片，主人点了确认即可。',
   cancel_follow_up: '取消一条还没完成的待办。',
   close_ticket: '结束或停止一张工单。',
   rename_topic: '给一个主题改名。',
@@ -465,6 +467,7 @@ export class PiBrain implements Brain {
         }))]
         : []),
       tool('add_follow_up', (args) => decide({ kind: 'add_follow_up', what: args.what, dueAt: args.due_at, summary: args.summary })),
+      tool('renew_lark_login', (args) => decide({ kind: 'renew_login', summary: args.summary })),
       tool('cancel_follow_up', (args) => decide({ kind: 'cancel_follow_up', followUpId: args.follow_up_id, summary: args.summary })),
       tool('close_ticket', (args) => decide({ kind: 'close_ticket', ticketId: args.ticket_id, how: args.how, summary: args.summary })),
       tool('rename_topic', (args) => decide({ kind: 'rename_topic', topicId: args.topic_id, name: args.name, summary: args.summary })),

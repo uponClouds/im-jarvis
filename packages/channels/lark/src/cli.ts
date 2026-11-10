@@ -173,6 +173,26 @@ export class LarkCli {
     throw new LarkTransportError('lark-cli response shape changed');
   }
 
+  /**
+   * A command whose output is plain JSON rather than the `{ok, data}` envelope
+   * (`auth status`, `auth login`). The text is for matching only; callers must
+   * never log it (it may carry a device code).
+   */
+  async raw(args: readonly string[], signal: AbortSignal, timeoutMs?: number): Promise<{ json: unknown; failed: boolean; text: string }> {
+    const exec = this.#options.exec ?? nodeExec;
+    const result = await exec(this.#options.path, this.#withProfile(args), {
+      env: this.#env,
+      timeout: timeoutMs ?? this.#options.timeoutMs ?? 30_000,
+      maxBuffer: 1024 * 1024,
+      signal,
+    });
+    let json: unknown = null;
+    try {
+      json = JSON.parse(result.stdout) as unknown;
+    } catch { /* not JSON */ }
+    return { json, failed: result.failed, text: `${result.stdout}\n${result.stderr ?? ''}` };
+  }
+
   stream(args: readonly string[], signal: AbortSignal): AsyncIterable<string> {
     const run = this.#options.spawn ?? nodeSpawn;
     return run(this.#options.path, this.#withProfile(args), { env: this.#env, signal });

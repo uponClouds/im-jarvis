@@ -13,6 +13,7 @@ import type { ConfigEditor, EngineConfig } from './engine.ts';
 import { Store } from './store.ts';
 import { FakeChannel, MemoryLearnedPlaybook, emptyHub, fakeSecrets, makeMessage } from './testing.ts';
 import { DeliveryRejectedError } from './types.ts';
+import type { UserLoginResult } from './types.ts';
 import type { Brain, BrainDecision, BrainInput, LocalActionCheck, LocalActionVerdict, RouteDecision, RouteInput, CapabilityContext, CapabilityHub, CardAction, Message, OwnerDecision, OwnerTaskInput, ProposedChange, Worker, WorkerTask } from './types.ts';
 
 const owner = 'ou_test_owner';
@@ -836,6 +837,20 @@ describe('Engine owner requests', () => {
     await u.send('om_o1', { text: '帮我查下本地构建为什么挂' });
     expect(off.tasks[0]?.environment).toBe('sandbox');
     off.finish({ report: 'r' });
+  });
+
+  it('renews on the owner\'s word in the bot chat', async () => {
+    const t = ownerSetup([{ kind: 'renew_login', summary: '主人要求重新登录飞书' }]);
+    let starts = 0;
+    t.channel.userLogin = {
+      status: async () => ({ available: true, refreshExpiresAt: null }),
+      start: async () => { starts += 1; return { url: 'https://accounts.feishu.cn/oauth/v1/device/verify', expiresAt: 10_000 + 600_000, result: new Promise<UserLoginResult>(() => {}) }; },
+    };
+    await t.send('om_o1', { text: '重新登录飞书' });
+    await t.engine.idle();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(starts).toBe(1);
+    expect(t.channel.ownerReplies.at(-1)?.text).toContain('授权卡片');
   });
 
   describe('watching groups from the bot chat', () => {
@@ -1907,6 +1922,86 @@ class FakeWorker implements Worker {
 
 const delegate = (extra: Partial<Extract<BrainDecision, { kind: 'delegate' }>> = {}): BrainDecision => ({
   kind: 'delegate', worker: 'codex', mode: 'investigate', brief: '查一下登录接口为什么 500', repo: 'example/app', summary: '需要看代码', ...extra,
+});
+
+describe('Engine renews the Lark user login through the owner', () => {
+  const tick = async () => { await new Promise((resolve) => setTimeout(resolve, 0)); };
+  function login(url = 'https://accounts.feishu.cn/oauth/v1/device/verify?user_code=TEST-CODE') {
+    let finish: (result: UserLoginResult) => void = () => {};
+    const fake = {
+      starts: 0,
+      expiresAt: null as number | null,
+      status: async () => ({ available: fake.expiresAt === null || fake.expiresAt > 0, refreshExpiresAt: fake.expiresAt }),
+      start: async () => {
+        fake.starts += 1;
+        return { url, expiresAt: 10_000 + 600_000, result: new Promise<UserLoginResult>((resolve) => { finish = resolve; }) };
+      },
+      finish: (result: UserLoginResult) => { finish(result); },
+    };
+    return fake;
+  }
+
+  it('sends a renewal card with the official link when the login is lost, once per half hour, and says when it is back', async () => {
+    const t = setup([]);
+    const fake = login();
+    t.channel.userLogin = fake;
+    t.store.setSetting('lark.auth_failed_at', '9000');
+    await t.engine.tick();
+    await tick();
+    const card = t.channel.cards.find((c) => c.card.title.startsWith('飞书登录失效'));
+    expect(card?.card.links).toEqual([{ label: '去飞书授权', url: 'https://accounts.feishu.cn/oauth/v1/device/verify?user_code=TEST-CODE' }]);
+    t.advance(10 * 60_000);
+    await t.engine.tick();
+    await tick();
+    expect(fake.starts).toBe(1);
+    fake.finish('renewed');
+    await tick();
+    expect(t.channel.cards.at(-1)?.card.title).toBe('飞书登录已恢复');
+    expect(t.store.auditLog().map((a) => a.type)).toEqual(expect.arrayContaining(['lark.login_started', 'lark.login_renewed']));
+    expect(JSON.stringify(t.store.auditLog())).not.toContain('TEST-CODE');
+  });
+
+  it('refuses a link that is not Feishu or Lark, and warns about the wrong account or an expired link', async () => {
+    const bad = setup([]);
+    bad.channel.userLogin = login('https://evil.example/verify');
+    bad.store.setSetting('lark.auth_failed_at', '9000');
+    await bad.engine.tick();
+    await tick();
+    expect(bad.channel.cards.some((c) => (c.card.links ?? []).length > 0)).toBe(false);
+    expect(bad.store.auditLog().map((a) => a.type)).toContain('lark.login_refused');
+
+    const t = setup([]);
+    const fake = login();
+    t.channel.userLogin = fake;
+    t.store.setSetting('lark.auth_failed_at', '9000');
+    await t.engine.tick();
+    await tick();
+    fake.finish('wrong_user');
+    await tick();
+    expect(t.channel.cards.at(-1)?.card).toMatchObject({ title: '飞书授权的不是你的账号', tone: 'danger' });
+  });
+
+  it('asks ahead of time when the login will run out within a day, at most twice a day', async () => {
+    const t = setup([]);
+    const fake = login();
+    fake.expiresAt = 10_000 + 5 * 3_600_000;
+    t.channel.userLogin = fake;
+    await t.engine.tick();
+    await tick();
+    expect(t.channel.cards.some((c) => c.card.title.startsWith('飞书登录即将过期'))).toBe(true);
+    fake.finish('expired');
+    await tick();
+    t.advance(60 * 60_000);
+    await t.engine.tick();
+    await tick();
+    expect(fake.starts).toBe(1);
+    fake.expiresAt = 10_000 + 30 * 86_400_000;
+    t.advance(13 * 3_600_000);
+    await t.engine.tick();
+    await tick();
+    expect(fake.starts).toBe(1);
+  });
+
 });
 
 describe('Engine delegation', () => {

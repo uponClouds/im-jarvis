@@ -2,7 +2,7 @@ import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DeliveryRejectedError } from '@im-jarvis/kernel';
-import type { CardAction, Channel, ChannelEvent, Message, OwnerCard } from '@im-jarvis/kernel';
+import type { CardAction, Channel, ChannelEvent, Message, OwnerCard, UserLogin, UserLoginResult } from '@im-jarvis/kernel';
 import { renderOwnerCard, renderReplyCard, parseButtonName } from './cards.ts';
 import { LarkApiError } from './cli.ts';
 import type { LarkCli } from './cli.ts';
@@ -32,6 +32,34 @@ export interface CursorStore {
 
 /** Cursor key for the owner's private chat with the bot. */
 const ownerChatKey = 'lark.owner_chat';
+
+/** The user login's granted scopes as last seen, asked for again on renewal. */
+const userScopeKey = 'lark.user_scope';
+
+/** The first string under a key matching `key`, anywhere in `value`. */
+function findString(value: unknown, key: RegExp, depth = 0): string | null {
+  if (depth > 4 || typeof value !== 'object' || value === null) return null;
+  for (const [name, item] of Object.entries(value)) {
+    if (key.test(name) && typeof item === 'string' && item !== '') return item;
+  }
+  for (const item of Object.values(value)) {
+    const found = findString(item, key, depth + 1);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+function findNumber(value: unknown, key: RegExp, depth = 0): number | null {
+  if (depth > 4 || typeof value !== 'object' || value === null) return null;
+  for (const [name, item] of Object.entries(value)) {
+    if (key.test(name) && typeof item === 'number' && Number.isFinite(item) && item > 0) return item;
+  }
+  for (const item of Object.values(value)) {
+    const found = findNumber(item, key, depth + 1);
+    if (found !== null) return found;
+  }
+  return null;
+}
 
 /** When the user login was found lost (ms), or empty once it works again; read by `jarvis health`. */
 export const authFailedKey = 'lark.auth_failed_at';
@@ -197,6 +225,59 @@ export class LarkChannel implements Channel {
   #lastAtMeSearch = Number.NEGATIVE_INFINITY;
   #lastOwnerPoll = Number.NEGATIVE_INFINITY;
   #lastAtMeError: string | null = null;
+
+  /**
+   * Renewing the user login through the owner (Lark device authorization):
+   * the same scopes as before, the device code kept here and never logged,
+   * and the result checked to be the owner's own account.
+   */
+  readonly userLogin: UserLogin = {
+    status: async (signal) => {
+      const user = await this.#loginStatus(signal);
+      return { available: user?.available === true, refreshExpiresAt: user?.refreshExpiresAt ?? null };
+    },
+    start: async (signal) => {
+      let scope = this.#o.cursors.get(userScopeKey) ?? '';
+      try {
+        scope = (await this.#loginStatus(signal))?.scope ?? scope;
+      } catch { /* the remembered scopes */ }
+      const scopeArgs = scope.trim() === '' ? ['--domain', 'im,contact'] : ['--scope', scope.trim()];
+      const begun = await this.#o.cli.raw(['auth', 'login', '--no-wait', '--json', ...scopeArgs], signal);
+      const url = findString(begun.json, /^verification_?uri_?complete$/iu) ?? findString(begun.json, /^verification_?ur[il]$/iu);
+      const deviceCode = findString(begun.json, /^device_?code$/iu);
+      const expiresIn = findNumber(begun.json, /^expires_?in$/iu) ?? 600;
+      if (url === null || deviceCode === null) throw new Error('lark-cli gave no authorization page');
+      const result = (async (): Promise<UserLoginResult> => {
+        const done = await this.#o.cli.raw(['auth', 'login', '--device-code', deviceCode, '--json'], signal, expiresIn * 1_000 + 30_000);
+        if (done.failed) return /expired|expire|timeout|timed out/iu.test(done.text) ? 'expired' : 'failed';
+        const user = await this.#loginStatus(signal).catch(() => null);
+        if (user === null || !user.available) return 'failed';
+        if (user.openId !== this.#o.ownerId) {
+          await this.#o.cli.raw(['auth', 'logout'], signal).catch(() => null);
+          return 'wrong_user';
+        }
+        return 'renewed';
+      })().catch(() => 'failed' as const);
+      return { url, expiresAt: this.#o.now() + expiresIn * 1_000, result };
+    },
+  };
+
+  /** `auth status`: whether the user login works, whose it is, its scopes (remembered) and when it runs out. */
+  async #loginStatus(signal: AbortSignal): Promise<{ available: boolean; openId: string | null; scope: string | null; refreshExpiresAt: number | null } | null> {
+    const { json } = await this.#o.cli.raw(['auth', 'status', '--json'], signal);
+    const identities = isRecord(json) && isRecord(json.identities) ? json.identities : null;
+    const user = identities !== null && isRecord(identities.user) ? identities.user : null;
+    if (user === null) return null;
+    const scope = typeof user.scope === 'string' && user.scope.trim() !== '' ? user.scope.trim() : null;
+    if (scope !== null) this.#o.cursors.set(userScopeKey, scope);
+    const expires = typeof user.refreshExpiresAt === 'string' ? Date.parse(user.refreshExpiresAt) : Number.NaN;
+    return {
+      available: user.available === true,
+      openId: typeof user.openId === 'string' ? user.openId : null,
+      scope,
+      refreshExpiresAt: Number.isFinite(expires) ? expires : null,
+    };
+  }
 
   constructor(options: LarkChannelOptions) {
     this.#o = options;

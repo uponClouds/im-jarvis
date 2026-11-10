@@ -1,4 +1,4 @@
-import type { CapabilityHub, Channel, ChannelEvent, Message, OwnerCard } from './types.ts';
+import type { CapabilityHub, Channel, ChannelEvent, Message, OwnerCard, UserLogin } from './types.ts';
 import type { LearnedPlaybook, PlaybookEdit, PlaybookNote } from './playbook.ts';
 
 /** Synthetic message factory for tests. */
@@ -44,6 +44,7 @@ export class FakeChannel implements Channel {
   readonly reactions: { op: 'add' | 'remove'; messageId: string; emoji?: string; reactionId?: string }[] = [];
   historyMessages: Message[] = [];
   replyError: Error | null = null;
+  userLogin?: UserLogin;
   #counter = 0;
 
   async *events(): AsyncIterable<ChannelEvent> {
