@@ -1,4 +1,5 @@
 import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { parse } from 'yaml';
 import { WatchedConversations } from '@im-jarvis/kernel';
 import type { AllP2pRule, Mode, WatchedConversation } from '@im-jarvis/kernel';
@@ -56,6 +57,12 @@ export interface JarvisConfig {
     autoApprove: boolean;
     autoApproveDailyLimit: number;
   };
+  /**
+   * The owner's Claude Code sessions as read-only context for the brain
+   * (`projectsDir` null: ~/.claude/projects). Off by default; replies that
+   * used it need the owner's approval.
+   */
+  workContext: { enabled: boolean; projectsDir: string; days: number };
   /** `watchMs`: how often GitHub is polled as a source (M7); 0 is off. */
   github: { ghPath: string; repos: string[]; autoDraftRepos: string[]; watchMs: number };
 }
@@ -233,6 +240,9 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
   const digest = r.section(raw, 'digest');
   const probes = r.section(raw, 'probes');
   const service = r.section(raw, 'service');
+  const work = r.section(raw, 'work_context');
+  const projectsDirRaw = work.projects_dir;
+  if (projectsDirRaw !== undefined && (typeof projectsDirRaw !== 'string' || !projectsDirRaw.startsWith('/'))) r.errors.push('work_context.projects_dir 必须是绝对路径');
   const log = r.section(raw, 'log');
   const logDir = log.dir;
   if (logDir !== undefined && (typeof logDir !== 'string' || !logDir.startsWith('/'))) r.errors.push('log.dir 必须是绝对路径');
@@ -360,6 +370,11 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       packageRegistries: codex.package_registries === undefined
         ? ['registry.npmjs.org']
         : stringList(codex.package_registries, 'workers.codex.package_registries', /^[a-z0-9.-]+\.[a-z]{2,}$/u, '域名'),
+    },
+    workContext: {
+      enabled: r.boolean(work, 'enabled', 'work_context.enabled', false),
+      projectsDir: typeof projectsDirRaw === 'string' && projectsDirRaw.startsWith('/') ? projectsDirRaw : join(home, '.claude', 'projects'),
+      days: r.number(work, 'days', 'work_context.days', 14, 1, 30),
     },
     github: {
       ghPath: r.string(github, 'gh_path', 'github.gh_path', 'gh'),

@@ -108,6 +108,12 @@ conversations:
     expect(() => parseConfig(`${minimal}\nworkers: { codex: { auto_approve_daily_limit: 0 } }\n`)).toThrow(/auto_approve_daily_limit/u);
   });
 
+  it('keeps the owner\'s work sessions out unless enabled', () => {
+    expect(parseConfig(minimal, { home: '/Users/example' }).workContext).toEqual({ enabled: false, projectsDir: '/Users/example/.claude/projects', days: 14 });
+    expect(parseConfig(`${minimal}\nwork_context: { enabled: true, projects_dir: /srv/claude/projects, days: 7 }\n`).workContext).toEqual({ enabled: true, projectsDir: '/srv/claude/projects', days: 7 });
+    expect(() => parseConfig(`${minimal}\nwork_context: { projects_dir: relative }\n`)).toThrow(/work_context.projects_dir/u);
+  });
+
   it('keeps Codex out of the full environment unless asked', () => {
     expect(parseConfig(minimal).codex.fullEnvironment).toBe(false);
     expect(parseConfig(`${minimal}\nworkers: { codex: { enabled: true, full_environment: true } }\n`).codex.fullEnvironment).toBe(true);

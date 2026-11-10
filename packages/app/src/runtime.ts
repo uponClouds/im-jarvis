@@ -20,6 +20,7 @@ import {
   RepoAllowlist,
   snapshotRepo,
 } from '@im-jarvis/provider-github';
+import { claudeSessions, workSearchCapability } from '@im-jarvis/provider-work';
 import { imConversationReadCapability, imConversationsCapability, imGrantedReadCapability, imHistoryCapability } from '@im-jarvis/provider-im';
 import { codexEgressHosts, probeWorkerPath } from '@im-jarvis/sandbox';
 import { codexModelSettings, CodexLogin, CodexWorker } from '@im-jarvis/worker-codex';
@@ -33,8 +34,11 @@ const githubReadCapabilities = ['github.issue.read', 'github.branches.list', 'gi
 
 /** The brain may also ask for `github.pr.ready`, which is always L2 (owner approval). */
 export function brainGrant(config: JarvisConfig): string[] {
-  return ['im.history.read', ...(config.github.repos.length > 0 ? [...githubReadCapabilities, 'github.pr.ready'] : [])];
+  return ['im.history.read', ...(config.github.repos.length > 0 ? [...githubReadCapabilities, 'github.pr.ready'] : []), ...workGrant(config)];
 }
+
+/** The owner's Claude Code sessions, only when the owner enabled them. */
+const workGrant = (config: JarvisConfig): string[] => (config.workContext.enabled ? ['work.sessions.search'] : []);
 
 /** Resolves a command name against PATH (or returns an absolute path as is). */
 export function findExecutable(command: string, env: NodeJS.ProcessEnv = process.env): string | null {
@@ -54,7 +58,7 @@ export function findExecutable(command: string, env: NodeJS.ProcessEnv = process
 const ownerReadCapabilities = ['im.conversations.list', 'im.conversation.read', 'jarvis.status'];
 
 export function ownerGrant(config: JarvisConfig): string[] {
-  return [...ownerReadCapabilities, ...(config.github.repos.length > 0 ? githubReadCapabilities : [])];
+  return [...ownerReadCapabilities, ...(config.github.repos.length > 0 ? githubReadCapabilities : []), ...workGrant(config)];
 }
 
 export function engineConfig(config: JarvisConfig): EngineConfig {
@@ -76,6 +80,8 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     maxClarifyRounds: 3,
     replyMark: config.reply.mark,
     brainGrant: brainGrant(config),
+    // Replies drawing on the owner's own work go to the owner first.
+    ...(config.workContext.enabled ? { approvalCapabilities: workGrant(config) } : {}),
     ownerGrant: ownerGrant(config),
     concurrency: 2,
     loopBreaker: { maxReplies: 4, windowMs: 10 * 60_000, pauseMs: 30 * 60_000 },
@@ -138,6 +144,9 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
       ownerId: config.owner.openId,
       now,
     })),
+    ...(config.workContext.enabled
+      ? [eraseCapability(workSearchCapability({ sessions: claudeSessions(config.workContext.projectsDir), now, maxDays: config.workContext.days }))]
+      : []),
     eraseCapability(jarvisStatusCapability({
       store,
       mode: () => current().mode,

@@ -126,6 +126,9 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'log.dir', group: '日志与服务', label: '日志目录（绝对路径；空为状态目录下的 logs）', type: str, fallback: null, optional: true, applies: restart, sensitive: '决定日志写到哪里' },
   { path: 'service.keychain_env', group: '日志与服务', label: '启动时从钥匙串读取的变量名', type: list, fallback: ['DEEPSEEK_API_KEY'], optional: true, applies: restart, sensitive: '决定 Jarvis 启动时从钥匙串取出哪些密钥' },
 
+  { path: 'work_context.enabled', group: '工作上下文', label: '让大脑查你在 Claude Code 里的工作记录', type: bool, fallback: false, optional: true, applies: restart, sensitive: '大脑会读你 Claude Code 会话里你说的话和 Claude 的答复（不含工具输出，像凭据的行会隐藏）；用到它的回复一律要你审批' },
+  { path: 'work_context.projects_dir', group: '工作上下文', label: '会话记录目录（绝对路径；空为 ~/.claude/projects）', type: str, fallback: null, optional: true, applies: restart },
+  { path: 'work_context.days', group: '工作上下文', label: '只看最近几天的会话（1–30）', type: num, fallback: 14, optional: true, applies: restart },
   { path: 'topics', group: '话题', label: '话题种子（YAML：每项 name、conversations、repos、keywords）', type: { kind: 'yaml' }, fallback: [], optional: true, applies: restart },
 ];
 

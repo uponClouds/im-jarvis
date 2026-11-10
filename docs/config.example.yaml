@@ -107,3 +107,9 @@ service:
 probes:
   http_urls: []                    # 允许检查的地址（精确地址，或以 / 结尾的前缀）；默认不检查任何地址
   interval_minutes: 2              # 每个等待条件多久检查一次
+
+# 让大脑查你在 Claude Code 里的工作记录（只读本机文件；用到它的回复一律要你审批）
+# work_context:
+#   enabled: false
+#   # projects_dir: /Users/example/.claude/projects   # 默认如此
+#   days: 14

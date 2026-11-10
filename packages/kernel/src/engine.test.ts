@@ -60,8 +60,12 @@ class ScriptedBrain implements Brain {
     };
   }
 
+  /** Capability calls each run makes before deciding, as a brain using tools would. */
+  calls: string[] = [];
+
   run = async (input: BrainInput): Promise<BrainDecision> => {
     this.inputs.push(input);
+    for (const name of this.calls) await input.capabilities.invoke(name, {});
     const next = this.#decisions.shift();
     if (next === undefined) throw new Error('no scripted decision');
     if (next instanceof Error) throw next;
@@ -1159,6 +1163,28 @@ describe('Engine reading another conversation on the owner\'s approval', () => {
     expect(readCard(t)).toBe(-1);
     expect(t.brain.inputs[1]?.events?.join('\n')).toContain('没有找到');
     expect(t.brain.inputs[1]?.events?.join('\n')).not.toContain('测试群');
+  });
+});
+
+describe('Engine guards replies that drew on the owner\'s work context', () => {
+  const hub: CapabilityHub = {
+    session: () => ({ capabilities: [], invoke: async () => ({ status: 'ok', data: [] }) }),
+    executeApproved: async () => ({ status: 'denied', reason: 'x' }),
+  };
+
+  it('needs the owner\'s approval for a reply after the brain read the work context, even in auto mode', async () => {
+    const t = setup([reply('KEDA 已改为按连接数扩容', { confidence: 0.99 })], { mode: 'auto', approvalCapabilities: ['work.sessions.search'] }, [], hub);
+    t.brain.calls = ['work.sessions.search'];
+    await t.receive('om_1');
+    expect(t.channel.replies).toEqual([]);
+    expect(t.channel.cards.at(-1)?.card.title).toContain('回复审批');
+  });
+
+  it('leaves other replies alone', async () => {
+    const t = setup([reply('明天下午三点发版', { confidence: 0.99 })], { mode: 'auto', approvalCapabilities: ['work.sessions.search'] }, [], hub);
+    t.brain.calls = ['im.history.read'];
+    await t.receive('om_1');
+    expect(t.channel.replies).toHaveLength(1);
   });
 });
 

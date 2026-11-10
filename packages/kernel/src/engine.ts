@@ -55,6 +55,7 @@ import type {
   Worker,
   WorkerApprovalRequest,
   LocalActionCheck,
+  CapabilitySession,
   LocalActionVerdict,
   BrainImage,
 } from './types.ts';
@@ -120,6 +121,12 @@ export interface EngineConfig {
    * Off by default.
    */
   autoLocal?: boolean;
+  /**
+   * Capabilities that read the owner's private material (e.g. the owner's own
+   * work sessions): a colleague task that used one needs the owner's approval
+   * for its reply, even in auto mode.
+   */
+  approvalCapabilities?: readonly string[];
   /** Brain approvals per day before everything goes back to the owner (default 50). */
   autoLocalDailyLimit?: number;
   /** How long a worker's approval request waits for the owner before it counts as refused (default 10 min). */
@@ -213,6 +220,9 @@ const playbookProposalsKey = 'playbook.proposals';
 
 /** Tasks where the brain approved a local action (value `1`), and the day's count of such approvals. */
 const autoLocalKey = 'worker.auto_local.';
+
+/** Tasks that read the owner's private material through an approval capability (value: its name). */
+const privateUseKey = 'task.private_read.';
 
 const loginPromptedKey = 'lark.login_prompted_at';
 const loginCheckedKey = 'lark.login_checked_at';
@@ -1721,7 +1731,7 @@ export class Engine {
     };
     const signal = this.#abort.signal;
     const readable = this.#readable(task.id);
-    const capabilities = this.#d.hub.session(
+    const opened = this.#d.hub.session(
       {
         taskId: task.id,
         conversationId: task.conversationId,
@@ -1732,6 +1742,15 @@ export class Engine {
       },
       readable.length === 0 ? config.brainGrant : [...config.brainGrant, grantedReadCapability],
     );
+    const guarded = new Set(config.approvalCapabilities ?? []);
+    const capabilities: CapabilitySession = guarded.size === 0 ? opened : {
+      capabilities: opened.capabilities,
+      invoke: async (name, args) => {
+        const result = await opened.invoke(name, args);
+        if (result.status === 'ok' && guarded.has(name)) store.setSetting(`${privateUseKey}${task.id}`, name);
+        return result;
+      },
+    };
 
     const runs = store.workerRuns(task.id);
     let decision: BrainDecision;
@@ -1935,7 +1954,8 @@ export class Engine {
           ownerActive: lastOwnerAt !== null && lastOwnerAt >= now - config.ownerActiveWindowMs,
           // After reading another conversation, nothing goes out without the owner's approval.
           // Likewise after anything ran on the brain's word in the owner's environment.
-          ownerClarified: task.ownerNotes.length > 0 || this.#readable(task.id).length > 0 || store.getSetting(`${autoLocalKey}${task.id}`) !== null,
+          ownerClarified: task.ownerNotes.length > 0 || this.#readable(task.id).length > 0 || store.getSetting(`${autoLocalKey}${task.id}`) !== null
+            || store.getSetting(`${privateUseKey}${task.id}`) !== null,
         });
         store.audit('reply.assessed', task.id, { level: assessment.level, reasons: assessment.reasons, verdict, mode }, now);
         const lastRequest = requests.at(-1);
