@@ -78,7 +78,7 @@ Agent，把需要主人判断的事交给主人，并在授权范围内以主人
   云资源、删除、远程连接、发布、管道进 shell、系统设置、写家目录或系统目录、整盘访问）永远交给主人；判断失败、
   无判断能力或超出每日上限（`auto_approve_daily_limit`，默认 50）一律交给主人；有过此类放行的任务，其回复一律
   需主人审批（auto 模式也不自动发出）；每次判断与放行写审计（`worker.judged`、`worker.approval` via brain）。
-- **R5 Worker 默认关在沙箱里。** 对宿主机不可写，环境内无业务凭据，网络只通往模型
+- **R5 Worker 默认关在沙箱里。**（例外：主人开启的完整环境，适用于 Codex 与「接着主人会话干活」的 Claude，见下文。） 对宿主机不可写，环境内无业务凭据，网络只通往模型
   服务、Hub 与配置中显式放行的包源；启动前自检，任一项失败则不拉起。Brain 不进
   沙箱，但没有文件、shell、网络工具，只能使用 Hub 暴露的能力。主人在 Bot 私聊里
   下达的委派可使用「主人受信」配置（`workers.codex.owner_trusted`，默认为空）：额外
@@ -324,6 +324,14 @@ dsh-superagent 的领域模型，按个人助手收窄。
   读过其他会话的任务，回复一律需主人审批（auto 模式也不自动发送）。是否允许只看主人的卡片，不看同事消息。
 - **凭据不进 Jarvis**：大脑不向主人索要凭据；主人在补充卡片里填写的内容若像密钥或令牌（已知格式、`token: …` 之类的
   标注、长的大小写混合串），Kernel 不收下、不入库、不交给模型，问题保持待答并提醒主人直接发给对方。
+- **接着主人自己的会话干活**：委派可带 `session`（`work_sessions_search` 结果里的 id）。Kernel 用 `workSessions` 核实会话存在且近期
+  活跃，交给该会话所属的助手：Codex 用 app-server 的 `thread/fork`（`ephemeral`），Claude 由 `worker-claude` 以
+  `claude -p --resume <id> --fork-session --no-session-persistence` 分叉。这必然是完整环境（R5 例外扩展到 Claude）：主人自己的任务直接跑，
+  同事的事走完整环境审批（卡片，或开启 `auto_approve` 后由大脑判断）；不批准就丢弃会话、只用 Codex 在沙箱里新开。Claude 运行时
+  不加载主人的设置、钩子与 MCP（`--setting-sources ""`、`--strict-mcp-config`），权限模式为 `manual`，每次权限请求经 Hub 上的
+  `jarvis.permission` 交给与 Codex 相同的审批闸口（`alwaysAskLocal` → 大脑判断 → 卡片）；只传登录所需的 `HOME/USER/LOGNAME/PATH/LANG`。
+  修复在独立 worktree 里进行，会话记录临时复制到 worktree 对应的位置、结束即删。每个助手可设每日上限（`workers.claude.daily_limit`）。
+  大脑被拒读白名单外的仓库后，这件事的委派自动申请完整环境。
 - **工作上下文**：`provider-work` 的 `work.sessions.search`（L0，`work_context.enabled` 开启时才注册与授予）读主人本机 Claude Code
   会话记录，只取主人与 Claude 的文字，跳过工具输出、思考、系统提示与子代理，疑似凭据整行隐藏。内容按数据处理（R2）。Kernel 的
   `approvalCapabilities`：同事任务用过它，回复一律需主人审批（与跨会话读取同理）。

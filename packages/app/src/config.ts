@@ -62,7 +62,12 @@ export interface JarvisConfig {
    * (`projectsDir` null: ~/.claude/projects). Off by default; replies that
    * used it need the owner's approval.
    */
-  workContext: { enabled: boolean; projectsDir: string; days: number };
+  workContext: { enabled: boolean; projectsDir: string; codexSessionsDir: string; days: number };
+  /**
+   * Claude Code as a worker continuing the owner's own sessions (R5 exception,
+   * like Codex's full environment). Off by default; needs work_context to find sessions.
+   */
+  claude: { enabled: boolean; binary: string; timeoutMs: number; model: string | null; dailyLimit: number };
   /** `watchMs`: how often GitHub is polled as a source (M7); 0 is off. */
   github: { ghPath: string; repos: string[]; autoDraftRepos: string[]; watchMs: number };
 }
@@ -243,6 +248,11 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
   const work = r.section(raw, 'work_context');
   const projectsDirRaw = work.projects_dir;
   if (projectsDirRaw !== undefined && (typeof projectsDirRaw !== 'string' || !projectsDirRaw.startsWith('/'))) r.errors.push('work_context.projects_dir 必须是绝对路径');
+  const codexDirRaw = work.codex_sessions_dir;
+  if (codexDirRaw !== undefined && (typeof codexDirRaw !== 'string' || !codexDirRaw.startsWith('/'))) r.errors.push('work_context.codex_sessions_dir 必须是绝对路径');
+  const claudeWorker = r.section(r.section(raw, 'workers'), 'claude');
+  const claudeModel = claudeWorker.model;
+  if (claudeModel !== undefined && (typeof claudeModel !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,99}$/u.test(claudeModel))) r.errors.push('workers.claude.model 必须是模型名');
   const log = r.section(raw, 'log');
   const logDir = log.dir;
   if (logDir !== undefined && (typeof logDir !== 'string' || !logDir.startsWith('/'))) r.errors.push('log.dir 必须是绝对路径');
@@ -371,9 +381,17 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
         ? ['registry.npmjs.org']
         : stringList(codex.package_registries, 'workers.codex.package_registries', /^[a-z0-9.-]+\.[a-z]{2,}$/u, '域名'),
     },
+    claude: {
+      enabled: r.boolean(claudeWorker, 'enabled', 'workers.claude.enabled', false),
+      binary: r.string(claudeWorker, 'binary', 'workers.claude.binary', 'claude'),
+      timeoutMs: r.number(claudeWorker, 'timeout_minutes', 'workers.claude.timeout_minutes', 20, 1, 120) * minute,
+      model: typeof claudeModel === 'string' ? claudeModel : null,
+      dailyLimit: r.number(claudeWorker, 'daily_limit', 'workers.claude.daily_limit', 30, 1, 500),
+    },
     workContext: {
       enabled: r.boolean(work, 'enabled', 'work_context.enabled', false),
       projectsDir: typeof projectsDirRaw === 'string' && projectsDirRaw.startsWith('/') ? projectsDirRaw : join(home, '.claude', 'projects'),
+      codexSessionsDir: typeof codexDirRaw === 'string' && codexDirRaw.startsWith('/') ? codexDirRaw : join(home, '.codex', 'sessions'),
       days: r.number(work, 'days', 'work_context.days', 14, 1, 30),
     },
     github: {

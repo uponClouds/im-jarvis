@@ -112,4 +112,13 @@ probes:
 # work_context:
 #   enabled: false
 #   # projects_dir: /Users/example/.claude/projects   # 默认如此
+#   # codex_sessions_dir: /Users/example/.codex/sessions
 #   days: 14
+
+# 接着你的 Claude Code 会话干活的委派方（需先打开 work_context，并在终端运行一次 claude auth login）
+# workers:
+#   claude:
+#     enabled: false
+#     # model: opus                  # 不写则用你 Claude Code 的默认
+#     timeout_minutes: 20
+#     daily_limit: 30

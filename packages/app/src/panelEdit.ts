@@ -126,8 +126,13 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'log.dir', group: '日志与服务', label: '日志目录（绝对路径；空为状态目录下的 logs）', type: str, fallback: null, optional: true, applies: restart, sensitive: '决定日志写到哪里' },
   { path: 'service.keychain_env', group: '日志与服务', label: '启动时从钥匙串读取的变量名', type: list, fallback: ['DEEPSEEK_API_KEY'], optional: true, applies: restart, sensitive: '决定 Jarvis 启动时从钥匙串取出哪些密钥' },
 
-  { path: 'work_context.enabled', group: '工作上下文', label: '让大脑查你在 Claude Code 里的工作记录', type: bool, fallback: false, optional: true, applies: restart, sensitive: '大脑会读你 Claude Code 会话里你说的话和 Claude 的答复（不含工具输出，像凭据的行会隐藏）；用到它的回复一律要你审批' },
+  { path: 'work_context.enabled', group: '工作上下文', label: '让大脑查你在 Claude Code 和 Codex 桌面端里的工作记录', type: bool, fallback: false, optional: true, applies: restart, sensitive: '大脑会读你 Claude Code 会话里你说的话和 Claude 的答复（不含工具输出，像凭据的行会隐藏）；用到它的回复一律要你审批' },
   { path: 'work_context.projects_dir', group: '工作上下文', label: '会话记录目录（绝对路径；空为 ~/.claude/projects）', type: str, fallback: null, optional: true, applies: restart },
+  { path: 'work_context.codex_sessions_dir', group: '工作上下文', label: 'Codex 会话记录目录（绝对路径；空为 ~/.codex/sessions）', type: str, fallback: null, optional: true, applies: restart },
+  { path: 'workers.claude.enabled', group: '工作上下文', label: '启用 Claude 委派方（接着你的 Claude Code 会话干活；需先打开上面的工作记录）', type: bool, fallback: false, optional: true, applies: restart, sensitive: '修改 R5：Claude 在你本机、用你的登录运行，同事的事默认要你批准；命令和越界操作走同一个审批闸口，回复一律要你审批；用量计入你的订阅' },
+  { path: 'workers.claude.model', group: '工作上下文', label: 'Claude 委派方的模型（空为你 Claude Code 的默认）', type: str, fallback: null, optional: true, applies: restart },
+  { path: 'workers.claude.timeout_minutes', group: '工作上下文', label: 'Claude 每次运行超时分钟（1–120）', type: num, fallback: 20, optional: true, applies: restart },
+  { path: 'workers.claude.daily_limit', group: '工作上下文', label: 'Claude 每天最多委派次数（1–500）', type: num, fallback: 30, optional: true, applies: restart },
   { path: 'work_context.days', group: '工作上下文', label: '只看最近几天的会话（1–30）', type: num, fallback: 14, optional: true, applies: restart },
   { path: 'topics', group: '话题', label: '话题种子（YAML：每项 name、conversations、repos、keywords）', type: { kind: 'yaml' }, fallback: [], optional: true, applies: restart },
 ];

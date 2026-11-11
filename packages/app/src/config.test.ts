@@ -109,9 +109,15 @@ conversations:
   });
 
   it('keeps the owner\'s work sessions out unless enabled', () => {
-    expect(parseConfig(minimal, { home: '/Users/example' }).workContext).toEqual({ enabled: false, projectsDir: '/Users/example/.claude/projects', days: 14 });
-    expect(parseConfig(`${minimal}\nwork_context: { enabled: true, projects_dir: /srv/claude/projects, days: 7 }\n`).workContext).toEqual({ enabled: true, projectsDir: '/srv/claude/projects', days: 7 });
+    expect(parseConfig(minimal, { home: '/Users/example' }).workContext).toEqual({ enabled: false, projectsDir: '/Users/example/.claude/projects', codexSessionsDir: '/Users/example/.codex/sessions', days: 14 });
+    expect(parseConfig(`${minimal}\nwork_context: { enabled: true, projects_dir: /srv/claude/projects, codex_sessions_dir: /srv/codex/sessions, days: 7 }\n`).workContext).toEqual({ enabled: true, projectsDir: '/srv/claude/projects', codexSessionsDir: '/srv/codex/sessions', days: 7 });
     expect(() => parseConfig(`${minimal}\nwork_context: { projects_dir: relative }\n`)).toThrow(/work_context.projects_dir/u);
+  });
+
+  it('keeps the Claude worker off unless enabled', () => {
+    expect(parseConfig(minimal).claude).toEqual({ enabled: false, binary: 'claude', timeoutMs: 20 * 60_000, model: null, dailyLimit: 30 });
+    expect(parseConfig(`${minimal}\nworkers: { claude: { enabled: true, model: opus, daily_limit: 5 } }\n`).claude).toMatchObject({ enabled: true, model: 'opus', dailyLimit: 5 });
+    expect(() => parseConfig(`${minimal}\nworkers: { claude: { model: 'a b' } }\n`)).toThrow(/workers.claude.model/u);
   });
 
   it('keeps Codex out of the full environment unless asked', () => {

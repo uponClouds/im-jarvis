@@ -16,7 +16,8 @@
     "@im-jarvis/provider-github": "workspace:*",
     "@im-jarvis/sandbox": "workspace:*",
     "@im-jarvis/worker-codex": "workspace:*",
-    "@im-jarvis/provider-work": "workspace:*"
+    "@im-jarvis/provider-work": "workspace:*",
+    "@im-jarvis/worker-claude": "workspace:*"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.4.0"

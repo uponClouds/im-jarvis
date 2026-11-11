@@ -111,6 +111,7 @@ const decisionTools = {
     })),
     brief: Type.String({ minLength: 1, maxLength: 4_000, description: '交给助手的任务说明：要查什么、已知线索、希望得到什么结论' }),
     repo: Type.Optional(Type.String({ maxLength: 200, description: '需要阅读的仓库（owner/repo，必须在可用列表中）；不需要代码时省略' })),
+    session_id: Type.Optional(Type.String({ maxLength: 100, description: 'work_sessions_search 找到的相关会话的 id：接着主人那个会话干活（worker 填结果里的 assistant：claude 或 codex）。没有相关会话就不填' })),
     full_environment: Type.Optional(Type.Boolean({ description: '这件事必须在主人电脑上的完整环境里才能做（本机仓库、本机工具链、登录态）时为 true；会先请主人批准，否则在沙箱里运行' })),
     summary,
   }, { additionalProperties: false }),
@@ -417,6 +418,7 @@ export class PiBrain implements Brain {
           repo: args.repo === undefined || args.repo.trim().length === 0 ? null : args.repo.trim(),
           summary: args.summary,
           ...(args.full_environment === true && input.canUseFullEnvironment === true ? { fullEnvironment: true } : {}),
+          ...(args.session_id === undefined || args.session_id.trim() === '' ? {} : { session: args.session_id.trim() }),
         }))]
         : []),
       ...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities)),
@@ -464,6 +466,7 @@ export class PiBrain implements Brain {
           brief: args.brief,
           repo: args.repo === undefined || args.repo.trim().length === 0 ? null : args.repo.trim(),
           summary: args.summary,
+          ...(args.session_id === undefined || args.session_id.trim() === '' ? {} : { session: args.session_id.trim() }),
         }))]
         : []),
       tool('add_follow_up', (args) => decide({ kind: 'add_follow_up', what: args.what, dueAt: args.due_at, summary: args.summary })),

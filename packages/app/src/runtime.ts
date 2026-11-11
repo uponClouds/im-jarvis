@@ -20,7 +20,9 @@ import {
   RepoAllowlist,
   snapshotRepo,
 } from '@im-jarvis/provider-github';
-import { claudeSessions, workSearchCapability } from '@im-jarvis/provider-work';
+import { claudeSessions, codexSessions, combineSessions, workSearchCapability } from '@im-jarvis/provider-work';
+import type { WorkSession } from '@im-jarvis/provider-work';
+import { ClaudeWorker } from '@im-jarvis/worker-claude';
 import { imConversationReadCapability, imConversationsCapability, imGrantedReadCapability, imHistoryCapability } from '@im-jarvis/provider-im';
 import { codexEgressHosts, probeWorkerPath } from '@im-jarvis/sandbox';
 import { codexModelSettings, CodexLogin, CodexWorker } from '@im-jarvis/worker-codex';
@@ -85,7 +87,8 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     ownerGrant: ownerGrant(config),
     concurrency: 2,
     loopBreaker: { maxReplies: 4, windowMs: 10 * 60_000, pauseMs: 30 * 60_000 },
-    workerGrants: { codex: config.github.repos.length > 0 ? githubReadCapabilities : [] },
+    workerGrants: { codex: config.github.repos.length > 0 ? githubReadCapabilities : [], claude: config.github.repos.length > 0 ? githubReadCapabilities : [] },
+    ...(config.claude.enabled ? { workerDailyLimits: { claude: config.claude.dailyLimit } } : {}),
     repos: config.github.repos,
     ...(config.github.watchMs > 0 ? { githubPollMs: config.github.watchMs } : {}),
     ...(config.codex.enabled && config.codex.fullEnvironment ? { fullEnvironment: true } : {}),
@@ -128,6 +131,8 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
     })),
   ];
   const current = () => components.currentConfig?.() ?? config;
+  // The owner's Claude Code and Codex sessions, for the brain's search and the kernel's check of a delegation's session.
+  const workSessions: (sinceMs: number) => WorkSession[] = combineSessions(claudeSessions(config.workContext.projectsDir), codexSessions(config.workContext.codexSessionsDir));
   const directory = () => current().conversations.entries().map(([id, conversation]) => ({ id, name: conversation.name, kind: conversation.kind }));
   capabilities.push(
     eraseCapability(imConversationsCapability({ conversations: directory })),
@@ -145,7 +150,7 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
       now,
     })),
     ...(config.workContext.enabled
-      ? [eraseCapability(workSearchCapability({ sessions: claudeSessions(config.workContext.projectsDir), now, maxDays: config.workContext.days }))]
+      ? [eraseCapability(workSearchCapability({ sessions: workSessions, now, maxDays: config.workContext.days }))]
       : []),
     eraseCapability(jarvisStatusCapability({
       store,
@@ -187,6 +192,14 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
     brain: components.brain,
     hub,
     ...(components.workers === undefined ? {} : { workers: components.workers }),
+    ...(config.workContext.enabled ? {
+      workSessions: {
+        find: (id: string) => {
+          const session = workSessions(now() - config.workContext.days * 86_400_000).find((candidate) => candidate.id === id);
+          return session === undefined ? null : { source: session.source, cwd: session.cwd };
+        },
+      },
+    } : {}),
     ...(github === undefined ? {} : { github }),
     ...(components.configEditor === undefined ? {} : { configEditor: components.configEditor }),
     ...(components.playbook === undefined ? {} : { playbook: components.playbook }),
@@ -243,6 +256,21 @@ export function createLarkChannel(config: JarvisConfig, store: Store, log: Logge
 }
 
 /** The Codex worker, sandboxed; needs a running hub MCP server. */
+/** Claude Code continuing the owner's own sessions; its login is the CLI's own (never read here). */
+export function createClaudeWorker(config: JarvisConfig, hub: { port: number; server: HubMcpServer }, workdirRoot?: string): ClaudeWorker {
+  const binary = findExecutable(config.claude.binary, { ...process.env, PATH: `${process.env.PATH ?? ''}:${join(process.env.HOME ?? homedir(), '.local', 'bin')}` });
+  if (binary === null) throw new Error(`找不到 claude（${config.claude.binary}）`);
+  return new ClaudeWorker({
+    claudeBinary: binary,
+    bridgeScript: mcpBridgePath,
+    projectsDir: config.workContext.projectsDir,
+    timeoutMs: config.claude.timeoutMs,
+    hub: { port: hub.port, register: (session) => hub.server.register(session) },
+    ...(config.claude.model === null ? {} : { model: config.claude.model }),
+    ...(workdirRoot === undefined ? {} : { workdirRoot }),
+  });
+}
+
 export function createCodexWorker(config: JarvisConfig, hub: { port: number; server: HubMcpServer }, log: Logger, store: Store, workdirRoot?: string): CodexWorker {
   const binary = findExecutable(config.codex.binary);
   if (binary === null) throw new Error(`找不到 codex（${config.codex.binary}）`);
@@ -324,10 +352,11 @@ export async function runJarvis(input: {
   if (!store.acquireLease(holder, Date.now(), ttl)) throw new Error('另一个 Jarvis 实例正在运行');
   let hubServer: HubMcpServer | null = null;
   const workers: Worker[] = [];
-  if (input.config.codex.enabled) {
+  if (input.config.codex.enabled || input.config.claude.enabled) {
     hubServer = new HubMcpServer();
     const port = await hubServer.start();
-    workers.push(createCodexWorker(input.config, { port, server: hubServer }, log, store, input.workdirRoot));
+    if (input.config.codex.enabled) workers.push(createCodexWorker(input.config, { port, server: hubServer }, log, store, input.workdirRoot));
+    if (input.config.claude.enabled) workers.push(createClaudeWorker(input.config, { port, server: hubServer }, input.workdirRoot));
   }
   // Topic seeds from config: added once, never overwriting a topic the owner already confirmed.
   for (const seed of input.config.topics) {

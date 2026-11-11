@@ -50,6 +50,7 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
     // The HTTP check is wired in at start.
     ['probes', running.probes, next.probes],
     ['work_context', running.workContext, next.workContext],
+    ['workers.claude', running.claude, next.claude],
     ['service', running.service, next.service],
   ];
   const changed = (entries: [string, unknown, unknown][]) => entries.filter(([, a, b]) => !same(a, b)).map(([path]) => path);

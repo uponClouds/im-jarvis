@@ -127,6 +127,8 @@ export interface EngineConfig {
    * for its reply, even in auto mode.
    */
   approvalCapabilities?: readonly string[];
+  /** Runs per worker in any 24 hours; past it a session goes unused and Codex runs fresh. */
+  workerDailyLimits?: Readonly<Record<string, number>>;
   /** Brain approvals per day before everything goes back to the owner (default 50). */
   autoLocalDailyLimit?: number;
   /** How long a worker's approval request waits for the owner before it counts as refused (default 10 min). */
@@ -171,6 +173,8 @@ export interface EngineDeps {
   brain: Brain;
   hub: CapabilityHub;
   workers?: readonly Worker[];
+  /** The owner's own assistant sessions (from the owner's desktop apps), to check a session a delegation names. */
+  workSessions?: { find(id: string): { source: string; cwd: string | null } | null };
   /** Read-only GitHub source; used only when `config.githubPollMs` is set. */
   github?: GitHubWatch;
   /** HTTP checks for condition waits on allowlisted URLs. */
@@ -223,6 +227,8 @@ const autoLocalKey = 'worker.auto_local.';
 
 /** Tasks that read the owner's private material through an approval capability (value: its name). */
 const privateUseKey = 'task.private_read.';
+/** Tasks whose brain was refused a GitHub read (outside the allowlist). */
+const repoDeniedKey = 'task.repo_denied.';
 
 const loginPromptedKey = 'lark.login_prompted_at';
 const loginCheckedKey = 'lark.login_checked_at';
@@ -1743,11 +1749,13 @@ export class Engine {
       readable.length === 0 ? config.brainGrant : [...config.brainGrant, grantedReadCapability],
     );
     const guarded = new Set(config.approvalCapabilities ?? []);
-    const capabilities: CapabilitySession = guarded.size === 0 ? opened : {
+    const capabilities: CapabilitySession = {
       capabilities: opened.capabilities,
       invoke: async (name, args) => {
         const result = await opened.invoke(name, args);
         if (result.status === 'ok' && guarded.has(name)) store.setSetting(`${privateUseKey}${task.id}`, name);
+        // A repository Jarvis may not read: a delegation for this task should run where the owner can.
+        if (result.status === 'denied' && name.startsWith('github.')) store.setSetting(`${repoDeniedKey}${task.id}`, '1');
         return result;
       },
     };
@@ -2005,7 +2013,29 @@ export class Engine {
   ): Promise<void> {
     const { store, config } = this.#d;
     const now = this.#d.now();
-    const worker = (this.#d.workers ?? []).find((candidate) => candidate.name === decision.worker);
+    const workers = this.#d.workers ?? [];
+    const underLimit = (name: string) => {
+      const limit = config.workerDailyLimits?.[name];
+      return limit === undefined || store.countWorkerRunsSince(name, now - 86_400_000) < limit;
+    };
+    let worker = workers.find((candidate) => candidate.name === decision.worker);
+    // Continue one of the owner's own sessions with its assistant, when it checks out.
+    let session: { id: string; cwd: string | null; source: string } | null = null;
+    if (decision.session !== undefined && decision.session.trim() !== '') {
+      const found = this.#d.workSessions?.find(decision.session) ?? null;
+      const owner = found === null ? undefined : workers.find((candidate) => candidate.name === found.source);
+      const reason = found === null ? 'unknown' : owner === undefined ? 'no_worker'
+        : found.source === 'codex' && config.fullEnvironment !== true ? 'no_full_environment'
+          : !underLimit(owner.name) ? 'daily_limit' : null;
+      if (found !== null && owner !== undefined && reason === null) {
+        worker = owner;
+        session = { id: decision.session, cwd: found.cwd, source: found.source };
+      } else {
+        store.audit('worker.session_skipped', task.id, { reason }, now);
+      }
+    }
+    // Only Codex starts fresh: any other worker needs a session to continue.
+    if (session === null && worker !== undefined && worker.name !== 'codex') worker = workers.find((candidate) => candidate.name === 'codex') ?? worker;
     const repo = decision.repo === null ? null : config.repos.find((allowed) => allowed.toLowerCase() === decision.repo?.toLowerCase()) ?? undefined;
     const used = store.workerRuns(task.id).length;
     const refusal = worker === undefined ? `没有名为 ${decision.worker} 的助手`
@@ -2025,7 +2055,7 @@ export class Engine {
     const runId = this.#d.newId();
     store.insertWorkerRun({ id: runId, taskId: task.id, worker: worker.name, repo, brief: decision.brief, createdAt: now });
     store.updateTask(task.id, { state: 'working', outcome: 'delegated' }, now);
-    store.audit('worker.started', task.id, { worker: worker.name, mode: decision.mode, repo, brief: decision.brief }, now);
+    store.audit('worker.started', task.id, { worker: worker.name, mode: decision.mode, repo, brief: decision.brief, ...(session === null ? {} : { session: session.source }) }, now);
     await this.#notify(`已委派 ${worker.name}${decision.mode === 'fix' ? ' 修复' : ' 排查'} · ${conversation.name}`, [
       { label: `${label.requester} 的请求`, text: label.requestPreview },
       { label: '委派说明', text: decision.brief },
@@ -2045,12 +2075,27 @@ export class Engine {
         let environment: 'sandbox' | 'full' = 'sandbox';
         let byBrain = false;
         const check = { brief: decision.brief, repo, signal };
-        if (config.fullEnvironment === true && ownerTrusted) environment = 'full';
-        else if (config.fullEnvironment === true && 'fullEnvironment' in decision && decision.fullEnvironment === true) {
+        // Continuing an owner session is the owner's environment by nature; otherwise only when full environments are on.
+        const fullAllowed = session !== null || config.fullEnvironment === true;
+        const wantsFull = session !== null || ('fullEnvironment' in decision && decision.fullEnvironment === true)
+          || store.getSetting(`${repoDeniedKey}${task.id}`) !== null;
+        if (fullAllowed && ownerTrusted) environment = 'full';
+        else if (fullAllowed && wantsFull) {
           byBrain = await this.#judgeLocal(task, { ...check, kind: 'environment', command: null, cwd: null, reason: null, detail: null });
           environment = byBrain || await this.#askFullEnvironment(task, label, decision.brief, repo, signal) ? 'full' : 'sandbox';
         }
-        store.audit('worker.environment', task.id, { worker: worker.name, environment, ...(byBrain ? { via: 'brain' } : {}) }, this.#d.now());
+        let runner = worker;
+        if (environment === 'sandbox' && session !== null) {
+          // No full environment: no session; only Codex runs in the sandbox.
+          session = null;
+          if (runner.name !== 'codex') {
+            const codex = workers.find((candidate) => candidate.name === 'codex');
+            if (codex === undefined) throw new Error('主人没有允许用完整环境，而这个助手只能在完整环境里运行');
+            runner = codex;
+            store.audit('worker.fallback', task.id, { from: worker.name, to: 'codex' }, this.#d.now());
+          }
+        }
+        store.audit('worker.environment', task.id, { worker: runner.name, environment, ...(byBrain ? { via: 'brain' } : {}) }, this.#d.now());
         const approve = async (request: WorkerApprovalRequest) => {
           if (alwaysAskLocal(request) === null && await this.#judgeLocal(task, { ...check, ...request })) {
             store.audit('worker.approval', task.id, { kind: request.kind, approved: true, via: 'brain' }, this.#d.now());
@@ -2058,7 +2103,10 @@ export class Engine {
           }
           return await this.#askWorkerApproval(task, label, request, signal);
         };
-        const result = await worker.run({ taskId: task.id, ticketId: task.ticketId, mode: decision.mode, brief: decision.brief, repo, ownerTrusted, environment, capabilities, signal, approve });
+        const result = await runner.run({
+          taskId: task.id, ticketId: task.ticketId, mode: decision.mode, brief: decision.brief, repo, ownerTrusted, environment, capabilities, signal, approve,
+          ...(session === null ? {} : { session: { id: session.id, cwd: session.cwd } }),
+        });
         const report = [...result.report].slice(0, 8_000).join('');
         store.finishWorkerRun(runId, { status: 'succeeded', report }, this.#d.now());
         store.audit('worker.succeeded', task.id, { worker: worker.name, report, change: result.change === undefined ? 0 : result.change.files.length }, this.#d.now());

@@ -232,6 +232,26 @@ export class AppServerProtocolClient {
     return result.thread.id;
   }
 
+  /** A new, ephemeral thread carrying another thread's history (the owner's own session stays untouched). */
+  async forkThread(threadId: string, cwd: string, timeoutMs: number): Promise<string> {
+    const result = await this.request(
+      'thread/fork',
+      {
+        approvalPolicy: this.contract.approvalPolicy ?? 'never',
+        approvalsReviewer: 'user',
+        cwd,
+        ephemeral: true,
+        sandbox: this.contract.sandbox,
+        threadId,
+      },
+      timeoutMs,
+    );
+    if (!isObject(result) || !isObject(result.thread) || typeof result.thread.id !== 'string') {
+      throw new Error('invalid app-server thread/fork response');
+    }
+    return result.thread.id;
+  }
+
   async resumeThread(
     threadId: string,
     cwd: string,

@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { claudeSessions, searchSessions, workSearchCapability } from './index.ts';
+import { claudeSessions, codexSessions, combineSessions, searchSessions, workSearchCapability } from './index.ts';
 
 const day = 86_400_000;
 const now = Date.parse('2026-11-10T12:00:00Z');
@@ -70,5 +70,50 @@ describe('claude sessions', () => {
     expect(result).toEqual([expect.objectContaining({ project: 'billing', title: null })]);
     const short = workSearchCapability({ sessions: claudeSessions(dir), now: () => now, maxDays: 1 });
     expect(await short.execute({ query: 'KEDA', days: 30, limit: 3 }, { taskId: 't', conversationId: 'c', caller: 'brain', signal: new AbortController().signal })).toEqual([]);
+  });
+});
+
+describe('codex sessions', () => {
+  let dir: string;
+  const item = (role: string, text: string, at: string) => line({ timestamp: at, type: 'response_item', payload: { type: 'message', role, content: [{ type: role === 'assistant' ? 'output_text' : 'input_text', text }] } });
+  const meta = (id: string, source: unknown, at: string) => line({ timestamp: at, type: 'session_meta', payload: { id, timestamp: at, cwd: '/work/voice-service', source, git: { branch: 'feat/ws', commit_hash: 'abc' } } });
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'jarvis-codex-'));
+    mkdirSync(join(dir, '2026', '11', '09'), { recursive: true });
+    writeFileSync(join(dir, '2026', '11', '09', 'rollout-a.jsonl'), [
+      meta('thread-a', 'vscode', '2026-11-09T08:00:00Z'),
+      item('developer', '系统说明', '2026-11-09T08:00:01Z'),
+      item('user', '# AGENTS.md instructions', '2026-11-09T08:00:02Z'),
+      item('user', '<environment_context>x</environment_context>', '2026-11-09T08:00:03Z'),
+      item('user', '查一下 WebSocket 断连的原因', '2026-11-09T08:01:00Z'),
+      line({ timestamp: '2026-11-09T08:01:30Z', type: 'response_item', payload: { type: 'function_call_output', output: '工具输出' } }),
+      item('assistant', '断连是网关 60 秒空闲超时导致的，已加心跳。', '2026-11-09T08:05:00Z'),
+    ].join('\n'));
+    writeFileSync(join(dir, '2026', '11', '09', 'rollout-sub.jsonl'), [
+      meta('thread-sub', { subagent: { other: 'guardian' } }, '2026-11-09T08:00:00Z'),
+      item('user', 'WebSocket 子代理', '2026-11-09T08:02:00Z'),
+    ].join('\n'));
+  });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  it('reads the owner\'s Codex threads, skipping sub-agents, injected context and tool output', () => {
+    const sessions = codexSessions(dir)(now - 30 * day);
+    expect(sessions.map((session) => session.id)).toEqual(['thread-a']);
+    expect(sessions[0]).toMatchObject({ source: 'codex', cwd: '/work/voice-service', branch: 'feat/ws', title: '查一下 WebSocket 断连的原因' });
+    expect(sessions[0]?.texts.map((text) => text.text)).toEqual(['查一下 WebSocket 断连的原因', '断连是网关 60 秒空闲超时导致的，已加心跳。']);
+  });
+
+  it('is searched together with Claude sessions, each result saying whose it is and its ID', async () => {
+    const claudeDir = mkdtempSync(join(tmpdir(), 'jarvis-claude-'));
+    try {
+      mkdirSync(join(claudeDir, '-work'));
+      writeFileSync(join(claudeDir, '-work', 'c1.jsonl'), user('WebSocket 心跳间隔改成 30 秒', '2026-11-10T01:00:00Z'));
+      const sessions = combineSessions(claudeSessions(claudeDir), codexSessions(dir));
+      const capability = workSearchCapability({ sessions, now: () => now });
+      const found = await capability.execute({ query: 'WebSocket', days: 14, limit: 5 }, { taskId: 't', conversationId: 'c', caller: 'brain', signal: new AbortController().signal }) as { id: string; assistant: string }[];
+      expect(found.map((session) => [session.assistant, session.id])).toEqual([['codex', 'thread-a'], ['claude', 'c1']]);
+    } finally {
+      rmSync(claudeDir, { recursive: true, force: true });
+    }
   });
 });

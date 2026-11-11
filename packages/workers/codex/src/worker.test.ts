@@ -120,16 +120,18 @@ class FakeAppServer implements AppServerConnection {
     if (message.method === 'initialize') respond({});
     if (message.method === 'thread/start') respond({ thread: { id: 'th' } });
     if (message.method === 'thread/resume') respond({ thread: { id: (message.params as { threadId: string }).threadId } });
+    if (message.method === 'thread/fork') respond({ thread: { id: `fork-of-${(message.params as { threadId: string }).threadId}` } });
     if (message.method === 'turn/start') {
       respond({ turn: { id: 'tu' } });
       if (this.approval !== null) {
         const params = this.approval;
         setTimeout(() => this.#onMessage({ id: 'approval-1', method: 'item/commandExecution/requestApproval', params: { threadId: 'th', turnId: 'tu', itemId: 'it', ...params } }), 1);
       }
+      const threadId = (message.params as { threadId?: string } | undefined)?.threadId ?? 'th';
       setTimeout(() => this.#onMessage({
         method: 'turn/completed',
         params: {
-          threadId: 'th',
+          threadId,
           turn: this.#error === undefined
             ? { id: 'tu', status: 'completed', items: [{ id: 'm', type: 'agentMessage', text: this.#reply }] }
             : { id: 'tu', status: 'failed', items: [], error: this.#error },
@@ -424,6 +426,34 @@ describe('CodexWorker', () => {
 
   describe('full environment', () => {
     const fullEnvironment = { localRepos: { 'example/app': '/Volumes/code/app' } };
+
+    it('continues the owner\'s own thread as an ephemeral fork in that session\'s directory, then resumes its fork', async () => {
+      const kept = mkdtempSync(join(tmpdir(), 'jarvis-kept-'));
+      try {
+        const t = worker({ fullEnvironment, workdirRoot: kept });
+        const ownerDir = mkdtempSync(join(tmpdir(), 'jarvis-owner-cwd-'));
+        const run = (taskId: string) => t.instance.run({
+          taskId, ticketId: 'k1', ownerTrusted: true, environment: 'full', mode: 'investigate', brief: '接着查断连', repo: null,
+          session: { id: 'thread-owner', cwd: ownerDir }, capabilities, signal: new AbortController().signal,
+        });
+        await run('t1');
+        const fork = t.servers[0]?.sent.find((message) => message.method === 'thread/fork');
+        expect(fork?.params).toMatchObject({ threadId: 'thread-owner', cwd: ownerDir, ephemeral: true, sandbox: 'read-only', approvalPolicy: 'on-request' });
+        expect(t.servers[0]?.sent.some((message) => message.method === 'thread/start')).toBe(false);
+        expect(t.launches[0]?.cwd).toBe(ownerDir);
+        await run('t2');
+        expect(t.servers[1]?.sent.find((message) => message.method === 'thread/resume')?.params).toMatchObject({ threadId: 'fork-of-thread-owner' });
+        rmSync(ownerDir, { recursive: true, force: true });
+      } finally {
+        rmSync(kept, { recursive: true, force: true });
+      }
+    });
+
+    it('never continues an owner\'s thread in the sandbox', async () => {
+      const t = worker();
+      await t.instance.run({ taskId: 't1', ownerTrusted: false, mode: 'investigate', brief: '查', repo: 'example/app', session: { id: 'thread-owner', cwd: '/x' }, capabilities, signal: new AbortController().signal });
+      expect(t.servers[0]?.sent.some((message) => message.method === 'thread/fork')).toBe(false);
+    });
 
     it('tells the brain it can look things up on the owner\'s machine only when the full environment is on', () => {
       expect(worker().instance.description).toContain('只读沙箱');

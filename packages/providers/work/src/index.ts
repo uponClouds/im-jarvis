@@ -5,8 +5,8 @@ import type { Capability } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 
 /**
- * The owner's own work, as Claude Code keeps it: one JSONL transcript per
- * session under `~/.claude/projects/<project>/`. Only what the owner wrote and
+ * The owner's own work, as Claude Code (`~/.claude/projects/<project>/`) and
+ * Codex (`~/.codex/sessions/YYYY/MM/DD/`) keep it: one JSONL file per session. Only what the owner wrote and
  * Claude's prose answers are kept: no tool calls or outputs, no thinking, no
  * system notes, no sub-agents. Read-only; anything that looks like a
  * credential is hidden. The format is Claude Code's and may change, so
@@ -20,6 +20,8 @@ export interface WorkText {
 }
 
 export interface WorkSession {
+  /** Which assistant the session belongs to, so a delegation can continue it there. */
+  source: 'claude' | 'codex';
   id: string;
   project: string;
   title: string | null;
@@ -50,7 +52,7 @@ function clean(text: string): string {
 }
 
 function parse(id: string, project: string, raw: string): WorkSession {
-  const session: WorkSession = { id, project, title: null, cwd: null, branch: null, lastAt: 0, texts: [] };
+  const session: WorkSession = { source: 'claude', id, project, title: null, cwd: null, branch: null, lastAt: 0, texts: [] };
   for (const line of raw.split('\n')) {
     if (line.trim() === '') continue;
     let entry: unknown;
@@ -76,48 +78,120 @@ function parse(id: string, project: string, raw: string): WorkSession {
   return session;
 }
 
-/**
- * Sessions under a Claude Code projects directory touched since a time, each
- * parsed once per change (by file size and modification time).
- */
-export function claudeSessions(projectsDir: string): (sinceMs: number) => WorkSession[] {
-  const cache = new Map<string, { mtimeMs: number; size: number; session: WorkSession }>();
-  return (sinceMs) => {
-    const sessions: WorkSession[] = [];
-    let projects: string[] = [];
+/** Parses each file once per change (by size and modification time). */
+function cachedReader(parseFile: (path: string) => WorkSession | null): (path: string, sinceMs: number) => WorkSession | null {
+  const cache = new Map<string, { mtimeMs: number; size: number; session: WorkSession | null }>();
+  return (path, sinceMs) => {
     try {
-      projects = readdirSync(projectsDir);
+      const info = statSync(path);
+      if (!info.isFile() || info.mtimeMs < sinceMs) return null;
+      let cached = cache.get(path);
+      if (cached === undefined || cached.mtimeMs !== info.mtimeMs || cached.size !== info.size) {
+        cached = { mtimeMs: info.mtimeMs, size: info.size, session: parseFile(path) };
+        cache.set(path, cached);
+      }
+      const session = cached.session;
+      return session !== null && session.texts.length > 0 && session.lastAt >= sinceMs ? session : null;
     } catch {
-      return [];
+      return null;
     }
-    for (const project of projects) {
-      let files: string[] = [];
-      try {
-        files = readdirSync(join(projectsDir, project)).filter((name) => name.endsWith('.jsonl'));
-      } catch {
-        continue;
-      }
-      for (const file of files) {
-        const path = join(projectsDir, project, file);
-        try {
-          const info = statSync(path);
-          if (!info.isFile() || info.mtimeMs < sinceMs) continue;
-          let cached = cache.get(path);
-          if (cached === undefined || cached.mtimeMs !== info.mtimeMs || cached.size !== info.size) {
-            cached = { mtimeMs: info.mtimeMs, size: info.size, session: parse(basename(file, '.jsonl'), project, readFileSync(path, 'utf8')) };
-            cache.set(path, cached);
-          }
-          if (cached.session.texts.length > 0 && cached.session.lastAt >= sinceMs) sessions.push(cached.session);
-        } catch {
-          // unreadable: skipped
-        }
-      }
-    }
-    return sessions;
   };
 }
 
+const list = (dir: string): string[] => {
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
+};
+
+/** Sessions under a Claude Code projects directory (`<project>/<session>.jsonl`) touched since a time. */
+export function claudeSessions(projectsDir: string): (sinceMs: number) => WorkSession[] {
+  const read = cachedReader((path) => parse(basename(path, '.jsonl'), basename(join(path, '..')), readFileSync(path, 'utf8')));
+  return (sinceMs) => list(projectsDir).flatMap((project) =>
+    list(join(projectsDir, project)).filter((name) => name.endsWith('.jsonl')).flatMap((file) => {
+      const session = read(join(projectsDir, project, file), sinceMs);
+      return session === null ? [] : [session];
+    }));
+}
+
+function codexText(content: unknown): string | null {
+  if (!Array.isArray(content)) return null;
+  const parts = content.flatMap((block) => (isRecord(block) && typeof block.text === 'string' && (block.type === 'input_text' || block.type === 'output_text') ? [block.text] : []));
+  return parts.length === 0 ? null : parts.join('\n');
+}
+
+/** One Codex rollout: the owner's own threads only (sub-agents and reviews are skipped). */
+function parseCodex(raw: string): WorkSession | null {
+  let session: WorkSession | null = null;
+  for (const line of raw.split('\n')) {
+    if (line.trim() === '') continue;
+    let entry: unknown;
+    try {
+      entry = JSON.parse(line) as unknown;
+    } catch {
+      continue;
+    }
+    if (!isRecord(entry) || !isRecord(entry.payload)) continue;
+    const payload = entry.payload;
+    if (entry.type === 'session_meta') {
+      if (typeof payload.id !== 'string' || typeof payload.source !== 'string') return null;
+      const git = isRecord(payload.git) ? payload.git : {};
+      session = {
+        source: 'codex',
+        id: payload.id,
+        project: typeof payload.cwd === 'string' ? basename(payload.cwd) : payload.id,
+        title: null,
+        cwd: typeof payload.cwd === 'string' ? payload.cwd : null,
+        branch: typeof git.branch === 'string' && git.branch !== '' ? git.branch : null,
+        lastAt: 0,
+        texts: [],
+      };
+      continue;
+    }
+    if (session === null || entry.type !== 'response_item' || payload.type !== 'message') continue;
+    if (payload.role !== 'user' && payload.role !== 'assistant') continue;
+    const at = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : Number.NaN;
+    const text = codexText(payload.content)?.trim();
+    if (!Number.isFinite(at) || text === undefined || text === '' || text.startsWith('<') || text.startsWith('# AGENTS.md')) continue;
+    session.lastAt = Math.max(session.lastAt, at);
+    const cleaned = clean([...text].slice(0, maxTextChars).join(''));
+    if (session.title === null && payload.role === 'user') session.title = [...cleaned.split('\n')[0] ?? ''].slice(0, 60).join('');
+    session.texts.push({ role: payload.role, at, text: cleaned });
+  }
+  if (session !== null && session.texts.length > maxTextsPerSession) session.texts = session.texts.slice(-maxTextsPerSession);
+  return session;
+}
+
+/** The owner's Codex threads under its sessions directory (`YYYY/MM/DD/rollout-*.jsonl`) touched since a time. */
+export function codexSessions(sessionsDir: string): (sinceMs: number) => WorkSession[] {
+  const read = cachedReader((path) => parseCodex(readFileSync(path, 'utf8')));
+  return (sinceMs) => {
+    const found: WorkSession[] = [];
+    const walk = (dir: string, depth: number) => {
+      for (const name of list(dir)) {
+        const path = join(dir, name);
+        if (name.endsWith('.jsonl')) {
+          const session = read(path, sinceMs);
+          if (session !== null) found.push(session);
+        } else if (depth < 3 && /^\d+$/u.test(name)) {
+          walk(path, depth + 1);
+        }
+      }
+    };
+    walk(sessionsDir, 0);
+    return found;
+  };
+}
+
+/** Several sources read as one. */
+export function combineSessions(...sources: ((sinceMs: number) => WorkSession[])[]): (sinceMs: number) => WorkSession[] {
+  return (sinceMs) => sources.flatMap((source) => source(sinceMs));
+}
+
 export interface FoundSession {
+  source: WorkSession['source'];
   id: string;
   title: string | null;
   cwd: string | null;
@@ -155,6 +229,7 @@ export function searchSessions(sessions: readonly WorkSession[], options: { quer
   scored.sort((a, b) => b.score - a.score || b.session.lastAt - a.session.lastAt);
   if (terms.length === 0) scored.sort((a, b) => b.session.lastAt - a.session.lastAt);
   return scored.slice(0, options.limit).map(({ session, matches }) => ({
+    source: session.source,
     id: session.id,
     title: session.title,
     cwd: session.cwd,
@@ -174,7 +249,7 @@ export const workSearchParameters = Type.Object({
 export function workSearchCapability(options: { sessions: (sinceMs: number) => WorkSession[]; now: () => number; maxDays?: number }): Capability<typeof workSearchParameters> {
   return {
     name: 'work.sessions.search',
-    description: '查主人最近在 Claude Code 里做的工作（主人的提问与 Claude 的答复，不含工具输出），按关键词找相关会话与片段。只读。',
+    description: '查主人最近在 Claude Code 与 Codex 桌面端里做的工作（主人的提问与助手的答复，不含工具输出），按关键词找相关会话与片段；结果里的 assistant 与 id 可用于 delegate 接着那个会话干活。只读。',
     parameters: workSearchParameters,
     risk: () => 0,
     targets: (args) => [`work:${args.query.trim() === '' ? '(最近)' : args.query.trim()}`],
@@ -182,11 +257,13 @@ export function workSearchCapability(options: { sessions: (sinceMs: number) => W
       const days = Math.min(args.days, options.maxDays ?? 30);
       const found = searchSessions(options.sessions(options.now() - days * 86_400_000), { query: args.query, limit: args.limit });
       return found.map((session) => ({
+        assistant: session.source,
+        id: session.id,
         title: session.title,
         project: session.cwd === null ? session.id : basename(session.cwd),
         branch: session.branch,
         lastActive: new Date(session.lastAt).toISOString(),
-        matches: session.matches.map((match) => ({ who: match.role === 'user' ? '主人' : 'Claude', at: new Date(match.at).toISOString(), text: match.text })),
+        matches: session.matches.map((match) => ({ who: match.role === 'user' ? '主人' : session.source === 'codex' ? 'Codex' : 'Claude', at: new Date(match.at).toISOString(), text: match.text })),
       }));
     },
   };

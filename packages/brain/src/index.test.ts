@@ -79,6 +79,14 @@ describe('PiBrain router', () => {
   });
 });
 
+describe('PiBrain delegation to an owner session', () => {
+  it('passes the session the brain names', async () => {
+    const { faux, brain } = harness();
+    faux.setResponses([() => fauxAssistantMessage([fauxToolCall('delegate', { worker: 'claude', brief: '接着查断连', session_id: ' 11111111-2222-4333-8444-555555555555 ', summary: 's' })], { stopReason: 'toolUse' })]);
+    expect(await brain.run({ ...input(), canDelegate: true })).toMatchObject({ kind: 'delegate', worker: 'claude', session: '11111111-2222-4333-8444-555555555555' });
+  });
+});
+
 describe('PiBrain local-action judge', () => {
   it('judges with a strict prompt that treats the request as data, and fails without a verdict', async () => {
     const faux = fauxProvider();

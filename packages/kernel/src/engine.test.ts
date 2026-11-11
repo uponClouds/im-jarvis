@@ -9,7 +9,7 @@ import { Engine, isPaused, pause, requestControlCard, resume } from './engine.ts
 import { githubKey } from './github.ts';
 import type { GitHubNotice, GitHubWatch, PullState } from './github.ts';
 import type { HttpProbe } from './waits.ts';
-import type { ConfigEditor, EngineConfig } from './engine.ts';
+import type { ConfigEditor, EngineConfig, EngineDeps } from './engine.ts';
 import { Store } from './store.ts';
 import { FakeChannel, MemoryLearnedPlaybook, emptyHub, fakeSecrets, makeMessage } from './testing.ts';
 import { DeliveryRejectedError } from './types.ts';
@@ -84,7 +84,7 @@ const reply = (draft: string, extra: Partial<Extract<BrainDecision, { kind: 'rep
   ...extra,
 });
 
-function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfig> = {}, workers: Worker[] = [], hub: CapabilityHub = emptyHub, givenStore?: Store, github?: GitHubWatch, http?: HttpProbe) {
+function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfig> = {}, workers: Worker[] = [], hub: CapabilityHub = emptyHub, givenStore?: Store, github?: GitHubWatch, http?: HttpProbe, extra: Partial<EngineDeps> = {}) {
   let clock = 10_000;
   let ids = 0;
   const store = givenStore ?? Store.open(':memory:');
@@ -98,6 +98,7 @@ function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfi
     workers,
     ...(github === undefined ? {} : { github }),
     ...(http === undefined ? {} : { http }),
+    ...extra,
     now: () => clock,
     newId: () => `id${(ids += 1)}`,
     log: { info() {}, warn() {}, error() {} },
@@ -1922,7 +1923,8 @@ describe('Engine with test bots', () => {
 });
 
 class FakeWorker implements Worker {
-  readonly name = 'codex';
+  readonly name: string;
+  constructor(name = 'codex') { this.name = name; }
   readonly description = '读代码排查问题';
   readonly tasks: WorkerTask[] = [];
   #release: (value: { report: string } | Error) => void = () => {};
@@ -2148,6 +2150,86 @@ describe('Engine delegation', () => {
     await choose(second, 1);
     expect(worker.tasks[1]?.environment).toBe('sandbox');
     worker.finish({ report: 'r2' });
+  });
+
+  describe('continuing the owner\'s own sessions', () => {
+    const sessionId = '11111111-2222-4333-8444-555555555555';
+    const sessions = { find: (id: string) => (id === sessionId ? { source: 'claude', cwd: '/work/app' } : id === 'thread-1' ? { source: 'codex', cwd: '/work/app' } : null) };
+    const safe = { safe: true, reason: '只读排查' };
+    const tick = async () => { await new Promise((resolve) => setTimeout(resolve, 0)); };
+
+    it('hands a named Claude session to the Claude worker in the full environment', async () => {
+      const codex = new FakeWorker();
+      const claude = new FakeWorker('claude');
+      const t = setup([delegate({ worker: 'codex', repo: null, session: sessionId })], { fullEnvironment: true, autoLocal: true }, [codex, claude], emptyHub, undefined, undefined, undefined, { workSessions: sessions });
+      t.brain.judgements = [safe];
+      await t.receive('om_1');
+      expect(codex.tasks).toEqual([]);
+      expect(claude.tasks[0]).toMatchObject({ environment: 'full', session: { id: sessionId, cwd: '/work/app' } });
+      expect(t.store.auditLog().find((a) => a.type === 'worker.started')?.data).toMatchObject({ worker: 'claude', session: 'claude' });
+      claude.finish({ report: 'r' });
+    });
+
+    it('continues a Codex thread with Codex', async () => {
+      const codex = new FakeWorker();
+      const t = setup([delegate({ repo: null, session: 'thread-1' })], { fullEnvironment: true, autoLocal: true }, [codex], emptyHub, undefined, undefined, undefined, { workSessions: sessions });
+      t.brain.judgements = [safe];
+      await t.receive('om_1');
+      expect(codex.tasks[0]).toMatchObject({ environment: 'full', session: { id: 'thread-1', cwd: '/work/app' } });
+      codex.finish({ report: 'r' });
+    });
+
+    it('falls back to a fresh Codex run when the session is unknown, the owner says sandbox, or Claude is not set up', async () => {
+      const unknown = new FakeWorker();
+      const a = setup([delegate({ repo: null, session: 'made-up' })], { fullEnvironment: true }, [unknown, new FakeWorker('claude')], emptyHub, undefined, undefined, undefined, { workSessions: sessions });
+      await a.receive('om_1');
+      expect(unknown.tasks[0]).toMatchObject({ environment: 'sandbox' });
+      expect(unknown.tasks[0]?.session ?? null).toBeNull();
+
+      const codex = new FakeWorker();
+      const claude = new FakeWorker('claude');
+      const b = setup([delegate({ repo: null, session: sessionId })], { fullEnvironment: true }, [codex, claude], emptyHub, undefined, undefined, undefined, { workSessions: sessions });
+      await b.receive('om_1');
+      const card = b.channel.cards.findIndex((c) => c.card.title.startsWith('用完整环境运行？'));
+      expect(card).toBeGreaterThanOrEqual(0);
+      const sent = b.channel.cards[card];
+      await b.engine.handle({ type: 'card_action', action: { eventId: 'ev-no', operatorId: owner, cardMessageId: sent?.messageId ?? '', value: sent?.card.buttons[1]?.value ?? {}, formValue: {} } });
+      await tick();
+      expect(claude.tasks).toEqual([]);
+      expect(codex.tasks[0]).toMatchObject({ environment: 'sandbox' });
+      expect(codex.tasks[0]?.session ?? null).toBeNull();
+
+      const only = new FakeWorker();
+      const c = setup([delegate({ repo: null, session: sessionId })], {}, [only], emptyHub, undefined, undefined, undefined, { workSessions: sessions });
+      await c.receive('om_1');
+      expect(only.tasks[0]?.session ?? null).toBeNull();
+      unknown.finish({ report: 'r' });
+      codex.finish({ report: 'r' });
+      only.finish({ report: 'r' });
+    });
+
+    it('asks for the full environment when the brain was refused a repository outside the allowlist', async () => {
+      const hub: CapabilityHub = {
+        session: () => ({ capabilities: [], invoke: async (name) => (name.startsWith('github.') ? { status: 'denied', reason: 'forbidden' } : { status: 'ok', data: [] }) }),
+        executeApproved: async () => ({ status: 'denied', reason: 'x' }),
+      };
+      const codex = new FakeWorker();
+      const t = setup([delegate({ repo: null })], { fullEnvironment: true }, [codex], hub);
+      t.brain.calls = ['github.pr.list'];
+      await t.receive('om_1');
+      expect(t.channel.cards.some((c) => c.card.title.startsWith('用完整环境运行？'))).toBe(true);
+    });
+
+    it('keeps to a daily limit per worker, then uses Codex', async () => {
+      const codex = new FakeWorker();
+      const claude = new FakeWorker('claude');
+      const t = setup([delegate({ repo: null, session: sessionId })], { fullEnvironment: true, autoLocal: true, workerDailyLimits: { claude: 0 } }, [codex, claude], emptyHub, undefined, undefined, undefined, { workSessions: sessions });
+      t.brain.judgements = [safe];
+      await t.receive('om_1');
+      expect(claude.tasks).toEqual([]);
+      expect(codex.tasks).toHaveLength(1);
+      codex.finish({ report: 'r' });
+    });
   });
 
   describe('brain-judged local runs (owner opted in)', () => {

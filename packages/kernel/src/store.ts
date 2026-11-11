@@ -1384,6 +1384,11 @@ export class Store {
     return this.#all('SELECT * FROM worker_runs WHERE task_id = ? ORDER BY created_at ASC', taskId).map(toWorkerRun);
   }
 
+  /** How many runs a worker started since `sinceMs`. */
+  countWorkerRunsSince(worker: string, sinceMs: number): number {
+    return num(this.#get('SELECT COUNT(*) AS n FROM worker_runs WHERE worker = ? AND created_at >= ?', worker, sinceMs) ?? { n: 0 }, 'n');
+  }
+
   /** The latest worker runs, newest first. */
   recentWorkerRuns(limit: number): WorkerRunRecord[] {
     return this.#all('SELECT * FROM worker_runs ORDER BY created_at DESC LIMIT ?', limit).map(toWorkerRun);

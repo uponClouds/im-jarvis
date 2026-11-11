@@ -467,6 +467,9 @@ export class CodexWorker implements Worker {
       } else if (task.repo !== null) {
         cwd = join(base, 'repo');
         if (!existsSync(cwd)) await o.snapshot(task.repo, cwd, task.signal);
+      } else if (task.session?.cwd != null && existsSync(task.session.cwd)) {
+        // Continuing the owner's session: where that conversation worked.
+        cwd = task.session.cwd;
       } else {
         cwd = join(base, 'scratch');
         await mkdir(cwd, { recursive: true });
@@ -480,7 +483,11 @@ export class CodexWorker implements Worker {
         writableRoots,
       });
       const launch = { command: o.codexBinary, args, cwd, env: ownerEnvironment(o.environment ?? process.env) };
-      const thread = { id: saved !== null && saved.repo === task.repo ? saved.threadId : null };
+      // This ticket's own fork if it has one; else the owner's session, forked; else a new thread.
+      const thread: { id: string | null; forkFrom?: string } = {
+        id: saved !== null && saved.repo === task.repo ? saved.threadId : null,
+        ...(task.session == null ? {} : { forkFrom: task.session.id }),
+      };
       const sandboxMode = task.mode === 'fix' ? 'workspace-write' : 'read-only';
       try {
         const output = await this.#turn(launch, buildFullEnvironmentPrompt({ brief: task.brief, repo: task.repo, cwd, mode: task.mode, tools }), tools, task.signal, sandboxMode, thread, {
@@ -639,7 +646,7 @@ export class CodexWorker implements Worker {
     tools: readonly string[],
     signal: AbortSignal,
     sandboxMode: 'read-only' | 'workspace-write',
-    thread: { id: string | null } = { id: null },
+    thread: { id: string | null; forkFrom?: string } = { id: null },
     extra: Partial<AppServerContract> = {},
   ): Promise<Record<string, unknown>> {
     const connect = this.#o.connect ?? ((l) => createNodeAppServerConnection({ command: l.command, args: l.args, cwd: l.cwd, environment: l.env }));
@@ -660,6 +667,7 @@ export class CodexWorker implements Worker {
           this.#o.warn?.('codex.resume_failed', { error: String(error instanceof Error ? error.message : error) });
         }
       }
+      if (threadId === null && thread.forkFrom !== undefined) threadId = await client.forkThread(thread.forkFrom, launch.cwd, timeout);
       threadId ??= await client.startThread(launch.cwd, timeout);
       thread.id = threadId;
       const schema = sandboxMode === 'workspace-write' ? fixSchema : investigateSchema;

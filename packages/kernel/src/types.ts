@@ -262,6 +262,12 @@ export interface WorkerTask {
    * Absent or `sandbox`: the isolated sandbox.
    */
   environment?: 'sandbox' | 'full';
+  /**
+   * One of the owner's own sessions with this worker (from the owner's desktop
+   * app) to continue as a fork, so the run keeps that conversation's context.
+   * Resolved and checked by the kernel; only honoured in the full environment.
+   */
+  session?: { id: string; cwd: string | null } | null;
   /** Asks the owner (a card) whether the worker may go beyond its sandbox; false on refusal or timeout. */
   approve?: (request: WorkerApprovalRequest) => Promise<boolean>;
   capabilities: CapabilitySession;
@@ -361,7 +367,8 @@ export type BrainDecision = (
   | { kind: 'notify_owner'; notice: string; summary: string }
   | { kind: 'ignore'; summary: string }
   /** `fullEnvironment`: ask the owner to let this run use their full environment (M8). */
-  | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string; fullEnvironment?: boolean }
+  /** `session`: one of the owner's own sessions (from `work_sessions_search`) to continue, with that session's assistant. */
+  | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string; fullEnvironment?: boolean; session?: string }
   /** Ask the owner on a card to let this task read another watched conversation, named as the brain knows it. */
   | { kind: 'request_read'; conversation: string; reason: string; summary: string }
 ) & {
@@ -430,7 +437,7 @@ export type OwnerDecision =
   | { kind: 'renew_login'; summary: string }
   /** A message for a watched conversation, sent as the owner only after the owner approves the card. */
   | { kind: 'propose_message'; conversation: string; text: string; summary: string }
-  | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string }
+  | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string; session?: string }
   /** `dueAt`: ISO 8601 with offset, as the brain wrote it; the kernel validates it. */
   | { kind: 'add_follow_up'; what: string; dueAt: string; summary: string }
   | { kind: 'cancel_follow_up'; followUpId: string; summary: string }

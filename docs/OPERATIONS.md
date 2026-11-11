@@ -361,17 +361,30 @@ pnpm jarvis replay docs/replay/sample.yaml               # 再加上大脑决策
 - 可以直接编辑 `playbook.learned.md`：保留 `[n…]` 编号，新加的行以「- 」开头、不用写编号；别删 `jarvis-next` 那行注释（编号不重用靠它）。
 - 规则（定时 / GitHub 触发）不能改手册。
 
-## 让 Jarvis 了解你在 Claude Code 里的工作（可选，默认关）
+## 让 Jarvis 了解你在 Claude Code / Codex 里的工作（可选，默认关）
 
-飞书上的问题常常和你在 Claude Code 里正在做的事有关。打开后，大脑可以按关键词查你的 Claude Code 会话记录，
-弄清你做到哪、定了什么，再决定怎么回：
+飞书上的问题常常和你在 Claude Code 或 Codex 桌面端里正在做的事有关。
 
-- 打开：面板「配置 → 工作上下文」，或在配置里写 `work_context: { enabled: true }`，重启后生效。
-  `projects_dir` 默认 `~/.claude/projects`（桌面端和命令行的会话都在这里），`days` 限定只看最近几天（默认 14）。
-- 只读你说的话和 Claude 的文字答复；工具调用和输出、思考过程、系统提示、子代理一律不读。像凭据的行替换为
-  「[疑似凭据，已隐藏]」。不需要登录任何东西：只是读本机文件。
-- 同事的事用到了它，回复一律要你审批，auto 模式也不会自动发出。你在 Bot 私聊里问「我最近在忙什么」也能用。
-- 会话记录的格式由 Claude Code 决定，可能随版本变化；读不懂的行会跳过。
+**1. 工作记录搜索**：打开面板「配置 → 工作上下文」的「让大脑查你在 Claude Code 和 Codex 桌面端里的工作记录」
+（或配置 `work_context: { enabled: true }`），重启后生效。
+
+- 读 `~/.claude/projects`（Claude Code）和 `~/.codex/sessions`（Codex，只读你自己的会话，跳过子代理和审查）；
+  `days` 限定只看最近几天（默认 14）。
+- 只读你说的话和助手的文字答复；工具调用和输出、思考过程、系统提示一律不读，像凭据的行替换为「[疑似凭据，已隐藏]」。
+- 同事的事用到了它，回复一律要你审批。
+
+**2. 委派时接着你的会话干活**：大脑要委派时，先查有没有会话聊过这件事：
+
+- 找到 Codex 会话 → 交给 Codex，用 `thread/fork` 分叉一份（临时，不进你的会话列表）接着干；需要 `workers.codex.full_environment: true`。
+- 找到 Claude Code 会话 → 交给 Claude 委派方（面板里打开「启用 Claude 委派方」，并先在终端运行一次 `claude auth login`）。
+  它用 `claude -p --resume … --fork-session --no-session-persistence` 分叉，你的原会话不受影响、不会多出新会话。
+- 找不到 → 照常交给 Codex 新开。
+- 接着你的会话就是在你本机、用你的登录干活：你自己下的任务直接跑；同事的事要你在「用完整环境运行？」卡片上同意
+  （打开「大脑判断无害就放行」后由大脑判断）。你选「在沙箱里」时，不用会话，改由 Codex 在沙箱里新开。
+- Claude 运行时不加载你 `~/.claude` 的设置、钩子和 MCP；跑命令、写目录外文件、联网都走和 Codex 一样的审批（永远问你的清单 →
+  大脑判断 → 卡片）。修复在独立的 git worktree 里改并 commit，不会 push。
+- Claude 每天最多委派 `workers.claude.daily_limit` 次（默认 30），用量计入你的 Claude 订阅；超出后改用 Codex。
+- 大脑查白名单外的仓库被拒后，这件事的委派会自动申请完整环境，不再在沙箱里白跑。
 
 ## 让 Jarvis 读你的另一个会话
 
