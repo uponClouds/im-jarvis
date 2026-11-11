@@ -19,7 +19,7 @@ import { buildContext } from './context.ts';
 import { findConversation } from './conversations.ts';
 import { buildFollowUpCard, formatLocalTime, localNow, parseDueAt, snoozeMs } from './followups.ts';
 import { describeTicketReport, ticketReport } from './tickets.ts';
-import { githubKey, larkConversationOf, noticeLabels, parseGithubKey, pullChangeKinds, pullChanges, pullLinks } from './github.ts';
+import { githubKey, larkConversationOf, matchRepo, noticeLabels, parseGithubKey, pullChangeKinds, pullChanges, pullLinks } from './github.ts';
 import type { GitHubEventKind } from './github.ts';
 import type { GitHubNotice, GitHubWatch, PullState } from './github.ts';
 import { describeWait, normalizeWait } from './waits.ts';
@@ -120,7 +120,7 @@ export interface EngineConfig {
    * beyond its sandbox), except those `alwaysAskLocal` keeps for the owner.
    * Off by default.
    */
-  autoLocal?: boolean;
+  autoLocal?: boolean | readonly string[];
   /**
    * Capabilities that read the owner's private material (e.g. the owner's own
    * work sessions): a colleague task that used one needs the owner's approval
@@ -129,8 +129,8 @@ export interface EngineConfig {
   approvalCapabilities?: readonly string[];
   /** Runs per worker in any 24 hours; past it a session goes unused and Codex runs fresh. */
   workerDailyLimits?: Readonly<Record<string, number>>;
-  /** Brain approvals per day before everything goes back to the owner (default 50). */
-  autoLocalDailyLimit?: number;
+  /** Brain approvals per day (per assistant when a map) before everything goes back to the owner (default 50). */
+  autoLocalDailyLimit?: number | Readonly<Record<string, number>>;
   /** How long a worker's approval request waits for the owner before it counts as refused (default 10 min). */
   workerApprovalTimeoutMs?: number;
   /** How often each open condition wait is checked (default 2 min). */
@@ -1471,7 +1471,7 @@ export class Engine {
       return ticket.topicId === null && chat !== undefined && config.conversations.has(chat) && !declined(chat);
     });
     let candidate: { conversations: string[]; repos: string[]; count: number } | null = null;
-    for (const repo of config.repos) {
+    for (const repo of config.repos.filter((pattern) => !pattern.endsWith('/*'))) {
       const hits = unfiled.filter((ticket) => ticket.title.toLocaleLowerCase().includes(repo.toLocaleLowerCase()));
       if (hits.length < 3) continue;
       candidate = { conversations: [...new Set(hits.map((ticket) => chatOf(ticket) ?? ''))], repos: [repo], count: hits.length };
@@ -2036,7 +2036,7 @@ export class Engine {
     }
     // Only Codex starts fresh: any other worker needs a session to continue.
     if (session === null && worker !== undefined && worker.name !== 'codex') worker = workers.find((candidate) => candidate.name === 'codex') ?? worker;
-    const repo = decision.repo === null ? null : config.repos.find((allowed) => allowed.toLowerCase() === decision.repo?.toLowerCase()) ?? undefined;
+    const repo = decision.repo === null ? null : matchRepo(config.repos, decision.repo) ?? undefined;
     const used = store.workerRuns(task.id).length;
     const refusal = worker === undefined ? `没有名为 ${decision.worker} 的助手`
       : repo === undefined ? `仓库 ${decision.repo ?? ''} 不在白名单内`
@@ -2081,7 +2081,7 @@ export class Engine {
           || store.getSetting(`${repoDeniedKey}${task.id}`) !== null;
         if (fullAllowed && ownerTrusted) environment = 'full';
         else if (fullAllowed && wantsFull) {
-          byBrain = await this.#judgeLocal(task, { ...check, kind: 'environment', command: null, cwd: null, reason: null, detail: null });
+          byBrain = await this.#judgeLocal(task, { ...check, kind: 'environment', command: null, cwd: null, reason: null, detail: null }, worker.name);
           environment = byBrain || await this.#askFullEnvironment(task, label, decision.brief, repo, signal) ? 'full' : 'sandbox';
         }
         let runner = worker;
@@ -2097,7 +2097,7 @@ export class Engine {
         }
         store.audit('worker.environment', task.id, { worker: runner.name, environment, ...(byBrain ? { via: 'brain' } : {}) }, this.#d.now());
         const approve = async (request: WorkerApprovalRequest) => {
-          if (alwaysAskLocal(request) === null && await this.#judgeLocal(task, { ...check, ...request })) {
+          if (alwaysAskLocal(request) === null && await this.#judgeLocal(task, { ...check, ...request }, runner.name)) {
             store.audit('worker.approval', task.id, { kind: request.kind, approved: true, via: 'brain' }, this.#d.now());
             return true;
           }
@@ -2168,15 +2168,19 @@ export class Engine {
    * failure or anything else is false, and the owner decides as before. A task
    * with any such approval needs the owner's approval for its reply.
    */
-  async #judgeLocal(task: TaskRecord, check: Omit<LocalActionCheck, 'signal'> & { signal: AbortSignal }): Promise<boolean> {
+  async #judgeLocal(task: TaskRecord, check: Omit<LocalActionCheck, 'signal'> & { signal: AbortSignal }, workerName = 'codex'): Promise<boolean> {
     const { store, config, brain } = this.#d;
     const judge = brain.judgeLocal;
-    if (config.autoLocal !== true || judge === undefined) return false;
+    const on = config.autoLocal === true || (Array.isArray(config.autoLocal) && config.autoLocal.includes(workerName));
+    if (!on || judge === undefined) return false;
     const now = this.#d.now();
     const day = new Date(now).toISOString().slice(0, 10);
-    const [countedDay, countedRaw] = (store.getSetting(autoLocalCountKey) ?? '').split(':');
+    const countKey = workerName === 'codex' ? autoLocalCountKey : `${autoLocalCountKey}.${workerName}`;
+    const [countedDay, countedRaw] = (store.getSetting(countKey) ?? '').split(':');
     const count = countedDay === day ? Number(countedRaw ?? '0') : 0;
-    if (count >= (config.autoLocalDailyLimit ?? 50)) {
+    const limits = config.autoLocalDailyLimit;
+    const limit = typeof limits === 'number' ? limits : limits?.[workerName] ?? 50;
+    if (count >= limit) {
       store.audit('worker.judge_limit', task.id, { kind: check.kind }, now);
       return false;
     }
@@ -2190,7 +2194,7 @@ export class Engine {
     const safe = verdict.safe === true;
     store.audit('worker.judged', task.id, { kind: check.kind, safe }, this.#d.now());
     if (safe) {
-      store.setSetting(autoLocalCountKey, `${day}:${count + 1}`);
+      store.setSetting(countKey, `${day}:${count + 1}`);
       store.setSetting(`${autoLocalKey}${task.id}`, '1');
     }
     return safe;

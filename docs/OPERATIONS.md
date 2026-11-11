@@ -384,7 +384,17 @@ pnpm jarvis replay docs/replay/sample.yaml               # 再加上大脑决策
 - Claude 运行时不加载你 `~/.claude` 的设置、钩子和 MCP；跑命令、写目录外文件、联网都走和 Codex 一样的审批（永远问你的清单 →
   大脑判断 → 卡片）。修复在独立的 git worktree 里改并 commit，不会 push。
 - Claude 每天最多委派 `workers.claude.daily_limit` 次（默认 30），用量计入你的 Claude 订阅；超出后改用 Codex。
+- Claude 的设置和 Codex 对齐（面板「配置 → Claude」）：模型（空则跟随你 `~/.claude/settings.json` 里的 `model`，再空用默认）、
+  思考强度（low / medium / high / xhigh / max）、超时、每日次数、「大脑判断无害就放行」及其每日上限。两边的「放行」开关各管各的。
+  沙箱相关的设置（域名、包源、Fake IP、owner_trusted）对 Claude 不适用：它不在沙箱里跑，登录也用 CLI 自己的。
+  Codex 也新增了每日次数 `workers.codex.daily_limit`（默认不限）。
 - 大脑查白名单外的仓库被拒后，这件事的委派会自动申请完整环境，不再在沙箱里白跑。
+
+## 看其他会话里的图片
+
+在 Bot 私聊让 Jarvis 看某个群或私聊里的图片时，它先用 `im_conversation_read` 读记录：带图的消息会列出图片引用（如 `img-1a2b3c4d5e`，
+不暴露飞书的图片 key），再用 `im_conversation_image` 一次看一张。只在你自己的任务里可用；需要大脑模型支持看图
+（当前的 deepseek-flash 支持），不支持时它会如实说看不了。
 
 ## 让 Jarvis 读你的另一个会话
 

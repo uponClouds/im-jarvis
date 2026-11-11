@@ -23,7 +23,7 @@ import {
 import { claudeSessions, codexSessions, combineSessions, workSearchCapability } from '@im-jarvis/provider-work';
 import type { WorkSession } from '@im-jarvis/provider-work';
 import { ClaudeWorker } from '@im-jarvis/worker-claude';
-import { imConversationReadCapability, imConversationsCapability, imGrantedReadCapability, imHistoryCapability } from '@im-jarvis/provider-im';
+import { imConversationImageCapability, imConversationReadCapability, imConversationsCapability, imGrantedReadCapability, imHistoryCapability } from '@im-jarvis/provider-im';
 import { codexEgressHosts, probeWorkerPath } from '@im-jarvis/sandbox';
 import { codexModelSettings, CodexLogin, CodexWorker } from '@im-jarvis/worker-codex';
 import type { JarvisConfig } from './config.ts';
@@ -57,7 +57,7 @@ export function findExecutable(command: string, env: NodeJS.ProcessEnv = process
 }
 
 /** Owner tasks (private chat with the bot) read across watched conversations; colleague tasks never get these. */
-const ownerReadCapabilities = ['im.conversations.list', 'im.conversation.read', 'jarvis.status'];
+const ownerReadCapabilities = ['im.conversations.list', 'im.conversation.read', 'im.conversation.image', 'jarvis.status'];
 
 export function ownerGrant(config: JarvisConfig): string[] {
   return [...ownerReadCapabilities, ...(config.github.repos.length > 0 ? githubReadCapabilities : []), ...workGrant(config)];
@@ -88,11 +88,13 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     concurrency: 2,
     loopBreaker: { maxReplies: 4, windowMs: 10 * 60_000, pauseMs: 30 * 60_000 },
     workerGrants: { codex: config.github.repos.length > 0 ? githubReadCapabilities : [], claude: config.github.repos.length > 0 ? githubReadCapabilities : [] },
-    ...(config.claude.enabled ? { workerDailyLimits: { claude: config.claude.dailyLimit } } : {}),
+    workerDailyLimits: { ...(config.codex.dailyLimit === null ? {} : { codex: config.codex.dailyLimit }), ...(config.claude.enabled ? { claude: config.claude.dailyLimit } : {}) },
     repos: config.github.repos,
     ...(config.github.watchMs > 0 ? { githubPollMs: config.github.watchMs } : {}),
     ...(config.codex.enabled && config.codex.fullEnvironment ? { fullEnvironment: true } : {}),
-    ...(config.codex.enabled && config.codex.autoApprove ? { autoLocal: true, autoLocalDailyLimit: config.codex.autoApproveDailyLimit } : {}),
+    // Per assistant: the brain approves harmless local actions only where the owner switched it on.
+    autoLocal: [...(config.codex.enabled && config.codex.autoApprove ? ['codex'] : []), ...(config.claude.enabled && config.claude.autoApprove ? ['claude'] : [])],
+    autoLocalDailyLimit: { codex: config.codex.autoApproveDailyLimit, claude: config.claude.autoApproveDailyLimit },
     probeIntervalMs: config.probes.intervalMs,
     probeUrls: config.probes.httpUrls,
     maxDelegations: 2,
@@ -142,6 +144,12 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
       ownerId: config.owner.openId,
       now,
     })),
+    ...(components.channel.downloadImage === undefined ? [] : [eraseCapability(imConversationImageCapability({
+      conversations: directory,
+      source: (conversationId, sinceMs, limit) => store.recentMessages(conversationId, sinceMs, limit),
+      now,
+      download: async (input) => await (components.channel.downloadImage?.(input) ?? Promise.reject(new Error('no image download'))),
+    }))]),
     // Granted by the kernel only to a task the owner allowed on a card, and only for those conversations.
     eraseCapability(imGrantedReadCapability({
       conversations: directory,
@@ -267,6 +275,16 @@ export function createClaudeWorker(config: JarvisConfig, hub: { port: number; se
     timeoutMs: config.claude.timeoutMs,
     hub: { port: hub.port, register: (session) => hub.server.register(session) },
     ...(config.claude.model === null ? {} : { model: config.claude.model }),
+    ...(config.claude.reasoningEffort === null ? {} : { reasoningEffort: config.claude.reasoningEffort }),
+    // Jarvis loads none of the owner's settings, so the owner's chosen model is read here (that key only).
+    localModel: () => {
+      try {
+        const settings = JSON.parse(readFileSync(join(process.env.HOME ?? homedir(), '.claude', 'settings.json'), 'utf8')) as { model?: unknown };
+        return typeof settings.model === 'string' ? settings.model : undefined;
+      } catch {
+        return undefined;
+      }
+    },
     ...(workdirRoot === undefined ? {} : { workdirRoot }),
   });
 }

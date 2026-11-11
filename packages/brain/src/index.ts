@@ -421,7 +421,7 @@ export class PiBrain implements Brain {
           ...(args.session_id === undefined || args.session_id.trim() === '' ? {} : { session: args.session_id.trim() }),
         }))]
         : []),
-      ...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities)),
+      ...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities, this.#canSeeImages)),
     ];
 
     const canSee = this.#canSeeImages;
@@ -496,7 +496,7 @@ export class PiBrain implements Brain {
       tool('edit_playbook', (args) => decide({ kind: 'edit_playbook', edits: playbookEdits(args.edits), summary: args.summary })),
       tool('ignore', (args) => decide({ kind: 'ignore', summary: args.summary })),
     ].filter((candidate) => input.rule === undefined || ruleTools.has(candidate.name));
-    tools.push(...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities)));
+    tools.push(...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities, this.#canSeeImages)));
     const canSee = this.#canSeeImages;
     await this.#runAgent(input.taskId, ownerSystemPrompt(input.owner, this.#options.ownerProfile ?? ''), `${ownerUserPrompt(input)}${imagesNote(input.images, canSee)}`, tools, input.signal, () => decision !== null, canSee ? input.images ?? [] : []);
     if (decision === null) throw new Error('brain made no decision');
@@ -571,7 +571,8 @@ export class PiBrain implements Brain {
   }
 }
 
-function capabilityTool(descriptor: CapabilityDescriptor, session: CapabilitySession): AgentTool {
+/** A capability's result: an `$image` goes to the model as an image (when it can see), the rest as JSON text. */
+function capabilityTool(descriptor: CapabilityDescriptor, session: CapabilitySession, canSee = false): AgentTool {
   return {
     name: capabilityToolName(descriptor.name),
     label: descriptor.name,
@@ -581,6 +582,13 @@ function capabilityTool(descriptor: CapabilityDescriptor, session: CapabilitySes
       // The hub enforces grant, schema, risk and audit; the brain only relays.
       const result = await session.invoke(descriptor.name, params);
       if (result.status !== 'ok') throw new Error(`${result.status}: ${result.reason}`);
+      const data = result.data as { $image?: { mimeType?: unknown; data?: unknown } } | null;
+      const image = typeof data === 'object' && data !== null ? data.$image : undefined;
+      if (image !== undefined && typeof image.mimeType === 'string' && typeof image.data === 'string') {
+        const rest = Object.fromEntries(Object.entries(data as Record<string, unknown>).filter(([key]) => key !== '$image'));
+        if (!canSee) return text(`当前模型看不了图片，只能告诉主人图片的来源：${JSON.stringify(rest)}`);
+        return { content: [{ type: 'image', data: image.data, mimeType: image.mimeType }, { type: 'text', text: JSON.stringify(rest) }], details: undefined };
+      }
       return text(JSON.stringify(result.data));
     },
   };

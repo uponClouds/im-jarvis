@@ -114,8 +114,18 @@ conversations:
     expect(() => parseConfig(`${minimal}\nwork_context: { projects_dir: relative }\n`)).toThrow(/work_context.projects_dir/u);
   });
 
+  it('accepts a whole organization as owner/* in the repository allowlist', () => {
+    const parsed = parseConfig(`${minimal}\ngithub: { repos: [example-org/*], auto_draft_repos: [example-org/app] }\nworkers: { codex: { owner_trusted: { local_repos: { example-org/app: /srv/app } } } }\n`);
+    expect(parsed.github.repos).toEqual(['example-org/*']);
+    expect(() => parseConfig(`${minimal}\ngithub: { repos: ['*/*'] }\n`)).toThrow(/github.repos/u);
+  });
+
   it('keeps the Claude worker off unless enabled', () => {
-    expect(parseConfig(minimal).claude).toEqual({ enabled: false, binary: 'claude', timeoutMs: 20 * 60_000, model: null, dailyLimit: 30 });
+    expect(parseConfig(minimal).claude).toEqual({ enabled: false, binary: 'claude', timeoutMs: 20 * 60_000, model: null, reasoningEffort: null, dailyLimit: 30, autoApprove: false, autoApproveDailyLimit: 50 });
+    expect(parseConfig(`${minimal}\nworkers: { claude: { reasoning_effort: xhigh, auto_approve: true } }\n`).claude).toMatchObject({ reasoningEffort: 'xhigh', autoApprove: true });
+    expect(() => parseConfig(`${minimal}\nworkers: { claude: { reasoning_effort: extreme } }\n`)).toThrow(/workers.claude.reasoning_effort/u);
+    expect(parseConfig(minimal).codex.dailyLimit).toBeNull();
+    expect(parseConfig(`${minimal}\nworkers: { codex: { daily_limit: 10 } }\n`).codex.dailyLimit).toBe(10);
     expect(parseConfig(`${minimal}\nworkers: { claude: { enabled: true, model: opus, daily_limit: 5 } }\n`).claude).toMatchObject({ enabled: true, model: 'opus', dailyLimit: 5 });
     expect(() => parseConfig(`${minimal}\nworkers: { claude: { model: 'a b' } }\n`)).toThrow(/workers.claude.model/u);
   });

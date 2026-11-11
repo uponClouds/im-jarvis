@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { githubKey, larkConversationOf, parseGithubKey, pullChanges, pullLinks } from './github.ts';
+import { githubKey, larkConversationOf, matchRepo, parseGithubKey, pullChanges, pullLinks } from './github.ts';
 import type { PullState } from './github.ts';
 
 const pull = (extra: Partial<PullState> = {}): PullState => ({ state: 'open', title: 't', url: 'u', checks: 'pending', review: 'none', ...extra });
@@ -31,5 +31,18 @@ describe('github helpers', () => {
     expect(pullChanges(pull(), pull({ checks: 'failure', review: 'changes_requested' }))).toEqual(['CI 失败', '评审要求修改']);
     expect(pullChanges(pull({ checks: 'failure' }), pull({ checks: 'success', review: 'approved' }))).toEqual(['CI 恢复通过', '评审通过']);
     expect(pullChanges(pull({ checks: 'pending' }), pull({ checks: 'success' }))).toEqual([]);
+  });
+});
+
+describe('matchRepo', () => {
+  it('matches listed repositories and every repository of an organization given as owner/*', () => {
+    const patterns = ['Example/App', 'example-org/*'];
+    expect(matchRepo(patterns, 'example/app')).toBe('Example/App');
+    expect(matchRepo(patterns, 'Example-Org/voice-service')).toBe('Example-Org/voice-service');
+    expect(matchRepo(patterns, 'example-orgx/voice-service')).toBeNull();
+    expect(matchRepo(patterns, 'other/app')).toBeNull();
+    expect(matchRepo(patterns, 'example-org/*')).toBeNull();
+    expect(matchRepo(patterns, 'example-org/a; rm -rf /')).toBeNull();
+    expect(pullLinks('https://github.com/example-org/voice-service/pull/7', patterns)).toEqual([{ repo: 'example-org/voice-service', number: 7 }]);
   });
 });

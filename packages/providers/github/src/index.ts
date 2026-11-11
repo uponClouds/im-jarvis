@@ -1,4 +1,5 @@
 import { mkdir, readdir } from 'node:fs/promises';
+import { matchRepo, repoPatternRule } from '@im-jarvis/kernel';
 import type { Capability, RiskLevel } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 import type { GhCli } from './gh.ts';
@@ -13,17 +14,18 @@ export class RepoAllowlist {
   readonly #repos: Map<string, string>;
 
   constructor(repos: readonly string[]) {
-    for (const repo of repos) if (!repoPattern.test(repo)) throw new Error(`invalid repository "${repo}"`);
+    for (const repo of repos) if (!repoPatternRule.test(repo) || repo.startsWith('*')) throw new Error(`invalid repository "${repo}"`);
     this.#repos = new Map(repos.map((repo) => [repo.toLowerCase(), repo]));
   }
 
+  /** The entries as configured (`owner/*` stands for every repository of that owner). */
   get list(): string[] {
     return [...this.#repos.values()];
   }
 
-  /** Canonical spelling if allowed, else null. */
+  /** Canonical spelling if allowed (as written under an `owner/*` entry), else null. */
   resolve(repo: string): string | null {
-    return repoPattern.test(repo) ? this.#repos.get(repo.toLowerCase()) ?? null : null;
+    return repoPattern.test(repo) ? matchRepo(this.list, repo) : null;
   }
 }
 

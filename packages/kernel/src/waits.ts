@@ -1,3 +1,4 @@
+import { matchRepo } from './github.ts';
 /**
  * Condition waits (M7): a ticket waits for something outside the chat — a pull
  * request to merge, its CI to finish, a URL to answer 2xx — checked by the
@@ -37,7 +38,7 @@ export function normalizeWait(spec: WaitSpec, repos: readonly string[], urls: re
     return urlAllowed(spec.url, urls) ? { ok: true, spec: { kind: 'http_ok', url: spec.url, hours } } : { ok: false, reason: 'url_not_allowed' };
   }
   if (!Number.isInteger(spec.number) || spec.number <= 0) return { ok: false, reason: 'invalid' };
-  const repo = repos.find((allowed) => allowed.toLowerCase() === spec.repo.toLowerCase());
+  const repo = matchRepo(repos, spec.repo) ?? undefined;
   if (repo === undefined) return { ok: false, reason: 'repo_not_allowed' };
   return { ok: true, spec: { kind: spec.kind, repo, number: spec.number, hours } };
 }

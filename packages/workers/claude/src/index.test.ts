@@ -46,7 +46,7 @@ describe('ClaudeWorker', () => {
   });
   afterEach(() => { rmSync(root, { recursive: true, force: true }); });
 
-  function worker(reply: Record<string, unknown> = { is_error: false, result: '断连是网关空闲超时，已加心跳。' }) {
+  function worker(reply: Record<string, unknown> = { is_error: false, result: '断连是网关空闲超时，已加心跳。' }, extra: Partial<Omit<ConstructorParameters<typeof ClaudeWorker>[0], 'model'>> & { model?: string | null } = {}) {
     const runs: { args: string[]; cwd: string; env: NodeJS.ProcessEnv; transcriptThere: boolean }[] = [];
     const registered: CapabilitySession[] = [];
     const instance = new ClaudeWorker({
@@ -56,7 +56,7 @@ describe('ClaudeWorker', () => {
       projectsDir: projects,
       workdirRoot: join(root, 'workdirs'),
       timeoutMs: 60_000,
-      model: 'test-model',
+      ...(extra.model === null ? {} : { model: extra.model ?? 'test-model' }),
       environment: { HOME: '/Users/example', USER: 'example', LOGNAME: 'example', PATH: '/usr/bin', LANG: 'zh_CN.UTF-8', DEEPSEEK_API_KEY: 'synthetic', GITHUB_TOKEN: 'synthetic' },
       hub: { port: 4001, register: (session) => { registered.push(session); return { key: 'k1', revoke() {} }; } },
       exec: async (_file, args, options) => {
@@ -65,6 +65,7 @@ describe('ClaudeWorker', () => {
       },
       addWorktree: async (_repo, dir) => { mkdirSync(dir, { recursive: true }); },
       repoRoot: async (dir) => dir,
+      ...Object.fromEntries(Object.entries(extra).filter(([key]) => key !== 'model')),
     });
     return { instance, runs, registered };
   }
@@ -88,6 +89,18 @@ describe('ClaudeWorker', () => {
     expect(flag('--permission-prompt-tool')).toBe('mcp__hub__jarvis_permission');
     expect(JSON.parse(flag('--mcp-config') ?? '{}')).toEqual({ mcpServers: { hub: { command: '/bin/node', args: ['/r/mcp-bridge.ts'], env: { JARVIS_HUB_PORT: '4001', JARVIS_HUB_SESSION: 'k1' } } } });
     expect(Object.keys(run?.env ?? {}).sort()).toEqual(['HOME', 'LANG', 'LOGNAME', 'PATH', 'USER']);
+  });
+
+  it('passes the effort, and follows the owner\'s Claude Code model when Jarvis sets none', async () => {
+    const t = worker(undefined, { reasoningEffort: 'high' });
+    await t.instance.run(task());
+    expect(t.runs[0]?.args.slice(t.runs[0].args.indexOf('--effort'), t.runs[0].args.indexOf('--effort') + 2)).toEqual(['--effort', 'high']);
+    const local = worker(undefined, { model: null, localModel: () => 'local-model' });
+    await local.instance.run(task());
+    expect(local.runs[0]?.args.slice(local.runs[0].args.indexOf('--model'), local.runs[0].args.indexOf('--model') + 2)).toEqual(['--model', 'local-model']);
+    const none = worker(undefined, { model: null, localModel: () => 'bad model' });
+    await none.instance.run(task());
+    expect(none.runs[0]?.args).not.toContain('--model');
   });
 
   it('answers permission prompts through the task\'s approval, denying without one', async () => {

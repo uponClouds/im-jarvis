@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { findConversation } from '@im-jarvis/kernel';
 import type { Capability, Message, NamedConversation } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
@@ -12,6 +13,11 @@ const historyParameters = Type.Object(
   { additionalProperties: false },
 );
 
+/** A stable reference to one image of a message; the platform keys never leave the provider. */
+export function imageRef(messageId: string, imageKey: string): string {
+  return `img-${createHash('sha256').update(`${messageId}\u0000${imageKey}`).digest('hex').slice(0, 10)}`;
+}
+
 function toEntries(messages: readonly Message[], ownerId: string, maxChars: number) {
   return messages
     .filter((message) => !message.recalled && message.text !== null)
@@ -20,6 +26,7 @@ function toEntries(messages: readonly Message[], ownerId: string, maxChars: numb
       role: message.senderId === ownerId ? 'owner' : message.senderIsBot ? 'bot' : 'member',
       at: new Date(message.createdAt).toISOString(),
       text: [...(message.text ?? '')].slice(0, maxChars).join(''),
+      ...((message.images ?? []).length === 0 ? {} : { images: (message.images ?? []).map((key) => imageRef(message.id, key)) }),
     }));
 }
 
@@ -131,6 +138,45 @@ export function imGrantedReadCapability(options: {
       if (!found.ok) throw new Error(`主人没有允许这件事读取「${args.conversation.trim()}」`);
       const since = options.now() - args.days * 86_400_000;
       return toEntries(options.source(found.entry.id, since, args.limit), options.ownerId, maxChars);
+    },
+  };
+}
+
+const conversationImageParameters = Type.Object({
+  conversation: Type.String({ minLength: 1, maxLength: 100, description: '会话名称（可写能唯一确定的一部分）' }),
+  image: Type.String({ minLength: 4, maxLength: 20, description: 'im_conversation_read 结果里 images 中的一个引用，例如 img-1a2b3c4d5e' }),
+  days: Type.Integer({ minimum: 1, maximum: 30, default: 7, description: '在最近几天的消息里找这张图' }),
+}, { additionalProperties: false });
+
+/**
+ * `im.conversation.image`: one image of a watched conversation, for the brain
+ * to look at (owner tasks only, like `im.conversation.read`). The result's
+ * `$image` is handed to the model as an image, not as text.
+ */
+export function imConversationImageCapability(options: {
+  conversations: () => ConversationEntry[];
+  source: HistorySource;
+  now: () => number;
+  download: (input: { messageId: string; imageKey: string; signal: AbortSignal }) => Promise<{ mimeType: string; data: string }>;
+}): Capability<typeof conversationImageParameters> {
+  return {
+    name: 'im.conversation.image',
+    description: '查看某个监听会话里的一张图片（先用 im_conversation_read 拿到 images 里的引用）。只读。',
+    parameters: conversationImageParameters,
+    risk: () => 0,
+    targets: (args) => [`conversation:${args.conversation}`],
+    async execute(args, ctx) {
+      const found = findConversation(options.conversations(), args.conversation);
+      if (!found.ok) throw new Error(found.reason);
+      const since = options.now() - args.days * 86_400_000;
+      for (const message of options.source(found.entry.id, since, 500)) {
+        if (message.recalled) continue;
+        const imageKey = (message.images ?? []).find((key) => imageRef(message.id, key) === args.image);
+        if (imageKey === undefined) continue;
+        const image = await options.download({ messageId: message.id, imageKey, signal: ctx.signal });
+        return { $image: image, from: message.senderName ?? '未知成员' };
+      }
+      throw new Error(`找不到图片 ${args.image}：请先用 im_conversation_read 读取，再用结果里的引用`);
     },
   };
 }

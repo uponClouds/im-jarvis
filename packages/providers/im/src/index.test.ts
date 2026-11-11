@@ -1,7 +1,7 @@
 import type { CapabilityContext } from '@im-jarvis/kernel';
 import { makeMessage } from '@im-jarvis/kernel/testing';
 import { describe, expect, it, vi } from 'vitest';
-import { imConversationReadCapability, imConversationsCapability, imGrantedReadCapability, imHistoryCapability } from './index.ts';
+import { imageRef, imConversationImageCapability, imConversationReadCapability, imConversationsCapability, imGrantedReadCapability, imHistoryCapability } from './index.ts';
 
 const ctx: CapabilityContext = { taskId: 't1', conversationId: 'oc_test_dm', caller: 'brain', signal: new AbortController().signal };
 
@@ -70,5 +70,35 @@ describe('im.granted.read', () => {
     await expect(capability().execute({ conversation: '前端', days: 1, limit: 10 }, { ...ctx, readable: ['oc_test_group'] })).rejects.toThrow('没有允许');
     await expect(capability().execute({ conversation: '后端', days: 1, limit: 10 }, ctx)).rejects.toThrow('没有允许');
     await expect(capability().execute({ conversation: '前端', days: 1, limit: 10 }, { ...ctx, readable: ['oc_test_group'] })).rejects.not.toThrow('后端');
+  });
+});
+
+describe('images in another conversation', () => {
+  const directory = () => [{ id: 'oc_test_group', name: '后端测试群', kind: 'group' as const }];
+  const messages = [
+    makeMessage({ id: 'om_img', conversationId: 'oc_test_group', text: '[图片]', images: ['img_key_1', 'img_key_2'], createdAt: 1_000 }),
+    makeMessage({ id: 'om_txt', conversationId: 'oc_test_group', text: '看上面', createdAt: 2_000 }),
+  ];
+  const source = vi.fn(() => messages);
+
+  it('lists each message\'s images by a reference, never the platform keys', async () => {
+    const read = imConversationReadCapability({ conversations: directory, source, ownerId: 'ou_test_owner', now: () => 86_400_000 });
+    const result = await read.execute({ conversation: '后端', days: 1, limit: 10 }, ctx) as { images?: string[] }[];
+    expect(result[0]?.images).toEqual([imageRef('om_img', 'img_key_1'), imageRef('om_img', 'img_key_2')]);
+    expect(result[1]?.images).toBeUndefined();
+    expect(JSON.stringify(result)).not.toContain('img_key');
+  });
+
+  it('downloads one referenced image for the brain to look at', async () => {
+    const downloads: unknown[] = [];
+    const view = imConversationImageCapability({
+      conversations: directory, source, now: () => 86_400_000,
+      download: async (input) => { downloads.push(input); return { mimeType: 'image/png', data: 'aGVsbG8=' }; },
+    });
+    expect(view.name).toBe('im.conversation.image');
+    const result = await view.execute({ conversation: '后端', image: imageRef('om_img', 'img_key_2'), days: 7 }, ctx);
+    expect(result).toEqual({ $image: { mimeType: 'image/png', data: 'aGVsbG8=' }, from: '同事甲' });
+    expect(downloads).toEqual([expect.objectContaining({ messageId: 'om_img', imageKey: 'img_key_2' })]);
+    await expect(view.execute({ conversation: '后端', image: 'img-0000000000', days: 7 }, ctx)).rejects.toThrow(/找不到/u);
   });
 });

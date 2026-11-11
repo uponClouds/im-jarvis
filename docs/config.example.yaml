@@ -80,6 +80,7 @@ workers:
     # reasoning_effort: high         # 思考强度，例如 low / medium / high；不写同样跟随本机客户端
     # auto_approve: false            # 设为 true：大脑判断无害就放行完整环境与 Codex 越界请求（修改 R4，见 OPERATIONS.md）
     # auto_approve_daily_limit: 50   # 每天最多放行次数，超过后照旧问你
+    # daily_limit: 100               # 每天最多委派次数（不写为不限）
     allow_fake_ip: false           # 系统代理使用 fake-IP（198.18.0.0/15）时设为 true
     package_registries: [registry.npmjs.org]   # 修复模式下沙箱可访问的包源
     # 仅你在 Bot 私聊里下达的委派可用，仍在沙箱内、家目录与凭据仍不可读；默认全空。
@@ -95,6 +96,7 @@ workers:
 
 # GitHub（经 gh CLI，先运行 gh auth login）。只允许操作这里列出的仓库。
 github:
+  # repos 可以写 owner/repo，也可以写 owner/*（这个组织或用户下的全部仓库）
   repos: []                        # 例如 [example-org/example-app]
   auto_draft_repos: []             # 确认 Draft PR 不跑带 secrets 的 CI 的仓库：无审查标记时自动开 Draft PR
   watch_minutes: 0                 # 每隔几分钟看一次 GitHub（只读）：你的通知与工单关注的 PR；0 为关闭，最少 2
@@ -119,6 +121,8 @@ probes:
 # workers:
 #   claude:
 #     enabled: false
-#     # model: opus                  # 不写则用你 Claude Code 的默认
+#     # model: opus                  # 不写则跟随你 ~/.claude/settings.json 的 model，再不写用默认
+#     # reasoning_effort: high       # low / medium / high / xhigh / max
+#     # auto_approve: false          # 大脑判断无害就放行（和 Codex 的同名开关各管各的）
 #     timeout_minutes: 20
 #     daily_limit: 30

@@ -2170,6 +2170,17 @@ describe('Engine delegation', () => {
       claude.finish({ report: 'r' });
     });
 
+    it('lets the brain approve a Claude run when the owner switched it on for Claude only', async () => {
+      const claude = new FakeWorker('claude');
+      const t = setup([delegate({ repo: null, session: sessionId })], { autoLocal: ['claude'], autoLocalDailyLimit: { claude: 5 } }, [new FakeWorker(), claude], emptyHub, undefined, undefined, undefined, { workSessions: sessions });
+      t.brain.judgements = [safe];
+      await t.receive('om_1');
+      expect(claude.tasks[0]).toMatchObject({ environment: 'full' });
+      expect(t.channel.cards.some((c) => c.card.title.startsWith('用完整环境运行？'))).toBe(false);
+      expect(t.store.getSetting('worker.auto_local_count.claude')).toMatch(/:1$/u);
+      claude.finish({ report: 'r' });
+    });
+
     it('continues a Codex thread with Codex', async () => {
       const codex = new FakeWorker();
       const t = setup([delegate({ repo: null, session: 'thread-1' })], { fullEnvironment: true, autoLocal: true }, [codex], emptyHub, undefined, undefined, undefined, { workSessions: sessions });
@@ -2280,6 +2291,18 @@ describe('Engine delegation', () => {
       await tick();
       expect(t.channel.cards.filter((c) => c.card.title.startsWith('Codex 想要执行命令'))).toHaveLength(2);
       expect(t.store.auditLog().filter((a) => a.type === 'worker.approval').map((a) => a.data)).toEqual([{ kind: 'command', approved: true, via: 'brain' }]);
+      worker.finish({ report: 'r' });
+    });
+
+    it('judges only for the assistants the owner switched it on for', async () => {
+      const worker = new FakeWorker();
+      const t = setup([delegate()], { autoLocal: ['claude'] }, [worker]);
+      t.brain.judgements = [safe];
+      await t.receive('om_1');
+      void worker.tasks[0]?.approve?.({ kind: 'command', command: 'git log -5', cwd: null, reason: null, detail: null });
+      await tick();
+      expect(t.brain.judgeInputs).toEqual([]);
+      expect(t.channel.cards.some((c) => c.card.title.startsWith('Codex 想要执行命令'))).toBe(true);
       worker.finish({ report: 'r' });
     });
 

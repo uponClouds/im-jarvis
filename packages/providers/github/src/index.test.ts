@@ -28,6 +28,14 @@ describe('RepoAllowlist', () => {
     expect(repos.resolve('example/app; rm -rf /')).toBeNull();
     expect(() => new RepoAllowlist(['not a repo'])).toThrow();
   });
+
+  it('allows every repository of an organization written as owner/*', () => {
+    const repos = new RepoAllowlist(['example-org/*']);
+    expect(repos.resolve('Example-Org/voice-service')).toBe('Example-Org/voice-service');
+    expect(repos.resolve('other/voice-service')).toBeNull();
+    expect(repos.list).toEqual(['example-org/*']);
+    expect(() => new RepoAllowlist(['*/*'])).toThrow();
+  });
 });
 
 describe('github.issue.read', () => {

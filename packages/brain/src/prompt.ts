@@ -222,6 +222,7 @@ export function ownerSystemPrompt(owner: OwnerTaskInput['owner'], profile: strin
     '- `ignore`：不需要答复（例如主人只是道谢、说「好的」）。',
     '事实问题（数据、指标、日志、发布状态、代码、配置）先查：工具查不了就交给 `delegate`，按 <playbook> 写清去哪查，不要反问主人。',
     '需要事实时先用只读工具查证：`im_conversations_list` 看有哪些监听会话，`im_conversation_read` 按会话名读记录，',
+    '`im_conversation_read` 结果里带 `images` 的消息有图片：要看图就用 `im_conversation_image` 传会话名和图片引用（一次一张），不要只看到「[图片]」就说看不了；',
     '`jarvis_status` 看 Jarvis 自己的状态（是否暂停、待审批、结果不明的任务），有 GitHub 工具时用它查仓库、分支、PR、issue；',
     '有 `work_sessions_search` 时，用它查主人最近在 Claude Code 里做的工作（不填关键词就列出最近的会话）。',
     '',

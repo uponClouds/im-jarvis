@@ -1,3 +1,4 @@
+import { matchRepo } from './github.ts';
 import type { GitHubEventKind } from './github.ts';
 import { githubEventLabels } from './github.ts';
 import type { OwnerDecision } from './types.ts';
@@ -39,8 +40,8 @@ export function normalizeTrigger(trigger: RuleTrigger, repos: readonly string[],
       const events = [...new Set(trigger.events.filter((event) => event in githubEventLabels))];
       if (events.length === 0) return { ok: false, reason: '没有可用的 GitHub 事件' };
       if (trigger.repo === null || trigger.repo.trim() === '') return { ok: true, trigger: { kind: 'github', events, repo: null } };
-      const repo = repos.find((allowed) => allowed.toLowerCase() === trigger.repo?.trim().toLowerCase());
-      return repo === undefined ? { ok: false, reason: `仓库 ${trigger.repo} 不在 github.repos 白名单里` } : { ok: true, trigger: { kind: 'github', events, repo } };
+      const repo = matchRepo(repos, trigger.repo ?? '');
+      return repo === null ? { ok: false, reason: `仓库 ${trigger.repo} 不在 github.repos 白名单里` } : { ok: true, trigger: { kind: 'github', events, repo } };
     }
     case 'daily': {
       const match = /^([01]?[0-9]|2[0-3]):([0-5][0-9])$/u.exec(trigger.at.trim());

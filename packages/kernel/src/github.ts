@@ -48,11 +48,34 @@ export function parseGithubKey(key: string): { repo: string; number: number } | 
 }
 
 /** Pull request links in a message, for allowlisted repositories only (canonical spelling). */
+const repoName = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/u;
+/** An allowlist entry: `owner/repo`, or `owner/*` for every repository of an owner. */
+export const repoPatternRule = /^[A-Za-z0-9_.-]{1,100}\/(?:[A-Za-z0-9_.-]{1,100}|\*)$/u;
+
+/**
+ * The allowlisted spelling of `repo`, or null: a listed repository matches
+ * case-insensitively (its listed spelling is kept); under an `owner/*` entry
+ * any well-formed repository of that owner matches as written.
+ */
+export function matchRepo(patterns: readonly string[], repo: string): string | null {
+  const name = repo.trim();
+  if (!repoName.test(name)) return null;
+  const lower = name.toLowerCase();
+  for (const pattern of patterns) {
+    if (pattern.endsWith('/*')) {
+      if (lower.startsWith(`${pattern.slice(0, -1).toLowerCase()}`) && !lower.slice(pattern.length - 1).includes('/')) return name;
+    } else if (pattern.toLowerCase() === lower) {
+      return pattern;
+    }
+  }
+  return null;
+}
+
 export function pullLinks(text: string, repos: readonly string[]): { repo: string; number: number }[] {
   const found = new Map<string, { repo: string; number: number }>();
   for (const match of text.matchAll(/github\.com\/([A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100})\/pull\/([1-9][0-9]{0,9})/gu)) {
-    const repo = repos.find((allowed) => allowed.toLowerCase() === (match[1] ?? '').toLowerCase());
-    if (repo === undefined) continue;
+    const repo = matchRepo(repos, match[1] ?? '');
+    if (repo === null) continue;
     const number = Number(match[2]);
     found.set(githubKey(repo, number), { repo, number });
   }

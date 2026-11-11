@@ -42,8 +42,12 @@ export interface ClaudeWorkerOptions {
   /** Per-ticket worktrees for fixes; a temporary directory when absent. */
   workdirRoot?: string;
   timeoutMs: number;
-  /** Unset: the owner's Claude Code default. */
+  /** Unset: `localModel` (the owner's own Claude Code setting), else the CLI's default. */
   model?: string;
+  /** `--effort`: low, medium, high, xhigh or max; unset is the CLI's default. */
+  reasoningEffort?: string;
+  /** The model the owner's own Claude Code uses, read at each run (only that key). */
+  localModel?: () => string | undefined;
   /** The owner's environment; only login-related variables are passed on. */
   environment?: NodeJS.ProcessEnv;
   hub: { port: number; register(session: CapabilitySession): { key: string; revoke(): void } };
@@ -57,6 +61,8 @@ export function projectFolder(dir: string): string {
   return dir.replace(/[^A-Za-z0-9]/gu, '-');
 }
 
+const modelPattern = /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,99}$/u;
+const effortPattern = /^(?:low|medium|high|xhigh|max)$/u;
 const sessionIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const readTools = new Set(['Read', 'Glob', 'Grep', 'LS', 'NotebookRead', 'TodoWrite']);
 const writeTools = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
@@ -183,6 +189,11 @@ export class ClaudeWorker implements Worker {
     };
     const registration = o.hub.register(gate);
     try {
+      let local: string | undefined;
+      try {
+        local = o.localModel?.();
+      } catch { /* unreadable: the CLI's default */ }
+      const model = o.model ?? (local !== undefined && modelPattern.test(local) ? local : undefined);
       const mcp = { mcpServers: { hub: { command: o.nodeBinary ?? process.execPath, args: [o.bridgeScript], env: { JARVIS_HUB_PORT: String(o.hub.port), JARVIS_HUB_SESSION: registration.key } } } };
       const args = [
         '-p', prompt(task),
@@ -191,7 +202,8 @@ export class ClaudeWorker implements Worker {
         '--setting-sources', '',
         '--permission-mode', 'manual', '--permission-prompts', 'host', '--permission-prompt-tool', 'mcp__hub__jarvis_permission',
         '--mcp-config', JSON.stringify(mcp), '--strict-mcp-config',
-        ...(o.model === undefined ? [] : ['--model', o.model]),
+        ...(model === undefined ? [] : ['--model', model]),
+        ...(o.reasoningEffort === undefined || !effortPattern.test(o.reasoningEffort) ? [] : ['--effort', o.reasoningEffort]),
       ];
       const source = o.environment ?? process.env;
       const env: NodeJS.ProcessEnv = {};

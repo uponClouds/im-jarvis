@@ -1,7 +1,7 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'yaml';
-import { WatchedConversations } from '@im-jarvis/kernel';
+import { matchRepo, WatchedConversations } from '@im-jarvis/kernel';
 import type { AllP2pRule, Mode, WatchedConversation } from '@im-jarvis/kernel';
 
 export interface JarvisConfig {
@@ -56,6 +56,8 @@ export interface JarvisConfig {
      */
     autoApprove: boolean;
     autoApproveDailyLimit: number;
+    /** Delegations per 24 hours; null is unlimited. */
+    dailyLimit: number | null;
   };
   /**
    * The owner's Claude Code sessions as read-only context for the brain
@@ -67,7 +69,11 @@ export interface JarvisConfig {
    * Claude Code as a worker continuing the owner's own sessions (R5 exception,
    * like Codex's full environment). Off by default; needs work_context to find sessions.
    */
-  claude: { enabled: boolean; binary: string; timeoutMs: number; model: string | null; dailyLimit: number };
+  claude: {
+    enabled: boolean; binary: string; timeoutMs: number; model: string | null; reasoningEffort: string | null; dailyLimit: number;
+    /** Like Codex's: the brain may approve this assistant's harmless local actions (R4 as amended). */
+    autoApprove: boolean; autoApproveDailyLimit: number;
+  };
   /** `watchMs`: how often GitHub is polled as a source (M7); 0 is off. */
   github: { ghPath: string; repos: string[]; autoDraftRepos: string[]; watchMs: number };
 }
@@ -253,6 +259,8 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
   const claudeWorker = r.section(r.section(raw, 'workers'), 'claude');
   const claudeModel = claudeWorker.model;
   if (claudeModel !== undefined && (typeof claudeModel !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,99}$/u.test(claudeModel))) r.errors.push('workers.claude.model 必须是模型名');
+  const claudeEffort = claudeWorker.reasoning_effort;
+  if (claudeEffort !== undefined && (typeof claudeEffort !== 'string' || !/^(?:low|medium|high|xhigh|max)$/u.test(claudeEffort))) r.errors.push('workers.claude.reasoning_effort 只能是 low、medium、high、xhigh、max');
   const log = r.section(raw, 'log');
   const logDir = log.dir;
   if (logDir !== undefined && (typeof logDir !== 'string' || !logDir.startsWith('/'))) r.errors.push('log.dir 必须是绝对路径');
@@ -377,6 +385,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       fullEnvironment: r.boolean(codex, 'full_environment', 'workers.codex.full_environment', false),
       autoApprove: r.boolean(codex, 'auto_approve', 'workers.codex.auto_approve', false),
       autoApproveDailyLimit: r.number(codex, 'auto_approve_daily_limit', 'workers.codex.auto_approve_daily_limit', 50, 1, 500),
+      dailyLimit: codex.daily_limit === undefined ? null : r.number(codex, 'daily_limit', 'workers.codex.daily_limit', 50, 1, 1000),
       packageRegistries: codex.package_registries === undefined
         ? ['registry.npmjs.org']
         : stringList(codex.package_registries, 'workers.codex.package_registries', /^[a-z0-9.-]+\.[a-z]{2,}$/u, '域名'),
@@ -386,7 +395,10 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       binary: r.string(claudeWorker, 'binary', 'workers.claude.binary', 'claude'),
       timeoutMs: r.number(claudeWorker, 'timeout_minutes', 'workers.claude.timeout_minutes', 20, 1, 120) * minute,
       model: typeof claudeModel === 'string' ? claudeModel : null,
+      reasoningEffort: typeof claudeEffort === 'string' && /^(?:low|medium|high|xhigh|max)$/u.test(claudeEffort) ? claudeEffort : null,
       dailyLimit: r.number(claudeWorker, 'daily_limit', 'workers.claude.daily_limit', 30, 1, 500),
+      autoApprove: r.boolean(claudeWorker, 'auto_approve', 'workers.claude.auto_approve', false),
+      autoApproveDailyLimit: r.number(claudeWorker, 'auto_approve_daily_limit', 'workers.claude.auto_approve_daily_limit', 50, 1, 500),
     },
     workContext: {
       enabled: r.boolean(work, 'enabled', 'work_context.enabled', false),
@@ -396,19 +408,19 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
     },
     github: {
       ghPath: r.string(github, 'gh_path', 'github.gh_path', 'gh'),
-      repos: stringList(github.repos, 'github.repos', /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/u, ' owner/repo '),
+      repos: stringList(github.repos, 'github.repos', /^[A-Za-z0-9_.-]{1,100}\/(?:[A-Za-z0-9_.-]{1,100}|\*)$/u, ' owner/repo 或 owner/* '),
       autoDraftRepos: stringList(github.auto_draft_repos, 'github.auto_draft_repos', /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/u, ' owner/repo '),
       watchMs: r.number(github, 'watch_minutes', 'github.watch_minutes', 0, 0, 24 * 60) * minute,
     },
   };
-  const known = new Set(config.github.repos.map((repo) => repo.toLowerCase()));
+  const known = { has: (repo: string) => matchRepo(config.github.repos, repo) !== null };
   for (const repo of Object.keys(config.codex.ownerTrusted.localRepos)) {
-    if (!known.has(repo.toLowerCase())) r.errors.push(`workers.codex.owner_trusted.local_repos 中的 ${repo} 不在 github.repos 里`);
+    if (!known.has(repo)) r.errors.push(`workers.codex.owner_trusted.local_repos 中的 ${repo} 不在 github.repos 里`);
   }
   if (config.github.watchMs > 0 && config.github.watchMs < 2 * minute) r.errors.push('github.watch_minutes 至少为 2（0 表示不监视）');
   if (config.github.watchMs > 0 && config.github.repos.length === 0) r.errors.push('github.watch_minutes 需要先在 github.repos 里列出仓库');
   for (const repo of config.github.autoDraftRepos) {
-    if (!known.has(repo.toLowerCase())) r.errors.push(`github.auto_draft_repos 中的 ${repo} 不在 github.repos 里`);
+    if (!known.has(repo)) r.errors.push(`github.auto_draft_repos 中的 ${repo} 不在 github.repos 里`);
   }
   if (r.errors.length > 0) throw new ConfigError(`配置有误：\n- ${r.errors.join('\n- ')}`);
   return config;

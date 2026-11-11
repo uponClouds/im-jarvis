@@ -2,6 +2,7 @@ import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxToolCal
 import type { BrainInput, CapabilitySession, OwnerTaskInput } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 import { describe, expect, it, vi } from 'vitest';
+import type { PiBrainOptions } from './index.ts';
 import { PiBrain, resolveModel, toolName } from './index.ts';
 
 function harness() {
@@ -84,6 +85,38 @@ describe('PiBrain delegation to an owner session', () => {
     const { faux, brain } = harness();
     faux.setResponses([() => fauxAssistantMessage([fauxToolCall('delegate', { worker: 'claude', brief: '接着查断连', session_id: ' 11111111-2222-4333-8444-555555555555 ', summary: 's' })], { stopReason: 'toolUse' })]);
     expect(await brain.run({ ...input(), canDelegate: true })).toMatchObject({ kind: 'delegate', worker: 'claude', session: '11111111-2222-4333-8444-555555555555' });
+  });
+});
+
+describe('PiBrain looks at images a tool returns', () => {
+  it('hands an image result to the model as an image, or says it cannot see one', async () => {
+    const session: CapabilitySession = {
+      capabilities: [{ name: 'im.conversation.image', description: '看图', parameters: Type.Object({}) }],
+      invoke: async () => ({ status: 'ok', data: { $image: { mimeType: 'image/png', data: 'aGVsbG8=' }, from: '同事甲' } }),
+    };
+    for (const vision of [true, false]) {
+      const faux = fauxProvider();
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const model = { ...faux.getModel(), input: vision ? ['text', 'image'] : ['text'] } as unknown as PiBrainOptions['model'];
+      const brain = new PiBrain({ model, streamFn: models.streamSimple.bind(models), maxTurns: 3 });
+      let second = '';
+      faux.setResponses([
+        () => fauxAssistantMessage([fauxToolCall('im_conversation_image', {})], { stopReason: 'toolUse' }),
+        (context) => {
+          second = JSON.stringify(context);
+          return fauxAssistantMessage([fauxToolCall('ignore', { summary: 's' })], { stopReason: 'toolUse' });
+        },
+      ]);
+      await brain.run(input(session));
+      if (vision) {
+        expect(second).toContain('"type":"image"');
+        expect(second).toContain('aGVsbG8=');
+      } else {
+        expect(second).not.toContain('aGVsbG8=');
+        expect(second).toContain('看不了图片');
+      }
+    }
   });
 });
 
