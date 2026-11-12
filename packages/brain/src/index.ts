@@ -545,6 +545,10 @@ export class PiBrain implements Brain {
     try {
       if (images.length === 0) await agent.prompt(prompt);
       else await agent.prompt(prompt, images.map((image) => ({ type: 'image' as const, data: image.data, mimeType: image.mimeType })));
+      // A model that ends its turn in prose has not decided: remind it, within the same turn budget.
+      for (let reminder = 0; reminder < 2 && !decided() && turns < maxTurns && !signal.aborted && !timeout.aborted && agent.state.errorMessage === undefined; reminder += 1) {
+        await agent.prompt('你还没有调用决策工具，这一轮还没有结束。请根据已有信息，现在调用且只调用一个决策工具；不要只输出文字。');
+      }
     } finally {
       signal.removeEventListener('abort', stop);
       timeout.removeEventListener('abort', stop);

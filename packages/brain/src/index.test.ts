@@ -617,3 +617,25 @@ describe('PiBrain acting through a worker', () => {
     expect(request).toContain('不要只回一句');
   });
 });
+
+describe('PiBrain when the model answers in prose instead of deciding', () => {
+  it('reminds it to call a decision tool and takes the decision then', async () => {
+    const { faux, brain } = harness();
+    let reminder = '';
+    faux.setResponses([
+      () => fauxAssistantMessage([fauxText('PR 还没合并，等合并后再发版。')], { stopReason: 'stop' }),
+      (context) => {
+        reminder = JSON.stringify(context);
+        return fauxAssistantMessage([fauxToolCall('ignore', { summary: '等 PR 合并' })], { stopReason: 'toolUse' });
+      },
+    ]);
+    expect(await brain.run(input())).toMatchObject({ kind: 'ignore' });
+    expect(reminder).toContain('决策工具');
+  });
+
+  it('still fails when it never decides', async () => {
+    const { faux, brain } = harness();
+    faux.setResponses([1, 2, 3, 4].map(() => () => fauxAssistantMessage([fauxText('嗯。')], { stopReason: 'stop' })));
+    await expect(brain.run(input())).rejects.toThrow(/no decision/u);
+  });
+});
