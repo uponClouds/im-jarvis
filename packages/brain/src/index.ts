@@ -106,10 +106,11 @@ const decisionTools = {
   ignore: Type.Object({ summary, ticket_note: ticketNote, ticket_done: ticketDone, remember, wait_for: waitFor, playbook: playbookSuggestions }, { additionalProperties: false }),
   delegate: Type.Object({
     worker: Type.String({ minLength: 1, maxLength: 64, description: '要委派的助手名称' }),
-    mode: Type.Optional(Type.Union([Type.Literal('investigate'), Type.Literal('fix')], {
-      description: 'investigate：只读排查（默认）；fix：修改代码并开 Draft PR，需指定仓库，仅在对方明确需要修复时使用',
+    mode: Type.Optional(Type.Union([Type.Literal('investigate'), Type.Literal('fix'), Type.Literal('act')], {
+      description: 'investigate：只读排查（默认）；fix：修改代码并开 Draft PR，需指定仓库，仅在对方明确需要修复时使用；'
+        + 'act：去把要求的事办成（打 release、跑发布步骤、操作某个系统等你的工具做不了的事），在主人电脑上以主人身份进行，每一步对外操作都由主人批准',
     })),
-    brief: Type.String({ minLength: 1, maxLength: 4_000, description: '交给助手的任务说明：要查什么、已知线索、希望得到什么结论' }),
+    brief: Type.String({ minLength: 1, maxLength: 4_000, description: '交给助手的任务说明：要查或要做什么、已知线索、希望得到什么结论；act 时写清要办成的结果和具体参数（仓库、版本号、目标分支等）' }),
     repo: Type.Optional(Type.String({ maxLength: 200, description: '需要阅读的仓库（owner/repo，必须在可用列表中）；不需要代码时省略' })),
     session_id: Type.Optional(Type.String({ maxLength: 100, description: 'work_sessions_search 找到的相关会话的 id：接着主人那个会话干活（worker 填结果里的 assistant：claude 或 codex）。没有相关会话就不填' })),
     full_environment: Type.Optional(Type.Boolean({ description: '这件事必须在主人电脑上的完整环境里才能做（本机仓库、本机工具链、登录态）时为 true；会先请主人批准，否则在沙箱里运行' })),

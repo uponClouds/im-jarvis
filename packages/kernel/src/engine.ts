@@ -2056,7 +2056,7 @@ export class Engine {
     store.insertWorkerRun({ id: runId, taskId: task.id, worker: worker.name, repo, brief: decision.brief, createdAt: now });
     store.updateTask(task.id, { state: 'working', outcome: 'delegated' }, now);
     store.audit('worker.started', task.id, { worker: worker.name, mode: decision.mode, repo, brief: decision.brief, ...(session === null ? {} : { session: session.source }) }, now);
-    await this.#notify(`已委派 ${worker.name}${decision.mode === 'fix' ? ' 修复' : ' 排查'} · ${conversation.name}`, [
+    await this.#notify(`已委派 ${worker.name}${decision.mode === 'fix' ? ' 修复' : decision.mode === 'act' ? ' 执行' : ' 排查'} · ${conversation.name}`, [
       { label: `${label.requester} 的请求`, text: label.requestPreview },
       { label: '委派说明', text: decision.brief },
       ...(repo === null ? [] : [{ label: '代码', text: repo }]),
@@ -2068,7 +2068,10 @@ export class Engine {
       { taskId: task.id, conversationId: task.conversationId, caller: 'worker', signal },
       config.workerGrants[worker.name] ?? [],
     );
-    const done = (async () => {
+    // Registered before the run starts: a run that fails before its first await must still be removed.
+    const entry = { controller, done: Promise.resolve() };
+    this.#workerRuns.set(runId, entry);
+    entry.done = (async () => {
       try {
         const ownerTrusted = task.conversationId === store.getSetting(ownerChatKey);
         // The owner's own tasks use the full environment; a colleague's only with the owner's yes on a card.
@@ -2077,12 +2080,17 @@ export class Engine {
         const check = { brief: decision.brief, repo, signal };
         // Continuing an owner session is the owner's environment by nature; otherwise only when full environments are on.
         const fullAllowed = session !== null || config.fullEnvironment === true;
-        const wantsFull = session !== null || ('fullEnvironment' in decision && decision.fullEnvironment === true)
+        // Acting is done as the owner: it needs the full environment, and for a colleague the owner's own yes (R3 as amended).
+        const acting = decision.mode === 'act';
+        const wantsFull = acting || session !== null || ('fullEnvironment' in decision && decision.fullEnvironment === true)
           || store.getSetting(`${repoDeniedKey}${task.id}`) !== null;
         if (fullAllowed && ownerTrusted) environment = 'full';
         else if (fullAllowed && wantsFull) {
-          byBrain = await this.#judgeLocal(task, { ...check, kind: 'environment', command: null, cwd: null, reason: null, detail: null }, worker.name);
-          environment = byBrain || await this.#askFullEnvironment(task, label, decision.brief, repo, signal) ? 'full' : 'sandbox';
+          byBrain = !acting && await this.#judgeLocal(task, { ...check, kind: 'environment', command: null, cwd: null, reason: null, detail: null }, worker.name);
+          environment = byBrain || await this.#askFullEnvironment(task, label, decision.brief, repo, signal, acting) ? 'full' : 'sandbox';
+        }
+        if (acting && environment !== 'full') {
+          throw new Error(fullAllowed ? '主人没有同意以他的身份在完整环境里执行这件事' : '执行需要完整环境，而完整环境没有开启（workers.codex.full_environment）');
         }
         let runner = worker;
         if (environment === 'sandbox' && session !== null) {
@@ -2097,7 +2105,8 @@ export class Engine {
         }
         store.audit('worker.environment', task.id, { worker: runner.name, environment, ...(byBrain ? { via: 'brain' } : {}) }, this.#d.now());
         const approve = async (request: WorkerApprovalRequest) => {
-          if (alwaysAskLocal(request) === null && await this.#judgeLocal(task, { ...check, ...request }, runner.name)) {
+          // While acting, every step beyond the worker's own sandbox is the owner's call; the brain judges only lookups.
+          if (!acting && alwaysAskLocal(request) === null && await this.#judgeLocal(task, { ...check, ...request }, runner.name)) {
             store.audit('worker.approval', task.id, { kind: request.kind, approved: true, via: 'brain' }, this.#d.now());
             return true;
           }
@@ -2136,7 +2145,6 @@ export class Engine {
         this.#workerRuns.delete(runId);
       }
     })();
-    this.#workerRuns.set(runId, { controller, done });
   }
 
   /**
@@ -2284,7 +2292,22 @@ export class Engine {
   }
 
   /** A colleague's delegation asks for the owner's full environment: the owner chooses, the sandbox otherwise. */
-  async #askFullEnvironment(task: TaskRecord, label: ConversationLabel, brief: string, repo: string | null, signal: AbortSignal): Promise<boolean> {
+  async #askFullEnvironment(task: TaskRecord, label: ConversationLabel, brief: string, repo: string | null, signal: AbortSignal, acting = false): Promise<boolean> {
+    if (acting) {
+      return await this.#ownerChoice(task, 'worker.full_environment', 'act', {
+        title: `要以你的身份执行？ · ${label.name}`,
+        sections: [
+          { label: `${label.requester} 的请求`, text: label.requestPreview },
+          { label: '要做的事', text: brief },
+          ...(repo === null ? [] : [{ label: '代码', text: repo }]),
+          { text: '同意后，助手在你的电脑上、用你的登录去办这件事；其中每一步对外操作（推送、发版、调用接口等）都会再发卡片给你确认，大脑不能代批。' },
+        ],
+        yes: '同意执行',
+        no: '不执行',
+        note: '不回复就不执行，Jarvis 会另想办法回复对方。',
+        answered: { yes: '已同意执行', no: '已拒绝执行' },
+      }, signal);
+    }
     return await this.#ownerChoice(task, 'worker.full_environment', 'full', {
       title: `用完整环境运行？ · ${label.name}`,
       sections: [

@@ -603,3 +603,17 @@ describe('resolveModel', () => {
     expect(() => resolveModel('deepseek/does-not-exist')).toThrow(/unknown model/);
   });
 });
+
+describe('PiBrain acting through a worker', () => {
+  it('offers the act mode and tells the brain to delegate what its tools cannot do', async () => {
+    const { faux, brain } = harness();
+    let request = '';
+    faux.setResponses([(context) => {
+      request = JSON.stringify(context);
+      return fauxAssistantMessage([fauxToolCall('delegate', { worker: 'codex', mode: 'act', brief: '给 example/app 打 v1.2.3 的 release', summary: 's' })], { stopReason: 'toolUse' });
+    }]);
+    expect(await brain.run({ ...input(), canDelegate: true })).toMatchObject({ kind: 'delegate', mode: 'act' });
+    expect(request).toContain('act 模式');
+    expect(request).toContain('不要只回一句');
+  });
+});

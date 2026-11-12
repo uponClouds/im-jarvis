@@ -449,6 +449,20 @@ describe('CodexWorker', () => {
       }
     });
 
+    it('acts in a worktree of the local checkout, asking for anything beyond it, and refuses to act in the sandbox', async () => {
+      const kept = mkdtempSync(join(tmpdir(), 'jarvis-kept-'));
+      try {
+        const t = worker({ fullEnvironment, workdirRoot: kept });
+        await t.instance.run({ taskId: 't1', ticketId: 'k9', ownerTrusted: true, environment: 'full', mode: 'act', brief: '打 v1.2.3 的 release', repo: 'example/app', capabilities, signal: new AbortController().signal });
+        expect(t.launches[0]?.cwd).toMatch(/k9\/worktree$/u);
+        expect(t.servers[0]?.sent.find((message) => message.method === 'thread/start')?.params).toMatchObject({ sandbox: 'workspace-write', approvalPolicy: 'on-request' });
+        expect(JSON.stringify(t.servers[0]?.sent.find((message) => message.method === 'turn/start'))).toContain('执行');
+      } finally {
+        rmSync(kept, { recursive: true, force: true });
+      }
+      await expect(worker().instance.run({ taskId: 't2', ownerTrusted: false, mode: 'act', brief: '打 release', repo: 'example/app', capabilities, signal: new AbortController().signal })).rejects.toThrow(/完整环境/u);
+    });
+
     it('never continues an owner\'s thread in the sandbox', async () => {
       const t = worker();
       await t.instance.run({ taskId: 't1', ownerTrusted: false, mode: 'investigate', brief: '查', repo: 'example/app', session: { id: 'thread-owner', cwd: '/x' }, capabilities, signal: new AbortController().signal });

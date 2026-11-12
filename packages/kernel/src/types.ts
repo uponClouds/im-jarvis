@@ -230,7 +230,8 @@ export interface ProposedChange {
   flags: string[];
 }
 
-export type WorkerMode = 'investigate' | 'fix';
+/** `act`: do what was asked (a release, a deploy step) in the owner's full environment; every outward step is the owner's call. */
+export type WorkerMode = 'investigate' | 'fix' | 'act';
 
 /** Something a worker asks to do beyond its sandbox (Codex's own words: untrusted, shown to the owner only). */
 export interface WorkerApprovalRequest {

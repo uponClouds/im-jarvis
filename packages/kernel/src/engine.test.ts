@@ -2152,6 +2152,54 @@ describe('Engine delegation', () => {
     worker.finish({ report: 'r2' });
   });
 
+  describe('acting on the owner\'s behalf', () => {
+    const safe = { safe: true, reason: '看起来无害' };
+    const tick = async () => { await new Promise((resolve) => setTimeout(resolve, 0)); };
+    const act = (extra: Partial<Extract<BrainDecision, { kind: 'delegate' }>> = {}) => delegate({ mode: 'act', brief: '给 example/app 打 v1.2.3 的 release', ...extra });
+
+    it('always asks the owner on a card naming what will be done, never the brain, before acting for a colleague', async () => {
+      const worker = new FakeWorker();
+      const t = setup([act()], { fullEnvironment: true, autoLocal: true }, [worker]);
+      t.brain.judgements = [safe, safe];
+      await t.receive('om_1', { text: '帮忙打个 release' });
+      expect(worker.tasks).toEqual([]);
+      expect(t.brain.judgeInputs).toEqual([]);
+      const index = t.channel.cards.findIndex((c) => c.card.title.startsWith('要以你的身份执行？'));
+      expect(index).toBeGreaterThanOrEqual(0);
+      expect(t.channel.cards[index]?.card.sections).toEqual(expect.arrayContaining([{ label: '要做的事', text: '给 example/app 打 v1.2.3 的 release' }]));
+      const sent = t.channel.cards[index];
+      await t.engine.handle({ type: 'card_action', action: { eventId: 'ev-yes', operatorId: owner, cardMessageId: sent?.messageId ?? '', value: sent?.card.buttons[0]?.value ?? {}, formValue: {} } });
+      await tick();
+      expect(worker.tasks[0]).toMatchObject({ mode: 'act', environment: 'full' });
+      expect(t.channel.cards.some((c) => c.card.title.startsWith('已委派 codex 执行'))).toBe(true);
+
+      void worker.tasks[0]?.approve?.({ kind: 'command', command: 'gh release create v1.2.3 --target main', cwd: '/work/app', reason: '打 release', detail: null });
+      await tick();
+      expect(t.brain.judgeInputs).toEqual([]);
+      expect(t.channel.cards.some((c) => c.card.title.startsWith('Codex 想要执行命令'))).toBe(true);
+      worker.finish({ report: 'r' });
+    });
+
+    it('does not act when the owner says no or full environments are off, and lets the brain think again', async () => {
+      const declined = new FakeWorker();
+      const a = setup([act(), reply('这个需要主人亲自发版，我先转告他')], { fullEnvironment: true }, [declined]);
+      await a.receive('om_1');
+      const sent = a.channel.cards.find((c) => c.card.title.startsWith('要以你的身份执行？'));
+      await a.engine.handle({ type: 'card_action', action: { eventId: 'ev-no', operatorId: owner, cardMessageId: sent?.messageId ?? '', value: sent?.card.buttons[1]?.value ?? {}, formValue: {} } });
+      await a.engine.idle();
+      expect(declined.tasks).toEqual([]);
+      expect(a.brain.inputs[1]?.workerReports[0]?.report).toContain('完整环境');
+
+      const off = new FakeWorker();
+      const b = setup([act(), reply('我转告主人')], {}, [off]);
+      await b.receive('om_1');
+      await b.engine.idle();
+      expect(off.tasks).toEqual([]);
+      expect(b.channel.cards.some((c) => c.card.title.startsWith('要以你的身份执行？'))).toBe(false);
+      expect(b.brain.inputs[1]?.workerReports[0]?.report).toContain('完整环境');
+    });
+  });
+
   describe('continuing the owner\'s own sessions', () => {
     const sessionId = '11111111-2222-4333-8444-555555555555';
     const sessions = { find: (id: string) => (id === sessionId ? { source: 'claude', cwd: '/work/app' } : id === 'thread-1' ? { source: 'codex', cwd: '/work/app' } : null) };

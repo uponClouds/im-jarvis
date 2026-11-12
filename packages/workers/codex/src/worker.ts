@@ -214,12 +214,15 @@ const gitWorktree = async (checkout: string, dir: string, signal: AbortSignal): 
 
 export function buildFullEnvironmentPrompt(input: { brief: string; repo: string | null; cwd: string; mode: WorkerMode; tools: readonly string[] }): string {
   return [
-    `你是 Jarvis 委派的${input.mode === 'fix' ? '修复' : '排查'}助手，运行在主人自己的电脑上，环境与主人平时用的 Codex 相同。`,
+    `你是 Jarvis 委派的${input.mode === 'fix' ? '修复' : input.mode === 'act' ? '执行' : '排查'}助手，运行在主人自己的电脑上，环境与主人平时用的 Codex 相同。`,
     '',
+    ...(input.mode === 'act'
+      ? ['- 这是执行：按任务说明把事情办成（例如打 release、跑发布步骤），以主人的身份。先确认前提（分支、版本号、CI 状态）再动手；每一步对外操作（推送、发版、调用接口）都会逐条请主人批准，被拒绝就停下并在报告里说明，不要换个写法绕过。']
+      : []),
     input.repo === null
-      ? `- 当前目录 ${input.cwd} 是这次任务的临时工作目录。`
-      : input.mode === 'fix'
-        ? `- 当前目录是仓库 ${input.repo} 的一个独立 git worktree（不影响主人正在用的工作区），在这里修改、跑测试；需要时可以建分支、提交。`
+      ? `- 当前目录 ${input.cwd} 是这次任务的工作目录。`
+      : input.mode === 'fix' || input.mode === 'act'
+        ? `- 当前目录是仓库 ${input.repo} 的一个独立 git worktree（不影响主人正在用的工作区），在这里修改、跑命令；需要时可以建分支、提交。`
         : `- 当前目录是主人本机的仓库 ${input.repo}，请只读地调查，不要修改文件。`,
     '- 你在 Codex 自己的沙箱里运行。需要联网、写当前目录以外的文件、推送代码、开 PR 或做其他越界操作时，正常发起请求，Jarvis 会把请求转给主人批准；被拒绝就换个办法或在报告里说明。',
     input.tools.length === 0 ? '- 没有额外的 Jarvis 工具。' : `- 也可以用 ${hubServerName} 工具：${input.tools.join('、')}。`,
@@ -456,7 +459,7 @@ export class CodexWorker implements Worker {
       const writableRoots: string[] = [];
       let cwd: string;
       if (task.repo !== null && checkout !== undefined) {
-        if (task.mode === 'fix') {
+        if (task.mode === 'fix' || task.mode === 'act') {
           cwd = join(base, 'worktree');
           if (!existsSync(cwd)) await (o.addWorktree ?? gitWorktree)(checkout, cwd, task.signal);
           // Commits in a worktree write the checkout's git directory.
@@ -488,7 +491,9 @@ export class CodexWorker implements Worker {
         id: saved !== null && saved.repo === task.repo ? saved.threadId : null,
         ...(task.session == null ? {} : { forkFrom: task.session.id }),
       };
-      const sandboxMode = task.mode === 'fix' ? 'workspace-write' : 'read-only';
+      // Acting writes only where it works on its own copy (a worktree or a scratch directory); the owner's own directories stay read-only.
+      const ownDirectory = cwd.startsWith(base);
+      const sandboxMode = task.mode === 'fix' || (task.mode === 'act' && ownDirectory) ? 'workspace-write' : 'read-only';
       try {
         const output = await this.#turn(launch, buildFullEnvironmentPrompt({ brief: task.brief, repo: task.repo, cwd, mode: task.mode, tools }), tools, task.signal, sandboxMode, thread, {
           strict: false,
@@ -509,6 +514,7 @@ export class CodexWorker implements Worker {
 
   async #run(task: WorkerTask, keptDir: string | null): Promise<{ report: string; change?: ProposedChange }> {
     if (task.environment === 'full') return await this.#runFull(task, keptDir);
+    if (task.mode === 'act') throw new Error('执行只能在完整环境里进行');
     const o = this.#o;
     const fixing = task.mode === 'fix';
     if (fixing && task.repo === null) throw new Error('fix mode needs a repository');

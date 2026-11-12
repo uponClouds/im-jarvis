@@ -25,6 +25,11 @@ describe('permissionFor', () => {
     expect(permissionFor('SomethingNew', {}, cwd, 'investigate')).toMatchObject({ kind: 'permissions' });
   });
 
+  it('asks before any edit while acting, even inside the directory', () => {
+    expect(permissionFor('Edit', { file_path: '/work/app/package.json' }, cwd, 'act')).toMatchObject({ kind: 'file', detail: '/work/app/package.json' });
+    expect(permissionFor('Read', { file_path: '/work/app/package.json' }, cwd, 'act')).toBe('allow');
+  });
+
   it('allows edits inside the worktree only when fixing', () => {
     expect(permissionFor('Edit', { file_path: '/work/app/src/a.ts' }, cwd, 'fix')).toBe('allow');
     expect(permissionFor('Write', { file_path: '/work/app/src/a.ts' }, cwd, 'investigate')).toBe('deny');
