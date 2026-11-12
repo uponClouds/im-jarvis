@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, rmSync } from 'node:fs';
-import { mkdir } from 'node:fs/promises';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdir, readdir, rm } from 'node:fs/promises';
 import { join, relative, resolve, isAbsolute } from 'node:path';
 import type { CapabilityDescriptor, CapabilitySession, ProposedChange, Worker, WorkerApprovalRequest, WorkerTask } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
@@ -148,6 +148,22 @@ export class ClaudeWorker implements Worker {
     this.#o = options;
   }
 
+  /** Drops the kept forks (and fix worktrees) of work items that are over. */
+  async prune(isLive: (ticketId: string) => boolean): Promise<void> {
+    const root = this.#o.workdirRoot;
+    if (root === undefined) return;
+    let entries: string[];
+    try {
+      entries = await readdir(root);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!/^[A-Za-z0-9_-]{1,64}$/u.test(entry) || isLive(entry)) continue;
+      await rm(join(root, entry, 'claude'), { recursive: true, force: true });
+    }
+  }
+
   async run(task: WorkerTask): Promise<{ report: string; change?: ProposedChange }> {
     const o = this.#o;
     if (task.session == null) throw new Error('Claude 只接着主人已有的会话干活，没有指定会话');
@@ -157,6 +173,18 @@ export class ClaudeWorker implements Worker {
     if (ownerCwd === null || !existsSync(ownerCwd)) throw new Error('找不到这个会话的工作目录');
     const transcript = join(o.projectsDir, projectFolder(ownerCwd), `${task.session.id}.jsonl`);
     if (!existsSync(transcript)) throw new Error('找不到这个会话的记录');
+
+    // Per work item (ticket or owner work chain): Claude's own fork is kept here, outside the owner's Claude history.
+    const keep = o.workdirRoot !== undefined && task.ticketId != null && /^[A-Za-z0-9_-]{1,64}$/u.test(task.ticketId) ? join(o.workdirRoot, task.ticketId, 'claude') : null;
+    let saved: { session?: unknown; fork?: unknown } = {};
+    if (keep !== null) {
+      try {
+        saved = JSON.parse(readFileSync(join(keep, 'state.json'), 'utf8')) as typeof saved;
+      } catch { /* first run */ }
+    }
+    const carryOn = keep !== null && saved.session === task.session.id && typeof saved.fork === 'string' && sessionIdPattern.test(saved.fork) && existsSync(join(keep, `${saved.fork}.jsonl`))
+      ? saved.fork
+      : null;
 
     let cwd = ownerCwd;
     let copied: string | null = null;
@@ -173,9 +201,19 @@ export class ClaudeWorker implements Worker {
         mkdirSync(folder, { recursive: true, mode: 0o700 });
         copied = folder;
       }
-      copyFileSync(transcript, join(folder, `${task.session.id}.jsonl`));
-      copied ??= join(folder, `${task.session.id}.jsonl`);
+      if (carryOn === null) {
+        copyFileSync(transcript, join(folder, `${task.session.id}.jsonl`));
+        copied ??= join(folder, `${task.session.id}.jsonl`);
+      }
     }
+    // Claude Code finds a session by its directory: the kept fork goes back there for this run.
+    const folder = join(o.projectsDir, projectFolder(cwd));
+    if (carryOn !== null && keep !== null) {
+      mkdirSync(folder, { recursive: true, mode: 0o700 });
+      copyFileSync(join(keep, `${carryOn}.jsonl`), join(folder, `${carryOn}.jsonl`));
+    }
+    let runSession: string | null = carryOn;
+    let succeeded = false;
 
     const approve = task.approve;
     const gate: CapabilitySession = {
@@ -199,7 +237,10 @@ export class ClaudeWorker implements Worker {
       const mcp = { mcpServers: { hub: { command: o.nodeBinary ?? process.execPath, args: [o.bridgeScript], env: { JARVIS_HUB_PORT: String(o.hub.port), JARVIS_HUB_SESSION: registration.key } } } };
       const args = [
         '-p', prompt(task),
-        '--resume', task.session.id, '--fork-session', '--no-session-persistence',
+        // Carry on in the kept fork; else fork the owner's session (saved only when there is a place to keep it).
+        '--resume', carryOn ?? task.session.id,
+        ...(carryOn === null ? ['--fork-session'] : []),
+        ...(keep === null ? ['--no-session-persistence'] : []),
         '--output-format', 'json',
         '--setting-sources', '',
         '--permission-mode', 'manual', '--permission-prompts', 'host', '--permission-prompt-tool', 'mcp__hub__jarvis_permission',
@@ -211,18 +252,30 @@ export class ClaudeWorker implements Worker {
       const env: NodeJS.ProcessEnv = {};
       for (const key of passedEnv) if (source[key] !== undefined) env[key] = source[key];
       const result = await (o.exec ?? nodeExec)(o.claudeBinary, args, { cwd, env, signal: task.signal, timeoutMs: o.timeoutMs });
-      let output: { is_error?: unknown; result?: unknown } = {};
+      let output: { is_error?: unknown; result?: unknown; session_id?: unknown } = {};
       try {
         output = JSON.parse(result.stdout) as typeof output;
       } catch {
         throw new Error(result.failed ? 'Claude Code 运行失败' : 'Claude Code 的输出无法解析');
       }
+      if (typeof output.session_id === 'string' && sessionIdPattern.test(output.session_id)) runSession = output.session_id;
       const report = typeof output.result === 'string' ? output.result.trim() : '';
       if (output.is_error === true) throw new Error(`Claude Code 报错：${[...report].slice(0, 300).join('')}`);
       if (report === '') throw new Error('Claude Code 没有给出结论');
+      succeeded = true;
       return { report: [...report].slice(0, 8_000).join('') };
     } finally {
       registration.revoke();
+      // Take this run's session out of the owner's Claude history and keep it for the next run of this item.
+      if (keep !== null && runSession !== null && runSession !== task.session.id) {
+        const placed = join(folder, `${runSession}.jsonl`);
+        if (existsSync(placed)) {
+          mkdirSync(keep, { recursive: true, mode: 0o700 });
+          copyFileSync(placed, join(keep, `${runSession}.jsonl`));
+          rmSync(placed, { force: true });
+          if (succeeded || carryOn !== null) writeFileSync(join(keep, 'state.json'), JSON.stringify({ session: task.session.id, fork: runSession }), { mode: 0o600 });
+        }
+      }
       if (copied !== null) rmSync(copied, { recursive: true, force: true });
     }
   }

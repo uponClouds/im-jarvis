@@ -858,6 +858,50 @@ describe('Engine owner requests', () => {
     expect(t.channel.ownerReplies.at(-1)?.text).toContain('授权卡片');
   });
 
+  describe('continuing earlier work from the bot chat', () => {
+    const recording = () => {
+      const tasks: WorkerTask[] = [];
+      const worker: Worker = { name: 'codex', description: '读代码排查', run: async (task) => { tasks.push(task); return { report: `第 ${tasks.length} 次的结果` }; } };
+      return { tasks, worker };
+    };
+    const delegateTo = (extra: Partial<Extract<OwnerDecision, { kind: 'delegate' }>> = {}): OwnerDecision => ({ kind: 'delegate', worker: 'codex', mode: 'investigate', brief: '查登录崩溃', repo: 'example/app', summary: 's', ...extra });
+
+    it('gives each new piece of owner work its own workdir key, and a quote-reply to Jarvis\'s answer continues it', async () => {
+      const { tasks, worker } = recording();
+      const t = ownerSetup([delegateTo(), { kind: 'respond', text: '查到了', summary: 's' }, delegateTo({ brief: '顺便改一下' }), { kind: 'respond', text: '改好了', summary: 's' }, delegateTo({ brief: '另一件事' })], { workers: [worker] });
+      await t.send('om_o1', { text: '让 Codex 查下登录崩溃' });
+      await t.engine.idle();
+      const first = tasks[0]?.ticketId;
+      expect(first).toMatch(/^ow-/u);
+      const answer = t.channel.ownerReplies.at(-1);
+      await t.send('om_o2', { text: '那顺便改一下', parentId: 'om_owner_reply_1' });
+      await t.engine.idle();
+      expect(answer?.text).toBe('查到了');
+      expect(tasks[1]?.ticketId).toBe(first);
+      await t.send('om_o3', { text: '再查查别的' });
+      await t.engine.idle();
+      expect(tasks[2]?.ticketId).toMatch(/^ow-/u);
+      expect(tasks[2]?.ticketId).not.toBe(first);
+    });
+
+    it('shows the brain recent owner work and continues the one it names; an unknown one starts fresh', async () => {
+      const { tasks, worker } = recording();
+      const t = ownerSetup([delegateTo(), { kind: 'respond', text: '查到了', summary: 's' }], { workers: [worker] });
+      await t.send('om_o1', { text: '让 Codex 查下登录崩溃' });
+      await t.engine.idle();
+      const first = tasks[0]?.ticketId ?? '';
+      t.brain.decisions.push(delegateTo({ brief: '接着改', continueWork: first }), { kind: 'respond', text: 'ok', summary: 's' }, delegateTo({ continueWork: 'ow-unknown' }));
+      await t.send('om_o2', { text: '刚才那个登录崩溃，修一下' });
+      await t.engine.idle();
+      expect(t.brain.inputs.at(-2)?.recentWork).toEqual([expect.objectContaining({ id: first, brief: '查登录崩溃', worker: 'codex' })]);
+      expect(tasks[1]?.ticketId).toBe(first);
+      await t.send('om_o3', { text: '再看个别的' });
+      await t.engine.idle();
+      expect(tasks[2]?.ticketId).not.toBe(first);
+      expect(tasks[2]?.ticketId).toMatch(/^ow-/u);
+    });
+  });
+
   describe('watching groups from the bot chat', () => {
     const editor = () => {
       const added: unknown[] = [];

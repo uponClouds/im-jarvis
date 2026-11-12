@@ -65,8 +65,15 @@ describe('ClaudeWorker', () => {
       environment: { HOME: '/Users/example', USER: 'example', LOGNAME: 'example', PATH: '/usr/bin', LANG: 'zh_CN.UTF-8', DEEPSEEK_API_KEY: 'synthetic', GITHUB_TOKEN: 'synthetic' },
       hub: { port: 4001, register: (session) => { registered.push(session); return { key: 'k1', revoke() {} }; } },
       exec: async (_file, args, options) => {
-        runs.push({ args: [...args], cwd: options.cwd, env: options.env, transcriptThere: existsSync(join(projects, projectFolder(options.cwd), `${sessionId}.jsonl`)) });
-        return { stdout: JSON.stringify(reply), failed: false };
+        const resumed = args[args.indexOf('--resume') + 1] ?? '';
+        runs.push({ args: [...args], cwd: options.cwd, env: options.env, transcriptThere: existsSync(join(projects, projectFolder(options.cwd), `${resumed}.jsonl`)) });
+        // A saved run leaves its session (a new fork, or the resumed one) where Claude Code keeps it.
+        const id = args.includes('--fork-session') ? `aaaaaaaa-0000-4000-8000-00000000000${runs.length}` : resumed;
+        if (!args.includes('--no-session-persistence')) {
+          mkdirSync(join(projects, projectFolder(options.cwd)), { recursive: true });
+          writeFileSync(join(projects, projectFolder(options.cwd), `${id}.jsonl`), `{"run":${runs.length}}\n`);
+        }
+        return { stdout: JSON.stringify({ session_id: id, ...reply }), failed: false };
       },
       addWorktree: async (_repo, dir) => { mkdirSync(dir, { recursive: true }); },
       repoRoot: async (dir) => dir,
@@ -83,7 +90,8 @@ describe('ClaudeWorker', () => {
 
   it('forks the owner\'s session in its own directory, gated by Jarvis, with none of the owner\'s settings or secrets', async () => {
     const t = worker();
-    expect(await t.instance.run(task())).toEqual({ report: '断连是网关空闲超时，已加心跳。' });
+    // Without a work item to keep it under, the fork is never saved.
+    expect(await t.instance.run(task({ ticketId: null }))).toEqual({ report: '断连是网关空闲超时，已加心跳。' });
     const run = t.runs[0];
     expect(run?.cwd).toBe(ownerCwd);
     expect(run?.args).toEqual(expect.arrayContaining(['-p', '--resume', sessionId, '--fork-session', '--no-session-persistence', '--strict-mcp-config', '--model', 'test-model']));
@@ -133,6 +141,43 @@ describe('ClaudeWorker', () => {
     expect(run?.transcriptThere).toBe(true);
     expect(existsSync(join(projects, projectFolder(run?.cwd ?? '')))).toBe(false);
     expect(readdirSync(join(projects, projectFolder(ownerCwd)))).toEqual([`${sessionId}.jsonl`]);
+  });
+
+  it('keeps its fork per work item outside the owner\'s Claude history, and carries on in it next time', async () => {
+    const t = worker();
+    await t.instance.run(task({ ticketId: 'k7' }));
+    const first = t.runs[0];
+    expect(first?.args).toEqual(expect.arrayContaining(['--resume', sessionId, '--fork-session']));
+    expect(first?.args).not.toContain('--no-session-persistence');
+    const fork = 'aaaaaaaa-0000-4000-8000-000000000001';
+    expect(existsSync(join(projects, projectFolder(ownerCwd), `${fork}.jsonl`))).toBe(false);
+    expect(existsSync(join(root, 'workdirs', 'k7', 'claude', `${fork}.jsonl`))).toBe(true);
+
+    await t.instance.run(task({ ticketId: 'k7' }));
+    const second = t.runs[1];
+    expect(second?.args.slice(second.args.indexOf('--resume'), second.args.indexOf('--resume') + 2)).toEqual(['--resume', fork]);
+    expect(second?.args).not.toContain('--fork-session');
+    expect(second?.transcriptThere).toBe(true);
+    expect(existsSync(join(projects, projectFolder(ownerCwd), `${fork}.jsonl`))).toBe(false);
+    expect(readdirSync(join(projects, projectFolder(ownerCwd)))).toEqual([`${sessionId}.jsonl`]);
+  });
+
+  it('drops kept forks of items that are over', async () => {
+    const t = worker();
+    await t.instance.run(task({ ticketId: 'k5' }));
+    await t.instance.run(task({ ticketId: 'k6' }));
+    await t.instance.prune((id) => id === 'k6');
+    expect(existsSync(join(root, 'workdirs', 'k5', 'claude'))).toBe(false);
+    expect(existsSync(join(root, 'workdirs', 'k6', 'claude'))).toBe(true);
+  });
+
+  it('starts from the owner\'s session again when the item named another session', async () => {
+    const t = worker();
+    await t.instance.run(task({ ticketId: 'k8' }));
+    const other = '22222222-2222-4333-8444-555555555555';
+    writeFileSync(join(projects, projectFolder(ownerCwd), `${other}.jsonl`), '{}\n');
+    await t.instance.run(task({ ticketId: 'k8', session: { id: other, cwd: ownerCwd } }));
+    expect(t.runs[1]?.args).toEqual(expect.arrayContaining(['--resume', other, '--fork-session']));
   });
 
   it('refuses without an owner session, outside the full environment, or for an unknown session, and reports Claude\'s own errors', async () => {

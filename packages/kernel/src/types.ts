@@ -379,7 +379,7 @@ export type BrainDecision = (
   | { kind: 'ignore'; summary: string }
   /** `fullEnvironment`: ask the owner to let this run use their full environment (M8). */
   /** `session`: one of the owner's own sessions (from `work_sessions_search`) to continue, with that session's assistant. */
-  | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string; fullEnvironment?: boolean; session?: string }
+  | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string; fullEnvironment?: boolean; session?: string; continueWork?: string }
   /** Ask the owner on a card to let this task read another watched conversation, named as the brain knows it. */
   | { kind: 'request_read'; conversation: string; reason: string; summary: string }
 ) & {
@@ -440,6 +440,8 @@ export interface OwnerTaskInput {
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;
+  /** The owner's recent delegations from the bot chat, newest first; a follow-up may continue one. */
+  recentWork?: { id: string; brief: string; worker: string; at: string }[];
 }
 
 export type OwnerDecision =
@@ -448,7 +450,8 @@ export type OwnerDecision =
   | { kind: 'renew_login'; summary: string }
   /** A message for a watched conversation, sent as the owner only after the owner approves the card. */
   | { kind: 'propose_message'; conversation: string; text: string; summary: string }
-  | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string; session?: string }
+  /** `continueWork`: one of `recentWork`'s IDs, to carry on in that work's directory and worker session. */
+  | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string; session?: string; continueWork?: string }
   /** `dueAt`: ISO 8601 with offset, as the brain wrote it; the kernel validates it. */
   | { kind: 'add_follow_up'; what: string; dueAt: string; summary: string }
   | { kind: 'cancel_follow_up'; followUpId: string; summary: string }

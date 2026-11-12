@@ -230,6 +230,15 @@ const privateUseKey = 'task.private_read.';
 /** Tasks whose brain was refused a GitHub read (outside the allowlist). */
 const repoDeniedKey = 'task.repo_denied.';
 
+/**
+ * The owner's work chains from the bot chat: delegations a follow-up may
+ * continue in the same workdir and worker session (a ticket's role for colleagues).
+ */
+const ownerWorkKey = 'owner.work';
+const ownerWorkTaskKey = 'owner.work.task.';
+const ownerWorkAnswerKey = 'owner.work.answer.';
+interface OwnerWork { id: string; brief: string; worker: string; at: number }
+
 const loginPromptedKey = 'lark.login_prompted_at';
 const loginCheckedKey = 'lark.login_checked_at';
 
@@ -841,6 +850,9 @@ export class Engine {
       if (fresh.length === 0) return;
       task = store.createTask(this.#d.newId(), chatId, now);
       store.audit('owner_task.created', task.id, { requests: fresh.length }, now);
+      // A quote-reply to Jarvis's answer carries on the work that answer came from.
+      const quoted = fresh.flatMap((message) => (message.parentId === null ? [] : [store.getSetting(`${ownerWorkAnswerKey}${message.parentId}`)])).find((chain) => chain !== null && chain !== '');
+      if (quoted !== undefined && quoted !== null) store.setSetting(`${ownerWorkTaskKey}${task.id}`, quoted);
     }
     if (ruleRun === null) store.assignMessages(task.id, fresh.map((message) => message.id));
     store.updateTask(task.id, { state: 'working' }, now);
@@ -868,6 +880,7 @@ export class Engine {
         workers: (this.#d.workers ?? []).map((worker) => ({ name: worker.name, description: worker.description })),
         repos: [...config.repos],
         canDelegate: runs.length < config.maxDelegations && (this.#d.workers ?? []).length > 0,
+        recentWork: this.#ownerWork().slice(0, 5).map((work) => ({ id: work.id, brief: work.brief, worker: work.worker, at: formatLocalTime(work.at, this.#timeZone) })),
         now: localNow(now, this.#timeZone),
         followUps: store.openFollowUps().map((followUp) => ({ id: followUp.id, what: followUp.what ?? '', due: formatLocalTime(followUp.dueAt, this.#timeZone) })),
         tickets: store.openTickets().slice(-20).map((ticket) => ({
@@ -1641,7 +1654,9 @@ export class Engine {
     }
     try {
       // Bound to the task: a re-run after a restart sends the same key, so Lark drops the duplicate.
-      await this.#d.channel.replyToOwner({ text, replyToMessageId: last.id, idempotencyKey: `owner-answer-${task.id}`, signal: this.#abort.signal });
+      const sent = await this.#d.channel.replyToOwner({ text, replyToMessageId: last.id, idempotencyKey: `owner-answer-${task.id}`, signal: this.#abort.signal });
+      const chain = store.getSetting(`${ownerWorkTaskKey}${task.id}`);
+      if (chain !== null && chain !== '') store.setSetting(`${ownerWorkAnswerKey}${sent.messageId}`, chain);
       store.updateTask(task.id, { state: 'done', outcome }, this.#d.now());
       store.audit('owner_task.answered', task.id, {}, this.#d.now());
     } catch (error) {
@@ -2052,6 +2067,10 @@ export class Engine {
       ], 'warning');
       return;
     }
+    // Owner work from the bot chat has no ticket: its chain keys the worker's workdir instead.
+    const workKey = task.ticketId ?? (task.conversationId === store.getSetting(ownerChatKey)
+      ? this.#ownerChain(task, { brief: decision.brief, worker: worker.name, ...(decision.continueWork === undefined ? {} : { continueWork: decision.continueWork }) })
+      : null);
     const runId = this.#d.newId();
     store.insertWorkerRun({ id: runId, taskId: task.id, worker: worker.name, repo, brief: decision.brief, createdAt: now });
     store.updateTask(task.id, { state: 'working', outcome: 'delegated' }, now);
@@ -2119,7 +2138,7 @@ export class Engine {
           return await this.#askWorkerApproval(task, label, request, signal);
         };
         const result = await runner.run({
-          taskId: task.id, ticketId: task.ticketId, mode: decision.mode, brief: decision.brief, repo, ownerTrusted, environment, capabilities, signal, approve,
+          taskId: task.id, ticketId: workKey, mode: decision.mode, brief: decision.brief, repo, ownerTrusted, environment, capabilities, signal, approve,
           ...(session === null ? {} : { session: { id: session.id, cwd: session.cwd } }),
         });
         const report = [...result.report].slice(0, 8_000).join('');
@@ -2306,6 +2325,34 @@ export class Engine {
     } finally {
       this.#loginPending = false;
     }
+  }
+
+  #ownerWork(): OwnerWork[] {
+    const raw = this.#d.store.getSetting(ownerWorkKey);
+    if (raw === null || raw === '') return [];
+    try {
+      const cutoff = this.#d.now() - this.#d.config.retentionMs;
+      return (JSON.parse(raw) as OwnerWork[]).filter((work) => work.at >= cutoff);
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * The work chain an owner delegation runs in: the one this task already
+   * has (a quote-reply, or an earlier delegation of this task), else the one
+   * the brain names if it exists, else a new one.
+   */
+  #ownerChain(task: TaskRecord, decision: { brief: string; worker: string; continueWork?: string }): string {
+    const { store } = this.#d;
+    const works = this.#ownerWork();
+    const named = decision.continueWork === undefined ? undefined : works.find((work) => work.id === decision.continueWork);
+    const chain = store.getSetting(`${ownerWorkTaskKey}${task.id}`) || named?.id || `ow-${this.#d.newId()}`.replace(/[^A-Za-z0-9_-]/gu, '').slice(0, 64);
+    store.setSetting(`${ownerWorkTaskKey}${task.id}`, chain);
+    const existing = works.find((work) => work.id === chain);
+    const next = [{ id: chain, brief: existing?.brief ?? [...decision.brief].slice(0, 200).join(''), worker: decision.worker, at: this.#d.now() }, ...works.filter((work) => work.id !== chain)].slice(0, 20);
+    store.setSetting(ownerWorkKey, JSON.stringify(next));
+    return chain;
   }
 
   /** A colleague's delegation asks for the owner's full environment: the owner chooses, the sandbox otherwise. */
@@ -3334,7 +3381,9 @@ export class Engine {
   /** Workers keep a workdir per ticket while it is open or ended within the retention period. */
   async #pruneWorkdirs(): Promise<void> {
     const { store } = this.#d;
+    const ownerWork = new Set(this.#ownerWork().map((work) => work.id));
     const isLive = (ticketId: string) => {
+      if (ownerWork.has(ticketId)) return true;
       const ticket = store.getTicket(ticketId);
       if (ticket === null) return false;
       return ticket.state === 'open' || ticket.updatedAt >= this.#d.now() - this.#d.config.retentionMs;

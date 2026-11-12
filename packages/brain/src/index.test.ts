@@ -670,3 +670,17 @@ describe('PiBrain decision order', () => {
     expect(request).toContain('带着要办的事时不要只通知');
   });
 });
+
+describe('PiBrain continuing the owner\'s earlier work', () => {
+  it('lists recent work and passes the one the brain continues', async () => {
+    const { faux, brain } = harness();
+    let request = '';
+    faux.setResponses([(context) => {
+      request = JSON.stringify(context);
+      return fauxAssistantMessage([fauxToolCall('delegate', { worker: 'codex', brief: '接着改', continue_work: 'ow-o1', summary: 's' })], { stopReason: 'toolUse' });
+    }]);
+    const decision = await brain.runOwnerTask?.({ ...ownerInput(), canDelegate: true, workers: [{ name: 'codex', description: 'd' }], recentWork: [{ id: 'ow-o1', brief: '查登录崩溃', worker: 'codex', at: '11-12 09:00' }] });
+    expect(decision).toMatchObject({ kind: 'delegate', continueWork: 'ow-o1' });
+    expect(request).toContain('[ow-o1] 11-12 09:00 codex：查登录崩溃');
+  });
+});
