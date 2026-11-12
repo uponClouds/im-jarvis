@@ -3,44 +3,47 @@ import type { ConversationKind, Mode, RiskLevel, WorkerApprovalRequest } from '.
 /** Paths that hold credentials or keys; any mention means the owner decides. */
 const credentialPath = /(?:^|[\s'"=/~])\.(?:ssh|aws|kube|gnupg|docker\/config|netrc|npmrc|pypirc|git-credentials|password-store|codex\/auth|config\/gcloud|config\/gh|azure)\b|\bid_(?:rsa|ed25519|ecdsa|dsa)\b|(?:^|[\s/'"])\.env(?:\.[\w-]+)?\b|\bkeychain\b|\b1password\b/iu;
 
-/** Commands that read secrets, reach out, change remote state, destroy, or run downloaded code. */
+/**
+ * The owner's floor (R4 as amended): commands the brain may never approve —
+ * reading secrets, losing history, deleting outside the work, root and system
+ * changes, publishing packages or images, and anything aimed at production.
+ * Everything else, including ordinary pushes and releases, is the brain's call.
+ */
 const askCommands: readonly RegExp[] = [
   /\bsecurity\s+(?:find|dump|export)/u,
   /^\s*(?:printenv|env|set|export\s+-p)\s*$/u,
-  /\bgit\s+(?:push|reset\s+--hard|clean\s+-\w*f\w*|branch\s+-D|tag\s+-d|checkout\s+--\s|filter-branch|update-ref)\b/u,
-  /\brm\s+-\w*[rf]/u,
+  /\bgit\s+push\b[^|;&]*(?:\s--force\b|\s-f\b|\s--force-with-lease\b|\s--delete\b|\s-d\b|\s:[^\s]+|\s\+[^\s]+)/u,
+  /\bgit\s+(?:reset\s+--hard|clean\s+-\w*f\w*|branch\s+-D|tag\s+-d|checkout\s+--\s|filter-branch|update-ref)\b/u,
   /\bsudo\b|\bsu\s/u,
-  /\bkubectl\s+(?:apply|delete|patch|scale|edit|exec|cp|rollout|replace|create|drain|cordon|uncordon|label|annotate|set|port-forward)\b/u,
-  /\bhelm\s+(?:install|upgrade|uninstall|delete|rollback)\b/u,
-  /\bterraform\s+(?:apply|destroy|import|state|taint)\b/u,
-  /\bdocker\s+(?:push|rm|rmi|system\s+prune|login|volume\s+rm)\b/u,
-  /\bgh\s+(?:pr\s+(?:merge|close|comment|create|review|edit)|release|secret|auth|repo\s+(?:delete|edit|create)|issue\s+(?:create|close|comment|edit))\b/u,
-  /\bgh\s+api\b.*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--method\s+(?:POST|PUT|PATCH|DELETE)|\s-[fF]\s)/iu,
-  /\bcurl\b.*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|\s(?:-d|--data[\w-]*|-F|--form|-T|--upload-file)\b)/iu,
-  /\bwget\b.*--post/u,
-  /\b(?:ssh|scp|sftp|rsync|nc|ncat|netcat|telnet|socat)\b/u,
-  /\b(?:npm|pnpm|yarn)\s+publish\b|\bcargo\s+publish\b|\btwine\s+upload\b/u,
-  /\|\s*(?:sudo\s+)?(?:sh|bash|zsh|python3?|node|perl|ruby)\b/u,
+  /\bgh\s+(?:repo\s+delete|release\s+delete|secret|auth)\b/u,
+  /\bgh\s+api\b.*(?:-X\s*DELETE|--method\s+DELETE)/iu,
+  /\b(?:npm|pnpm|yarn)\s+publish\b|\bcargo\s+publish\b|\btwine\s+upload\b|\bdocker\s+(?:push|login)\b/u,
   /\b(?:mkfs|diskutil|launchctl|crontab|osascript|systemctl)\b|\bdefaults\s+write\b|\bdd\s+if=/u,
   /\bchmod\s+-R|\bchown\b/u,
   />\s*\/(?:etc|usr|bin|sbin|System|Library|private)\b/u,
+  // Production, by name, on any deploying or cluster tool.
+  /\b(?:kubectl|helm|terraform|pulumi|deploy|argocd|kustomize)\b.*\bprod(?:uction)?\b/iu,
 ];
+
+/** `rm -r`/`-f` on anything outside the working directory (absolute, home or parent paths). */
+const deletesOutside = /\brm\s+-\w*[rf]\w*(?:\s+-\w+)*\s+(?:[^\s]*\s+)*(?:\/|~|\$HOME|\.\.)/u;
 
 const systemRoot = /^\/(?:$|(?:etc|usr|bin|sbin|System|Library|private|var|opt|Applications)(?:\/|$))/u;
 const homeRoot = /^\/(?:Users|home)\/[^/]+\/?$/u;
 
 /**
- * Codex requests in the owner's full environment that the owner always decides,
- * whatever the brain thinks (R4 as amended): credentials, outbound and
- * destructive commands, writes to the home directory or system paths, full
- * disk access. Returns why, or null when the brain may judge it.
+ * Worker requests in the owner's environment that the owner always decides,
+ * whatever the brain thinks (R4 as amended, the owner's floor): credentials,
+ * lost history, deletes outside the work, root and system changes, publishing,
+ * production, writes to the home directory or system paths, full disk access.
+ * Returns why, or null when the brain may judge it.
  */
 export function alwaysAskLocal(request: WorkerApprovalRequest): string | null {
   const text = [request.command, request.detail].filter((part): part is string => part !== null).join('\n');
   if (credentialPath.test(text)) return '涉及凭据或密钥';
   if (request.kind === 'command') {
     if (request.command === null || request.command.trim() === '') return '命令为空';
-    if (askCommands.some((pattern) => pattern.test(request.command ?? ''))) return '对外、改远端、破坏性或运行下载的代码';
+    if (askCommands.some((pattern) => pattern.test(request.command ?? '')) || deletesOutside.test(request.command ?? '')) return '凭据、丢失历史、删除工作以外的文件、系统改动、发布或生产环境';
     return null;
   }
   if (request.kind === 'file') {

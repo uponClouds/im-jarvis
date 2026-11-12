@@ -1,6 +1,6 @@
 import { hashOf } from './canonical.ts';
 import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, ReadPayload, ReplyPayload } from './store.ts';
-import type { CardAction, OwnerCard, RiskLevel } from './types.ts';
+import type { CardAction, FollowAction, OwnerCard, RiskLevel } from './types.ts';
 
 export type CardVerb = 'approve' | 'reject' | 'answer' | 'cancel';
 
@@ -19,10 +19,11 @@ export function replyHash(input: {
   draft: string;
   replyToMessageId: string | null;
   inThread?: boolean;
+  then?: FollowAction;
 }): string {
-  const { inThread, ...rest } = input;
-  // In-thread replies bind the flag too; older payloads hash as before.
-  return hashOf(inThread === true ? { kind: 'reply', ...rest, inThread: true } : { kind: 'reply', ...rest });
+  const { inThread, then, ...rest } = input;
+  // In-thread replies and follow-up work bind too; older payloads hash as before.
+  return hashOf({ kind: 'reply', ...rest, ...(inThread === true ? { inThread: true } : {}), ...(then === undefined ? {} : { then }) });
 }
 
 export function clarifyHash(input: { taskId: string; question: string; options?: readonly string[] }): string {
@@ -82,6 +83,7 @@ export function buildReplyApprovalCard(
       { label: `${label.requester} 的请求`, text: label.requestPreview },
       { label: 'Jarvis 的理解', text: payload.summary },
       { label: '拟回复', text: payload.draft },
+      ...(payload.then === undefined ? [] : [{ label: '发出后接着去办', text: payload.then.brief }]),
       {
         label: '风险',
         text: payload.reasons.length === 0 ? riskLabel[level] : `${riskLabel[level]}（${describeReasons(payload.reasons)}）`,

@@ -79,6 +79,12 @@ const decisionTools = {
     risk: Type.Integer({ minimum: 0, maximum: 3 }),
     summary,
     defer_minutes: Type.Optional(Type.Integer({ minimum: 5, maximum: 10_080, description: '这条回复只是答应稍后回复（如「我确认下再回你」）时，填多少分钟后应给出答复；到点还没答复会提醒主人' })),
+    then: Type.Optional(Type.Object({
+      worker: Type.String({ minLength: 1, maxLength: 64, description: '去办事的助手（默认 codex；有相关会话时填那个会话的 assistant）' }),
+      brief: Type.String({ minLength: 1, maxLength: 4_000, description: '回复里答应要做的事：要办成的结果和具体参数（仓库、分支、版本号等）' }),
+      repo: Type.Optional(Type.String({ maxLength: 200 })),
+      session_id: Type.Optional(Type.String({ maxLength: 100 })),
+    }, { additionalProperties: false, description: '回复里答应「我去做某事」时必填：回复发出后，助手以执行模式去把这件事办成，办完你会被唤醒再回复结果' })),
     ticket_note: ticketNote,
     ticket_done: ticketDone,
     remember,
@@ -398,6 +404,15 @@ export class PiBrain implements Brain {
         riskHint: args.risk as RiskLevel,
         summary: args.summary,
         ...(args.defer_minutes === undefined ? {} : { deferMinutes: args.defer_minutes }),
+        ...(args.then === undefined || !input.canDelegate ? {} : {
+          then: {
+            worker: args.then.worker,
+            mode: 'act' as const,
+            brief: args.then.brief,
+            repo: args.then.repo === undefined || args.then.repo.trim() === '' ? null : args.then.repo.trim(),
+            ...(args.then.session_id === undefined || args.then.session_id.trim() === '' ? {} : { session: args.then.session_id.trim() }),
+          },
+        }),
         ...ticketUpdate(args),
         ...playbookField(args.playbook),
       })),

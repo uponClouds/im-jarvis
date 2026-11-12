@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
 import { redact } from './redact.ts';
-import type { Message } from './types.ts';
+import type { FollowAction, Message } from './types.ts';
 import type { RuleMode, RuleTrigger } from './rules.ts';
 import type { WaitSpec } from './waits.ts';
 
@@ -38,6 +38,8 @@ export interface ReplyPayload {
   conversationId?: string;
   /** The reply only promises a later answer, due this many minutes after it is sent. */
   deferMinutes?: number;
+  /** What gets done once the reply is out; bound by the hash, shown on the card. */
+  then?: FollowAction;
   level: number;
   reasons: string[];
   summary: string;

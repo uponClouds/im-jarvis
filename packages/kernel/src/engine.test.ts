@@ -2157,27 +2157,26 @@ describe('Engine delegation', () => {
     const tick = async () => { await new Promise((resolve) => setTimeout(resolve, 0)); };
     const act = (extra: Partial<Extract<BrainDecision, { kind: 'delegate' }>> = {}) => delegate({ mode: 'act', brief: '给 example/app 打 v1.2.3 的 release', ...extra });
 
-    it('always asks the owner on a card naming what will be done, never the brain, before acting for a colleague', async () => {
+    it('acts on the brain\'s judgement when the owner allows it, asks only past the floor, and reports what it did', async () => {
       const worker = new FakeWorker();
-      const t = setup([act()], { fullEnvironment: true, autoLocal: true }, [worker]);
+      const t = setup([act(), reply('release v1.2.3 已经打好了')], { fullEnvironment: true, autoLocal: true }, [worker]);
       t.brain.judgements = [safe, safe];
       await t.receive('om_1', { text: '帮忙打个 release' });
-      expect(worker.tasks).toEqual([]);
-      expect(t.brain.judgeInputs).toEqual([]);
-      const index = t.channel.cards.findIndex((c) => c.card.title.startsWith('要以你的身份执行？'));
-      expect(index).toBeGreaterThanOrEqual(0);
-      expect(t.channel.cards[index]?.card.sections).toEqual(expect.arrayContaining([{ label: '要做的事', text: '给 example/app 打 v1.2.3 的 release' }]));
-      const sent = t.channel.cards[index];
-      await t.engine.handle({ type: 'card_action', action: { eventId: 'ev-yes', operatorId: owner, cardMessageId: sent?.messageId ?? '', value: sent?.card.buttons[0]?.value ?? {}, formValue: {} } });
-      await tick();
+      expect(t.brain.judgeInputs[0]).toMatchObject({ kind: 'environment' });
+      expect(t.channel.cards.some((c) => c.card.title.startsWith('要以你的身份执行？'))).toBe(false);
       expect(worker.tasks[0]).toMatchObject({ mode: 'act', environment: 'full' });
-      expect(t.channel.cards.some((c) => c.card.title.startsWith('已委派 codex 执行'))).toBe(true);
-
-      void worker.tasks[0]?.approve?.({ kind: 'command', command: 'gh release create v1.2.3 --target main', cwd: '/work/app', reason: '打 release', detail: null });
+      const approve = worker.tasks[0]?.approve;
+      expect(await approve?.({ kind: 'command', command: 'gh release create v1.2.3 --target main', cwd: '/work/app', reason: '打 release', detail: null })).toBe(true);
+      void approve?.({ kind: 'command', command: 'git push --force origin main', cwd: '/work/app', reason: '覆盖', detail: null });
       await tick();
-      expect(t.brain.judgeInputs).toEqual([]);
       expect(t.channel.cards.some((c) => c.card.title.startsWith('Codex 想要执行命令'))).toBe(true);
-      worker.finish({ report: 'r' });
+      worker.finish({ report: '已创建 release v1.2.3' });
+      await t.engine.idle();
+      const summary = t.channel.cards.find((c) => c.card.title.startsWith('已代你执行'));
+      expect(summary?.card.sections).toEqual(expect.arrayContaining([
+        { label: '要做的事', text: '给 example/app 打 v1.2.3 的 release' },
+        { label: 'Jarvis 判断后放行', text: 'gh release create v1.2.3 --target main' },
+      ]));
     });
 
     it('does not act when the owner says no or full environments are off, and lets the brain think again', async () => {
@@ -2197,6 +2196,39 @@ describe('Engine delegation', () => {
       expect(off.tasks).toEqual([]);
       expect(b.channel.cards.some((c) => c.card.title.startsWith('要以你的身份执行？'))).toBe(false);
       expect(b.brain.inputs[1]?.workerReports[0]?.report).toContain('完整环境');
+    });
+  });
+
+  describe('a reply that comes with an action', () => {
+    const then = { worker: 'codex', mode: 'act' as const, brief: '在 stage 推一个空提交触发流水线', repo: null };
+    const tick = async () => { await new Promise((resolve) => setTimeout(resolve, 0)); };
+
+    it('shows the action on the approval card and starts it once the reply is sent', async () => {
+      const worker = new FakeWorker();
+      const t = setup([reply('收到，我推一个空提交重新触发', { then })], { fullEnvironment: true, autoLocal: true }, [worker]);
+      t.brain.judgements = [{ safe: true, reason: '推空提交' }];
+      await t.receive('om_1');
+      const card = t.channel.cards.at(-1);
+      expect(card?.card.title).toContain('回复审批');
+      expect(card?.card.sections).toEqual(expect.arrayContaining([{ label: '发出后接着去办', text: '在 stage 推一个空提交触发流水线' }]));
+      expect(worker.tasks).toEqual([]);
+      const sent = t.channel.cards.at(-1);
+      await t.engine.handle({ type: 'card_action', action: { eventId: 'ev-send', operatorId: owner, cardMessageId: sent?.messageId ?? '', value: sent?.card.buttons[0]?.value ?? {}, formValue: {} } });
+      await tick();
+      expect(t.channel.replies).toHaveLength(1);
+      expect(worker.tasks[0]).toMatchObject({ mode: 'act', brief: '在 stage 推一个空提交触发流水线' });
+      worker.finish({ report: 'r' });
+    });
+
+    it('sends and starts at once in auto mode', async () => {
+      const worker = new FakeWorker();
+      const t = setup([reply('收到，我推一个空提交重新触发', { then })], { mode: 'auto', fullEnvironment: true, autoLocal: true }, [worker]);
+      t.brain.judgements = [{ safe: true, reason: '推空提交' }];
+      await t.receive('om_1');
+      await tick();
+      expect(t.channel.replies).toHaveLength(1);
+      expect(worker.tasks[0]).toMatchObject({ mode: 'act' });
+      worker.finish({ report: 'r' });
     });
   });
 
@@ -2368,15 +2400,14 @@ describe('Engine delegation', () => {
       worker.finish({ report: 'r' });
     });
 
-    it('needs the owner\'s approval for the reply after anything ran on the brain\'s word, even in auto mode', async () => {
+    it('lets a confident reply go out in auto mode after the brain approved local steps (the owner trusts its judgement)', async () => {
       const worker = new FakeWorker();
       const t = setup([delegate({ fullEnvironment: true }), reply('查到了：是配置写错了')], { mode: 'auto', fullEnvironment: true, autoLocal: true }, [worker]);
       t.brain.judgements = [safe];
       await t.receive('om_1');
       worker.finish({ report: 'r' });
       await t.engine.idle();
-      expect(t.channel.replies).toEqual([]);
-      expect(t.channel.cards.at(-1)?.card.title).toContain('回复审批');
+      expect(t.channel.replies).toHaveLength(1);
     });
   });
 

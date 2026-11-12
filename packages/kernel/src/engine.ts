@@ -1961,9 +1961,7 @@ export class Engine {
           threshold: config.autoConfidenceThreshold,
           ownerActive: lastOwnerAt !== null && lastOwnerAt >= now - config.ownerActiveWindowMs,
           // After reading another conversation, nothing goes out without the owner's approval.
-          // Likewise after anything ran on the brain's word in the owner's environment.
-          ownerClarified: task.ownerNotes.length > 0 || this.#readable(task.id).length > 0 || store.getSetting(`${autoLocalKey}${task.id}`) !== null
-            || store.getSetting(`${privateUseKey}${task.id}`) !== null,
+          ownerClarified: task.ownerNotes.length > 0 || this.#readable(task.id).length > 0 || store.getSetting(`${privateUseKey}${task.id}`) !== null,
         });
         store.audit('reply.assessed', task.id, { level: assessment.level, reasons: assessment.reasons, verdict, mode }, now);
         const lastRequest = requests.at(-1);
@@ -1977,6 +1975,7 @@ export class Engine {
           reasons: assessment.reasons,
           summary: decision.summary,
           ...(defer === undefined ? {} : { deferMinutes: defer }),
+          ...(decision.then === undefined || decision.then.brief.trim() === '' ? {} : { then: decision.then }),
         };
         if (verdict === 'deny') {
           store.updateTask(task.id, { state: 'done', outcome: 'reply_denied' }, now);
@@ -1993,6 +1992,7 @@ export class Engine {
           draft,
           replyToMessageId: payload.replyToMessageId,
           inThread: payload.inThread === true,
+          ...(payload.then === undefined ? {} : { then: payload.then }),
         });
         if (verdict === 'require_approval') {
           await this.#requestApproval(task, 'reply', hash, payload, label);
@@ -2069,6 +2069,10 @@ export class Engine {
       config.workerGrants[worker.name] ?? [],
     );
     // Registered before the run starts: a run that fails before its first await must still be removed.
+    // What ran on the brain's word while acting, for the owner's after-the-fact card.
+    const brainApproved: string[] = [];
+    let acted = false;
+    let outcome = '';
     const entry = { controller, done: Promise.resolve() };
     this.#workerRuns.set(runId, entry);
     entry.done = (async () => {
@@ -2077,6 +2081,7 @@ export class Engine {
         // The owner's own tasks use the full environment; a colleague's only with the owner's yes on a card.
         let environment: 'sandbox' | 'full' = 'sandbox';
         let byBrain = false;
+        acted = decision.mode === 'act';
         const check = { brief: decision.brief, repo, signal };
         // Continuing an owner session is the owner's environment by nature; otherwise only when full environments are on.
         const fullAllowed = session !== null || config.fullEnvironment === true;
@@ -2086,7 +2091,7 @@ export class Engine {
           || store.getSetting(`${repoDeniedKey}${task.id}`) !== null;
         if (fullAllowed && ownerTrusted) environment = 'full';
         else if (fullAllowed && wantsFull) {
-          byBrain = !acting && await this.#judgeLocal(task, { ...check, kind: 'environment', command: null, cwd: null, reason: null, detail: null }, worker.name);
+          byBrain = await this.#judgeLocal(task, { ...check, kind: 'environment', command: null, cwd: null, reason: null, detail: null }, worker.name);
           environment = byBrain || await this.#askFullEnvironment(task, label, decision.brief, repo, signal, acting) ? 'full' : 'sandbox';
         }
         if (acting && environment !== 'full') {
@@ -2105,9 +2110,10 @@ export class Engine {
         }
         store.audit('worker.environment', task.id, { worker: runner.name, environment, ...(byBrain ? { via: 'brain' } : {}) }, this.#d.now());
         const approve = async (request: WorkerApprovalRequest) => {
-          // While acting, every step beyond the worker's own sandbox is the owner's call; the brain judges only lookups.
-          if (!acting && alwaysAskLocal(request) === null && await this.#judgeLocal(task, { ...check, ...request }, runner.name)) {
+          // The brain approves what it judges low-risk; the owner's floor always goes to the owner.
+          if (alwaysAskLocal(request) === null && await this.#judgeLocal(task, { ...check, ...request }, runner.name)) {
             store.audit('worker.approval', task.id, { kind: request.kind, approved: true, via: 'brain' }, this.#d.now());
+            brainApproved.push(request.command ?? request.detail ?? request.kind);
             return true;
           }
           return await this.#askWorkerApproval(task, label, request, signal);
@@ -2117,6 +2123,7 @@ export class Engine {
           ...(session === null ? {} : { session: { id: session.id, cwd: session.cwd } }),
         });
         const report = [...result.report].slice(0, 8_000).join('');
+        outcome = report;
         store.finishWorkerRun(runId, { status: 'succeeded', report }, this.#d.now());
         store.audit('worker.succeeded', task.id, { worker: worker.name, report, change: result.change === undefined ? 0 : result.change.files.length }, this.#d.now());
         const waiting = result.change !== undefined && decision.mode === 'fix'
@@ -2132,6 +2139,7 @@ export class Engine {
           : [...String(error instanceof Error ? error.message : error)].slice(0, 300).join('');
         store.finishWorkerRun(runId, { status: 'failed', error: reason }, this.#d.now());
         store.audit('worker.failed', task.id, { worker: worker.name, reason }, this.#d.now());
+        outcome = `没有办成：${reason}`;
         if (controller.signal.aborted || this.#abort.signal.aborted) {
           // Paused or stopping: nothing more happens on this task.
           store.updateTask(task.id, { state: 'done', outcome: 'worker_failed' }, this.#d.now());
@@ -2143,6 +2151,15 @@ export class Engine {
         }
       } finally {
         this.#workerRuns.delete(runId);
+        if (acted && outcome !== '') {
+          // Done in the owner's name: the owner sees what was done and on whose word.
+          await this.#notify(`已代你执行 · ${conversation.name}`, [
+            { label: `${label.requester} 的请求`, text: label.requestPreview },
+            { label: '要做的事', text: decision.brief },
+            ...(brainApproved.length === 0 ? [] : [{ label: 'Jarvis 判断后放行', text: brainApproved.slice(0, 10).map((step) => (looksLikeCredential(step) ? '[疑似凭据，已隐藏]' : step)).join('\n') }]),
+            { label: '结果', text: [...outcome].slice(0, 600).join('') },
+          ], outcome.startsWith('没有办成') ? 'warning' : 'neutral');
+        }
       }
     })();
   }
@@ -2600,6 +2617,7 @@ export class Engine {
           draft: payload.draft,
           replyToMessageId: payload.replyToMessageId,
           inThread: payload.inThread === true,
+          ...(payload.then === undefined ? {} : { then: payload.then }),
         }) === approval.hash;
         if (!valid) {
           store.audit('card.rejected', task.id, { reason: 'payload_mismatch' }, now);
@@ -2768,6 +2786,7 @@ export class Engine {
           draft: payload.draft,
           replyToMessageId: payload.replyToMessageId,
           inThread: payload.inThread === true,
+          ...(payload.then === undefined ? {} : { then: payload.then }),
         }), payload, this.#labelFor(task, requests));
         return '主人已介入，转为审批';
       }
@@ -2808,6 +2827,15 @@ export class Engine {
         this.#endTicket(task.ticketId, 'done');
       }
       store.audit('reply.sent', task.id, { approved: approval !== null, length: [...payload.draft].length }, now);
+      // The reply said it would be done: hand it on now, so the promise is kept.
+      const watched = config.conversations.get(task.conversationId);
+      if (payload.then !== undefined && watched !== undefined) {
+        const then = payload.then;
+        await this.#delegate(task, watched, this.#labelFor(task, store.taskMessages(task.id)), {
+          kind: 'delegate', worker: then.worker, mode: then.mode, brief: then.brief, repo: then.repo, summary: payload.summary,
+          ...(then.session === undefined ? {} : { session: then.session }),
+        });
+      }
       return '已发送';
     } catch (error) {
       const now = this.#d.now();

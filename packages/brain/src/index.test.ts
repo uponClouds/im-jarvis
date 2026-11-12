@@ -639,3 +639,16 @@ describe('PiBrain when the model answers in prose instead of deciding', () => {
     await expect(brain.run(input())).rejects.toThrow(/no decision/u);
   });
 });
+
+describe('PiBrain keeps promises', () => {
+  it('turns a promised action into work that starts after the reply', async () => {
+    const { faux, brain } = harness();
+    faux.setResponses([() => fauxAssistantMessage([fauxToolCall('reply', {
+      draft: '收到，我推一个空提交重新触发', confidence: 0.9, risk: 1, summary: 's',
+      then: { worker: 'codex', brief: '在 stage 推空提交', repo: ' example/app ' },
+    })], { stopReason: 'toolUse' })]);
+    expect(await brain.run({ ...input(), canDelegate: true })).toMatchObject({
+      kind: 'reply', then: { worker: 'codex', mode: 'act', brief: '在 stage 推空提交', repo: 'example/app' },
+    });
+  });
+});

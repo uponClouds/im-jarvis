@@ -231,6 +231,15 @@ export interface ProposedChange {
 }
 
 /** `act`: do what was asked (a release, a deploy step) in the owner's full environment; every outward step is the owner's call. */
+/** Work a reply commits to, handed to a worker once the reply is sent. */
+export interface FollowAction {
+  worker: string;
+  mode: WorkerMode;
+  brief: string;
+  repo: string | null;
+  session?: string;
+}
+
 export type WorkerMode = 'investigate' | 'fix' | 'act';
 
 /** Something a worker asks to do beyond its sandbox (Codex's own words: untrusted, shown to the owner only). */
@@ -362,7 +371,8 @@ export interface TicketUpdate {
 
 export type BrainDecision = (
   /** `deferMinutes`: the reply only promises a later answer; the ticket owes one until then. */
-  | { kind: 'reply'; draft: string; confidence: number; riskHint: RiskLevel; summary: string; deferMinutes?: number }
+  /** `then`: what to get done once the reply is out (the reply says it will be done); started as a delegation. */
+  | { kind: 'reply'; draft: string; confidence: number; riskHint: RiskLevel; summary: string; deferMinutes?: number; then?: FollowAction }
   /** `options`: 2–4 one-tap answers; the owner may still type their own. */
   | { kind: 'ask_owner'; question: string; options?: string[]; summary: string }
   | { kind: 'notify_owner'; notice: string; summary: string }
