@@ -65,6 +65,9 @@ describe('runReplay', () => {
       '后续归入工单：路由应为 k1，实际 new',
     ]);
     expect(brain.inputs[0]?.requests.map((r) => r.text)).toEqual(['登录接口 500 了，帮忙看下？']);
+    // Delegating is a real option in replay, as in production.
+    expect(brain.inputs[0]?.canDelegate).toBe(true);
+    expect(brain.inputs[0]?.workers.map((worker) => worker.name)).toEqual(['codex']);
     expect(brain.routes[0]?.tickets).toEqual([{ id: 'k1', title: '登录接口 500', notes: '等日志', where: [], here: true }]);
     expect(formatReplayReport(result)).toEqual([
       '唤醒判定：3/3（100%）',

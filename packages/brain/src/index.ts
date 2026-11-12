@@ -225,11 +225,11 @@ const ownerDecisionDescriptions: Record<keyof typeof ownerDecisionTools, string>
 
 const decisionDescriptions: Record<keyof typeof decisionTools, string> = {
   request_read: '这件事需要的信息在主人的另一个会话里（例如主人说「在我和某人的私聊里」）时，申请读取那个会话；主人在卡片上允许后你会被再次唤醒，并可用 im_granted_read 读取。',
-  reply: '起草一条以主人身份发出的回复（发送前会经过审核）。',
-  ask_owner: '私下向主人提一个问题，等主人补充后再处理。',
-  notify_owner: '只告诉主人一声（report，主人不需要回复），不回复对方。需要主人拿主意时用 ask_owner。',
+  reply: '起草一条以主人身份发出的回复（发送前会经过审核）；答应要做的事时必须填 then 交给助手去办。',
+  ask_owner: '私下向主人提一个问题。只用于真正需要主人决定的事（要不要接、取舍、以主人名义承诺、钱/人事/权限、凭据处置）；查得到的事实先查或委派，要动手的事交给助手办。问时写清已查到的事实并给出建议选项。',
+  notify_owner: '只告诉主人一声，不回复对方；消息带着要办的事时不要只通知，去办（delegate act 或 reply+then）。',
   ignore: '与主人无关，不处理。',
-  delegate: '把需要看代码或深入排查的问题委派给专业助手。助手完成后你会收到它的报告，再决定如何回复。',
+  delegate: '交给助手去查（investigate）、修（fix）或办（act）。助手完成后你会收到它的报告，再决定如何回复。',
 };
 
 export { capabilityToolName as toolName } from '@im-jarvis/kernel';

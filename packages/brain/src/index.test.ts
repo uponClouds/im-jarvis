@@ -614,7 +614,7 @@ describe('PiBrain acting through a worker', () => {
     }]);
     expect(await brain.run({ ...input(), canDelegate: true })).toMatchObject({ kind: 'delegate', mode: 'act' });
     expect(request).toContain('act 模式');
-    expect(request).toContain('不要只回一句');
+    expect(request).toContain('不许空口承诺');
   });
 });
 
@@ -650,5 +650,23 @@ describe('PiBrain keeps promises', () => {
     expect(await brain.run({ ...input(), canDelegate: true })).toMatchObject({
       kind: 'reply', then: { worker: 'codex', mode: 'act', brief: '在 stage 推空提交', repo: 'example/app' },
     });
+  });
+});
+
+describe('PiBrain decision order', () => {
+  it('tells the model to look things up, delegate and act before asking the owner, with what is not a reason to ask', async () => {
+    const { faux, brain } = harness();
+    let request = '';
+    faux.setResponses([(context) => {
+      request = JSON.stringify(context);
+      return fauxAssistantMessage([fauxToolCall('ignore', { summary: 's' })], { stopReason: 'toolUse' });
+    }]);
+    await brain.run({ ...input(), canDelegate: true });
+    for (const rule of ['按下面的顺序', '真正的决定', '不能当作问主人的理由', '只有主人知道', '需要主人动手', '意图不明', '能查能办的先办']) {
+      expect(request, rule).toContain(rule);
+    }
+    // The tool descriptions say the same.
+    expect(request).toContain('只用于真正需要主人决定的事');
+    expect(request).toContain('带着要办的事时不要只通知');
   });
 });

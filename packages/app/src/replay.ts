@@ -1,5 +1,5 @@
 import { Engine, Store } from '@im-jarvis/kernel';
-import type { Brain, BrainDecision, BrainInput, ConversationKind, EngineConfig, Message, RouteInput, WatchedConversation } from '@im-jarvis/kernel';
+import type { Brain, BrainDecision, BrainInput, ConversationKind, EngineConfig, Message, RouteInput, WatchedConversation, Worker } from '@im-jarvis/kernel';
 import { FakeChannel, emptyHub } from '@im-jarvis/kernel/testing';
 import { parse } from 'yaml';
 
@@ -109,6 +109,12 @@ const chatId = 'oc_replay_chat';
 const quiet = { info() {}, warn() {}, error() {} };
 
 /** Keeps the brain's first decision for a case; without a real brain, ignores everything (gate only). */
+const replayWorker: Worker = {
+  name: 'codex',
+  description: '读代码、跑命令、排查问题；在主人电脑上可以替主人办事（推提交、打 release、触发流水线等）。',
+  run: async () => ({ report: '（回放：助手不实际运行）' }),
+};
+
 class RecordingBrain implements Brain {
   readonly decisions: BrainDecision['kind'][] = [];
   readonly #inner: Pick<Brain, 'run'> | null;
@@ -142,7 +148,7 @@ function engineConfig(dataset: ReplayDataset, conversation: WatchedConversation)
     loopBreaker: { maxReplies: 4, windowMs: 600_000, pauseMs: 1_800_000 },
     workerGrants: {},
     repos: [],
-    maxDelegations: 0,
+    maxDelegations: 2,
     workerTimeoutMs: 60_000,
   };
 }
@@ -163,6 +169,8 @@ async function replayCase(dataset: ReplayDataset, testCase: ReplayCase, inner: P
     channel: new FakeChannel(),
     brain,
     hub: emptyHub,
+    // A stand-in Codex: delegating is scored as a decision; nothing runs.
+    workers: [replayWorker],
     config: engineConfig(dataset, { kind: testCase.conversation.kind, name: testCase.conversation.name }),
     now: () => clock,
     newId: (() => { let n = 0; return () => `replay-${(n += 1)}`; })(),

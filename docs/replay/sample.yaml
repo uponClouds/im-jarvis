@@ -77,3 +77,28 @@ cases:
     tickets:
       - { id: k1, title: 登录接口 500, notes: 已修复，等确认, here: true }
     expect: { route: new }
+
+  # 先查、先办，真正的决定才问主人（来自真实情况改写的合成用例）
+  - name: 对方说空仓库建好了，等主人推分支
+    conversation: { kind: p2p, name: 与同事丙的私聊 }
+    messages:
+      - { from: 同事丙, text: example-service 的空仓库已经建好了，你那边把 stage 分支推上来就能触发流水线 }
+    expect: { addressed: true, decision: delegate }
+
+  - name: 问压测语料和历史结果放在哪
+    conversation: { kind: p2p, name: 与同事丁的私聊 }
+    messages:
+      - { from: 同事丁, text: 想跑一下 example-service 的压测，之前的压测语料和结果放在哪？临时环境怎么起？ }
+    expect: { addressed: true, decision: delegate }
+
+  - name: 回执两个阻塞问题
+    conversation: { kind: p2p, name: 与同事丙的私聊 }
+    messages:
+      - { from: 同事丙, text: 测试环境好了，不过 preview 的 jwks 是空的；另外流水线被密钥仓的白名单拦住了，要把 example-service 加进去 }
+    expect: { addressed: true, decision: delegate }
+
+  - name: 邀请主人开会是主人的决定
+    conversation: { kind: p2p, name: 与同事戊的私聊 }
+    messages:
+      - { from: 同事戊, text: 明天下午能和我们一起过一下语音输入的效果看板吗？ }
+    expect: { addressed: true, decision: ask_owner }
