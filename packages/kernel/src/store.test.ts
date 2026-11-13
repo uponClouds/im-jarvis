@@ -219,11 +219,35 @@ describe('Store asks (who waits on the owner for what)', () => {
       const raw = new DatabaseSync(path);
       const version = (raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
       raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events;');
-      raw.exec(`PRAGMA user_version = ${version - 1}`);
+      raw.exec(`PRAGMA user_version = ${version - 2}`);
       raw.close();
       const upgraded = Store.open(path);
       expect(upgraded.openAsks('k1')).toMatchObject([{ askerId: 'ou_test_a', summary: '事情 k1', messageIds: [] }]);
       expect(upgraded.asks('k2')).toEqual([]);
+      upgraded.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not count a matter as owed when its last round already answered or set it aside', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jarvis-asks-'));
+    try {
+      const path = join(dir, 'state.db');
+      const store = Store.open(path);
+      for (const [id, outcome] of [['k1', 'replied'], ['k2', 'ignored'], ['k3', 'approval_expired'], ['k4', 'notified']] as const) {
+        ticket(store, id);
+        store.createTask(`t-${id}`, 'oc_test_group', 2, id);
+        store.updateTask(`t-${id}`, { state: 'done', outcome }, 3);
+      }
+      store.close();
+      const raw = new DatabaseSync(path);
+      const version = (raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+      raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events;');
+      raw.exec(`PRAGMA user_version = ${version - 2}`);
+      raw.close();
+      const upgraded = Store.open(path);
+      expect(['k1', 'k2', 'k3', 'k4'].map((id) => upgraded.asks(id).map((ask) => ask.status))).toEqual([['answered'], ['withdrawn'], ['open'], ['answered']]);
       upgraded.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });

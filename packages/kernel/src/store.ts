@@ -341,9 +341,19 @@ const migrations: readonly string[] = [
   );
   CREATE INDEX asks_ticket ON asks (ticket_id, status);
   ALTER TABLE tickets ADD COLUMN pending_events TEXT;
+  -- Each open ticket gets one open ask; the next migration closes those whose last round already answered or set it aside.
   INSERT INTO asks (id, ticket_id, asker_id, summary, status, message_ids, created_at, updated_at)
     SELECT 'ask-' || id, id, json_extract(basis, '$.requesterId'), title, 'open', '[]', updated_at, updated_at
     FROM tickets WHERE state = 'open';
+  `,
+  `
+  UPDATE asks SET
+    status = CASE (SELECT t.outcome FROM tasks t WHERE t.ticket_id = asks.ticket_id ORDER BY t.created_at DESC, t.id DESC LIMIT 1)
+      WHEN 'replied' THEN 'answered' WHEN 'notified' THEN 'answered' ELSE 'withdrawn' END,
+    closed_at = updated_at
+  WHERE status = 'open' AND id = 'ask-' || ticket_id AND message_ids = '[]'
+    AND (SELECT t.outcome FROM tasks t WHERE t.ticket_id = asks.ticket_id ORDER BY t.created_at DESC, t.id DESC LIMIT 1)
+      IN ('replied', 'notified', 'ignored', 'router_ignored', 'owner_ignored', 'owner_rejected', 'cancelled_by_pause');
   `,
 ];
 
