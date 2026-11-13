@@ -320,7 +320,66 @@ const migrations: readonly string[] = [
   `
   ALTER TABLE messages ADD COLUMN images TEXT;
   `,
+  `
+  CREATE TABLE asks (
+    id TEXT PRIMARY KEY,
+    ticket_id TEXT NOT NULL REFERENCES tickets (id),
+    asker_id TEXT NOT NULL,
+    asker_name TEXT,
+    summary TEXT NOT NULL,
+    status TEXT NOT NULL,
+    message_ids TEXT NOT NULL,
+    answered_by TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    closed_at INTEGER
+  );
+  CREATE INDEX asks_ticket ON asks (ticket_id, status);
+  ALTER TABLE tickets ADD COLUMN pending_events TEXT;
+  INSERT INTO asks (id, ticket_id, asker_id, summary, status, message_ids, created_at, updated_at)
+    SELECT 'ask-' || id, id, json_extract(basis, '$.requesterId'), title, 'open', '[]', updated_at, updated_at
+    FROM tickets WHERE state = 'open';
+  `,
 ];
+
+/**
+ * Someone waiting on the owner for something, under a matter (ticket). Opened
+ * by the router or the kernel; `answered` only once a reply naming it was sent.
+ */
+export type AskStatus = 'open' | 'answered' | 'superseded' | 'withdrawn' | 'handed_off';
+
+export interface AskRecord {
+  id: string;
+  ticketId: string;
+  askerId: string;
+  askerName: string | null;
+  /** What they wait for, in a sentence; untrusted text, never logged. */
+  summary: string;
+  status: AskStatus;
+  /** The messages that make up the ask, oldest first. */
+  messageIds: string[];
+  /** The outbox entry of the reply that answered it. */
+  answeredBy: string | null;
+  createdAt: number;
+  updatedAt: number;
+  closedAt: number | null;
+}
+
+function toAsk(row: Row): AskRecord {
+  return {
+    id: str(row, 'id'),
+    ticketId: str(row, 'ticket_id'),
+    askerId: str(row, 'asker_id'),
+    askerName: strOrNull(row, 'asker_name'),
+    summary: str(row, 'summary'),
+    status: str(row, 'status') as AskStatus,
+    messageIds: JSON.parse(str(row, 'message_ids')) as string[],
+    answeredBy: strOrNull(row, 'answered_by'),
+    createdAt: num(row, 'created_at'),
+    updatedAt: num(row, 'updated_at'),
+    closedAt: numOrNull(row, 'closed_at'),
+  };
+}
 
 export interface RuleRecord {
   id: string;
@@ -903,6 +962,61 @@ export class Store {
     );
   }
 
+  // -- asks ------------------------------------------------------------------
+
+  openAsk(record: { id: string; ticketId: string; askerId: string; askerName: string | null; summary: string; messageIds: readonly string[] }, now: number): AskRecord {
+    this.#run(
+      "INSERT INTO asks (id, ticket_id, asker_id, asker_name, summary, status, message_ids, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?)",
+      record.id, record.ticketId, record.askerId, record.askerName, record.summary, JSON.stringify([...new Set(record.messageIds)]), now, now,
+    );
+    const ask = this.getAsk(record.id);
+    if (ask === null) throw new Error('ask insert failed');
+    return ask;
+  }
+
+  getAsk(id: string): AskRecord | null {
+    const row = this.#get('SELECT * FROM asks WHERE id = ?', id);
+    return row === undefined ? null : toAsk(row);
+  }
+
+  /** Adds messages to an ask, keeping each once, in message order. */
+  extendAsk(id: string, messageIds: readonly string[], now: number): void {
+    const ask = this.getAsk(id);
+    if (ask === null) return;
+    const ids = [...new Set([...ask.messageIds, ...messageIds])];
+    const at = new Map(ids.map((messageId) => [messageId, this.getMessage(messageId)?.createdAt ?? Number.MAX_SAFE_INTEGER]));
+    ids.sort((a, b) => (at.get(a) ?? 0) - (at.get(b) ?? 0) || (a < b ? -1 : 1));
+    this.#run('UPDATE asks SET message_ids = ?, updated_at = ? WHERE id = ?', JSON.stringify(ids), now, id);
+  }
+
+  /** Closes an open ask; false when it was not open. */
+  closeAsk(id: string, status: Exclude<AskStatus, 'open'>, now: number, answeredBy: string | null = null): boolean {
+    return this.#run("UPDATE asks SET status = ?, answered_by = ?, closed_at = ?, updated_at = ? WHERE id = ? AND status = 'open'", status, answeredBy, now, now, id) > 0;
+  }
+
+  asks(ticketId: string): AskRecord[] {
+    return this.#all('SELECT * FROM asks WHERE ticket_id = ? ORDER BY created_at ASC, id ASC', ticketId).map(toAsk);
+  }
+
+  openAsks(ticketId: string): AskRecord[] {
+    return this.#all("SELECT * FROM asks WHERE ticket_id = ? AND status = 'open' ORDER BY created_at ASC, id ASC", ticketId).map(toAsk);
+  }
+
+  /** Notes for a ticket's next round (e.g. what another matter's messages changed for it); untrusted data. */
+  addTicketEvent(ticketId: string, text: string): void {
+    const row = this.#get('SELECT pending_events FROM tickets WHERE id = ?', ticketId);
+    if (row === undefined) return;
+    const events = JSON.parse(strOrNull(row, 'pending_events') ?? '[]') as string[];
+    this.#run('UPDATE tickets SET pending_events = ? WHERE id = ?', JSON.stringify([...events, text].slice(-10)), ticketId);
+  }
+
+  takeTicketEvents(ticketId: string): string[] {
+    const row = this.#get('SELECT pending_events FROM tickets WHERE id = ?', ticketId);
+    if (row === undefined) return [];
+    this.#run('UPDATE tickets SET pending_events = NULL WHERE id = ?', ticketId);
+    return JSON.parse(strOrNull(row, 'pending_events') ?? '[]') as string[];
+  }
+
   subscribe(ticketId: string, threadKey: string, now: number): void {
     this.#run('INSERT OR IGNORE INTO subscriptions (ticket_id, thread_key, created_at) VALUES (?, ?, ?)', ticketId, threadKey, now);
   }
@@ -1441,7 +1555,8 @@ export class Store {
       this.#run("UPDATE worker_runs SET brief = NULL, report = NULL, error = NULL WHERE created_at < ? AND status != 'running'", cutoff);
       this.#run('UPDATE changes SET payload = NULL WHERE created_at < ?', cutoff);
       this.#run("UPDATE follow_ups SET what = NULL WHERE updated_at < ? AND state != 'open'", cutoff);
-      this.#run("UPDATE tickets SET notes = NULL WHERE state != 'open' AND updated_at < ?", cutoff);
+      this.#run("UPDATE tickets SET notes = NULL, pending_events = NULL WHERE state != 'open' AND updated_at < ?", cutoff);
+      this.#run("DELETE FROM asks WHERE status != 'open' AND closed_at < ?", cutoff);
       this.#run('DELETE FROM inbox WHERE created_at < ?', cutoff);
       this.#run("DELETE FROM waits WHERE state != 'open' AND resolved_at < ?", cutoff);
       this.#run("DELETE FROM rule_runs WHERE created_at < ? AND state NOT IN ('queued', 'running', 'proposed')", cutoff);

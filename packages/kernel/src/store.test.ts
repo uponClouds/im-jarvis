@@ -166,6 +166,71 @@ describe('Store', () => {
   });
 });
 
+describe('Store asks (who waits on the owner for what)', () => {
+  const ticket = (store: Store, id: string, state: 'open' | 'ended' = 'open') => {
+    store.createTicket({ id, title: `事情 ${id}`, topicId: null, basis: { source: 'lark', thread: 'lark:oc_test_group#omt_1', requesterId: 'ou_test_a', strength: 'explicit', requestedAt: 1 }, createdAt: 1 });
+    if (state === 'ended') store.updateTicket(id, { state: 'ended' }, 2);
+  };
+
+  it('opens, extends and closes an ask once, listing the open ones of a ticket', () => {
+    const store = Store.open(':memory:');
+    ticket(store, 'k1');
+    store.openAsk({ id: 'a1', ticketId: 'k1', askerId: 'ou_test_a', askerName: '甲', summary: '能不能切 100%', messageIds: ['om_1'] }, 10);
+    store.openAsk({ id: 'a2', ticketId: 'k1', askerId: 'ou_test_b', askerName: '乙', summary: '要谁配合', messageIds: ['om_2'] }, 11);
+    store.extendAsk('a1', ['om_3', 'om_1'], 12);
+    expect(store.getAsk('a1')).toMatchObject({ status: 'open', messageIds: ['om_1', 'om_3'], askerName: '甲', updatedAt: 12 });
+    expect(store.closeAsk('a1', 'superseded', 13)).toBe(true);
+    expect(store.closeAsk('a1', 'answered', 14)).toBe(false);
+    expect(store.getAsk('a1')).toMatchObject({ status: 'superseded', closedAt: 13, answeredBy: null });
+    expect(store.closeAsk('a2', 'answered', 15, 'ob_1')).toBe(true);
+    expect(store.getAsk('a2')?.answeredBy).toBe('ob_1');
+    store.openAsk({ id: 'a3', ticketId: 'k1', askerId: 'ou_test_c', askerName: null, summary: '还有一个', messageIds: ['om_4'] }, 16);
+    expect(store.openAsks('k1').map((ask) => ask.id)).toEqual(['a3']);
+    expect(store.asks('k1').map((ask) => ask.id)).toEqual(['a1', 'a2', 'a3']);
+  });
+
+  it('keeps events for a ticket until a round of it takes them', () => {
+    const store = Store.open(':memory:');
+    ticket(store, 'k1');
+    store.addTicketEvent('k1', '乙决定走新基建');
+    store.addTicketEvent('k1', '丙补充了背景');
+    expect(store.takeTicketEvents('k1')).toEqual(['乙决定走新基建', '丙补充了背景']);
+    expect(store.takeTicketEvents('k1')).toEqual([]);
+  });
+
+  it('drops closed asks past retention and keeps open ones', () => {
+    const store = Store.open(':memory:');
+    ticket(store, 'k1');
+    store.openAsk({ id: 'a1', ticketId: 'k1', askerId: 'ou_test_a', askerName: null, summary: 'x', messageIds: [] }, 10);
+    store.openAsk({ id: 'a2', ticketId: 'k1', askerId: 'ou_test_a', askerName: null, summary: 'y', messageIds: [] }, 10);
+    store.closeAsk('a1', 'answered', 20);
+    store.purgeBefore(100);
+    expect(store.asks('k1').map((ask) => ask.id)).toEqual(['a2']);
+  });
+
+  it('gives each open ticket one open ask when upgrading an older database', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jarvis-asks-'));
+    try {
+      const path = join(dir, 'state.db');
+      const store = Store.open(path);
+      ticket(store, 'k1');
+      ticket(store, 'k2', 'ended');
+      store.close();
+      const raw = new DatabaseSync(path);
+      const version = (raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+      raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events;');
+      raw.exec(`PRAGMA user_version = ${version - 1}`);
+      raw.close();
+      const upgraded = Store.open(path);
+      expect(upgraded.openAsks('k1')).toMatchObject([{ askerId: 'ou_test_a', summary: '事情 k1', messageIds: [] }]);
+      expect(upgraded.asks('k2')).toEqual([]);
+      upgraded.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('Store for the read-only panel', () => {
   it('opens an existing database read-only: reads work, writes fail', () => {
     const dir = mkdtempSync(join(tmpdir(), 'jarvis-store-ro-'));

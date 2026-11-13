@@ -475,18 +475,40 @@ export type OwnerDecision =
 
 /** What the router sees: the new request and the open tickets it might belong to. */
 export interface RouteInput {
-  requests: string[];
+  /** The new messages, `ref` m1, m2… in order; untrusted data. */
+  messages: { ref: string; from: string; text: string }[];
   conversation: { name: string; kind: ConversationKind };
-  /** `here`: the ticket already follows this thread. */
-  tickets: { id: string; title: string; notes: string | null; where: string[]; here: boolean }[];
+  /** `here`: the ticket already follows this thread. `asks`: who still waits on the owner there, and for what. */
+  tickets: { id: string; title: string; notes: string | null; where: string[]; here: boolean; asks: { id: string; from: string; summary: string }[] }[];
   signal: AbortSignal;
 }
 
-export type RouteDecision =
-  | { kind: 'new'; reason: string }
-  | { kind: 'join'; ticketId: string; reason: string }
-  /** Allowed only beside a live ticket on the thread (thanks, OK); the kernel enforces it. */
-  | { kind: 'ignore'; reason: string };
+/** Where some of the new messages go: an existing matter, a new one, or nowhere (thanks, OK; only beside a live ticket). */
+export type RouteTarget =
+  | { kind: 'join'; ticketId: string }
+  | { kind: 'new'; title?: string }
+  | { kind: 'ignore' };
+
+/**
+ * Someone in these messages waits on the owner: a new ask opened by the message
+ * `ref` (its sender is the asker), or more of an existing ask (`extend`).
+ */
+export interface RouteAsk {
+  ref: string;
+  summary: string;
+  extend?: string;
+}
+
+/**
+ * The router's answer, message by message (design: matters and asks). Messages
+ * it leaves out follow the conversation rules. `affects`: what these messages
+ * change for another matter, kept for that matter's next round (untrusted).
+ */
+export interface RouteDecision {
+  items: { refs: string[]; target: RouteTarget; asks?: RouteAsk[] }[];
+  affects?: { ticketId: string; note: string }[];
+  reason: string;
+}
 
 /**
  * A local action the brain may judge (owner opted in, R4 as amended): running

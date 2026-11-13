@@ -40,7 +40,7 @@ class FakeBrain {
   }
   route = async (input: RouteInput): Promise<RouteDecision> => {
     this.routes.push(input);
-    return { kind: 'new', reason: 'r' };
+    return { items: [{ refs: input.messages.map((message) => message.ref), target: { kind: 'new' } }], reason: 'r' };
   };
 }
 
@@ -68,7 +68,7 @@ describe('runReplay', () => {
     // Delegating is a real option in replay, as in production.
     expect(brain.inputs[0]?.canDelegate).toBe(true);
     expect(brain.inputs[0]?.workers.map((worker) => worker.name)).toEqual(['codex']);
-    expect(brain.routes[0]?.tickets).toEqual([{ id: 'k1', title: '登录接口 500', notes: '等日志', where: [], here: true }]);
+    expect(brain.routes[0]?.tickets).toEqual([{ id: 'k1', title: '登录接口 500', notes: '等日志', where: [], here: true, asks: [] }]);
     expect(formatReplayReport(result)).toEqual([
       '唤醒判定：3/3（100%）',
       '大脑决策：1/2（50%）',

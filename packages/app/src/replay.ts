@@ -228,13 +228,16 @@ export async function runReplay(dataset: ReplayDataset, brain: (Pick<Brain, 'run
     if (routing && brain?.route !== undefined) {
       result.route.total += 1;
       const input: RouteInput = {
-        requests: testCase.messages.map((message) => message.text),
+        messages: testCase.messages.map((message, index) => ({ ref: `m${index + 1}`, from: message.from, text: message.text })),
         conversation: testCase.conversation,
-        tickets: testCase.tickets,
+        tickets: testCase.tickets.map((ticket) => ({ ...ticket, asks: [] })),
         signal: AbortSignal.timeout(120_000),
       };
       const decision = await brain.route(input);
-      const actual = decision.kind === 'join' ? decision.ticketId : decision.kind;
+      // A case names one place for its messages: where the last of them went.
+      const last = `m${testCase.messages.length}`;
+      const target = decision.items.find((item) => item.refs.includes(last))?.target;
+      const actual = target === undefined ? '（未分配）' : target.kind === 'join' ? target.ticketId : target.kind;
       if (actual === testCase.expect.route) result.route.correct += 1;
       else result.mismatches.push(`${testCase.name}：路由应为 ${testCase.expect.route ?? ''}，实际 ${actual}`);
     }

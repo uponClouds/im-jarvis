@@ -14,7 +14,7 @@ import { Store } from './store.ts';
 import { FakeChannel, MemoryLearnedPlaybook, emptyHub, fakeSecrets, makeMessage } from './testing.ts';
 import { DeliveryRejectedError } from './types.ts';
 import type { UserLoginResult } from './types.ts';
-import type { Brain, BrainDecision, BrainInput, LocalActionCheck, LocalActionVerdict, RouteDecision, RouteInput, CapabilityContext, CapabilityHub, CardAction, Message, OwnerDecision, OwnerTaskInput, ProposedChange, Worker, WorkerTask } from './types.ts';
+import type { Brain, BrainDecision, BrainInput, LocalActionCheck, LocalActionVerdict, RouteAsk, RouteDecision, RouteInput, RouteTarget, CapabilityContext, CapabilityHub, CardAction, Message, OwnerDecision, OwnerTaskInput, ProposedChange, Worker, WorkerTask } from './types.ts';
 
 const owner = 'ou_test_owner';
 const dm = 'oc_test_dm';
@@ -409,6 +409,7 @@ describe('Engine tickets', () => {
 });
 
 describe('Engine router', () => {
+  const to = (target: RouteTarget, refs: string[] = ['m1'], asks?: RouteAsk[]): RouteDecision => ({ items: [{ refs, target, ...(asks === undefined ? {} : { asks }) }], reason: '测试' });
   const open = (t: ReturnType<typeof setup>, id: string, thread: string, title: string) => {
     t.store.createTicket({ id, title, topicId: null, basis: { source: 'lark', thread, requesterId: 'ou_test_colleague', strength: 'explicit', requestedAt: 1 }, createdAt: 1 });
     t.store.subscribe(id, thread, 1);
@@ -416,11 +417,11 @@ describe('Engine router', () => {
 
   it('routes a request with candidate tickets: a new ticket, a join elsewhere, or an ignore beside a live one', async () => {
     const t = setup([ignoreDecision(), ignoreDecision()]);
-    t.brain.routes = [{ kind: 'new', reason: '换了个话题' }, { kind: 'join', ticketId: 'kg', reason: '说的是群里那件事' }, { kind: 'ignore', reason: '道谢' }];
+    t.brain.routes = [to({ kind: 'new' }), to({ kind: 'join', ticketId: 'kg' }), to({ kind: 'ignore' })];
     open(t, 'kd', `lark:${dm}`, '发版时间');
     open(t, 'kg', `lark:${group}#omt_1`, 'CI 挂了');
     await t.receive('om_1', { text: '另外问下报销流程' });
-    expect(t.brain.routeInputs[0]).toMatchObject({ requests: ['另外问下报销流程'], conversation: { name: '与同事甲的私聊', kind: 'p2p' } });
+    expect(t.brain.routeInputs[0]).toMatchObject({ messages: [{ ref: 'm1', text: '另外问下报销流程' }], conversation: { name: '与同事甲的私聊', kind: 'p2p' } });
     expect(t.brain.routeInputs[0]?.tickets.map((k) => [k.id, k.here])).toEqual([['kd', true], ['kg', false]]);
     const fresh = t.store.getTask(t.brain.inputs[0]?.taskId ?? '')?.ticketId;
     expect(fresh).not.toBe('kd');
@@ -442,7 +443,7 @@ describe('Engine router', () => {
     await t.receive('om_1', { text: '老线能切 100% 吗' });
     const first = t.store.pendingApprovals();
     expect(first).toHaveLength(1);
-    t.brain.routes = [{ kind: 'new', reason: '另一件事' }];
+    t.brain.routes = [to({ kind: 'new' })];
     t.advance(1_000);
     await t.receive('om_2', { text: '新基建需要谁配合' });
     expect(t.brain.routeInputs).toHaveLength(1);
@@ -458,7 +459,7 @@ describe('Engine router', () => {
     const t = setup([reply('第一版'), reply('第二版')]);
     await t.receive('om_1', { text: '老线能切 100% 吗' });
     const ticket = t.store.getTask(t.brain.inputs[0]?.taskId ?? '')?.ticketId ?? '';
-    t.brain.routes = [{ kind: 'join', ticketId: ticket, reason: '补充' }];
+    t.brain.routes = [to({ kind: 'join', ticketId: ticket })];
     t.advance(1_000);
     await t.receive('om_2', { text: '补充一下，是主站' });
     expect(t.store.pendingApprovals()).toHaveLength(1);
@@ -470,7 +471,7 @@ describe('Engine router', () => {
     const worker = new FakeWorker();
     const t = setup([delegate(), reply('另一件事的回复'), reply('收到')], {}, [worker]);
     await t.receive('om_1', { text: '登录 500' });
-    t.brain.routes = [{ kind: 'new', reason: '另一件事' }];
+    t.brain.routes = [to({ kind: 'new' })];
     t.advance(1_000);
     await t.receive('om_2', { text: '报销流程是什么' });
     expect(t.brain.inputs).toHaveLength(2);
@@ -492,11 +493,97 @@ describe('Engine router', () => {
     expect(t.store.getTicket('kd')?.state).toBe('open');
   });
 
-  it('asks the router nothing without candidates, and falls back when it fails or ignores with no live ticket', async () => {
+  it('splits a batch in one topic between two matters, keeping the first matter\'s draft and noting what changed for it', async () => {
+    const t = setup([reply('老线可以切'), reply('需要后端同学配合')], { groupDebounceMs: 5_000 });
+    const topic = { conversationId: group, threadId: 'omt_test_1', rootId: 'om_1', parentId: 'om_1' };
+    t.brain.routes = [to({ kind: 'new' }, ['m1'], [{ ref: 'm1', summary: '老线能不能切 100%' }])];
+    await t.engine.handle({ type: 'message', message: makeMessage({ id: 'om_1', conversationId: group, threadId: 'omt_test_1', rootId: 'om_1', senderId: 'ou_test_a', senderName: '甲', text: '@主人 老线能切 100% 吗', mentions: [{ id: owner }], createdAt: 10_000 }) });
+    t.advance(6_000);
+    await t.engine.tick();
+    await t.engine.idle({ workers: false });
+    const first = t.store.pendingApprovals();
+    expect(first).toHaveLength(1);
+    const ticketA = t.store.getTask(first[0]?.taskId ?? '')?.ticketId ?? '';
+    expect(t.store.openAsks(ticketA)).toMatchObject([{ askerId: 'ou_test_a', askerName: '甲', summary: '老线能不能切 100%', messageIds: ['om_1'] }]);
+
+    t.brain.routes = [{
+      items: [{ refs: ['m1', 'm2', 'm3'], target: { kind: 'new', title: '新基建推进' }, asks: [{ ref: 'm2', summary: '需要谁配合' }] }],
+      affects: [{ ticketId: ticketA, note: '乙决定走新基建，老线的事下周再讨论' }],
+      reason: '另一件事',
+    }];
+    for (const [id, sender, name, text] of [['om_2', 'ou_test_b', '乙', '决定走新基建'], ['om_3', 'ou_test_b', '乙', '@主人 需要谁配合你艾特谁'], ['om_4', 'ou_test_c', '丙', '新基建有上下文']] as const) {
+      await t.engine.handle({ type: 'message', message: makeMessage({ id, ...topic, senderId: sender, senderName: name, text, createdAt: 20_000 }) });
+    }
+    t.advance(16_000);
+    await t.engine.tick();
+    await t.engine.idle({ workers: false });
+    expect(t.brain.routeInputs[1]?.tickets.find((k) => k.id === ticketA)?.asks).toEqual([{ id: expect.any(String), from: '甲', summary: '老线能不能切 100%' }]);
+    const pending = t.store.pendingApprovals();
+    expect(pending.map((approval) => approval.id)).toContain(first[0]?.id);
+    const ticketB = t.store.getTask(t.brain.inputs[1]?.taskId ?? '')?.ticketId ?? '';
+    expect(t.store.getTicket(ticketB)?.title).toBe('新基建推进');
+    expect(t.brain.inputs[1]?.requests.filter((r) => r.aside !== true).map((r) => r.text)).toEqual(['决定走新基建', '@主人 需要谁配合你艾特谁', '新基建有上下文']);
+    expect(t.store.openAsks(ticketB)).toMatchObject([{ askerId: 'ou_test_b', summary: '需要谁配合', messageIds: ['om_3'] }]);
+    expect(t.store.getTask(first[0]?.taskId ?? '')?.events).toEqual(['乙决定走新基建，老线的事下周再讨论']);
+    expect(t.store.ticketSubscriptions(ticketB)).toContain(`lark:${group}#omt_test_1`);
+  });
+
+  it('keeps an affect for a matter with no round open until its next round', async () => {
+    const t = setup([reply('a')]);
+    open(t, 'ka', `lark:${group}#omt_9`, '老线切量');
+    t.brain.routes = [{ items: [{ refs: ['m1'], target: { kind: 'new' } }], affects: [{ ticketId: 'ka', note: '决定改走新基建' }, { ticketId: 'k_unknown', note: 'x' }], reason: 'r' }];
+    await t.receive('om_1', { text: '新基建谁负责' });
+    expect(t.store.takeTicketEvents('ka')).toEqual(['决定改走新基建']);
+    expect(t.store.takeTicketEvents('k_unknown')).toEqual([]);
+  });
+
+  it('checks the router\'s asks: the asker is the sender, never a bot, and only open asks of the same matter are extended', async () => {
+    const t = setup([reply('a'), reply('b')], { groupDebounceMs: 5_000 });
+    open(t, 'ka', `lark:${group}#omt_1`, '老线切量');
+    open(t, 'kb', `lark:${group}#omt_2`, '新基建');
+    t.store.openAsk({ id: 'ask-b', ticketId: 'kb', askerId: 'ou_test_a', askerName: '甲', summary: 'B 的问题', messageIds: [] }, 1);
+    t.store.openAsk({ id: 'ask-a', ticketId: 'ka', askerId: 'ou_test_a', askerName: '甲', summary: 'A 的问题', messageIds: [] }, 1);
+    t.brain.routes = [{
+      items: [{ refs: ['m1', 'm2'], target: { kind: 'join', ticketId: 'ka' }, asks: [{ ref: 'm1', summary: '又问', extend: 'ask-b' }, { ref: 'm2', summary: '机器人' }, { ref: 'm9', summary: '不存在' }] }],
+      reason: 'r',
+    }];
+    const topic = { conversationId: group, threadId: 'omt_1', rootId: 'om_r', parentId: 'om_r' };
+    await t.engine.handle({ type: 'message', message: makeMessage({ id: 'om_1', ...topic, senderId: 'ou_test_a', senderName: '甲', text: '@主人 再问下', mentions: [{ id: owner }], createdAt: 10_000 }) });
+    await t.engine.handle({ type: 'message', message: makeMessage({ id: 'om_2', ...topic, senderId: testBot, senderIsBot: true, text: '@主人 机器人', mentions: [{ id: owner }], createdAt: 10_000 }) });
+    t.advance(6_000);
+    await t.engine.tick();
+    await t.engine.idle({ workers: false });
+    expect(t.store.getAsk('ask-b')?.messageIds).toEqual([]);
+    expect(t.store.openAsks('ka').map((ask) => [ask.summary, ask.messageIds])).toEqual([['A 的问题', []], ['又问', ['om_1']]]);
+  });
+
+  it('without a router, records one ask per person and extends it while open', async () => {
+    const t = setup([reply('a'), reply('b'), reply('c')]);
+    await t.receive('om_1', { senderId: 'ou_test_a', senderName: '甲', text: '登录 500 了' });
+    t.advance(1_000);
+    await t.receive('om_2', { senderId: 'ou_test_a', senderName: '甲', text: '注册也是' });
+    const ticket = t.store.getTask(t.brain.inputs[0]?.taskId ?? '')?.ticketId ?? '';
+    expect(t.store.openAsks(ticket)).toMatchObject([{ askerId: 'ou_test_a', summary: '登录 500 了', messageIds: ['om_1', 'om_2'] }]);
+  });
+
+  it('files messages the router ignores beside a live matter and still takes the rest', async () => {
+    const t = setup([reply('a'), reply('b')]);
+    await t.receive('om_1', { text: '发版时间定了吗' });
+    const ticket = t.store.getTask(t.brain.inputs[0]?.taskId ?? '')?.ticketId ?? '';
+    t.brain.routes = [{ items: [{ refs: ['m1'], target: { kind: 'ignore' } }, { refs: ['m2'], target: { kind: 'join', ticketId: ticket } }], reason: 'r' }];
+    t.advance(1_000);
+    await t.engine.handle({ type: 'message', message: makeMessage({ id: 'om_2', conversationId: dm, text: '谢谢', createdAt: 11_000 }) });
+    await t.engine.handle({ type: 'message', message: makeMessage({ id: 'om_3', conversationId: dm, text: '最好今晚', createdAt: 11_000 }) });
+    await t.engine.idle({ workers: false });
+    expect(t.store.auditLog().some((entry) => entry.type === 'router.ignored')).toBe(true);
+    expect(t.brain.inputs.at(-1)?.requests.filter((r) => r.aside !== true).map((r) => r.text)).toEqual(['发版时间定了吗', '最好今晚']);
+  });
+
+  it('asks the router even without candidates, and falls back when it fails or ignores with no live ticket', async () => {
     const t = setup([ignoreDecision(), ignoreDecision()]);
-    t.brain.routes = [new Error('router down'), { kind: 'ignore', reason: 'x' }];
+    t.brain.routes = [to({ kind: 'new' }), new Error('router down'), to({ kind: 'ignore' })];
     await t.receive('om_1', { text: '在吗' });
-    expect(t.brain.routeInputs).toEqual([]);
+    expect(t.brain.routeInputs[0]?.tickets).toEqual([]);
     expect(t.brain.inputs).toHaveLength(1);
     open(t, 'kg', `lark:${group}#omt_1`, 'CI 挂了');
     t.store.updateTicket(t.store.getTask(t.brain.inputs[0]?.taskId ?? '')?.ticketId ?? '', { state: 'stopped' }, 10_000);

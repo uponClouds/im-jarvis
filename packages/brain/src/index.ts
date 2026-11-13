@@ -291,10 +291,20 @@ function ticketUpdate(args: { ticket_note?: string; ticket_done?: boolean; remem
 }
 
 const routeTool = Type.Object({
-  decision: Type.Union([Type.Literal('new'), Type.Literal('join'), Type.Literal('ignore')], {
-    description: 'new：一件新的事；join：属于某张已有工单；ignore：只是道谢、好的这类，且这里已有工单（here）',
-  }),
-  ticket_id: Type.Optional(Type.String({ maxLength: 64, description: 'join 时填 <tickets> 里方括号中的编号' })),
+  items: Type.Array(Type.Object({
+    messages: Type.Array(Type.String({ maxLength: 8 }), { minItems: 1, maxItems: 50, description: '这一组消息的编号，如 m1、m2' }),
+    to: Type.String({ minLength: 1, maxLength: 64, description: 'new：一件新的事；ignore：只是道谢、好的这类，且这里已有工单（here）；否则填 <tickets> 里方括号中的工单编号' }),
+    title: Type.Optional(Type.String({ maxLength: 40, description: 'to 为 new 时：这件事的简短标题' })),
+    asks: Type.Optional(Type.Array(Type.Object({
+      message: Type.String({ maxLength: 8, description: '提出诉求的那条消息的编号（发消息的人就是在等主人回应的人）' }),
+      summary: Type.String({ minLength: 1, maxLength: 80, description: '一句话：他在等主人回应什么' }),
+      extend: Type.Optional(Type.String({ maxLength: 64, description: '是这件事里已有诉求的继续时，填它的编号' })),
+    }, { additionalProperties: false }), { maxItems: 20 })),
+  }, { additionalProperties: false }), { minItems: 1, maxItems: 20 }),
+  affects: Type.Optional(Type.Array(Type.Object({
+    ticket_id: Type.String({ maxLength: 64 }),
+    note: Type.String({ minLength: 1, maxLength: 200, description: '这些消息让那件事有了什么变化（例如问题被推翻、有了新决定）' }),
+  }, { additionalProperties: false }), { maxItems: 5 })),
   reason: Type.String({ minLength: 1, maxLength: 200, description: '一句话理由' }),
 }, { additionalProperties: false });
 
@@ -324,9 +334,18 @@ export class PiBrain implements Brain {
       executionMode: 'sequential',
       execute: async (_id, params) => {
         const args = params as Static<typeof routeTool>;
-        decision = args.decision === 'join' && args.ticket_id !== undefined
-          ? { kind: 'join', ticketId: args.ticket_id, reason: args.reason }
-          : args.decision === 'ignore' ? { kind: 'ignore', reason: args.reason } : { kind: 'new', reason: args.reason };
+        decision = {
+          items: args.items.map((item) => ({
+            refs: item.messages,
+            target: item.to === 'new' ? { kind: 'new' as const, ...(item.title === undefined ? {} : { title: item.title }) }
+              : item.to === 'ignore' ? { kind: 'ignore' as const } : { kind: 'join' as const, ticketId: item.to },
+            ...(item.asks === undefined || item.asks.length === 0 ? {} : {
+              asks: item.asks.map((ask) => ({ ref: ask.message, summary: ask.summary, ...(ask.extend === undefined ? {} : { extend: ask.extend }) })),
+            }),
+          })),
+          ...(args.affects === undefined || args.affects.length === 0 ? {} : { affects: args.affects.map((affect) => ({ ticketId: affect.ticket_id, note: affect.note })) }),
+          reason: args.reason,
+        };
         return { ...text('已记录'), terminate: true };
       },
     }];

@@ -65,18 +65,35 @@ describe('PiBrain router', () => {
     faux.setResponses([
       (context) => {
         request = JSON.stringify(context);
-        return fauxAssistantMessage([fauxToolCall('route', { decision: 'join', ticket_id: 'kg', reason: '同一件事' })], { stopReason: 'toolUse' });
+        return fauxAssistantMessage([fauxToolCall('route', {
+          items: [
+            { messages: ['m1'], to: 'kg', asks: [{ message: 'm1', summary: '问 CI 进展', extend: 'ask-1' }] },
+            { messages: ['m2'], to: 'new', title: '报销流程' },
+            { messages: ['m3'], to: 'ignore' },
+          ],
+          affects: [{ ticket_id: 'kg', note: '有人在问' }],
+          reason: '同一件事',
+        })], { stopReason: 'toolUse' });
       },
     ]);
     const decision = await brain.route?.({
-      requests: ['群里那个 CI 怎么样了'],
+      messages: [{ ref: 'm1', from: '同事甲', text: '群里那个 CI 怎么样了' }, { ref: 'm2', from: '同事甲', text: '报销怎么走' }, { ref: 'm3', from: '同事甲', text: '谢谢' }],
       conversation: { name: '与同事甲的私聊', kind: 'p2p' },
-      tickets: [{ id: 'kg', title: 'CI 挂了', notes: '等日志', where: ['测试群 · 话题'], here: false }],
+      tickets: [{ id: 'kg', title: 'CI 挂了', notes: '等日志', where: ['测试群 · 话题'], here: false, asks: [{ id: 'ask-1', from: '同事乙', summary: '什么时候修好' }] }],
       signal: new AbortController().signal,
     });
-    expect(decision).toEqual({ kind: 'join', ticketId: 'kg', reason: '同一件事' });
+    expect(decision).toEqual({
+      items: [
+        { refs: ['m1'], target: { kind: 'join', ticketId: 'kg' }, asks: [{ ref: 'm1', summary: '问 CI 进展', extend: 'ask-1' }] },
+        { refs: ['m2'], target: { kind: 'new', title: '报销流程' } },
+        { refs: ['m3'], target: { kind: 'ignore' } },
+      ],
+      affects: [{ ticketId: 'kg', note: '有人在问' }],
+      reason: '同一件事',
+    });
     expect(request).toContain('[kg] CI 挂了');
-    expect(request).toContain('群里那个 CI 怎么样了');
+    expect(request).toContain('[ask-1] 同事乙：什么时候修好');
+    expect(request).toContain('[m1] 同事甲：群里那个 CI 怎么样了');
   });
 });
 

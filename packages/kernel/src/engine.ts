@@ -239,6 +239,13 @@ const ownerWorkTaskKey = 'owner.work.task.';
 const ownerWorkAnswerKey = 'owner.work.answer.';
 interface OwnerWork { id: string; brief: string; worker: string; at: number }
 
+/** New messages bound for one matter; `asks` from the router, or null to record one ask per person. */
+interface RoutedGroup {
+  ticket: TicketRecord;
+  messages: Message[];
+  asks: { message: Message; summary: string; extend?: string }[] | null;
+}
+
 const loginPromptedKey = 'lark.login_prompted_at';
 const loginCheckedKey = 'lark.login_checked_at';
 
@@ -680,44 +687,11 @@ export class Engine {
     // Work moves per matter (ticket), not per conversation: every new batch is routed, even while
     // another matter here waits on the owner or a worker, and only its own matter's draft goes stale.
     const toThink: string[] = [];
-    const first = fresh[0];
-    if (first !== undefined) {
+    if (fresh.length > 0) {
       const taskId = this.#d.newId();
-      const routed = await this.#route(fresh, conversationId, now);
-      if (routed !== 'ignored') {
-        const kind = config.conversations.get(conversationId)?.kind ?? 'p2p';
-        // Without a router's answer, messages stay with the matter in progress here, as before; else the thread rules.
-        const inProgress = store.activeTasks(conversationId).at(-1)?.ticketId ?? null;
-        const ticket = routed ?? (inProgress === null ? null : store.getTicket(inProgress)) ?? this.#ticketFor(first, kind, now);
-        const ids = fresh.map((message) => message.id);
-        let task = store.activeTasks(conversationId).find((active) => active.ticketId === ticket.id) ?? null;
-        for (const message of fresh) {
-          store.subscribe(ticket.id, threadKey(message, kind), now);
-          // A pull request named in the conversation is followed by the ticket (M7).
-          for (const link of pullLinks(message.text ?? '', config.repos)) store.subscribe(ticket.id, githubKey(link.repo, link.number), now);
-        }
-        store.updateTicket(ticket.id, {}, now);
-        if (task !== null && store.workerRuns(task.id).some((run) => run.status === 'running')) {
-          // Keep new messages with the task; the brain sees them with the worker's report.
-          store.assignMessages(task.id, ids);
-        } else if (task !== null && task.state === 'waiting_owner' && store.pendingApprovals(task.id).some((approval) => approval.kind === 'clarify' || approval.kind === 'read')) {
-          // A question to the owner stands: new messages wait with it and are seen with the answer.
-          store.assignMessages(task.id, ids);
-        } else {
-          if (task !== null && task.state === 'waiting_owner') {
-            // New messages on this matter change its situation: its earlier drafts are stale; approved operations stand on their own.
-            for (const approval of store.pendingApprovals(task.id)) {
-              if (approval.kind === 'reply') store.resolveApproval(approval.id, 'superseded', now);
-            }
-          }
-          if (task === null) {
-            task = store.createTask(taskId, conversationId, now, ticket.id);
-            store.audit('task.created', task.id, { requests: fresh.length, ticket: ticket.id }, now);
-            await this.#ack(task.id, first.id);
-          }
-          store.assignMessages(task.id, ids);
-          toThink.push(task.id);
-        }
+      for (const group of await this.#route(fresh, conversationId, now)) {
+        const id = await this.#take(group, conversationId, toThink.length === 0 ? taskId : this.#d.newId(), now);
+        if (id !== null && !toThink.includes(id)) toThink.push(id);
       }
     }
     // Rounds left open (after a restart, a resumed pause) are picked up too.
@@ -726,6 +700,87 @@ export class Engine {
     }
     for (const approval of store.unsyncedApprovals()) await this.#syncCard(approval);
     for (const taskId of toThink) await this.#think(taskId);
+  }
+
+  /**
+   * Takes messages into their matter: they follow its threads, its asks are
+   * opened or extended, and they join its unfinished round or start one.
+   * Returns the task to think about now, or null when they wait (a worker
+   * runs, or a question to the owner stands).
+   */
+  async #take(group: RoutedGroup, conversationId: string, newTaskId: string, now: number): Promise<string | null> {
+    const { store, config } = this.#d;
+    const { ticket, messages } = group;
+    const first = messages[0];
+    if (first === undefined) return null;
+    const kind = config.conversations.get(conversationId)?.kind ?? 'p2p';
+    const ids = messages.map((message) => message.id);
+    for (const message of messages) {
+      store.subscribe(ticket.id, threadKey(message, kind), now);
+      // A pull request named in the conversation is followed by the ticket (M7).
+      for (const link of pullLinks(message.text ?? '', config.repos)) store.subscribe(ticket.id, githubKey(link.repo, link.number), now);
+    }
+    store.updateTicket(ticket.id, {}, now);
+    this.#noteAsks(ticket.id, messages, group.asks, now);
+    let task = store.activeTasks(conversationId).find((active) => active.ticketId === ticket.id) ?? null;
+    if (task !== null && store.workerRuns(task.id).some((run) => run.status === 'running')) {
+      // Keep new messages with the task; the brain sees them with the worker's report.
+      store.assignMessages(task.id, ids);
+      return null;
+    }
+    if (task !== null && task.state === 'waiting_owner' && store.pendingApprovals(task.id).some((approval) => approval.kind === 'clarify' || approval.kind === 'read')) {
+      // A question to the owner stands: new messages wait with it and are seen with the answer.
+      store.assignMessages(task.id, ids);
+      return null;
+    }
+    if (task !== null && task.state === 'waiting_owner') {
+      // New messages on this matter change its situation: its earlier drafts are stale; approved operations stand on their own.
+      for (const approval of store.pendingApprovals(task.id)) {
+        if (approval.kind === 'reply') store.resolveApproval(approval.id, 'superseded', now);
+      }
+    }
+    if (task === null) {
+      task = store.createTask(newTaskId, conversationId, now, ticket.id);
+      const events = store.takeTicketEvents(ticket.id);
+      if (events.length > 0) store.updateTask(task.id, { events }, now);
+      store.audit('task.created', task.id, { requests: messages.length, ticket: ticket.id }, now);
+      await this.#ack(task.id, first.id);
+    }
+    store.assignMessages(task.id, ids);
+    return task.id;
+  }
+
+  /**
+   * Records who waits on the owner: the router's asks when it gave them (asker
+   * is always the message's sender, a person other than the owner), else one
+   * ask per person, extended while it stays open.
+   */
+  #noteAsks(ticketId: string, messages: readonly Message[], asks: readonly { message: Message; summary: string; extend?: string }[] | null, now: number): void {
+    const { store, config } = this.#d;
+    const person = (message: Message) => !message.senderIsBot && message.senderId !== config.owner.id;
+    const clip = (text: string) => [...text.replace(/\s+/gu, ' ').trim()].slice(0, 80).join('') || '（无文字）';
+    if (asks === null) {
+      for (const message of messages.filter(person)) {
+        const open = store.openAsks(ticketId).find((ask) => ask.askerId === message.senderId);
+        if (open !== undefined) store.extendAsk(open.id, [message.id], now);
+        else this.#openAsk(ticketId, message, clip(message.text ?? ''), now);
+      }
+      return;
+    }
+    for (const ask of asks) {
+      if (!person(ask.message)) continue;
+      const existing = ask.extend === undefined ? null : store.getAsk(ask.extend);
+      if (existing !== null && existing.ticketId === ticketId && existing.status === 'open' && existing.askerId === ask.message.senderId) {
+        store.extendAsk(existing.id, [ask.message.id], now);
+      } else {
+        this.#openAsk(ticketId, ask.message, clip(ask.summary), now);
+      }
+    }
+  }
+
+  #openAsk(ticketId: string, message: Message, summary: string, now: number): void {
+    const ask = this.#d.store.openAsk({ id: `ask-${this.#d.newId()}`, ticketId, askerId: message.senderId, askerName: message.senderName ?? null, summary, messageIds: [message.id] }, now);
+    this.#d.store.audit('ask.opened', null, { ticket: ticketId, ask: ask.id }, now);
   }
 
   /**
@@ -741,26 +796,41 @@ export class Engine {
     return null;
   }
 
+  /** Without a router's answer: the matter in progress here, as before, else the thread rules. */
+  #fallbackTicket(message: Message, conversationId: string, now: number): TicketRecord {
+    const { store, config } = this.#d;
+    const inProgress = store.activeTasks(conversationId).at(-1)?.ticketId ?? null;
+    return (inProgress === null ? null : store.getTicket(inProgress)) ?? this.#ticketFor(message, config.conversations.get(conversationId)?.kind ?? 'p2p', now);
+  }
+
   /**
-   * Asks the router where a request belongs when there is a choice: a new
-   * ticket, an open one (here or elsewhere, which then follows this thread),
-   * or nothing beside a live ticket. Null leaves it to the thread rules.
+   * Asks the router, message by message, which matter new messages belong to:
+   * an open one (here or elsewhere, which then follows this thread), a new one,
+   * or none beside a live ticket (thanks, OK). Everything it says is checked;
+   * messages it leaves out or gets wrong, and all of them when it fails, go to
+   * the fallback matter. Ignored messages are filed as a finished round.
    */
-  async #route(fresh: Message[], conversationId: string, now: number): Promise<TicketRecord | 'ignored' | null> {
+  async #route(fresh: Message[], conversationId: string, now: number): Promise<RoutedGroup[]> {
     const { store, config, brain } = this.#d;
     const conversation = config.conversations.get(conversationId);
     const first = fresh[0];
-    if (brain.route === undefined || conversation === undefined || first === undefined) return null;
+    if (conversation === undefined || first === undefined) return [];
+    const fallback = (messages: Message[]): RoutedGroup[] => messages.length === 0 ? [] : [{ ticket: this.#fallbackTicket(first, conversationId, now), messages, asks: null }];
+    if (brain.route === undefined) return fallback(fresh);
     const key = threadKey(first, conversation.kind);
     const live = this.#liveTicket(key, now);
     const usableLive = live !== null && (live.state === 'open' || !key.includes('@')) ? live : null;
     const candidates = store.openTickets().slice(-10);
     if (usableLive !== null && !candidates.some((ticket) => ticket.id === usableLive.id)) candidates.push(usableLive);
-    if (candidates.length === 0) return null;
+    for (const active of store.activeTasks(conversationId)) {
+      const ticket = active.ticketId === null ? null : store.getTicket(active.ticketId);
+      if (ticket !== null && !candidates.some((candidate) => candidate.id === ticket.id)) candidates.push(ticket);
+    }
+    const refs = new Map(fresh.map((message, index) => [`m${index + 1}`, message]));
     let decision: RouteDecision;
     try {
       decision = await brain.route({
-        requests: fresh.map((message) => message.text ?? '').filter((text) => text.length > 0),
+        messages: [...refs].map(([ref, message]) => ({ ref, from: message.senderName ?? '未知成员', text: message.text ?? '' })),
         conversation: { name: conversation.name, kind: conversation.kind },
         tickets: candidates.map((ticket) => ({
           id: ticket.id,
@@ -768,33 +838,90 @@ export class Engine {
           notes: ticket.notes,
           where: store.ticketSubscriptions(ticket.id).flatMap((thread) => this.#threadLabel(thread) ?? []),
           here: ticket.id === usableLive?.id || store.ticketSubscriptions(ticket.id).includes(key),
+          asks: store.openAsks(ticket.id).map((ask) => ({ id: ask.id, from: ask.askerName ?? '对方', summary: ask.summary })),
         })),
         signal: this.#abort.signal,
       });
     } catch (error) {
       this.#d.log.warn('router.failed', { error: String(error) });
       store.audit('router.failed', null, {}, now);
-      return null;
+      return fallback(fresh);
     }
-    if (decision.kind === 'ignore') {
-      if (usableLive === null) return null;
+    const taken = new Set<string>();
+    const groups: RoutedGroup[] = [];
+    const ignored: Message[] = [];
+    for (const item of decision.items) {
+      const messages = item.refs.flatMap((ref) => {
+        const message = refs.get(ref);
+        if (message === undefined || taken.has(message.id)) return [];
+        taken.add(message.id);
+        return [message];
+      });
+      const lead = messages[0];
+      if (lead === undefined) continue;
+      const asks = (item.asks ?? []).flatMap((ask) => {
+        const message = refs.get(ask.ref);
+        return message === undefined || !messages.includes(message) ? [] : [{ message, summary: ask.summary, ...(ask.extend === undefined ? {} : { extend: ask.extend }) }];
+      });
+      const target = item.target;
+      if (target.kind === 'ignore') {
+        if (usableLive === null) {
+          for (const message of messages) taken.delete(message.id);
+          continue;
+        }
+        ignored.push(...messages);
+        continue;
+      }
+      let ticket: TicketRecord | null = null;
+      if (target.kind === 'join') {
+        const found = candidates.find((candidate) => candidate.id === target.ticketId);
+        if (found !== undefined) {
+          if (found.state !== 'open') store.updateTicket(found.id, { state: 'open' }, now);
+          ticket = store.getTicket(found.id) ?? found;
+          store.audit('router.joined', null, { ticket: ticket.id, messages: messages.length }, now);
+        }
+      } else {
+        ticket = this.#openTicket(lead, threadKey(lead, conversation.kind), now, target.title);
+        store.audit('router.new', null, { ticket: ticket.id, messages: messages.length }, now);
+      }
+      if (ticket === null) {
+        for (const message of messages) taken.delete(message.id);
+        continue;
+      }
+      const same = groups.find((group) => group.ticket.id === ticket.id);
+      if (same === undefined) groups.push({ ticket, messages, asks });
+      else {
+        same.messages.push(...messages);
+        same.asks = [...(same.asks ?? []), ...asks];
+      }
+    }
+    if (ignored.length > 0 && usableLive !== null) {
       const task = store.createTask(this.#d.newId(), conversationId, now, usableLive.id);
-      store.assignMessages(task.id, fresh.map((message) => message.id));
+      store.assignMessages(task.id, ignored.map((message) => message.id));
       store.updateTask(task.id, { state: 'done', outcome: 'router_ignored', summary: decision.reason }, now);
-      store.audit('router.ignored', task.id, { ticket: usableLive.id }, now);
-      return 'ignored';
+      store.audit('router.ignored', task.id, { ticket: usableLive.id, messages: ignored.length }, now);
     }
-    if (decision.kind === 'join') {
-      const target = candidates.find((ticket) => ticket.id === decision.ticketId);
-      if (target === undefined) return null;
-      if (target.state !== 'open') store.updateTicket(target.id, { state: 'open' }, now);
-      store.subscribe(target.id, key, now);
-      store.audit('router.joined', null, { ticket: target.id }, now);
-      return store.getTicket(target.id) ?? target;
+    for (const affect of decision.affects ?? []) {
+      // What these messages change for another matter waits for that matter's next round; it does not wake it.
+      if (!candidates.some((candidate) => candidate.id === affect.ticketId) || groups.some((group) => group.ticket.id === affect.ticketId)) continue;
+      const note = [...affect.note.replace(/\s+/gu, ' ').trim()].slice(0, 200).join('');
+      if (note.length === 0) continue;
+      const active = store.ticketTasks(affect.ticketId).find((task) => task.state === 'open' || task.state === 'working' || task.state === 'waiting_owner');
+      if (active !== undefined) store.updateTask(active.id, { events: [...active.events, note].slice(-10) }, now);
+      else store.addTicketEvent(affect.ticketId, note);
+      store.audit('router.affects', null, { ticket: affect.ticketId }, now);
     }
-    const ticket = this.#openTicket(first, key, now);
-    store.audit('router.new', null, { ticket: ticket.id }, now);
-    return ticket;
+    for (const group of groups) group.messages.sort((a, b) => fresh.indexOf(a) - fresh.indexOf(b));
+    const rest = fresh.filter((message) => !taken.has(message.id));
+    const leftover = fallback(rest)[0];
+    if (leftover !== undefined) {
+      const same = groups.find((group) => group.ticket.id === leftover.ticket.id);
+      if (same === undefined) groups.push(leftover);
+      else {
+        same.messages = [...same.messages, ...rest].sort((a, b) => fresh.indexOf(a) - fresh.indexOf(b));
+      }
+    }
+    return groups;
   }
 
   /** The topic a new ticket belongs to: by conversation, then repo, then keyword in the request (6.2). */
@@ -824,11 +951,11 @@ export class Engine {
   }
 
   /** A new ticket for a request, following its thread. */
-  #openTicket(request: Message, key: string, now: number): TicketRecord {
+  #openTicket(request: Message, key: string, now: number, title?: string): TicketRecord {
     const { store } = this.#d;
     const ticket = store.createTicket({
       id: this.#d.newId(),
-      title: [...(request.text ?? '').replace(/\s+/gu, ' ').trim()].slice(0, 40).join('') || '（无标题）',
+      title: [...(title ?? request.text ?? '').replace(/\s+/gu, ' ').trim()].slice(0, 40).join('') || '（无标题）',
       topicId: this.#topicFor(request),
       basis: { source: 'lark', thread: key, requesterId: request.senderId, strength: 'explicit', requestedAt: request.createdAt },
       createdAt: now,
