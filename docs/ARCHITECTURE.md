@@ -337,6 +337,8 @@ dsh-superagent 的领域模型，按个人助手收窄。
   `jarvis.permission` 交给与 Codex 相同的审批闸口（`alwaysAskLocal` → 大脑判断 → 卡片）；只传登录所需的 `HOME/USER/LOGNAME/PATH/LANG`。
   修复在独立 worktree 里进行，会话记录临时复制到 worktree 对应的位置、结束即删。每个助手可设每日上限（`workers.claude.daily_limit`）。
   大脑被拒读白名单外的仓库后，这件事的委派自动申请完整环境。
+  主人为某助手开启 `auto_approve` 后，同事的委派对该助手默认走完整环境：大脑判断低风险即进入，高风险发卡片由主人选沙箱或完整环境
+  （卡片写明大脑给出的风险理由）；未开启时仍默认沙箱。
 - **工作上下文**：`provider-work` 的 `work.sessions.search`（L0，`work_context.enabled` 开启时才注册与授予）读主人本机 Claude Code
   会话记录，只取主人与 Claude 的文字，跳过工具输出、思考、系统提示与子代理，疑似凭据整行隐藏。内容按数据处理（R2）。Kernel 的
   `approvalCapabilities`：同事任务用过它，回复一律需主人审批（与跨会话读取同理）。

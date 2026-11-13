@@ -2196,6 +2196,44 @@ describe('Engine delegation', () => {
     worker.finish({ report: 'r2' });
   });
 
+  describe('full environment by default when the brain may judge', () => {
+    const tick = async () => { await new Promise((resolve) => setTimeout(resolve, 0)); };
+
+    it('runs a colleague\'s plain investigation in the full environment when the brain judges it low-risk', async () => {
+      const worker = new FakeWorker();
+      const t = setup([delegate()], { fullEnvironment: true, autoLocal: true }, [worker]);
+      t.brain.judgements = [{ safe: true, reason: '只读查代码' }];
+      await t.receive('om_1');
+      expect(t.brain.judgeInputs[0]).toMatchObject({ kind: 'environment' });
+      expect(worker.tasks[0]).toMatchObject({ environment: 'full' });
+      expect(t.channel.cards.some((c) => c.card.title.startsWith('用完整环境运行？'))).toBe(false);
+      worker.finish({ report: 'r' });
+    });
+
+    it('asks the owner to choose, with the brain\'s reason, when it judges the run risky', async () => {
+      const worker = new FakeWorker();
+      const t = setup([delegate()], { fullEnvironment: true, autoLocal: true }, [worker]);
+      t.brain.judgements = [{ safe: false, reason: '要读集群配置，可能接触凭据' }];
+      await t.receive('om_1');
+      const index = t.channel.cards.findIndex((c) => c.card.title.startsWith('用完整环境运行？'));
+      expect(t.channel.cards[index]?.card.sections).toEqual(expect.arrayContaining([{ label: '大脑判断的风险', text: '要读集群配置，可能接触凭据' }]));
+      const sent = t.channel.cards[index];
+      await t.engine.handle({ type: 'card_action', action: { eventId: 'ev-sandbox', operatorId: owner, cardMessageId: sent?.messageId ?? '', value: sent?.card.buttons[1]?.value ?? {}, formValue: {} } });
+      await tick();
+      expect(worker.tasks[0]).toMatchObject({ environment: 'sandbox' });
+      worker.finish({ report: 'r' });
+    });
+
+    it('keeps the sandbox default when the brain may not judge for that assistant', async () => {
+      const worker = new FakeWorker();
+      const t = setup([delegate()], { fullEnvironment: true, autoLocal: ['claude'] }, [worker]);
+      await t.receive('om_1');
+      expect(worker.tasks[0]).toMatchObject({ environment: 'sandbox' });
+      expect(t.channel.cards.some((c) => c.card.title.startsWith('用完整环境运行？'))).toBe(false);
+      worker.finish({ report: 'r' });
+    });
+  });
+
   describe('acting on the owner\'s behalf', () => {
     const safe = { safe: true, reason: '看起来无害' };
     const tick = async () => { await new Promise((resolve) => setTimeout(resolve, 0)); };

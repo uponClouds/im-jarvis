@@ -2106,12 +2106,15 @@ export class Engine {
         const fullAllowed = session !== null || config.fullEnvironment === true;
         // Acting is done as the owner: it needs the full environment, and for a colleague the owner's own yes (R3 as amended).
         const acting = decision.mode === 'act';
+        // Where the brain may judge for this assistant, the full environment is the default: low risk runs there,
+        // high risk goes to the owner to choose. Otherwise only when asked for.
         const wantsFull = acting || session !== null || ('fullEnvironment' in decision && decision.fullEnvironment === true)
-          || store.getSetting(`${repoDeniedKey}${task.id}`) !== null;
+          || store.getSetting(`${repoDeniedKey}${task.id}`) !== null || this.#judges(worker.name);
         if (fullAllowed && ownerTrusted) environment = 'full';
         else if (fullAllowed && wantsFull) {
-          byBrain = await this.#judgeLocal(task, { ...check, kind: 'environment', command: null, cwd: null, reason: null, detail: null }, worker.name);
-          environment = byBrain || await this.#askFullEnvironment(task, label, decision.brief, repo, signal, acting) ? 'full' : 'sandbox';
+          const why = { reason: '' };
+          byBrain = await this.#judgeLocal(task, { ...check, kind: 'environment', command: null, cwd: null, reason: null, detail: null }, worker.name, why);
+          environment = byBrain || await this.#askFullEnvironment(task, label, decision.brief, repo, signal, acting, why.reason) ? 'full' : 'sandbox';
         }
         if (acting && environment !== 'full') {
           throw new Error(fullAllowed ? '主人没有同意以他的身份在完整环境里执行这件事' : '执行需要完整环境，而完整环境没有开启（workers.codex.full_environment）');
@@ -2212,11 +2215,17 @@ export class Engine {
    * failure or anything else is false, and the owner decides as before. A task
    * with any such approval needs the owner's approval for its reply.
    */
-  async #judgeLocal(task: TaskRecord, check: Omit<LocalActionCheck, 'signal'> & { signal: AbortSignal }, workerName = 'codex'): Promise<boolean> {
+  /** Whether the brain may judge local actions for this assistant (the owner switched it on, and the brain can). */
+  #judges(workerName: string): boolean {
+    const { config, brain } = this.#d;
+    const on = config.autoLocal === true || (Array.isArray(config.autoLocal) && config.autoLocal.includes(workerName));
+    return on && brain.judgeLocal !== undefined;
+  }
+
+  async #judgeLocal(task: TaskRecord, check: Omit<LocalActionCheck, 'signal'> & { signal: AbortSignal }, workerName = 'codex', why?: { reason: string }): Promise<boolean> {
     const { store, config, brain } = this.#d;
     const judge = brain.judgeLocal;
-    const on = config.autoLocal === true || (Array.isArray(config.autoLocal) && config.autoLocal.includes(workerName));
-    if (!on || judge === undefined) return false;
+    if (!this.#judges(workerName) || judge === undefined) return false;
     const now = this.#d.now();
     const day = new Date(now).toISOString().slice(0, 10);
     const countKey = workerName === 'codex' ? autoLocalCountKey : `${autoLocalCountKey}.${workerName}`;
@@ -2236,6 +2245,7 @@ export class Engine {
       return false;
     }
     const safe = verdict.safe === true;
+    if (why !== undefined) why.reason = [...String(verdict.reason ?? '')].slice(0, 300).join('');
     store.audit('worker.judged', task.id, { kind: check.kind, safe }, this.#d.now());
     if (safe) {
       store.setSetting(countKey, `${day}:${count + 1}`);
@@ -2356,7 +2366,8 @@ export class Engine {
   }
 
   /** A colleague's delegation asks for the owner's full environment: the owner chooses, the sandbox otherwise. */
-  async #askFullEnvironment(task: TaskRecord, label: ConversationLabel, brief: string, repo: string | null, signal: AbortSignal, acting = false): Promise<boolean> {
+  async #askFullEnvironment(task: TaskRecord, label: ConversationLabel, brief: string, repo: string | null, signal: AbortSignal, acting = false, risk = ''): Promise<boolean> {
+    const riskSection = risk === '' ? [] : [{ label: '大脑判断的风险', text: risk }];
     if (acting) {
       return await this.#ownerChoice(task, 'worker.full_environment', 'act', {
         title: `要以你的身份执行？ · ${label.name}`,
@@ -2364,6 +2375,7 @@ export class Engine {
           { label: `${label.requester} 的请求`, text: label.requestPreview },
           { label: '要做的事', text: brief },
           ...(repo === null ? [] : [{ label: '代码', text: repo }]),
+          ...riskSection,
           { text: '同意后，助手在你的电脑上、用你的登录去办这件事；其中每一步对外操作（推送、发版、调用接口等）都会再发卡片给你确认，大脑不能代批。' },
         ],
         yes: '同意执行',
@@ -2378,6 +2390,7 @@ export class Engine {
         { label: `${label.requester} 的请求`, text: label.requestPreview },
         { label: '委派说明', text: brief },
         ...(repo === null ? [] : [{ label: '代码', text: repo }]),
+        ...riskSection,
         { text: '完整环境：Codex 在你的电脑上运行，用你的本机仓库、工具与登录；越界操作仍会逐次问你。沙箱：隔离运行，看不到你的家目录与凭据。' },
       ],
       yes: '用完整环境',
