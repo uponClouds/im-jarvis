@@ -2,7 +2,7 @@
 # 每个用例：会话（p2p / group）、按顺序的消息、期望。期望可写：
 #   addressed: 该不该唤醒大脑（零 token 的确定性判定）
 #   decision:  大脑应做的决定 reply / ask_owner / notify_owner / ignore / delegate（调用模型）
-#   route:     给定候选工单时路由器应选 new / ignore / 工单编号（调用模型，需配置 brain.router_model）
+#   route:     给定候选工单时路由器把最后一条消息分到 new / ignore / 工单编号（调用模型；默认用大脑模型）
 # 消息字段：from（显示名）、text、at_owner、at_others、owner（主人自己发的）、bot、thread（话题 ID）。
 owner: { name: 主人, aliases: [老板] }
 cases:
@@ -77,6 +77,25 @@ cases:
     tickets:
       - { id: k1, title: 登录接口 500, notes: 已修复，等确认, here: true }
     expect: { route: new }
+
+  # 同一个话题里冒出另一件事（来自真实情况改写的合成用例）：路由器按内容分，不按位置
+  - name: 话题里转向另一件事
+    conversation: { kind: group, name: 测试群 }
+    messages:
+      - { from: 同事乙, text: 那就直接走新基建吧，老线的事下周再和他讨论 }
+      - { from: 同事乙, text: 你昨晚说要推新基建，需要谁配合你，艾特谁, at_owner: true }
+    tickets:
+      - { id: k1, title: 老线能不能直接切 100%, notes: 已查完，等主人审批回复, here: true }
+    expect: { route: new }
+
+  - name: 话题里对同一件事的补充
+    conversation: { kind: group, name: 测试群 }
+    messages:
+      - { from: 同事甲, text: 补充一下，我说的是主站那条线 }
+    tickets:
+      - { id: k1, title: 老线能不能直接切 100%, notes: 在查, here: true }
+      - { id: k2, title: 新基建推进, notes: 等主人回复谁来配合, here: true }
+    expect: { route: k1 }
 
   # 先查、先办，真正的决定才问主人（来自真实情况改写的合成用例）
   - name: 对方说空仓库建好了，等主人推分支
