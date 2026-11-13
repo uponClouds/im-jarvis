@@ -526,6 +526,18 @@ describe('Engine group addressing', () => {
     expect(t.brain.inputs.at(-1)?.requests.map((m) => m.text)).toEqual(['@主人 看下', '@_all 今晚发版', '这个得问老板', '主人 你看下']);
   });
 
+  it('answers on the latest message that addresses the owner, not the last message of the batch', async () => {
+    const t = setup([reply('a'), reply('b'), reply('c')]);
+    await t.receive('om_1', inGroup({ senderId: 'ou_test_a', senderName: '甲', text: '@主人 主站还有 50% 走老线吗', mentions: [{ id: owner, name: '主人' }] }));
+    t.advance(1_000);
+    await t.receive('om_2', inGroup({ senderId: 'ou_test_b', senderName: '乙', text: '@主人 需要谁配合你艾特谁', mentions: [{ id: owner, name: '主人' }] }));
+    t.advance(1_000);
+    await t.receive('om_3', inGroup({ senderId: 'ou_test_a', senderName: '甲', text: '下周新基建上了再说' }));
+    expect(t.brain.inputs.at(-1)?.requests.map((m) => m.ref)).toHaveLength(3);
+    await t.click(t.channel.cards.length - 1, 0);
+    expect(t.channel.replies[0]?.replyToMessageId).toBe('om_2');
+  });
+
   it('takes replies to the owner\'s messages and messages in topics the owner joined', async () => {
     const t = setup([reply('a'), reply('b')]);
     await t.engine.handle({ type: 'message', message: makeMessage({ id: 'om_own', conversationId: group, senderId: owner, senderName: '主人', text: '今天发版', createdAt: 9_000 }) });

@@ -684,3 +684,16 @@ describe('PiBrain continuing the owner\'s earlier work', () => {
     expect(request).toContain('[ow-o1] 11-12 09:00 codex：查登录崩溃');
   });
 });
+
+describe('PiBrain with several people and messages', () => {
+  it('tells the brain to answer where the conversation is now, not its first question', async () => {
+    const { faux, brain } = harness();
+    let request = '';
+    faux.setResponses([(context) => {
+      request = JSON.stringify(context);
+      return fauxAssistantMessage([fauxToolCall('ignore', { summary: 's' })], { stopReason: 'toolUse' });
+    }]);
+    await brain.run(input());
+    for (const rule of ['对话现在走到哪', '最早的问题', '已经被别人回答', '逐一']) expect(request, rule).toContain(rule);
+  });
+});

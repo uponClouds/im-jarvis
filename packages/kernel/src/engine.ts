@@ -1979,7 +1979,11 @@ export class Engine {
           ownerClarified: task.ownerNotes.length > 0 || this.#readable(task.id).length > 0 || store.getSetting(`${privateUseKey}${task.id}`) !== null,
         });
         store.audit('reply.assessed', task.id, { level: assessment.level, reasons: assessment.reasons, verdict, mode }, now);
-        const lastRequest = requests.at(-1);
+        // Reply on the latest message that speaks to the owner (an @, or a reply to the owner's message),
+        // not on whatever came last in the batch.
+        const addressesOwner = (message: Message) => message.mentions.some((mention) => mention.id === config.owner.id)
+          || (message.parentId !== null && store.getMessage(message.parentId)?.senderId === config.owner.id);
+        const lastRequest = [...requests].reverse().find(addressesOwner) ?? requests.at(-1);
         const inThread = lastRequest !== undefined && lastRequest.threadId !== null;
         const defer = decision.deferMinutes === undefined ? undefined : Math.min(7 * 24 * 60, Math.max(5, Math.round(decision.deferMinutes)));
         const payload: ReplyPayload = {
