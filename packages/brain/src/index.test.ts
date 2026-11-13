@@ -765,3 +765,11 @@ describe('PiBrain answers asks by name', () => {
     expect(decision).not.toHaveProperty('resolves');
   });
 });
+
+describe('PiBrain retitles a matter', () => {
+  it('passes a new title on the ticket update', async () => {
+    const { faux, brain } = harness();
+    faux.setResponses([() => fauxAssistantMessage([fauxToolCall('ignore', { summary: 's', ticket_title: ' 新基建推进 ' })], { stopReason: 'toolUse' })]);
+    expect(await brain.run(input())).toMatchObject({ kind: 'ignore', ticket: { title: '新基建推进' } });
+  });
+});

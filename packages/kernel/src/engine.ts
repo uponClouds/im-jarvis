@@ -1963,6 +1963,11 @@ export class Engine {
     }
     store.audit('brain.decision', task.id, { kind: decision.kind, contextIncomplete: context.contextIncomplete }, this.#d.now());
     store.updateTask(task.id, { summary: decision.summary }, this.#d.now());
+    const title = [...(decision.ticket?.title ?? '').replace(/\s+/gu, ' ').trim()].slice(0, 40).join('');
+    if (ticket !== null && title.length > 0 && title !== ticket.title) {
+      store.updateTicket(ticket.id, { title }, this.#d.now());
+      store.audit('ticket.retitled', task.id, { ticket: ticket.id }, this.#d.now());
+    }
     if (ticket !== null && decision.ticket?.note !== undefined && decision.ticket.note.trim().length > 0) {
       store.updateTicket(ticket.id, { notes: [...decision.ticket.note.trim()].slice(0, 2_000).join('') }, this.#d.now());
     }

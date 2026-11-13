@@ -363,6 +363,8 @@ export interface BrainInput {
 
 /** What a decision says about its ticket: a new running summary, and whether the matter is finished. */
 export interface TicketUpdate {
+  /** A better title as the matter moves on (the first message's words often stop fitting). */
+  title?: string;
   note?: string;
   done?: boolean;
   /** One fact worth keeping in the ticket's topic memory. */

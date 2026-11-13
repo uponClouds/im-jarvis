@@ -24,6 +24,7 @@ export interface PiBrainOptions {
 const summary = Type.String({ minLength: 1, maxLength: 500, description: '一句话：你对请求的理解与决定理由' });
 
 const ticketNote = Type.Optional(Type.String({ maxLength: 2_000, description: '更新这张工单的摘要笔记：这件事是什么、进展到哪、还差什么（不写则不变）' }));
+const ticketTitle = Type.Optional(Type.String({ maxLength: 40, description: '这件事的标题已经不贴切（例如讨论转向了别的方向）时，给一个新的简短标题；不写则不变' }));
 const ticketDone = Type.Optional(Type.Boolean({ description: '这件事已经结束（问题解决、对方确认、无需再跟）时为 true' }));
 const remember = Type.Optional(Type.String({ maxLength: 500, description: '值得长期记住的一条事实（约定、负责人、决定），会写进这件事所属主题的记忆；没有就不写' }));
 
@@ -89,6 +90,7 @@ const decisionTools = {
       maxItems: 20,
       description: '这条回复回应了 <asks> 里的哪些诉求（填编号）。有人在等回应时必填；Jarvis 据此决定引用哪条消息、@ 谁',
     })),
+    ticket_title: ticketTitle,
     ticket_note: ticketNote,
     ticket_done: ticketDone,
     remember,
@@ -107,13 +109,14 @@ const decisionTools = {
   notify_owner: Type.Object({
     notice: Type.String({ minLength: 1, maxLength: 1_000, description: '要告诉主人的内容' }),
     summary,
+    ticket_title: ticketTitle,
     ticket_note: ticketNote,
     ticket_done: ticketDone,
     remember,
     wait_for: waitFor,
     playbook: playbookSuggestions,
   }, { additionalProperties: false }),
-  ignore: Type.Object({ summary, ticket_note: ticketNote, ticket_done: ticketDone, remember, wait_for: waitFor, playbook: playbookSuggestions }, { additionalProperties: false }),
+  ignore: Type.Object({ summary, ticket_title: ticketTitle, ticket_note: ticketNote, ticket_done: ticketDone, remember, wait_for: waitFor, playbook: playbookSuggestions }, { additionalProperties: false }),
   delegate: Type.Object({
     worker: Type.String({ minLength: 1, maxLength: 64, description: '要委派的助手名称' }),
     mode: Type.Optional(Type.Union([Type.Literal('investigate'), Type.Literal('fix'), Type.Literal('act')], {
@@ -284,7 +287,8 @@ function workingLog(messages: readonly unknown[], decisionNames: ReadonlySet<str
 }
 
 /** The optional ticket fields of a decision tool call, only when the model set them. */
-function ticketUpdate(args: { ticket_note?: string; ticket_done?: boolean; remember?: string; wait_for?: Static<typeof waitFor> }): { ticket?: TicketUpdate } {
+function ticketUpdate(args: { ticket_title?: string; ticket_note?: string; ticket_done?: boolean; remember?: string; wait_for?: Static<typeof waitFor> }): { ticket?: TicketUpdate } {
+  const title = args.ticket_title?.trim();
   const note = args.ticket_note?.trim();
   const fact = args.remember?.trim();
   const wanted = args.wait_for;
@@ -294,6 +298,7 @@ function ticketUpdate(args: { ticket_note?: string; ticket_done?: boolean; remem
       ? { kind: 'http_ok', url: wanted.url.trim(), hours: wanted.hours ?? 24 }
       : { kind: wanted.kind, repo: wanted.repo.trim(), number: wanted.number, hours: wanted.hours ?? 24 };
   const update: TicketUpdate = {
+    ...(title === undefined || title.length === 0 ? {} : { title }),
     ...(note === undefined || note.length === 0 ? {} : { note }),
     ...(args.ticket_done === true ? { done: true } : {}),
     ...(fact === undefined || fact.length === 0 ? {} : { remember: fact }),

@@ -40,6 +40,18 @@ describe('ticketReport', () => {
     expect(ticketReport(t.store, 'k1')).toMatchObject({ status: 'ready', reason: '草稿待你审批', settled: false });
   });
 
+  it('owes an answer while someone still waits on the owner, and settles once nobody does', () => {
+    const t = setup();
+    t.task('t1', 2);
+    t.store.updateTask('t1', { state: 'done', outcome: 'replied' }, 3);
+    t.store.openAsk({ id: 'ask-1', ticketId: 'k1', askerId: 'ou_test_a', askerName: '甲', summary: '能不能切', messageIds: [] }, 2);
+    t.store.openAsk({ id: 'ask-2', ticketId: 'k1', askerId: 'ou_test_b', askerName: null, summary: '要谁配合', messageIds: [] }, 2);
+    expect(ticketReport(t.store, 'k1')).toEqual({ status: 'blocked', reason: '欠回应：甲、对方在等你回应', settled: false });
+    t.store.closeAsk('ask-1', 'answered', 4);
+    t.store.closeAsk('ask-2', 'superseded', 4);
+    expect(ticketReport(t.store, 'k1')).toEqual({ status: 'waiting', reason: '已答复，等对方回应', settled: true });
+  });
+
   it('is blocked when a send has an unknown result, whatever came later', () => {
     const t = setup();
     t.task('t1', 2);

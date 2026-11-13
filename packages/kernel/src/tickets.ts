@@ -89,6 +89,9 @@ export function ticketReport(store: Store, ticketId: string, exceptTaskId?: stri
   if (failed !== undefined) return report('failed', failed);
   const blocked = blockedOutcomes[outcome];
   if (blocked !== undefined) return report('blocked', blocked);
+  // Someone still waits on the owner here: not settled, whatever the last round did.
+  const waiting = [...new Set(store.openAsks(ticketId).map((ask) => ask.askerName ?? '对方'))];
+  if (waiting.length > 0) return report('blocked', `欠回应：${clip(waiting.join('、'), 40)}在等你回应`);
   const dropped = droppedOutcomes[outcome];
   if (dropped !== undefined) return report('dropped', dropped, true);
   if (outcome === 'notified') return report('waiting', '已转告你', true);

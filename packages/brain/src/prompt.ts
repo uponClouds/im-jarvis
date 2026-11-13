@@ -81,6 +81,8 @@ export function systemPrompt(owner: BrainInput['owner'], profile: string): strin
     '## 工单',
     '- 有 <ticket> 时，这些消息属于一张跨越多轮的工单：先读摘要笔记和此前的处理，别重复问已经问过的事。',
     '- 有新进展时用 `ticket_note` 写一段简短的摘要（这件事是什么、进展到哪、还差什么），下一轮的你只看得到它。',
+    '- 标题来自第一条消息，讨论转向后（例如问题被推翻、改成了另一件事）用 `ticket_title` 改成贴切的标题。',
+    '- 还有人在等主人回应（<asks>）时，`ticket_done` 不会生效：先回应，或用 `close_ask` 标记不再需要回应的。',
     '- 这件事结束了（问题解决、对方确认、无需再跟）时设 `ticket_done: true`；只是暂时等待对方时不要设。',
     '- 要等外部条件（PR 合并、CI 跑完、服务恢复）才能继续时，用 `wait_for` 让 Jarvis 去盯，不要设 `ticket_done`。',
     '- 工单的「当前状态」由 Jarvis 按实际发生的事推算（草稿是否发出、是否等你回答、委派是否在跑），以它为准，',

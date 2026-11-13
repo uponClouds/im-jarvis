@@ -236,8 +236,9 @@ describe('Engine tickets', () => {
 
   it('ends the ticket when the brain says it is done, after an approved reply is sent', async () => {
     const t = setup([
-      reply('已修复，请再试', { ticket: { done: true } }),
-      { ...ignoreDecision(), ticket: { done: true } },
+      (input) => reply('已修复，请再试', { ticket: { done: true }, resolves: input.ticket?.asks?.map((ask) => ask.id) ?? [] }),
+      // Without a router a thank-you opens an ask too; the brain closes it as needing no answer.
+      (input) => ({ ...ignoreDecision(), ticket: { done: true }, asks: (input.ticket?.asks ?? []).map((ask) => ({ id: ask.id, status: 'withdrawn' as const, why: '道谢' })) }),
     ]);
     await t.receive('om_1', { text: '登录接口 500 了' });
     const [ticket] = t.store.openTickets();
@@ -304,8 +305,21 @@ describe('Engine tickets', () => {
     expect(t.brain.inputs[1]?.ticket?.owes).toBe('已答应对方稍后回复，还没给出答复');
   });
 
+  it('lets the brain retitle the matter as it moves on', async () => {
+    const t = setup([{ ...ignoreDecision(), ticket: { title: `  新基建推进：${'很长'.repeat(30)}  ` } }]);
+    await t.receive('om_1', { text: '老线能切 100% 吗' });
+    const ticket = t.store.getTask(t.brain.inputs[0]?.taskId ?? '')?.ticketId ?? '';
+    expect(t.store.getTicket(ticket)?.title).toBe(`新基建推进：${'很长'.repeat(30)}`.slice(0, 40));
+    expect(t.store.auditLog().some((entry) => entry.type === 'ticket.retitled')).toBe(true);
+  });
+
   it('tells the brain where the ticket stands and does not end it on the brain\'s word while an answer is owed', async () => {
-    const t = setup([reply('我确认下再回你', { deferMinutes: 30 }), { kind: 'ignore', summary: '已经说过了', ticket: { done: true } }, { kind: 'ignore', summary: '结束', ticket: { done: true } }]);
+    const t = setup([
+      reply('我确认下再回你', { deferMinutes: 30 }),
+      { kind: 'ignore', summary: '已经说过了', ticket: { done: true } },
+      // Nobody waits any more: the colleague said thanks.
+      (input) => ({ kind: 'ignore', summary: '结束', ticket: { done: true }, asks: (input.ticket?.asks ?? []).map((ask) => ({ id: ask.id, status: 'withdrawn' as const, why: '对方道谢' })) }),
+    ]);
     await t.receive('om_1', { text: '接口什么时候能好？' });
     expect(t.brain.inputs[0]?.ticket?.status).toBe('进行中：刚建立，尚未处理');
     await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('回复审批')), 0);

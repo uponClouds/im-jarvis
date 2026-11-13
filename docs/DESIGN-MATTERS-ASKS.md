@@ -77,8 +77,8 @@ asks(
 - `answered` 只由 Kernel 在回复**确认送达**后设置（看 outbox 的结果，不采信大脑自述）。
 - `superseded`：被后面的话推翻（同事甲的问题被乙的决定推翻）；`withdrawn`：对方说不用了；`handed_off`：别人已经回答了。
   这三种由大脑提出，Kernel 记审计，并在工单上下文里列出理由。
-- 工单状态推算（`tickets.ts`）加一条：有 `open` 的 Ask 且没有待审批的草稿 → `waiting` 改为「欠回应」，
-  在看板里可见。
+- 工单状态推算（`tickets.ts`）加一条：有 `open` 的 Ask 且没有更急的状态（待审批、在处理、失败等）→ 「受阻：欠回应」，
+  在看板「受阻」里可见，`ticket_done` 不生效（实施时决定用「受阻」而不是「等待」，让它显眼）。
 
 ## 5. 流程
 
@@ -138,7 +138,7 @@ related?: { title: string; note: string }[]; // 同会话里其他开放工单�
 
 - `reply` 增加 `resolves: string[]`（必填：当工单有 `open` 的 Ask 时至少一个；全部须属于本工单）。
 - 所有决策都可以带 `asks: { id: string; status: 'superseded' | 'withdrawn' | 'handed_off'; why: string }[]`。
-- 工单更新增加 `title?` 与 `status?`（一句话现状）。
+- 工单更新增加 `title?`（`ticket_title`）。一句话现状沿用已有的摘要笔记，不另加字段（实施时决定）。
 - 不满足校验时：大脑侧拒收这次 `reply` 并提示它补上（实施时决定）；Kernel 只认本工单开着的诉求，一个都不剩时退回「最新一条找主人的消息」，不标记任何诉求。
 - 关闭诉求用单独的 `close_ask` 工具（不结束本轮），而不是在每个决策上加字段（实施时决定）。
 
@@ -175,7 +175,7 @@ related?: { title: string; note: string }[]; // 同会话里其他开放工单�
    测试：同一线程里两件事、B 的消息不作废 A 的草稿；Agent 在跑时消息仍等报告。
 2. [x] **逐条归属与 Ask**：`RouteDecisionV2`、`asks` 表与迁移、校验规则、`affects` 事件。
 3. [x] **决策与回复**：`resolves` / `asks` 字段，回复对象与 @ 确定化，哈希扩展，送达后标记 `answered`，工单状态推算。
-4. **标题与现状可更新**，看板显示「欠回应」。
+4. [x] **标题与现状可更新**，看板显示「欠回应」。
 5. **回放用例**：把第 1 节的案例写成合成用例加入 `docs/replay/sample.yaml`；更新 `ARCHITECTURE.md` 的 6.1 节。
 
 ## 9. 主人的决定（2026-11-13，均按建议）
