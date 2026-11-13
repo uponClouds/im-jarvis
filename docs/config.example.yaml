@@ -14,7 +14,7 @@ mode: ask                          # ask：每条回复都要你在卡片上确�
 report_all_decisions: true         # 测试期建议开：每个决策（含忽略）都私聊告诉你
 
 brain:
-  # router_model: deepseek/deepseek-flash   # 可选：用快模型判断新消息该开新工单、并入已有工单还是忽略；不写则按会话规则
+  # router_model: deepseek/deepseek-flash   # 判断每批新消息属于哪件事；不写则用上面的大脑模型，写 off 关闭（关闭后按会话规则归入）
   model: deepseek/deepseek-flash   # provider/model；换模型只改这里。凭据用 DEEPSEEK_API_KEY
   max_turns: 6
   timeout_seconds: 120

@@ -437,6 +437,61 @@ describe('Engine router', () => {
     expect(t.store.auditLog().some((entry) => entry.type === 'router.ignored')).toBe(true);
   });
 
+  it('routes new messages even while a matter waits on the owner, and leaves its draft alone when they are another matter', async () => {
+    const t = setup([reply('老线可以切'), reply('需要后端同学配合')]);
+    await t.receive('om_1', { text: '老线能切 100% 吗' });
+    const first = t.store.pendingApprovals();
+    expect(first).toHaveLength(1);
+    t.brain.routes = [{ kind: 'new', reason: '另一件事' }];
+    t.advance(1_000);
+    await t.receive('om_2', { text: '新基建需要谁配合' });
+    expect(t.brain.routeInputs).toHaveLength(1);
+    const pending = t.store.pendingApprovals();
+    expect(pending.map((approval) => approval.id)).toContain(first[0]?.id);
+    expect(pending).toHaveLength(2);
+    const tickets = pending.map((approval) => t.store.getTask(approval.taskId)?.ticketId);
+    expect(new Set(tickets).size).toBe(2);
+    expect(t.brain.inputs[1]?.requests.map((r) => r.text)).toEqual(['新基建需要谁配合']);
+  });
+
+  it('a message routed to the same matter still replaces its stale draft', async () => {
+    const t = setup([reply('第一版'), reply('第二版')]);
+    await t.receive('om_1', { text: '老线能切 100% 吗' });
+    const ticket = t.store.getTask(t.brain.inputs[0]?.taskId ?? '')?.ticketId ?? '';
+    t.brain.routes = [{ kind: 'join', ticketId: ticket, reason: '补充' }];
+    t.advance(1_000);
+    await t.receive('om_2', { text: '补充一下，是主站' });
+    expect(t.store.pendingApprovals()).toHaveLength(1);
+    expect(t.brain.inputs[1]?.taskId).toBe(t.brain.inputs[0]?.taskId);
+    expect(t.brain.inputs[1]?.requests.map((r) => r.text)).toEqual(['老线能切 100% 吗', '补充一下，是主站']);
+  });
+
+  it('works on another matter while a worker runs on the first one', async () => {
+    const worker = new FakeWorker();
+    const t = setup([delegate(), reply('另一件事的回复'), reply('收到')], {}, [worker]);
+    await t.receive('om_1', { text: '登录 500' });
+    t.brain.routes = [{ kind: 'new', reason: '另一件事' }];
+    t.advance(1_000);
+    await t.receive('om_2', { text: '报销流程是什么' });
+    expect(t.brain.inputs).toHaveLength(2);
+    expect(t.brain.inputs[1]?.requests.map((r) => r.text)).toEqual(['报销流程是什么']);
+    worker.finish({ report: '原因找到了' });
+    await t.engine.idle();
+    // The other matter's message stays in view only as an aside.
+    expect(t.brain.inputs[2]?.taskId).toBe(t.brain.inputs[0]?.taskId);
+    expect(t.brain.inputs[2]?.requests.filter((r) => r.aside !== true).map((r) => r.text)).toEqual(['登录 500']);
+  });
+
+  it('does not end an idle ticket while one of its rounds is unfinished', async () => {
+    const t = setup([]);
+    open(t, 'kd', `lark:${dm}`, '发版时间');
+    t.store.createTask('t1', dm, 1, 'kd');
+    t.store.updateTask('t1', { state: 'waiting_owner' }, 1);
+    t.advance(4 * 86_400_000);
+    await t.engine.tick();
+    expect(t.store.getTicket('kd')?.state).toBe('open');
+  });
+
   it('asks the router nothing without candidates, and falls back when it fails or ignores with no live ticket', async () => {
     const t = setup([ignoreDecision(), ignoreDecision()]);
     t.brain.routes = [new Error('router down'), { kind: 'ignore', reason: 'x' }];

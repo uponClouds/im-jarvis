@@ -91,7 +91,7 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'brain.model', group: '大脑', label: '模型', type: str, fallback: 'deepseek/deepseek-flash', optional: true, applies: restart },
   { path: 'brain.max_turns', group: '大脑', label: '每轮最多调用工具次数（1–20）', type: num, fallback: 6, optional: true, applies: restart },
   { path: 'brain.timeout_seconds', group: '大脑', label: '每轮超时秒数（10–900）', type: num, fallback: 120, optional: true, applies: restart },
-  { path: 'brain.router_model', group: '大脑', label: '路由模型（空为关闭）', type: str, fallback: null, optional: true, applies: restart },
+  { path: 'brain.router_model', group: '大脑', label: '路由模型（空则用大脑模型，off 关闭）', type: str, fallback: null, optional: true, applies: restart },
 
   { path: 'lark.poll_interval_seconds', group: '飞书', label: '轮询间隔秒数（5–600）', type: num, fallback: 30, optional: true, applies: restart },
   { path: 'lark.reactions', group: '飞书', label: '用 👍 回答带选项的问题', type: bool, fallback: false, optional: true, applies: restart },

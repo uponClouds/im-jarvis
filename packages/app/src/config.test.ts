@@ -141,8 +141,9 @@ conversations:
     expect(() => parseConfig('owner: { open_id: ou_test_owner, name: 主人, playbook_file: notes.md }')).toThrow(/owner.playbook_file/u);
   });
 
-  it('turns the router on only with a router model', () => {
-    expect(parseConfig(minimal).brain.routerModel).toBeNull();
+  it('routes with the brain model unless another router model is named or the router is turned off', () => {
+    expect(parseConfig(minimal).brain.routerModel).toBe(parseConfig(minimal).brain.model);
+    expect(parseConfig(`${minimal}\nbrain: { router_model: 'off' }\n`).brain.routerModel).toBeNull();
     expect(parseConfig(`${minimal}\nbrain: { router_model: deepseek/deepseek-flash }\n`).brain.routerModel).toBe('deepseek/deepseek-flash');
   });
 

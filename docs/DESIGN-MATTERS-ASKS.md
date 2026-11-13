@@ -169,7 +169,7 @@ related?: { title: string; note: string }[]; // 同会话里其他开放工单�
 
 每一步都单独可用，测试先行，`pnpm check` 通过后提交：
 
-1. **按工单推进**：每批都路由（先用现有的 `RouteDecision`，按整批归属），`activeTask` 改为按工单，草稿作废只限本工单。
+1. [x] **按工单推进**：每批都路由（先用现有的 `RouteDecision`，按整批归属），`activeTask` 改为按工单，草稿作废只限本工单。
    测试：同一线程里两件事、B 的消息不作废 A 的草稿；Agent 在跑时消息仍等报告。
 2. **逐条归属与 Ask**：`RouteDecisionV2`、`asks` 表与迁移、校验规则、`affects` 事件。
 3. **决策与回复**：`resolves` / `asks` 字段，回复对象与 @ 确定化，哈希扩展，送达后标记 `answered`，工单状态推算。

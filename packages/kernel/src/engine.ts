@@ -541,7 +541,7 @@ export class Engine {
     this.#startRuleRuns();
     const idleMs = this.#d.config.ticketIdleMs ?? 3 * 86_400_000;
     for (const ticket of store.openTickets()) {
-      if (ticket.updatedAt >= now - idleMs || store.activeTask(ticket.basis.thread) !== null || store.openWaits(ticket.id).length > 0) continue;
+      if (ticket.updatedAt >= now - idleMs || store.ticketBusy(ticket.id) || store.openWaits(ticket.id).length > 0) continue;
       store.updateTicket(ticket.id, { state: 'ended' }, now);
       store.audit('ticket.ended', null, { ticket: ticket.id, reason: 'idle' }, now);
     }
@@ -677,48 +677,55 @@ export class Engine {
       store.demoteRequests(fromBots.map((message) => message.id));
       fresh = fresh.filter((message) => !message.senderIsBot);
     }
-    let task = store.activeTask(conversationId);
-    if (task !== null && store.workerRuns(task.id).some((run) => run.status === 'running')) {
-      // Keep new messages with the task; the brain sees them with the worker's report.
-      store.assignMessages(task.id, fresh.map((message) => message.id));
-      return;
-    }
-    if (task !== null && task.state === 'waiting_owner') {
-      if (fresh.length === 0) return;
-      const pending = store.pendingApprovals(task.id);
-      if (pending.some((approval) => approval.kind === 'clarify' || approval.kind === 'read')) {
-        // A question to the owner stands: new messages wait with it and are seen with the answer.
-        store.assignMessages(task.id, fresh.map((message) => message.id));
-        return;
-      }
-      // New messages change the situation: earlier drafts are stale; approved operations stand on their own.
-      for (const approval of pending) {
-        if (approval.kind === 'reply') store.resolveApproval(approval.id, 'superseded', now);
-      }
-    }
-    if (task === null) {
-      const first = fresh[0];
-      if (first === undefined) return;
+    // Work moves per matter (ticket), not per conversation: every new batch is routed, even while
+    // another matter here waits on the owner or a worker, and only its own matter's draft goes stale.
+    const toThink: string[] = [];
+    const first = fresh[0];
+    if (first !== undefined) {
       const taskId = this.#d.newId();
       const routed = await this.#route(fresh, conversationId, now);
-      if (routed === 'ignored') return;
-      const ticket = routed ?? this.#ticketFor(first, config.conversations.get(conversationId)?.kind ?? 'p2p', now);
-      task = store.createTask(taskId, conversationId, now, ticket.id);
-      store.audit('task.created', task.id, { requests: fresh.length, ticket: ticket.id }, now);
-      await this.#ack(task.id, first.id);
-    }
-    if (task.ticketId !== null) {
-      const kind = config.conversations.get(conversationId)?.kind ?? 'p2p';
-      for (const message of fresh) {
-        store.subscribe(task.ticketId, threadKey(message, kind), now);
-        // A pull request named in the conversation is followed by the ticket (M7).
-        for (const link of pullLinks(message.text ?? '', config.repos)) store.subscribe(task.ticketId, githubKey(link.repo, link.number), now);
+      if (routed !== 'ignored') {
+        const kind = config.conversations.get(conversationId)?.kind ?? 'p2p';
+        // Without a router's answer, messages stay with the matter in progress here, as before; else the thread rules.
+        const inProgress = store.activeTasks(conversationId).at(-1)?.ticketId ?? null;
+        const ticket = routed ?? (inProgress === null ? null : store.getTicket(inProgress)) ?? this.#ticketFor(first, kind, now);
+        const ids = fresh.map((message) => message.id);
+        let task = store.activeTasks(conversationId).find((active) => active.ticketId === ticket.id) ?? null;
+        for (const message of fresh) {
+          store.subscribe(ticket.id, threadKey(message, kind), now);
+          // A pull request named in the conversation is followed by the ticket (M7).
+          for (const link of pullLinks(message.text ?? '', config.repos)) store.subscribe(ticket.id, githubKey(link.repo, link.number), now);
+        }
+        store.updateTicket(ticket.id, {}, now);
+        if (task !== null && store.workerRuns(task.id).some((run) => run.status === 'running')) {
+          // Keep new messages with the task; the brain sees them with the worker's report.
+          store.assignMessages(task.id, ids);
+        } else if (task !== null && task.state === 'waiting_owner' && store.pendingApprovals(task.id).some((approval) => approval.kind === 'clarify' || approval.kind === 'read')) {
+          // A question to the owner stands: new messages wait with it and are seen with the answer.
+          store.assignMessages(task.id, ids);
+        } else {
+          if (task !== null && task.state === 'waiting_owner') {
+            // New messages on this matter change its situation: its earlier drafts are stale; approved operations stand on their own.
+            for (const approval of store.pendingApprovals(task.id)) {
+              if (approval.kind === 'reply') store.resolveApproval(approval.id, 'superseded', now);
+            }
+          }
+          if (task === null) {
+            task = store.createTask(taskId, conversationId, now, ticket.id);
+            store.audit('task.created', task.id, { requests: fresh.length, ticket: ticket.id }, now);
+            await this.#ack(task.id, first.id);
+          }
+          store.assignMessages(task.id, ids);
+          toThink.push(task.id);
+        }
       }
-      store.updateTicket(task.ticketId, {}, now);
     }
-    store.assignMessages(task.id, fresh.map((message) => message.id));
+    // Rounds left open (after a restart, a resumed pause) are picked up too.
+    for (const task of store.activeTasks(conversationId)) {
+      if (task.state === 'open' && !toThink.includes(task.id)) toThink.push(task.id);
+    }
     for (const approval of store.unsyncedApprovals()) await this.#syncCard(approval);
-    await this.#think(task.id);
+    for (const taskId of toThink) await this.#think(taskId);
   }
 
   /**

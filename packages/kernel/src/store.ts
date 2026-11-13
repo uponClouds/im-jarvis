@@ -1210,6 +1210,19 @@ export class Store {
     return row === undefined ? null : toTask(row);
   }
 
+  /** The unfinished tasks of a conversation, one per matter (ticket), oldest first. */
+  activeTasks(conversationId: string): TaskRecord[] {
+    return this.#all(
+      "SELECT * FROM tasks WHERE conversation_id = ? AND state IN ('open', 'working', 'waiting_owner') ORDER BY created_at ASC, id ASC",
+      conversationId,
+    ).map(toTask);
+  }
+
+  /** True while any round of the ticket is unfinished. */
+  ticketBusy(ticketId: string): boolean {
+    return this.#get("SELECT 1 AS one FROM tasks WHERE ticket_id = ? AND state IN ('open', 'working', 'waiting_owner') LIMIT 1", ticketId) !== undefined;
+  }
+
   tasksInState(state: TaskState): TaskRecord[] {
     return this.#all('SELECT * FROM tasks WHERE state = ? ORDER BY created_at ASC', state).map(toTask);
   }
