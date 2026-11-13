@@ -67,7 +67,9 @@ function parse(id: string, project: string, raw: string): WorkSession {
     if (entry.isSidechain === true || entry.isMeta === true) continue;
     const at = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : Number.NaN;
     if (!Number.isFinite(at)) continue;
-    if (typeof entry.cwd === 'string') session.cwd = entry.cwd;
+    // Claude Code files a session under the directory it started in, and resumes it only from there:
+    // keep the directory matching this file's folder (else the first one), not wherever it moved later.
+    if (typeof entry.cwd === 'string' && (session.cwd === null || (entry.cwd.replace(/[^A-Za-z0-9]/gu, '-') === project && session.cwd.replace(/[^A-Za-z0-9]/gu, '-') !== project))) session.cwd = entry.cwd;
     if (typeof entry.gitBranch === 'string' && entry.gitBranch !== '') session.branch = entry.gitBranch;
     const text = textOf(isRecord(entry.message) ? entry.message.content : undefined)?.trim();
     if (text === undefined || text === '' || text.startsWith('<')) continue;

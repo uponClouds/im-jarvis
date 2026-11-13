@@ -342,7 +342,9 @@ dsh-superagent 的领域模型，按个人助手收窄。
 - **接着主人自己的会话干活**：委派可带 `session`（`work_sessions_search` 结果里的 id）。Kernel 用 `workSessions` 核实会话存在且近期
   活跃，交给该会话所属的助手：Codex 用 app-server 的 `thread/fork`（`ephemeral`），Claude 由 `worker-claude` 以
   `claude -p --resume <id> --fork-session --no-session-persistence` 分叉。这必然是完整环境（R5 例外扩展到 Claude）：主人自己的任务直接跑，
-  同事的事走完整环境审批（卡片，或开启 `auto_approve` 后由大脑判断）；不批准就丢弃会话、只用 Codex 在沙箱里新开。Claude 运行时
+  同事的事走完整环境审批（卡片，或开启 `auto_approve` 后由大脑判断）；不批准就丢弃会话、只用 Codex 在沙箱里新开。
+  委派前先问该助手能否接（`Worker.check`：会话记录在、目录在，修复时会话目录在 git 仓库里），不能就直接交给 Codex 新开，不白占一次委派。
+  会话目录取 Claude Code 存放这个会话的目录（会话开始时的目录），而不是它中途切换到的 worktree 或子目录。Claude 运行时
   不加载主人的设置、钩子与 MCP（`--setting-sources ""`、`--strict-mcp-config`），权限模式为 `manual`，每次权限请求经 Hub 上的
   `jarvis.permission` 交给与 Codex 相同的审批闸口（`alwaysAskLocal` → 大脑判断 → 卡片）；只传登录所需的 `HOME/USER/LOGNAME/PATH/LANG`。
   修复在独立 worktree 里进行，会话记录临时复制到 worktree 对应的位置、结束即删。每个助手可设每日上限（`workers.claude.daily_limit`）。

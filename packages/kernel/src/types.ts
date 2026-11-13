@@ -294,6 +294,12 @@ export interface Worker {
   run(task: WorkerTask): Promise<{ report: string; change?: ProposedChange }>;
   /** Drops kept workdirs whose ticket is no longer live. */
   prune?(isLive: (ticketId: string) => boolean): Promise<void>;
+  /**
+   * Before continuing one of the owner's sessions: why this worker cannot take
+   * the work (session gone, no repository to fix in), or null when it can. The
+   * kernel then gives the work to a fresh Codex run instead.
+   */
+  check?(input: { mode: WorkerMode; session: { id: string; cwd: string | null } }): Promise<string | null>;
 }
 
 // ---------------------------------------------------------------------------

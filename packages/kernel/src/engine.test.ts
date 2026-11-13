@@ -2226,6 +2226,7 @@ class FakeWorker implements Worker {
   }
 
   live: ((ticketId: string) => boolean) | null = null;
+  check?: NonNullable<Worker['check']>;
 
   async prune(isLive: (ticketId: string) => boolean): Promise<void> {
     this.live = isLive;
@@ -2581,6 +2582,25 @@ describe('Engine delegation', () => {
       expect(t.channel.cards.some((c) => c.card.title.startsWith('用完整环境运行？'))).toBe(false);
       expect(t.store.getSetting('worker.auto_local_count.claude')).toMatch(/:1$/u);
       claude.finish({ report: 'r' });
+    });
+
+    it('gives the work to a fresh Codex run when the session\'s worker says it cannot do this one', async () => {
+      const codex = new FakeWorker();
+      const claude = new FakeWorker('claude');
+      const asked: unknown[] = [];
+      claude.check = async (input) => {
+        asked.push(input);
+        return input.mode === 'fix' ? '会话目录不是 git 仓库，无法建修复用的 worktree' : null;
+      };
+      const t = setup([delegate({ mode: 'fix', repo: 'example/app', session: sessionId })], { fullEnvironment: true, autoLocal: true }, [codex, claude], emptyHub, undefined, undefined, undefined, { workSessions: sessions });
+      t.brain.judgements = [safe, safe];
+      await t.receive('om_1');
+      expect(asked).toEqual([{ mode: 'fix', session: { id: sessionId, cwd: '/work/app' } }]);
+      expect(claude.tasks).toEqual([]);
+      expect(codex.tasks[0]).toMatchObject({ mode: 'fix' });
+      expect(codex.tasks[0]?.session ?? null).toBeNull();
+      expect(t.store.auditLog().find((a) => a.type === 'worker.session_skipped')?.data).toEqual({ reason: 'unfit' });
+      codex.finish({ report: 'r' });
     });
 
     it('continues a Codex thread with Codex', async () => {

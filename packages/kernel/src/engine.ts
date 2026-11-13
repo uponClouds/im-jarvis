@@ -2202,9 +2202,14 @@ export class Engine {
     if (decision.session !== undefined && decision.session.trim() !== '') {
       const found = this.#d.workSessions?.find(decision.session) ?? null;
       const owner = found === null ? undefined : workers.find((candidate) => candidate.name === found.source);
-      const reason = found === null ? 'unknown' : owner === undefined ? 'no_worker'
+      let reason = found === null ? 'unknown' : owner === undefined ? 'no_worker'
         : found.source === 'codex' && config.fullEnvironment !== true ? 'no_full_environment'
           : !underLimit(owner.name) ? 'daily_limit' : null;
+      // The session's worker says up front whether it can take this one, so a doomed run is not a delegation spent.
+      if (reason === null && found !== null && owner?.check !== undefined) {
+        const unfit = await owner.check({ mode: decision.mode, session: { id: decision.session, cwd: found.cwd } }).catch(() => '检查失败');
+        if (unfit !== null) reason = 'unfit';
+      }
       if (found !== null && owner !== undefined && reason === null) {
         worker = owner;
         session = { id: decision.session, cwd: found.cwd, source: found.source };

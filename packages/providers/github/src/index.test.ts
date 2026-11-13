@@ -116,6 +116,20 @@ describe('snapshotRepo', () => {
     }
   });
 
+  it('says a repository does not exist or is not accessible when the clone fails on that', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'jarvis-gh-'));
+    try {
+      const missing = fakeGh((file, args) => (file === 'gh' && (args[0] === 'repo' || args[0] === 'api') ? { ok: false } : {}));
+      await expect(snapshotRepo({ gh: missing.gh, repos: new RepoAllowlist(['example/*']), repo: 'example/app', dir: join(root, 'a') }))
+        .rejects.toThrow('仓库 example/app 不存在，或当前 GitHub 账号无权访问（检查组织名和仓库名是否写对）');
+      expect(missing.calls.at(-1)?.args).toEqual(['api', 'repos/example/app', '--jq', '.full_name']);
+      const flaky = fakeGh((file, args) => (file === 'gh' && args[0] === 'repo' ? { ok: false } : { stdout: 'example/app\n' }));
+      await expect(snapshotRepo({ gh: flaky.gh, repos: new RepoAllowlist(['example/*']), repo: 'example/app', dir: join(root, 'b') })).rejects.toThrow('gh repo clone failed');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('refuses repositories outside the allowlist and non-empty targets', async () => {
     const { gh, calls } = fakeGh();
     await expect(snapshotRepo({ gh, repos: new RepoAllowlist(['example/app']), repo: 'other/repo', dir: '/nonexistent' })).rejects.toThrow(/not allowed/);

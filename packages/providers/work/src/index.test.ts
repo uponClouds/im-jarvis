@@ -38,6 +38,14 @@ describe('claude sessions', () => {
   });
   afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
+  it('gives the directory the session is filed under, even when it moved into a worktree later', () => {
+    writeFileSync(join(dir, '-work-billing', 's3.jsonl'), [
+      user('先看下导出', '2026-11-10T09:00:00Z', { cwd: '/work/billing' }),
+      user('在 worktree 里接着改', '2026-11-10T09:10:00Z', { cwd: '/work/billing/.claude/worktrees/fix-csv' }),
+    ].join('\n'));
+    expect(claudeSessions(dir)(now - 30 * day).find((session) => session.id === 's3')?.cwd).toBe('/work/billing');
+  });
+
   it('keeps only what the owner and Claude said, with title, project, branch and time', () => {
     const sessions = claudeSessions(dir)(now - 30 * day);
     const keda = sessions.find((session) => session.id === 's1');

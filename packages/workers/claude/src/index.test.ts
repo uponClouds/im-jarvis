@@ -187,6 +187,16 @@ describe('ClaudeWorker', () => {
     await expect(worker().instance.run(task({ session: { id: '99999999-2222-4333-8444-555555555555', cwd: ownerCwd } }))).rejects.toThrow(/找不到/u);
     await expect(worker({ is_error: true, result: 'Not logged in · Please run /login' }).instance.run(task())).rejects.toThrow(/Not logged in/u);
   });
+
+  it('says up front whether it can take a session: it must be on file, and a fix needs a git repository there', async () => {
+    const t = worker(undefined, { repoRoot: async (dir) => { if (dir === ownerCwd) throw new Error('会话目录不是 git 仓库，无法建修复用的 worktree'); return dir; } });
+    expect(await t.instance.check({ mode: 'investigate', session: { id: sessionId, cwd: ownerCwd } })).toBeNull();
+    expect(await t.instance.check({ mode: 'fix', session: { id: sessionId, cwd: ownerCwd } })).toMatch(/不是 git 仓库/u);
+    expect(await t.instance.check({ mode: 'investigate', session: { id: '99999999-2222-4333-8444-555555555555', cwd: ownerCwd } })).toMatch(/找不到这个会话的记录/u);
+    expect(await t.instance.check({ mode: 'investigate', session: { id: sessionId, cwd: null } })).toMatch(/工作目录/u);
+    expect(await worker().instance.check({ mode: 'fix', session: { id: sessionId, cwd: ownerCwd } })).toBeNull();
+    expect(t.runs).toEqual([]);
+  });
 });
 
 describe('projectFolder', () => {

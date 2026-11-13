@@ -203,10 +203,19 @@ export async function snapshotRepo(input: {
   if (repo === null) throw new Error('repository not allowed');
   await mkdir(input.dir, { recursive: true, mode: 0o700 });
   if ((await readdir(input.dir)).length > 0) throw new Error('snapshot directory must be empty');
-  await input.gh.gh(['repo', 'clone', repo, input.dir, '--no-upstream', '--', '--depth', '50', '--single-branch', '--no-tags'], {
-    timeoutMs: 5 * 60_000,
-    ...(input.signal === undefined ? {} : { signal: input.signal }),
-  });
+  try {
+    await input.gh.gh(['repo', 'clone', repo, input.dir, '--no-upstream', '--', '--depth', '50', '--single-branch', '--no-tags'], {
+      timeoutMs: 5 * 60_000,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+  } catch (error) {
+    // Say so when the repository is not there for this account (often a wrong organization name),
+    // so the brain does not hand the same name to another worker.
+    const exists = await input.gh.gh(['api', `repos/${repo}`, '--jq', '.full_name'], input.signal === undefined ? {} : { signal: input.signal })
+      .then(() => true, () => false);
+    if (!exists) throw new Error(`仓库 ${repo} 不存在，或当前 GitHub 账号无权访问（检查组织名和仓库名是否写对）`);
+    throw error;
+  }
   const remotes = (await input.gh.git(input.dir, ['remote'], input.signal)).split('\n').map((line) => line.trim()).filter(Boolean);
   for (const remote of remotes) await input.gh.git(input.dir, ['remote', 'remove', remote], input.signal);
   // Read before any worker touches the clone, so this git never sees worker-written config.

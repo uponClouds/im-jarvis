@@ -164,15 +164,32 @@ export class ClaudeWorker implements Worker {
     }
   }
 
+  /** Why this session cannot be continued (as `run` would find), or null; nothing is started. */
+  async check(input: { mode: WorkerTask['mode']; session: { id: string; cwd: string | null } }): Promise<string | null> {
+    try {
+      const ownerCwd = this.#located(input.session);
+      if (input.mode === 'fix') await (this.#o.repoRoot ?? gitRoot)(ownerCwd, AbortSignal.timeout(30_000));
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  /** The session's directory, once its id, directory and transcript check out. */
+  #located(session: { id: string; cwd: string | null }): string {
+    if (!sessionIdPattern.test(session.id)) throw new Error('会话 ID 格式不对');
+    const ownerCwd = session.cwd;
+    if (ownerCwd === null || !existsSync(ownerCwd)) throw new Error('找不到这个会话的工作目录');
+    if (!existsSync(join(this.#o.projectsDir, projectFolder(ownerCwd), `${session.id}.jsonl`))) throw new Error('找不到这个会话的记录');
+    return ownerCwd;
+  }
+
   async run(task: WorkerTask): Promise<{ report: string; change?: ProposedChange }> {
     const o = this.#o;
     if (task.session == null) throw new Error('Claude 只接着主人已有的会话干活，没有指定会话');
     if (task.environment !== 'full') throw new Error('Claude 只能在完整环境里运行');
-    if (!sessionIdPattern.test(task.session.id)) throw new Error('会话 ID 格式不对');
-    const ownerCwd = task.session.cwd;
-    if (ownerCwd === null || !existsSync(ownerCwd)) throw new Error('找不到这个会话的工作目录');
+    const ownerCwd = this.#located(task.session);
     const transcript = join(o.projectsDir, projectFolder(ownerCwd), `${task.session.id}.jsonl`);
-    if (!existsSync(transcript)) throw new Error('找不到这个会话的记录');
 
     // Per work item (ticket or owner work chain): Claude's own fork is kept here, outside the owner's Claude history.
     const keep = o.workdirRoot !== undefined && task.ticketId != null && /^[A-Za-z0-9_-]{1,64}$/u.test(task.ticketId) ? join(o.workdirRoot, task.ticketId, 'claude') : null;
