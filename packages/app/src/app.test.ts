@@ -41,7 +41,9 @@ describe('end to end with the Pi brain', () => {
       fauxAssistantMessage([fauxToolCall('im_history_read', { days: 1, limit: 10 })], { stopReason: 'toolUse' }),
       (context) => {
         expect(JSON.stringify(context.messages)).toContain('发版定在周五');
-        return fauxAssistantMessage([fauxToolCall('reply', { draft: '周五发版。', confidence: 0.9, risk: 1, summary: '问发版时间' })], { stopReason: 'toolUse' });
+        // The colleague waits on the owner: the reply names the ask it answers.
+        const ask = /\[(ask-[^\]]+)\]/u.exec(JSON.stringify(context.messages))?.[1] ?? 'missing';
+        return fauxAssistantMessage([fauxToolCall('reply', { draft: '周五发版。', confidence: 0.9, risk: 1, summary: '问发版时间', resolves: [ask] })], { stopReason: 'toolUse' });
       },
     ]);
 

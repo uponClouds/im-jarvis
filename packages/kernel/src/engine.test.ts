@@ -24,11 +24,11 @@ const testBot = 'cli_test_bot';
 class ScriptedBrain implements Brain {
   readonly inputs: BrainInput[] = [];
   readonly routeInputs: RouteInput[] = [];
-  readonly #decisions: (BrainDecision | Error)[];
+  readonly #decisions: (BrainDecision | Error | ((input: BrainInput) => BrainDecision))[];
   /** Set to give this brain a router; each call takes the next route. */
   routes: (RouteDecision | Error)[] | null = null;
 
-  constructor(decisions: (BrainDecision | Error)[]) {
+  constructor(decisions: (BrainDecision | Error | ((input: BrainInput) => BrainDecision))[]) {
     this.#decisions = decisions;
   }
 
@@ -69,7 +69,7 @@ class ScriptedBrain implements Brain {
     const next = this.#decisions.shift();
     if (next === undefined) throw new Error('no scripted decision');
     if (next instanceof Error) throw next;
-    return next;
+    return typeof next === 'function' ? next(input) : next;
   }
 }
 
@@ -84,7 +84,7 @@ const reply = (draft: string, extra: Partial<Extract<BrainDecision, { kind: 'rep
   ...extra,
 });
 
-function setup(decisions: (BrainDecision | Error)[], config: Partial<EngineConfig> = {}, workers: Worker[] = [], hub: CapabilityHub = emptyHub, givenStore?: Store, github?: GitHubWatch, http?: HttpProbe, extra: Partial<EngineDeps> = {}) {
+function setup(decisions: (BrainDecision | Error | ((input: BrainInput) => BrainDecision))[], config: Partial<EngineConfig> = {}, workers: Worker[] = [], hub: CapabilityHub = emptyHub, givenStore?: Store, github?: GitHubWatch, http?: HttpProbe, extra: Partial<EngineDeps> = {}) {
   let clock = 10_000;
   let ids = 0;
   const store = givenStore ?? Store.open(':memory:');
@@ -589,6 +589,78 @@ describe('Engine router', () => {
     t.store.updateTicket(t.store.getTask(t.brain.inputs[0]?.taskId ?? '')?.ticketId ?? '', { state: 'stopped' }, 10_000);
     await t.receive('om_2', { text: '报销流程' });
     expect(t.brain.inputs).toHaveLength(2);
+  });
+});
+
+describe('Engine asks: replies name whom they answer', () => {
+  const topic = { conversationId: group, threadId: 'omt_test_1', rootId: 'om_root', parentId: 'om_root' };
+  type Scripted = BrainDecision | ((input: BrainInput) => BrainDecision);
+  const askId = (input: BrainInput, summary: string) => input.ticket?.asks?.find((ask) => ask.summary === summary)?.id ?? 'missing';
+  /** One matter with asks from 甲 (om_1) and 乙 (om_2, extended by om_3), and 丙 only talking (om_4). */
+  async function threeAsks(decisions: Scripted[]) {
+    const t = setup(decisions, { groupDebounceMs: 5_000 });
+    const ticket = 'kn';
+    t.store.createTicket({ id: ticket, title: '新基建推进', topicId: null, basis: { source: 'lark', thread: `lark:${group}#omt_test_1`, requesterId: 'ou_test_b', strength: 'explicit', requestedAt: 1 }, createdAt: 1 });
+    t.store.subscribe(ticket, `lark:${group}#omt_test_1`, 1);
+    t.store.openAsk({ id: 'ask-b', ticketId: ticket, askerId: 'ou_test_b', askerName: '乙', summary: '需要谁配合', messageIds: ['om_2'] }, 1);
+    t.brain.routes = [{
+      items: [{ refs: ['m1', 'm2', 'm3', 'm4'], target: { kind: 'join', ticketId: ticket }, asks: [{ ref: 'm1', summary: '老线能不能切' }, { ref: 'm3', summary: '艾特谁', extend: 'ask-b' }] }],
+      reason: 'r',
+    }];
+    const say = async (id: string, senderId: string, senderName: string, text: string, createdAt: number) => {
+      await t.engine.handle({ type: 'message', message: makeMessage({ id, ...topic, senderId, senderName, text, mentions: text.startsWith('@主人') ? [{ id: owner }] : [], createdAt }) });
+    };
+    await say('om_1', 'ou_test_a', '甲', '@主人 老线能切吗', 10_000);
+    await say('om_2', 'ou_test_b', '乙', '@主人 需要谁配合', 10_001);
+    await say('om_3', 'ou_test_b', '乙', '@主人 艾特谁', 10_002);
+    await say('om_4', 'ou_test_c', '丙', '新基建有上下文', 10_003);
+    t.advance(6_000);
+    await t.engine.tick();
+    await t.engine.idle({ workers: false });
+    return { t, ticket };
+  }
+
+  it('shows the brain who still waits on the owner, with the messages that make up each ask', async () => {
+    const { t } = await threeAsks([ignoreDecision()]);
+    expect(t.brain.inputs[0]?.ticket?.asks?.map((ask) => [ask.from, ask.summary, ask.refs.length])).toEqual([['乙', '需要谁配合', 2], ['甲', '老线能不能切', 1]]);
+  });
+
+  it('replies on the latest message of the asks it answers, @s the other askers, and marks them answered once sent', async () => {
+    const { t, ticket } = await threeAsks([(input) => reply('甲那边下周再说；乙这边找后端', { resolves: [askId(input, '老线能不能切'), askId(input, '需要谁配合')] })]);
+    await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('回复审批')), 0);
+    expect(t.channel.replies[0]).toMatchObject({ replyToMessageId: 'om_3', inThread: true, mentions: ['ou_test_a'] });
+    expect(t.store.openAsks(ticket)).toEqual([]);
+    expect(t.store.asks(ticket).map((ask) => [ask.status, ask.answeredBy === null])).toEqual([['answered', false], ['answered', false]]);
+    expect(t.store.auditLog().filter((entry) => entry.type === 'ask.closed')).toHaveLength(2);
+  });
+
+  it('keeps asks of other matters and unknown ones out, falling back to the latest message addressed to the owner', async () => {
+    const { t, ticket } = await threeAsks([reply('好的', { resolves: ['ask-elsewhere'] })]);
+    t.store.createTicket({ id: 'k_other', title: '别的事', topicId: null, basis: { source: 'lark', thread: 'lark:x', requesterId: 'ou_test_a', strength: 'explicit', requestedAt: 1 }, createdAt: 1 });
+    t.store.openAsk({ id: 'ask-elsewhere', ticketId: 'k_other', askerId: 'ou_test_a', askerName: null, summary: 'x', messageIds: [] }, 1);
+    await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('回复审批')), 0);
+    expect(t.channel.replies[0]?.replyToMessageId).toBe('om_3');
+    expect(t.channel.replies[0]).not.toHaveProperty('mentions');
+    expect(t.store.openAsks(ticket)).toHaveLength(2);
+    expect(t.store.getAsk('ask-elsewhere')?.status).toBe('open');
+  });
+
+  it('closes asks the brain says are overturned, handed off or withdrawn, only on its own matter', async () => {
+    const { t, ticket } = await threeAsks([(input) => ({ kind: 'ignore', summary: 's', asks: [{ id: askId(input, '老线能不能切'), status: 'superseded', why: '乙决定走新基建' }, { id: 'ask-nope', status: 'withdrawn', why: 'x' }] })]);
+    expect(t.store.asks(ticket).map((ask) => [ask.summary, ask.status])).toEqual([['需要谁配合', 'open'], ['老线能不能切', 'superseded']]);
+  });
+
+  it('does not mark asks answered by a reply that only promises a later answer', async () => {
+    const { t, ticket } = await threeAsks([(input) => reply('我确认下再回你', { resolves: [askId(input, '需要谁配合')], deferMinutes: 60 })]);
+    await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('回复审批')), 0);
+    expect(t.store.openAsks(ticket)).toHaveLength(2);
+  });
+
+  it('titles the approval card with the matter and lists whom the reply answers', async () => {
+    const { t } = await threeAsks([(input) => reply('找后端', { resolves: [askId(input, '需要谁配合')] })]);
+    const card = t.channel.cards.find((c) => c.card.title.startsWith('回复审批'))?.card;
+    expect(card?.title).toBe('回复审批 · 测试群 · 新基建推进');
+    expect(card?.sections.find((section) => section.label === '回应')?.text).toBe('乙：需要谁配合');
   });
 });
 

@@ -93,6 +93,22 @@ describe('cards', () => {
     expect(replyHash(base)).not.toBe(replyHash({ ...base, replyToMessageId: 'm1' }));
     expect(replyHash(base)).not.toBe(replyHash({ ...base, inThread: true }));
     expect(replyHash(base)).toBe(replyHash({ ...base, inThread: false }));
+    expect(replyHash(base)).not.toBe(replyHash({ ...base, askIds: ['ask-1'] }));
+    expect(replyHash({ ...base, askIds: ['ask-1'] })).not.toBe(replyHash({ ...base, askIds: ['ask-2'] }));
+    expect(replyHash(base)).not.toBe(replyHash({ ...base, mentions: ['ou_test_a'] }));
+    expect(replyHash(base)).toBe(replyHash({ ...base, askIds: [], mentions: [] }));
+  });
+
+  it('shows which matter, whom the reply answers and whom it will @', () => {
+    const card = buildReplyApprovalCard(approval(), {
+      draft: 'd', replyToMessageId: 'om_3', level: 1, reasons: [], summary: 's',
+      askIds: ['ask-1', 'ask-2'], answers: [{ from: '乙', summary: '需要谁配合' }, { from: '甲', summary: '老线能不能切' }],
+      mentions: [{ id: 'ou_test_a', name: '甲' }],
+    }, { ...label, matter: '新基建推进' });
+    expect(card.title).toBe('回复审批 · 与同事甲的私聊 · 新基建推进');
+    const text = card.sections.map((section) => `${section.label ?? ''}:${section.text}`).join('\n');
+    expect(text).toContain('回应:乙：需要谁配合\n甲：老线能不能切');
+    expect(text).toContain('同时 @:甲');
   });
 });
 

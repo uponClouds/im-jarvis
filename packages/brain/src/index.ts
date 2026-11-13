@@ -2,7 +2,7 @@ import { Agent } from '@earendil-works/pi-agent-core';
 import type { AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
 import type { Api, Model } from '@earendil-works/pi-ai';
 import { capabilityToolName } from '@im-jarvis/kernel';
-import type { Brain, BrainDecision, BrainInput, CapabilityDescriptor, LocalActionCheck, LocalActionVerdict, CapabilitySession, OwnerDecision, OwnerTaskInput, PlaybookEdit, RiskLevel, RouteDecision, RouteInput, TicketUpdate, WaitSpec } from '@im-jarvis/kernel';
+import type { AskClosure, Brain, BrainDecision, BrainInput, CapabilityDescriptor, LocalActionCheck, LocalActionVerdict, CapabilitySession, OwnerDecision, OwnerTaskInput, PlaybookEdit, RiskLevel, RouteDecision, RouteInput, TicketUpdate, WaitSpec } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 import type { Static } from 'typebox';
 import { imagesNote, judgeSystemPrompt, judgeUserPrompt, ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
@@ -85,6 +85,10 @@ const decisionTools = {
       repo: Type.Optional(Type.String({ maxLength: 200 })),
       session_id: Type.Optional(Type.String({ maxLength: 100 })),
     }, { additionalProperties: false, description: '回复里答应「我去做某事」时必填：回复发出后，助手以执行模式去把这件事办成，办完你会被唤醒再回复结果' })),
+    resolves: Type.Optional(Type.Array(Type.String({ maxLength: 80 }), {
+      maxItems: 20,
+      description: '这条回复回应了 <asks> 里的哪些诉求（填编号）。有人在等回应时必填；Jarvis 据此决定引用哪条消息、@ 谁',
+    })),
     ticket_note: ticketNote,
     ticket_done: ticketDone,
     remember,
@@ -124,6 +128,14 @@ const decisionTools = {
     summary,
   }, { additionalProperties: false }),
 };
+
+const closeAskTool = Type.Object({
+  ask_id: Type.String({ minLength: 1, maxLength: 80, description: '<asks> 里的诉求编号' }),
+  status: Type.Union([Type.Literal('superseded'), Type.Literal('handed_off'), Type.Literal('withdrawn')], {
+    description: 'superseded：被后来的话推翻或已不成立；handed_off：别人已经回答了；withdrawn：对方说不用了',
+  }),
+  why: Type.String({ minLength: 1, maxLength: 200, description: '一句话理由' }),
+}, { additionalProperties: false });
 
 const ownerDecisionTools = {
   respond_to_owner: Type.Object({
@@ -410,14 +422,36 @@ export class PiBrain implements Brain {
 
   async run(input: BrainInput): Promise<BrainDecision> {
     let decision: BrainDecision | null = null;
+    const asks = input.ticket?.asks ?? [];
+    const closures: AskClosure[] = [];
     const decide = (next: BrainDecision) => {
       if (decision !== null) throw new Error('已经做出决策，不能再次决策');
-      decision = next;
+      decision = closures.length === 0 ? next : { ...next, asks: [...closures] };
       return { ...text('已记录'), terminate: true };
     };
+    const closeAsk: AgentTool[] = asks.length === 0 ? [] : [{
+      name: 'close_ask',
+      label: 'close_ask',
+      description: '标记 <asks> 里一个已经不需要主人回应的诉求（被推翻、别人已答、对方撤回）。不结束本轮，之后仍要做出决策。',
+      parameters: closeAskTool,
+      executionMode: 'sequential',
+      execute: async (_id, params) => {
+        const args = params as Static<typeof closeAskTool>;
+        if (!asks.some((ask) => ask.id === args.ask_id)) return text(`没有编号为 ${args.ask_id} 的诉求；只能标记 <asks> 里列出的。`);
+        if (!closures.some((closure) => closure.id === args.ask_id)) closures.push({ id: args.ask_id, status: args.status, why: args.why });
+        return text('已记录');
+      },
+    }];
 
     const tools: AgentTool[] = [
-      this.#decisionTool('reply', async (args) => decide({
+      this.#decisionTool('reply', async (args) => {
+        const resolves = [...new Set(args.resolves ?? [])].filter((id) => asks.some((ask) => ask.id === id));
+        const open = asks.filter((ask) => !closures.some((closure) => closure.id === ask.id));
+        if (open.length > 0 && resolves.length === 0) {
+          // Someone waits on the owner: the reply has to say whom it answers, or the kernel cannot tell where it goes.
+          return { ...text(`还有人在等主人回应：${open.map((ask) => `[${ask.id}] ${ask.from}：${ask.summary}`).join('；')}。请在 reply 的 resolves 里写明这条回复回应了哪些（填编号）；不需要回应的先用 close_ask 标记。`), terminate: false };
+        }
+        return decide({
         kind: 'reply',
         draft: args.draft,
         confidence: args.confidence,
@@ -433,9 +467,11 @@ export class PiBrain implements Brain {
             ...(args.then.session_id === undefined || args.then.session_id.trim() === '' ? {} : { session: args.then.session_id.trim() }),
           },
         }),
+        ...(resolves.length === 0 ? {} : { resolves }),
         ...ticketUpdate(args),
         ...playbookField(args.playbook),
-      })),
+      });
+      }),
       this.#decisionTool('ask_owner', async (args) => decide({
         kind: 'ask_owner',
         question: args.question,
@@ -457,6 +493,7 @@ export class PiBrain implements Brain {
           ...(args.session_id === undefined || args.session_id.trim() === '' ? {} : { session: args.session_id.trim() }),
         }))]
         : []),
+      ...closeAsk,
       ...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities, this.#canSeeImages)),
     ];
 

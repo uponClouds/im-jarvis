@@ -40,6 +40,11 @@ export interface ReplyPayload {
   deferMinutes?: number;
   /** What gets done once the reply is out; bound by the hash, shown on the card. */
   then?: FollowAction;
+  /** The asks this reply answers (marked answered once it is sent), and who they are from, for the card; bound by the hash. */
+  askIds?: string[];
+  answers?: { from: string; summary: string }[];
+  /** Other askers the reply @s; bound by the hash. */
+  mentions?: { id: string; name: string | null }[];
   level: number;
   reasons: string[];
   summary: string;

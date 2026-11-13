@@ -139,7 +139,8 @@ related?: { title: string; note: string }[]; // 同会话里其他开放工单�
 - `reply` 增加 `resolves: string[]`（必填：当工单有 `open` 的 Ask 时至少一个；全部须属于本工单）。
 - 所有决策都可以带 `asks: { id: string; status: 'superseded' | 'withdrawn' | 'handed_off'; why: string }[]`。
 - 工单更新增加 `title?` 与 `status?`（一句话现状）。
-- 不满足校验时：沿用现在的处理（带提示让大脑重来一次，最多 2 次，然后转给主人）。
+- 不满足校验时：大脑侧拒收这次 `reply` 并提示它补上（实施时决定）；Kernel 只认本工单开着的诉求，一个都不剩时退回「最新一条找主人的消息」，不标记任何诉求。
+- 关闭诉求用单独的 `close_ask` 工具（不结束本轮），而不是在每个决策上加字段（实施时决定）。
 
 ### 5.5 回复对象（确定化）
 
@@ -173,7 +174,7 @@ related?: { title: string; note: string }[]; // 同会话里其他开放工单�
 1. [x] **按工单推进**：每批都路由（先用现有的 `RouteDecision`，按整批归属），`activeTask` 改为按工单，草稿作废只限本工单。
    测试：同一线程里两件事、B 的消息不作废 A 的草稿；Agent 在跑时消息仍等报告。
 2. [x] **逐条归属与 Ask**：`RouteDecisionV2`、`asks` 表与迁移、校验规则、`affects` 事件。
-3. **决策与回复**：`resolves` / `asks` 字段，回复对象与 @ 确定化，哈希扩展，送达后标记 `answered`，工单状态推算。
+3. [x] **决策与回复**：`resolves` / `asks` 字段，回复对象与 @ 确定化，哈希扩展，送达后标记 `answered`，工单状态推算。
 4. **标题与现状可更新**，看板显示「欠回应」。
 5. **回放用例**：把第 1 节的案例写成合成用例加入 `docs/replay/sample.yaml`；更新 `ARCHITECTURE.md` 的 6.1 节。
 

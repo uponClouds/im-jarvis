@@ -281,6 +281,15 @@ describe('cards', () => {
     expect(cancel).toHaveProperty('behaviors');
   });
 
+  it('starts a reply with @s for the people the kernel named, and only well-formed open IDs', () => {
+    const card = renderReplyCard('找后端', 'mark', ['ou_test_a', 'ou_bad id', '<at id=all>']) as { body: { elements: { tag: string; content?: string }[] } };
+    expect(card.body.elements[0]).toEqual({ tag: 'markdown', content: '<at id=ou_test_a></at>' });
+    expect(JSON.stringify(card)).not.toContain('ou_bad');
+    expect(JSON.stringify(card)).not.toContain('id=all');
+    const plain = renderReplyCard('找后端', 'mark', []) as { body: { elements: { tag: string; content?: string }[] } };
+    expect(plain.body.elements[0]?.content).toBe('找后端');
+  });
+
   it('renders replies at compact width so short messages do not stretch across the chat', () => {
     const card = renderReplyCard('可以的', 'Reply By Agent') as { config: Record<string, unknown> };
     expect(card.config.width_mode).toBe('compact');
@@ -335,6 +344,8 @@ describe('LarkChannel', () => {
     expect(t.calls[1]?.slice(0, 6)).toEqual(['im', '+messages-reply', '--as', 'user', '--message-id', 'om_1']);
     expect(t.calls[0]?.join(' ')).toContain('Agent Reply');
     expect(t.calls[0]).toContain('k1');
+    await t.instance.reply({ conversationId: 'oc_test_dm', text: '好的', mentions: ['ou_test_a'], idempotencyKey: 'k3', signal });
+    expect(t.calls[2]?.join(' ')).toContain('<at id=ou_test_a></at>');
   });
 
   it('adds and removes a reaction as the owner', async () => {

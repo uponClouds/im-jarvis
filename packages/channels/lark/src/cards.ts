@@ -196,7 +196,9 @@ export function renderOwnerCard(card: OwnerCard): Record<string, unknown> {
 }
 
 /** The reply as sent to colleagues: the text plus the grey reply mark. */
-export function renderReplyCard(text: string, mark: string): Record<string, unknown> {
+export function renderReplyCard(text: string, mark: string, mentions: readonly string[] = []): Record<string, unknown> {
+  // The kernel names whom to @ (bound by the owner's approval); only well-formed open IDs become <at> tags.
+  const ats = mentions.filter((id) => /^ou_[A-Za-z0-9_-]+$/u.test(id)).map((id) => `<at id=${id}></at>`);
   return {
     schema: '2.0',
     // Cards do not shrink to their text; compact (~400px) keeps short replies close to a chat bubble.
@@ -204,6 +206,7 @@ export function renderReplyCard(text: string, mark: string): Record<string, unkn
     body: {
       direction: 'vertical',
       elements: [
+        ...(ats.length === 0 ? [] : [{ tag: 'markdown', content: ats.join(' ') }]),
         { tag: 'markdown', content: safeMarkdown(text) },
         {
           tag: 'column_set',

@@ -94,6 +94,8 @@ export interface Channel {
     replyToMessageId?: string;
     /** Keep the reply inside the topic thread of `replyToMessageId`. */
     inThread?: boolean;
+    /** People (open IDs) to @ at the start of the reply; chosen by the kernel and bound by the approval. */
+    mentions?: string[];
     idempotencyKey: string;
     signal: AbortSignal;
   }): Promise<{ messageId: string }>;
@@ -372,7 +374,8 @@ export interface TicketUpdate {
 export type BrainDecision = (
   /** `deferMinutes`: the reply only promises a later answer; the ticket owes one until then. */
   /** `then`: what to get done once the reply is out (the reply says it will be done); started as a delegation. */
-  | { kind: 'reply'; draft: string; confidence: number; riskHint: RiskLevel; summary: string; deferMinutes?: number; then?: FollowAction }
+  /** `resolves`: the asks (shown in `ticket.asks`) this reply answers; the kernel picks the message it quotes and whom it @s from them. */
+  | { kind: 'reply'; draft: string; confidence: number; riskHint: RiskLevel; summary: string; deferMinutes?: number; then?: FollowAction; resolves?: string[] }
   /** `options`: 2–4 one-tap answers; the owner may still type their own. */
   | { kind: 'ask_owner'; question: string; options?: string[]; summary: string }
   | { kind: 'notify_owner'; notice: string; summary: string }
@@ -386,7 +389,15 @@ export type BrainDecision = (
   ticket?: TicketUpdate;
   /** Suggested changes to the learned playbook; from a colleague round they are only proposals for the owner's card. */
   playbook?: PlaybookEdit[];
+  /** Asks that no longer need an answer (overturned, answered by someone else, withdrawn); only this ticket's open ones count. */
+  asks?: AskClosure[];
 };
+
+export interface AskClosure {
+  id: string;
+  status: 'superseded' | 'handed_off' | 'withdrawn';
+  why: string;
+}
 
 /** The ticket a colleague task is a round of, as the brain sees it. */
 export interface TicketContext {
@@ -400,6 +411,8 @@ export interface TicketContext {
   owes?: string;
   /** Where the ticket stood before this round, as the kernel observed it (not what earlier rounds claimed). */
   status: string;
+  /** Who still waits on the owner in this matter and for what; `refs` are their messages in this round's context. Untrusted. */
+  asks?: { id: string; from: string; summary: string; since: number; refs: string[] }[];
 }
 
 /** A task the owner gave Jarvis in their private chat with the bot (R2, third kind). */

@@ -20,10 +20,19 @@ export function replyHash(input: {
   replyToMessageId: string | null;
   inThread?: boolean;
   then?: FollowAction;
+  askIds?: readonly string[];
+  mentions?: readonly string[];
 }): string {
-  const { inThread, then, ...rest } = input;
-  // In-thread replies and follow-up work bind too; older payloads hash as before.
-  return hashOf({ kind: 'reply', ...rest, ...(inThread === true ? { inThread: true } : {}), ...(then === undefined ? {} : { then }) });
+  const { inThread, then, askIds, mentions, ...rest } = input;
+  // In-thread replies, follow-up work, the asks answered and the people @ed bind too; older payloads hash as before.
+  return hashOf({
+    kind: 'reply',
+    ...rest,
+    ...(inThread === true ? { inThread: true } : {}),
+    ...(then === undefined ? {} : { then }),
+    ...(askIds === undefined || askIds.length === 0 ? {} : { askIds: [...askIds] }),
+    ...(mentions === undefined || mentions.length === 0 ? {} : { mentions: [...mentions] }),
+  });
 }
 
 export function clarifyHash(input: { taskId: string; question: string; options?: readonly string[] }): string {
@@ -68,6 +77,8 @@ export interface ConversationLabel {
   name: string;
   requester: string;
   requestPreview: string;
+  /** The matter (ticket title) when the conversation may have several. */
+  matter?: string;
 }
 
 export function buildReplyApprovalCard(
@@ -77,12 +88,14 @@ export function buildReplyApprovalCard(
 ): OwnerCard {
   const level = payload.level as RiskLevel;
   return {
-    title: `回复审批 · ${label.name}`,
+    title: `回复审批 · ${label.name}${label.matter === undefined ? '' : ` · ${label.matter}`}`,
     tone: level >= 2 ? 'warning' : 'info',
     sections: [
       { label: `${label.requester} 的请求`, text: label.requestPreview },
       { label: 'Jarvis 的理解', text: payload.summary },
+      ...(payload.answers === undefined || payload.answers.length === 0 ? [] : [{ label: '回应', text: payload.answers.map((answer) => `${answer.from}：${answer.summary}`).join('\n') }]),
       { label: '拟回复', text: payload.draft },
+      ...(payload.mentions === undefined || payload.mentions.length === 0 ? [] : [{ label: '同时 @', text: payload.mentions.map((mention) => mention.name ?? '对方').join('、') }]),
       ...(payload.then === undefined ? [] : [{ label: '发出后接着去办', text: payload.then.brief }]),
       {
         label: '风险',

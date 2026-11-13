@@ -1883,6 +1883,13 @@ export class Engine {
       openedAt: ticket.createdAt,
       notes: ticket.notes,
       earlier: earlierTasks.map((other) => ({ at: other.createdAt, outcome: other.outcome ?? other.state, summary: other.summary ?? '' })),
+      asks: store.openAsks(ticket.id).map((ask) => ({
+        id: ask.id,
+        from: ask.askerName ?? '对方',
+        summary: ask.summary,
+        since: ask.createdAt,
+        refs: ask.messageIds.flatMap((id) => context.refs.get(id) ?? []),
+      })),
     };
     const signal = this.#abort.signal;
     const readable = this.#readable(task.id);
@@ -1965,6 +1972,14 @@ export class Engine {
       store.audit('topic.remembered', task.id, { topic: topic.id }, this.#d.now());
     }
     if (ticket !== null && decision.ticket?.wait !== undefined) this.#addWait(ticket.id, task.id, decision.ticket.wait);
+    if (ticket !== null) {
+      // Asks that no longer need an answer: only this matter's open ones.
+      const open = new Set(store.openAsks(ticket.id).map((ask) => ask.id));
+      for (const closure of decision.asks ?? []) {
+        if (!open.has(closure.id) || !store.closeAsk(closure.id, closure.status, this.#d.now())) continue;
+        store.audit('ask.closed', task.id, { ask: closure.id, status: closure.status, why: [...closure.why].length }, this.#d.now());
+      }
+    }
     await this.#apply(task, conversation, requests, decision);
     if (decision.playbook !== undefined && decision.playbook.length > 0) await this.#proposePlaybook(task.id, decision.playbook, conversation.name);
     // A reply that only promises a later answer never finishes the ticket.
@@ -2113,12 +2128,19 @@ export class Engine {
           ownerClarified: task.ownerNotes.length > 0 || this.#readable(task.id).length > 0 || store.getSetting(`${privateUseKey}${task.id}`) !== null,
         });
         store.audit('reply.assessed', task.id, { level: assessment.level, reasons: assessment.reasons, verdict, mode }, now);
-        // Reply on the latest message that speaks to the owner (an @, or a reply to the owner's message),
-        // not on whatever came last in the batch.
+        // The asks it answers decide where it goes: on the latest of their messages, @ing the other askers.
+        // Only this matter's open asks count; without any, the latest message that speaks to the owner.
+        const answered = task.ticketId === null ? [] : store.openAsks(task.ticketId).filter((ask) => (decision.resolves ?? []).includes(ask.id));
+        const askMessages = answered.flatMap((ask) => ask.messageIds.flatMap((id) => store.getMessage(id) ?? []))
+          .filter((message) => message.conversationId === task.conversationId)
+          .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
         const addressesOwner = (message: Message) => message.mentions.some((mention) => mention.id === config.owner.id)
           || (message.parentId !== null && store.getMessage(message.parentId)?.senderId === config.owner.id);
-        const lastRequest = [...requests].reverse().find(addressesOwner) ?? requests.at(-1);
+        const lastRequest = askMessages.at(-1) ?? [...requests].reverse().find(addressesOwner) ?? requests.at(-1);
         const inThread = lastRequest !== undefined && lastRequest.threadId !== null;
+        const mentions = conversation.kind !== 'group' ? [] : [...new Map(answered
+          .filter((ask) => ask.askerId !== lastRequest?.senderId && ask.askerId !== config.owner.id && /^ou_[A-Za-z0-9_-]+$/u.test(ask.askerId))
+          .map((ask) => [ask.askerId, { id: ask.askerId, name: ask.askerName }])).values()];
         const defer = decision.deferMinutes === undefined ? undefined : Math.min(7 * 24 * 60, Math.max(5, Math.round(decision.deferMinutes)));
         const payload: ReplyPayload = {
           draft,
@@ -2129,6 +2151,11 @@ export class Engine {
           summary: decision.summary,
           ...(defer === undefined ? {} : { deferMinutes: defer }),
           ...(decision.then === undefined || decision.then.brief.trim() === '' ? {} : { then: decision.then }),
+          ...(answered.length === 0 ? {} : {
+            askIds: answered.map((ask) => ask.id),
+            answers: answered.map((ask) => ({ from: ask.askerName ?? '对方', summary: ask.summary })),
+          }),
+          ...(mentions.length === 0 ? {} : { mentions }),
         };
         if (verdict === 'deny') {
           store.updateTask(task.id, { state: 'done', outcome: 'reply_denied' }, now);
@@ -2139,14 +2166,7 @@ export class Engine {
           ], 'danger');
           return;
         }
-        const hash = replyHash({
-          taskId: task.id,
-          conversationId: task.conversationId,
-          draft,
-          replyToMessageId: payload.replyToMessageId,
-          inThread: payload.inThread === true,
-          ...(payload.then === undefined ? {} : { then: payload.then }),
-        });
+        const hash = this.#replyHashOf(task, payload);
         if (verdict === 'require_approval') {
           await this.#requestApproval(task, 'reply', hash, payload, label);
           return;
@@ -2809,14 +2829,7 @@ export class Engine {
     switch (verdict.verb) {
       case 'approve': {
         const payload = approval.payload as ReplyPayload | null;
-        const valid = payload !== null && replyHash({
-          taskId: task.id,
-          conversationId: this.#replyTarget(task, payload),
-          draft: payload.draft,
-          replyToMessageId: payload.replyToMessageId,
-          inThread: payload.inThread === true,
-          ...(payload.then === undefined ? {} : { then: payload.then }),
-        }) === approval.hash;
+        const valid = payload !== null && this.#replyHashOf(task, payload) === approval.hash;
         if (!valid) {
           store.audit('card.rejected', task.id, { reason: 'payload_mismatch' }, now);
           return;
@@ -2978,14 +2991,7 @@ export class Engine {
       if (latest.some((message) => message.senderId === config.owner.id)) {
         store.audit('reply.owner_active', task.id, {}, this.#d.now());
         const requests = store.taskMessages(task.id);
-        await this.#requestApproval(task, 'reply', replyHash({
-          taskId: task.id,
-          conversationId: task.conversationId,
-          draft: payload.draft,
-          replyToMessageId: payload.replyToMessageId,
-          inThread: payload.inThread === true,
-          ...(payload.then === undefined ? {} : { then: payload.then }),
-        }), payload, this.#labelFor(task, requests));
+        await this.#requestApproval(task, 'reply', this.#replyHashOf(task, payload), payload, this.#labelFor(task, requests));
         return '主人已介入，转为审批';
       }
     }
@@ -3005,11 +3011,18 @@ export class Engine {
         text: payload.draft,
         ...(payload.replyToMessageId === null ? {} : { replyToMessageId: payload.replyToMessageId }),
         ...(payload.inThread === true ? { inThread: true } : {}),
+        ...(payload.mentions === undefined || payload.mentions.length === 0 ? {} : { mentions: payload.mentions.map((mention) => mention.id) }),
         idempotencyKey: outboxId,
         signal: this.#abort.signal,
       });
       const now = this.#d.now();
       store.finishOutbox(outboxId, 'sent', sent.messageId, now);
+      // The asks it answered are answered now that it is out; a promise of a later answer answers nothing yet.
+      if (payload.deferMinutes === undefined) {
+        for (const askId of payload.askIds ?? []) {
+          if (store.closeAsk(askId, 'answered', now, outboxId)) store.audit('ask.closed', task.id, { ask: askId, status: 'answered' }, now);
+        }
+      }
       store.updateTask(task.id, { state: 'done', outcome: 'replied' }, now);
       await this.#unack(task.id);
       if (task.ticketId !== null) {
@@ -3064,11 +3077,30 @@ export class Engine {
       return { name: target === undefined ? '你的请求' : this.#label(target), requester: '你', requestPreview: preview(requests) };
     }
     const names = [...new Set(requests.map((message) => message.senderName ?? '未知成员'))];
+    // A group may have several matters going at once: say which one.
+    const matter = this.#d.config.conversations.get(task.conversationId)?.kind === 'group' && task.ticketId !== null
+      ? this.#d.store.getTicket(task.ticketId)?.title
+      : undefined;
     return {
       name: this.#label(task.conversationId),
       requester: names.length === 0 ? '对方' : names.slice(0, 3).join('、'),
       requestPreview: preview(requests),
+      ...(matter === undefined ? {} : { matter }),
     };
+  }
+
+  /** The approval hash of a reply payload: everything that decides what goes out, where, and to whom. */
+  #replyHashOf(task: TaskRecord, payload: ReplyPayload): string {
+    return replyHash({
+      taskId: task.id,
+      conversationId: this.#replyTarget(task, payload),
+      draft: payload.draft,
+      replyToMessageId: payload.replyToMessageId,
+      inThread: payload.inThread === true,
+      ...(payload.then === undefined ? {} : { then: payload.then }),
+      ...(payload.askIds === undefined ? {} : { askIds: payload.askIds }),
+      ...(payload.mentions === undefined ? {} : { mentions: payload.mentions.map((mention) => mention.id) }),
+    });
   }
 
   /** The conversation a reply payload is bound to. */

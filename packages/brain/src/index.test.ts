@@ -714,3 +714,54 @@ describe('PiBrain with several people and messages', () => {
     for (const rule of ['对话现在走到哪', '最早的问题', '已经被别人回答', '逐一']) expect(request, rule).toContain(rule);
   });
 });
+
+describe('PiBrain answers asks by name', () => {
+  const withAsks = (): BrainInput => ({
+    ...input(),
+    ticket: {
+      title: '新基建推进', requester: '同事乙', openedAt: 0, notes: null, status: '处理中', earlier: [],
+      asks: [{ id: 'ask-1', from: '同事乙', summary: '需要谁配合', since: 0, refs: ['m1'] }, { id: 'ask-2', from: '同事甲', summary: '老线能不能切', since: 0, refs: [] }],
+    },
+  });
+
+  it('shows the asks, refuses a reply that names none while someone waits, and passes the ones it names', async () => {
+    const { faux, brain } = harness();
+    let prompt = '';
+    let refusal = '';
+    faux.setResponses([
+      (context) => {
+        prompt = JSON.stringify(context);
+        return fauxAssistantMessage([fauxToolCall('reply', { draft: '找后端', confidence: 0.9, risk: 0, summary: 's' })], { stopReason: 'toolUse' });
+      },
+      (context) => {
+        refusal = JSON.stringify(context.messages.at(-1));
+        return fauxAssistantMessage([fauxToolCall('reply', { draft: '找后端', confidence: 0.9, risk: 0, summary: 's', resolves: ['ask-1', 'ask-9'] })], { stopReason: 'toolUse' });
+      },
+    ]);
+    const decision = await brain.run(withAsks());
+    expect(prompt).toContain('[ask-1] 同事乙：需要谁配合');
+    expect(refusal).toContain('resolves');
+    expect(decision).toMatchObject({ kind: 'reply', resolves: ['ask-1'] });
+  });
+
+  it('closes asks that no longer need an answer, only ones it was shown', async () => {
+    const { faux, brain } = harness();
+    faux.setResponses([
+      () => fauxAssistantMessage([
+        fauxToolCall('close_ask', { ask_id: 'ask-2', status: 'superseded', why: '乙决定走新基建' }),
+        fauxToolCall('close_ask', { ask_id: 'ask-9', status: 'withdrawn', why: 'x' }),
+      ], { stopReason: 'toolUse' }),
+      () => fauxAssistantMessage([fauxToolCall('reply', { draft: '找后端', confidence: 0.9, risk: 0, summary: 's', resolves: ['ask-1'] })], { stopReason: 'toolUse' }),
+    ]);
+    const decision = await brain.run(withAsks());
+    expect(decision.asks).toEqual([{ id: 'ask-2', status: 'superseded', why: '乙决定走新基建' }]);
+  });
+
+  it('lets a reply name no ask when nobody waits', async () => {
+    const { faux, brain } = harness();
+    faux.setResponses([() => fauxAssistantMessage([fauxToolCall('reply', { draft: '好', confidence: 0.9, risk: 0, summary: 's' })], { stopReason: 'toolUse' })]);
+    const decision = await brain.run(input());
+    expect(decision).toMatchObject({ kind: 'reply' });
+    expect(decision).not.toHaveProperty('resolves');
+  });
+});

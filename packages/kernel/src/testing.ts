@@ -25,6 +25,7 @@ export interface SentReply {
   text: string;
   replyToMessageId?: string;
   inThread?: boolean;
+  mentions?: string[];
   idempotencyKey: string;
 }
 
@@ -51,7 +52,7 @@ export class FakeChannel implements Channel {
     // Tests drive the engine directly.
   }
 
-  async reply(input: { conversationId: string; text: string; replyToMessageId?: string; inThread?: boolean; idempotencyKey: string }) {
+  async reply(input: { conversationId: string; text: string; replyToMessageId?: string; inThread?: boolean; mentions?: string[]; idempotencyKey: string }) {
     checkKey(input.idempotencyKey);
     if (this.replyError !== null) throw this.replyError;
     this.replies.push({
@@ -60,6 +61,7 @@ export class FakeChannel implements Channel {
       idempotencyKey: input.idempotencyKey,
       ...(input.replyToMessageId === undefined ? {} : { replyToMessageId: input.replyToMessageId }),
       ...(input.inThread === true ? { inThread: true } : {}),
+      ...(input.mentions === undefined || input.mentions.length === 0 ? {} : { mentions: input.mentions }),
     });
     return { messageId: `om_reply_${this.replies.length}` };
   }

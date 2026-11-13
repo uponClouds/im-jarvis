@@ -806,8 +806,8 @@ export class LarkChannel implements Channel {
     return name;
   }
 
-  async reply(input: { conversationId: string; text: string; replyToMessageId?: string; inThread?: boolean; idempotencyKey: string; signal: AbortSignal }) {
-    const content = JSON.stringify(renderReplyCard(input.text, this.#o.replyMark));
+  async reply(input: { conversationId: string; text: string; replyToMessageId?: string; inThread?: boolean; mentions?: string[]; idempotencyKey: string; signal: AbortSignal }) {
+    const content = JSON.stringify(renderReplyCard(input.text, this.#o.replyMark, input.mentions ?? []));
     const target = input.replyToMessageId === undefined
       ? ['im', '+messages-send', '--as', 'user', '--chat-id', input.conversationId]
       : ['im', '+messages-reply', '--as', 'user', '--message-id', input.replyToMessageId, ...(input.inThread === true ? ['--reply-in-thread'] : [])];
