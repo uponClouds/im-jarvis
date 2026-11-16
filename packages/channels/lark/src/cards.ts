@@ -195,19 +195,72 @@ export function renderOwnerCard(card: OwnerCard): Record<string, unknown> {
   };
 }
 
+/** A reply longer than this (characters or lines) shows its opening and folds the rest. */
+const foldChars = 300;
+const foldLines = 8;
+const leadLines = 6;
+
+/**
+ * Splits a long reply into what shows (the first paragraph, at most a few
+ * lines, never inside a code block) and what folds; null keeps it whole.
+ * Nothing is dropped or added: only blank lines at the cut go.
+ */
+export function splitLongReply(text: string): { lead: string; rest: string } | null {
+  const lines = text.split('\n');
+  if ([...text].length <= foldChars && lines.length <= foldLines) return null;
+  let cut = 0;
+  let fenced = false;
+  let lastSafe = 0;
+  for (let index = 0; index < lines.length && index < leadLines; index += 1) {
+    const line = lines[index] ?? '';
+    if (/^\s*```/u.test(line)) fenced = !fenced;
+    if (!fenced && line.trim() === '' && index > 0) break;
+    cut = index + 1;
+    if (!fenced) lastSafe = cut;
+  }
+  cut = fenced ? lastSafe : cut;
+  const lead = lines.slice(0, cut).join('\n').trimEnd();
+  let start = cut;
+  while (start < lines.length && (lines[start] ?? '').trim() === '') start += 1;
+  const rest = lines.slice(start).join('\n');
+  return lead === '' || rest.trim() === '' ? null : { lead, rest };
+}
+
 /** The reply as sent to colleagues: the text plus the grey reply mark. */
 export function renderReplyCard(text: string, mark: string, mentions: readonly string[] = []): Record<string, unknown> {
   // The kernel names whom to @ (bound by the owner's approval); only well-formed open IDs become <at> tags.
   const ats = mentions.filter((id) => /^ou_[A-Za-z0-9_-]+$/u.test(id)).map((id) => `<at id=${id}></at>`);
+  // A long reply shows its opening and folds the rest, so it does not fill the chat; the text sent is the same.
+  const split = splitLongReply(text);
+  const content = split === null
+    ? [{ tag: 'markdown', content: safeMarkdown(text) }]
+    : [
+      { tag: 'markdown', content: safeMarkdown(split.lead) },
+      {
+        tag: 'collapsible_panel',
+        expanded: false,
+        header: {
+          title: { tag: 'plain_text', content: '展开详情' },
+          icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' },
+          icon_position: 'right',
+          icon_expanded_angle: -180,
+        },
+        border: { color: 'grey', corner_radius: '5px' },
+        vertical_spacing: '8px',
+        padding: '8px 8px 8px 8px',
+        elements: [{ tag: 'markdown', content: safeMarkdown(split.rest) }],
+      },
+    ];
   return {
     schema: '2.0',
-    // Cards do not shrink to their text; compact (~400px) keeps short replies close to a chat bubble.
-    config: { update_multi: true, width_mode: 'compact' },
+    // Cards do not shrink to their text: compact (~400px) keeps short replies close to a chat bubble,
+    // and a long one takes the full width so it is not drawn out tall.
+    config: { update_multi: true, width_mode: split === null ? 'compact' : 'fill' },
     body: {
       direction: 'vertical',
       elements: [
         ...(ats.length === 0 ? [] : [{ tag: 'markdown', content: ats.join(' ') }]),
-        { tag: 'markdown', content: safeMarkdown(text) },
+        ...content,
         {
           tag: 'column_set',
           flex_mode: 'none',

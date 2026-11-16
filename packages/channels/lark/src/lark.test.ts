@@ -290,6 +290,32 @@ describe('cards', () => {
     expect(plain.body.elements[0]?.content).toBe('找后端');
   });
 
+  it('folds a long reply: the first paragraph shows, the rest sits in a closed panel, on a full-width card', () => {
+    type Element = { tag: string; content?: string; expanded?: boolean; header?: { title: { content: string } }; elements?: Element[] };
+    const body = (card: Record<string, unknown>) => (card as { body: { elements: Element[] } }).body.elements;
+    const details = Array.from({ length: 12 }, (_, i) => `- 第 ${i + 1} 条细节`).join('\n');
+    const long = renderReplyCard(`结论：可以切 100%。\n\n${details}`, 'mark');
+    expect((long as { config: Record<string, unknown> }).config.width_mode).toBe('fill');
+    expect(body(long)[0]).toEqual({ tag: 'markdown', content: '结论：可以切 100%。' });
+    const panel = body(long)[1];
+    expect(panel).toMatchObject({ tag: 'collapsible_panel', expanded: false, header: { title: { content: '展开详情' } } });
+    expect(panel?.elements?.[0]?.content).toContain('第 12 条细节');
+    // Nothing is lost or added: shown and folded parts together are the whole text.
+    expect(`${body(long)[0]?.content ?? ''}\n\n${panel?.elements?.[0]?.content ?? ''}`).toBe(`结论：可以切 100%。\n\n${details}`);
+
+    // A long first paragraph shows its first lines only; a code block is never cut in two.
+    const lines = Array.from({ length: 20 }, (_, i) => `第 ${i + 1} 行`).join('\n');
+    expect(body(renderReplyCard(lines, 'mark'))[0]?.content).toBe(Array.from({ length: 6 }, (_, i) => `第 ${i + 1} 行`).join('\n'));
+    const fenced = ['开头', '```', ...Array.from({ length: 15 }, (_, i) => `code ${i}`), '```', '结尾'].join('\n');
+    const parts = body(renderReplyCard(fenced, 'mark'));
+    expect(parts[0]?.content).toBe('开头');
+    expect(parts[1]?.elements?.[0]?.content?.startsWith('```')).toBe(true);
+
+    const short = renderReplyCard('好的，周五发。', 'mark');
+    expect(body(short).some((element) => element.tag === 'collapsible_panel')).toBe(false);
+    expect((short as { config: Record<string, unknown> }).config.width_mode).toBe('compact');
+  });
+
   it('renders replies at compact width so short messages do not stretch across the chat', () => {
     const card = renderReplyCard('可以的', 'Reply By Agent') as { config: Record<string, unknown> };
     expect(card.config.width_mode).toBe('compact');
