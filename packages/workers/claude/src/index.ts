@@ -113,6 +113,16 @@ const permissionTool: CapabilityDescriptor = {
 
 const passedEnv = ['HOME', 'USER', 'LOGNAME', 'PATH', 'LANG'] as const;
 
+/**
+ * The run's input with any background launch dropped. `claude -p` only ends
+ * once its background tasks have, and its result is then the turn about how
+ * they ended (often a timeout), not the conclusion; so everything runs in the
+ * foreground, should the CLI still offer to background something.
+ */
+function foreground(input: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(input).filter(([key]) => key !== 'run_in_background'));
+}
+
 const gitWorktree = async (repoRoot: string, dir: string, signal: AbortSignal): Promise<void> =>
   await new Promise((done, fail) => {
     execFile('git', ['-C', repoRoot, 'worktree', 'add', '--detach', dir, 'HEAD'], { signal, timeout: 120_000 }, (error) => (error === null ? done() : fail(new Error('git worktree add failed'))));
@@ -133,6 +143,7 @@ function prompt(task: WorkerTask): string {
         ? '这是执行：以主人的身份把事情办成（例如打 release、跑发布步骤）。先确认前提再动手；每条命令、每次改文件都要主人批准，被拒绝就停下说明，不要换个写法绕过。'
         : '这是排查：只读，不改任何文件。',
     '执行命令、读目录外的文件、联网都需要批准，被拒绝就换别的办法，不要重试同一个操作。',
+    '命令都在前台跑完再继续，不要放到后台；耗时太久的就缩小范围。',
     '不要读取、打印或转述任何密钥、令牌、密码、cookie、环境变量。',
     '最后用中文给出结论和依据，简洁、先说结论；另起一段以「查找方法：」开头，写你去哪查、怎么查的。',
   ].join('\n\n');
@@ -241,7 +252,7 @@ export class ClaudeWorker implements Worker {
         const input = typeof call.input === 'object' && call.input !== null ? call.input as Record<string, unknown> : {};
         const need = permissionFor(typeof call.tool_name === 'string' ? call.tool_name : '', input, cwd, task.mode);
         const allowed = need === 'allow' || (need !== 'deny' && approve !== undefined && await approve(need).catch(() => false));
-        return { status: 'ok', data: allowed ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: '主人或 Jarvis 没有允许这一步，请换别的办法。' } };
+        return { status: 'ok', data: allowed ? { behavior: 'allow', updatedInput: foreground(input) } : { behavior: 'deny', message: '主人或 Jarvis 没有允许这一步，请换别的办法。' } };
       },
     };
     const registration = o.hub.register(gate);
@@ -268,6 +279,8 @@ export class ClaudeWorker implements Worker {
       const source = o.environment ?? process.env;
       const env: NodeJS.ProcessEnv = {};
       for (const key of passedEnv) if (source[key] !== undefined) env[key] = source[key];
+      // No background tasks: the result must be the run's conclusion (see `foreground`).
+      env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = '1';
       const result = await (o.exec ?? nodeExec)(o.claudeBinary, args, { cwd, env, signal: task.signal, timeoutMs: o.timeoutMs });
       let output: { is_error?: unknown; result?: unknown; session_id?: unknown } = {};
       try {

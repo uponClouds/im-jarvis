@@ -1,4 +1,13 @@
-import type { ContextMessage, Message } from './types.ts';
+import type { ContextMessage, ConversationKind, Message } from './types.ts';
+
+/** The channel appends a quoted message after the sender's own words; this splits them apart. */
+const quotePattern = /\n\[引用 (.+?) 的消息\] ?([\s\S]*)$/u;
+
+export function splitQuote(text: string): { own: string; quote: { from: string; text: string } | null } {
+  const match = quotePattern.exec(text);
+  if (match === null) return { own: text, quote: null };
+  return { own: text.slice(0, match.index).trimEnd(), quote: { from: match[1] ?? '', text: (match[2] ?? '').trim() } };
+}
 
 export interface ContextLimits {
   maxHistory: number;
@@ -31,6 +40,8 @@ export function buildContext(input: {
   requestIds: ReadonlySet<string>;
   ownerId: string;
   limits?: ContextLimits;
+  /** With it, a private chat's messages are known to be between the owner and the other side. */
+  kind?: ConversationKind;
 }): BuiltContext {
   const limits = input.limits ?? defaultContextLimits;
   let incomplete = false;
@@ -64,7 +75,7 @@ export function buildContext(input: {
   // Spend the budget on requests first, then on the newest history.
   let budget = limits.totalChars;
   const requestTexts = requests.map((message) => {
-    const text = clip(message.text ?? '');
+    const text = clip(splitQuote(message.text ?? '').own);
     budget -= [...text].length;
     return text;
   });
@@ -74,7 +85,7 @@ export function buildContext(input: {
     for (let index = list.length - 1; index >= 0; index -= 1) {
       const message = list[index];
       if (message === undefined) continue;
-      const text = clip(message.text ?? '');
+      const text = clip(splitQuote(message.text ?? '').own);
       const size = [...text].length;
       if (size > budget) {
         incomplete = true;
@@ -95,9 +106,23 @@ export function buildContext(input: {
   const ordered = [...keptHistory.map((entry) => ({ ...entry, aside: false })), ...timeline];
   const refs = new Map<string, string>();
   ordered.forEach(({ message }, index) => refs.set(message.id, `m${index + 1}`));
+  const byId = new Map(input.messages.map((message) => [message.id, message]));
+  // The other side of a private chat: whoever else speaks in it.
+  const counterpart = input.kind === 'p2p' ? input.messages.find((message) => message.senderId !== input.ownerId && !message.senderIsBot)?.senderName ?? null : null;
+  const nameOf = (message: Message) => (message.senderId === input.ownerId ? '主人' : message.senderName ?? '成员');
   const toContext = ({ message, text, aside }: { message: Message; text: string; aside: boolean }): ContextMessage => {
     const replyToRef = message.parentId === null ? undefined : refs.get(message.parentId);
     const others = message.mentions.filter((mention) => mention.id !== input.ownerId).map((mention) => mention.name ?? '成员');
+    const quoted = splitQuote(message.text ?? '').quote;
+    const parent = message.parentId === null ? undefined : byId.get(message.parentId);
+    const repliedTo = parent !== undefined ? nameOf(parent) : quoted?.from ?? null;
+    const fromOwner = message.senderId === input.ownerId;
+    const to = [...new Set([
+      ...(message.mentions.some((mention) => mention.id === input.ownerId) ? ['主人'] : []),
+      ...others,
+      ...(repliedTo !== null && repliedTo !== nameOf(message) ? [repliedTo] : []),
+      ...(input.kind === 'p2p' ? [fromOwner ? counterpart : '主人'].filter((name): name is string => name !== null) : []),
+    ])];
     return {
       ref: refs.get(message.id) ?? '',
       role: message.senderId === input.ownerId ? 'owner' : message.senderIsBot ? 'bot' : 'member',
@@ -108,6 +133,8 @@ export function buildContext(input: {
       mentionsOwner: message.mentions.some((mention) => mention.id === input.ownerId),
       ...(others.length === 0 ? {} : { mentionsOthers: others }),
       ...(aside ? { aside: true } : {}),
+      ...(to.length === 0 ? {} : { to }),
+      ...(quoted === null || replyToRef !== undefined ? {} : { quote: { from: quoted.from, text: [...quoted.text.replace(/\s+/gu, ' ')].slice(0, 80).join('') } }),
     };
   };
   return {

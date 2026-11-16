@@ -1016,6 +1016,7 @@ export class Engine {
         canDelegate: runs.length < config.maxDelegations && (this.#d.workers ?? []).length > 0,
         recentWork: this.#ownerWork().slice(0, 5).map((work) => ({ id: work.id, brief: work.brief, worker: work.worker, at: formatLocalTime(work.at, this.#timeZone) })),
         now: localNow(now, this.#timeZone),
+        timeZone: this.#timeZone,
         followUps: store.openFollowUps().map((followUp) => ({ id: followUp.id, what: followUp.what ?? '', due: formatLocalTime(followUp.dueAt, this.#timeZone) })),
         tickets: store.openTickets().slice(-20).map((ticket) => ({
           id: ticket.id,
@@ -1860,6 +1861,7 @@ export class Engine {
       messages: [...byId.values()].sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1)),
       requestIds: new Set(requests.map((message) => message.id)),
       ownerId: config.owner.id,
+      kind: conversation.kind,
     });
     const topic = ticket?.topicId === null || ticket === null ? null : store.getTopic(ticket.topicId);
     // Earlier rounds' working logs, newest kept first within the budget; rules and topic facts are rebuilt each round.
@@ -1927,6 +1929,7 @@ export class Engine {
         requests: context.requests,
         ownerNotes: task.ownerNotes,
         workerReports: runs.flatMap(workerReportOf),
+        timeZone: this.#timeZone,
         workers: (this.#d.workers ?? []).map((worker) => ({ name: worker.name, description: worker.description })),
         repos: [...config.repos],
         canDelegate: runs.length < config.maxDelegations && (this.#d.workers ?? []).length > 0,

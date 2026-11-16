@@ -21,6 +21,22 @@ const input: BrainInput = {
   contextIncomplete: false,
 } as unknown as BrainInput;
 
+describe('prompt message lines', () => {
+  it('shows local time, whom a message is for, and a quote apart from what the sender said', () => {
+    const at = Date.parse('2026-11-15T17:21:00Z');
+    const lines = userPrompt({
+      ...input,
+      timeZone: 'Asia/Shanghai',
+      requests: [
+        { ref: 'm2', role: 'member', senderName: 'Matthew', text: '收到，我先去查', at, mentionsOwner: false, replyToRef: 'm1', to: ['主人'] },
+        { ref: 'm3', role: 'member', senderName: 'Matthew', text: '这个呢', at, mentionsOwner: false, quote: { from: '同事乙', text: '旧的那条' } },
+      ],
+    }).split('\n');
+    expect(lines.find((line) => line.startsWith('[m2]'))).toBe('[m2] 2026-11-16 01:21 Matthew（成员）对主人说 回复m1：收到，我先去查');
+    expect(lines.find((line) => line.startsWith('[m3]'))).toBe('[m3] 2026-11-16 01:21 Matthew（成员）：这个呢 〔引用 同事乙：旧的那条〕');
+  });
+});
+
 describe('prompt', () => {
   it('marks who each message @s, and when the owner is not among them', () => {
     const lines = userPrompt(input).split('\n');

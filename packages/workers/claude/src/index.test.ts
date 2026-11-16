@@ -101,7 +101,21 @@ describe('ClaudeWorker', () => {
     expect(flag('--permission-prompts')).toBe('host');
     expect(flag('--permission-prompt-tool')).toBe('mcp__hub__jarvis_permission');
     expect(JSON.parse(flag('--mcp-config') ?? '{}')).toEqual({ mcpServers: { hub: { command: '/bin/node', args: ['/r/mcp-bridge.ts'], env: { JARVIS_HUB_PORT: '4001', JARVIS_HUB_SESSION: 'k1' } } } });
-    expect(Object.keys(run?.env ?? {}).sort()).toEqual(['HOME', 'LANG', 'LOGNAME', 'PATH', 'USER']);
+    expect(Object.keys(run?.env ?? {}).sort()).toEqual(['CLAUDE_CODE_DISABLE_BACKGROUND_TASKS', 'HOME', 'LANG', 'LOGNAME', 'PATH', 'USER']);
+  });
+
+  it('keeps every command in the foreground, so the run ends on its conclusion rather than a background task\'s aftermath', async () => {
+    const t = worker(undefined, { environment: { HOME: '/home/o', CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '0' } });
+    await t.instance.run(task({ approve: async () => true }));
+    expect(t.runs[0]?.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS).toBe('1');
+    const brief = t.runs[0]?.args[(t.runs[0].args.indexOf('-p')) + 1] ?? '';
+    expect(brief).toContain('不要放到后台');
+    const gate = t.registered[0];
+    // Should a background launch still be asked for, it is allowed only as a foreground run.
+    expect(await gate?.invoke('jarvis.permission', { tool_name: 'Bash', input: { command: 'find / -name x', run_in_background: true } }))
+      .toEqual({ status: 'ok', data: { behavior: 'allow', updatedInput: { command: 'find / -name x' } } });
+    expect(await gate?.invoke('jarvis.permission', { tool_name: 'Agent', input: { prompt: 'look', run_in_background: true } }))
+      .toEqual({ status: 'ok', data: { behavior: 'allow', updatedInput: { prompt: 'look' } } });
   });
 
   it('passes the effort, and follows the owner\'s Claude Code model when Jarvis sets none', async () => {

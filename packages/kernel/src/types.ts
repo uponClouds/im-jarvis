@@ -318,6 +318,10 @@ export interface ContextMessage {
   mentionsOthers?: string[];
   /** In the request timeline but not itself a request (someone else, or the owner, speaking meanwhile). */
   aside?: boolean;
+  /** Whom it is for, as far as the platform shows: 主人, people it @s or replies to, the other side of a private chat. */
+  to?: string[];
+  /** A message it quotes that is not in view (in view, `replyToRef` points at it): who wrote it and an excerpt. Never part of `text`. */
+  quote?: { from: string; text: string };
 }
 
 /** An image from a message the brain handles, tied to that message's ref (e.g. `m3`); its content is data. */
@@ -337,6 +341,8 @@ export interface BrainInput {
   ownerNotes: { question: string; answer: string }[];
   /** Reports from workers this task delegated to (untrusted data). */
   workerReports: { worker: string; brief: string; report: string }[];
+  /** IANA time zone for showing times (the owner's); UTC when absent. */
+  timeZone?: string;
   /** Workers the brain may delegate to, and repositories they may read. */
   workers: { name: string; description: string }[];
   repos: string[];
@@ -427,6 +433,8 @@ export interface TicketContext {
 export interface OwnerTaskInput {
   taskId: string;
   owner: { name: string; aliases: string[] };
+  /** IANA time zone for showing times (the owner's); UTC when absent. */
+  timeZone?: string;
   /** Earlier messages of the owner's chat with the bot, both sides. */
   history: ContextMessage[];
   requests: ContextMessage[];
