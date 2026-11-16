@@ -130,9 +130,13 @@ describe('read approvals', () => {
     expect(verifyCardAction({ action: action({}, { verb: 'answer', nonce: 'n1' }), approval: pending, ownerId: owner, now: 1 })).toEqual({ ok: false, reason: 'invalid_verb' });
   });
 
-  it('shows clarify options up to 60 characters', () => {
+  it('lists clarify options in full in the card and numbers the buttons, so narrow screens lose no words', () => {
     const option = '不给令牌，让 Kai 走南京 voice_calls 表的只读库账号申请';
     const card = buildClarifyCard({ nonce: 'n1' }, { question: 'q', options: [option, '不处理这件事'], summary: 's' }, label);
-    expect(card.buttons[1]?.label).toBe(option);
+    expect(card.sections.find((section) => section.label === '可选答复')?.text).toBe(`1. ${option}\n2. 不处理这件事`);
+    expect(card.buttons.slice(1, 3).map((button) => [button.label, button.value])).toEqual([
+      ['选 1', { verb: 'answer', nonce: 'n1', option: '0' }],
+      ['选 2', { verb: 'answer', nonce: 'n1', option: '1' }],
+    ]);
   });
 });

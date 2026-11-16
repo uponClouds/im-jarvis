@@ -122,12 +122,17 @@ export function buildClarifyCard(
       { label: `${label.requester} 的请求`, text: label.requestPreview },
       { label: 'Jarvis 的理解', text: payload.summary },
       { label: '问题', text: payload.question },
+      // Buttons show one line and cut long words off on phones: the options are written out here in full.
+      ...(payload.options === undefined || payload.options.length === 0 ? [] : [{
+        label: '可选答复',
+        text: payload.options.map((option, index) => `${index + 1}. ${option}`).join('\n'),
+      }]),
     ],
     input: { name: clarifyInputName, placeholder: '在这里补充，Jarvis 会据此重新拟稿' },
     buttons: [
       { label: '补充并继续', style: 'primary', value: buttonValue(approval, 'answer') },
-      ...(payload.options ?? []).map((option, index) => ({
-        label: [...option].slice(0, 60).join(''),
+      ...(payload.options ?? []).map((_option, index) => ({
+        label: `选 ${index + 1}`,
         style: 'default' as const,
         value: { ...buttonValue(approval, 'answer'), option: String(index) },
       })),

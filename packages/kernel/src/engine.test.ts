@@ -1886,7 +1886,7 @@ describe('Engine in ask mode', () => {
     ]);
     await t.receive('om_1', { text: '什么时候上线？' });
     const card = t.channel.cards[0]?.card;
-    expect(card?.buttons.map((b) => b.label)).toEqual(['补充并继续', '周五上线', '下周再说', '不处理']);
+    expect(card?.buttons.map((b) => b.label)).toEqual(['补充并继续', '选 1', '选 2', '不处理']);
     expect(card?.buttons[1]?.value).toMatchObject({ verb: 'answer', option: '0' });
     await t.click(0, 1);
     expect(t.brain.inputs[1]?.ownerNotes).toEqual([{ question: '这周能上线吗？', answer: '周五上线' }]);
