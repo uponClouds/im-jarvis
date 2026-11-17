@@ -65,9 +65,12 @@ export interface JarvisConfig {
    * used it need the owner's approval.
    */
   workContext: { enabled: boolean; projectsDir: string; codexSessionsDir: string; days: number };
+  /** The worker that starts fresh work when the owner named none and no session fits (`workers.default`). */
+  defaultWorker: 'codex' | 'claude';
   /**
-   * Claude Code as a worker continuing the owner's own sessions (R5 exception,
-   * like Codex's full environment). Off by default; needs work_context to find sessions.
+   * Claude Code as a worker in the owner's environment (R5 exception, like
+   * Codex's full environment): continuing the owner's sessions, or fresh when
+   * named. Off by default.
    */
   claude: {
     enabled: boolean; binary: string; timeoutMs: number; model: string | null; reasoningEffort: string | null; dailyLimit: number;
@@ -257,6 +260,8 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
   const codexDirRaw = work.codex_sessions_dir;
   if (codexDirRaw !== undefined && (typeof codexDirRaw !== 'string' || !codexDirRaw.startsWith('/'))) r.errors.push('work_context.codex_sessions_dir 必须是绝对路径');
   const claudeWorker = r.section(r.section(raw, 'workers'), 'claude');
+  const defaultWorkerRaw = r.section(raw, 'workers').default ?? 'codex';
+  if (defaultWorkerRaw !== 'codex' && defaultWorkerRaw !== 'claude') r.errors.push('workers.default 只能是 codex 或 claude');
   const claudeModel = claudeWorker.model;
   if (claudeModel !== undefined && (typeof claudeModel !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,99}$/u.test(claudeModel))) r.errors.push('workers.claude.model 必须是模型名');
   const claudeEffort = claudeWorker.reasoning_effort;
@@ -392,6 +397,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
         ? ['registry.npmjs.org']
         : stringList(codex.package_registries, 'workers.codex.package_registries', /^[a-z0-9.-]+\.[a-z]{2,}$/u, '域名'),
     },
+    defaultWorker: defaultWorkerRaw === 'claude' ? 'claude' : 'codex',
     claude: {
       enabled: r.boolean(claudeWorker, 'enabled', 'workers.claude.enabled', false),
       binary: r.string(claudeWorker, 'binary', 'workers.claude.binary', 'claude'),

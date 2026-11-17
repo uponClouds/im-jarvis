@@ -71,6 +71,7 @@ groups:
 
 # 委派 Codex 只读排查（M2b）。启用前先运行 `pnpm jarvis selftest`。
 workers:
+  # default: codex                # 你没指定、也没有相关会话时，新开的委派交给谁（codex 或 claude）
   codex:
     enabled: false
     binary: codex                  # 命令名或绝对路径

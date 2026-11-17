@@ -832,56 +832,58 @@ describe('Engine group addressing', () => {
   });
 });
 
+const ownerChat = 'oc_test_owner_bot';
+
+class OwnerBrain implements Brain {
+  readonly inputs: OwnerTaskInput[] = [];
+  readonly decisions: (OwnerDecision | Error)[];
+  constructor(decisions: (OwnerDecision | Error)[]) {
+    this.decisions = decisions;
+  }
+  async run(): Promise<BrainDecision> { throw new Error('colleague path not expected'); }
+  async runOwnerTask(input: OwnerTaskInput): Promise<OwnerDecision> {
+    this.inputs.push(input);
+    const next = this.decisions.shift();
+    if (next === undefined) throw new Error('no scripted decision');
+    if (next instanceof Error) throw next;
+    return next;
+  }
+}
+
+function ownerSetup(decisions: (OwnerDecision | Error)[], options: { store?: Store; workers?: Worker[]; config?: Partial<EngineConfig>; editor?: ConfigEditor; learned?: MemoryLearnedPlaybook; extra?: Partial<EngineDeps> } = {}) {
+  const grants: string[][] = [];
+  const hub: CapabilityHub = {
+    session: (_ctx, grant) => {
+      grants.push([...grant]);
+      return emptyHub.session(_ctx, grant);
+    },
+    executeApproved: emptyHub.executeApproved,
+  };
+  const t = setup([], { ownerGrant: ['im.conversations.list', 'jarvis.status'], brainGrant: ['im.history.read'] }, [], hub);
+  const brain = new OwnerBrain(decisions);
+  const store = options.store ?? t.store;
+  const engine = new Engine({
+    store, channel: t.channel, brain, hub, workers: options.workers ?? [], now: () => 10_000, newId: (() => { let i = 0; return () => `o${(i += 1)}`; })(),
+    log: { info() {}, warn() {}, error() {} }, config: { ...t.engine.config, ...options.config },
+    ...(options.editor === undefined ? {} : { configEditor: options.editor }),
+    ...(options.learned === undefined ? {} : { learnedPlaybook: options.learned }),
+    ...options.extra,
+  });
+  const send = async (id: string, overrides: Partial<Message> = {}) => {
+    await engine.handle({ type: 'owner_message', message: makeMessage({ id, conversationId: ownerChat, senderId: owner, senderName: '主人', createdAt: 10_000, ...overrides }) });
+    await engine.idle({ workers: false });
+  };
+  const click = async (cardIndex: number, buttonIndex: number) => {
+    const sent = t.channel.cards[cardIndex];
+    const button = sent?.card.buttons[buttonIndex];
+    if (sent === undefined || button === undefined) throw new Error('no such card or button');
+    await engine.handle({ type: 'card_action', action: { eventId: `ev-${cardIndex}-${buttonIndex}`, operatorId: owner, cardMessageId: sent.messageId, value: button.value, formValue: {} } });
+    await engine.idle();
+  };
+  return { ...t, store, engine, brain, grants, send, click };
+}
+
 describe('Engine owner requests', () => {
-  const ownerChat = 'oc_test_owner_bot';
-
-  class OwnerBrain implements Brain {
-    readonly inputs: OwnerTaskInput[] = [];
-    readonly decisions: (OwnerDecision | Error)[];
-    constructor(decisions: (OwnerDecision | Error)[]) {
-      this.decisions = decisions;
-    }
-    async run(): Promise<BrainDecision> { throw new Error('colleague path not expected'); }
-    async runOwnerTask(input: OwnerTaskInput): Promise<OwnerDecision> {
-      this.inputs.push(input);
-      const next = this.decisions.shift();
-      if (next === undefined) throw new Error('no scripted decision');
-      if (next instanceof Error) throw next;
-      return next;
-    }
-  }
-
-  function ownerSetup(decisions: (OwnerDecision | Error)[], options: { store?: Store; workers?: Worker[]; config?: Partial<EngineConfig>; editor?: ConfigEditor; learned?: MemoryLearnedPlaybook } = {}) {
-    const grants: string[][] = [];
-    const hub: CapabilityHub = {
-      session: (_ctx, grant) => {
-        grants.push([...grant]);
-        return emptyHub.session(_ctx, grant);
-      },
-      executeApproved: emptyHub.executeApproved,
-    };
-    const t = setup([], { ownerGrant: ['im.conversations.list', 'jarvis.status'], brainGrant: ['im.history.read'] }, [], hub);
-    const brain = new OwnerBrain(decisions);
-    const store = options.store ?? t.store;
-    const engine = new Engine({
-      store, channel: t.channel, brain, hub, workers: options.workers ?? [], now: () => 10_000, newId: (() => { let i = 0; return () => `o${(i += 1)}`; })(),
-      log: { info() {}, warn() {}, error() {} }, config: { ...t.engine.config, ...options.config },
-      ...(options.editor === undefined ? {} : { configEditor: options.editor }),
-      ...(options.learned === undefined ? {} : { learnedPlaybook: options.learned }),
-    });
-    const send = async (id: string, overrides: Partial<Message> = {}) => {
-      await engine.handle({ type: 'owner_message', message: makeMessage({ id, conversationId: ownerChat, senderId: owner, senderName: '主人', createdAt: 10_000, ...overrides }) });
-      await engine.idle({ workers: false });
-    };
-    const click = async (cardIndex: number, buttonIndex: number) => {
-      const sent = t.channel.cards[cardIndex];
-      const button = sent?.card.buttons[buttonIndex];
-      if (sent === undefined || button === undefined) throw new Error('no such card or button');
-      await engine.handle({ type: 'card_action', action: { eventId: `ev-${cardIndex}-${buttonIndex}`, operatorId: owner, cardMessageId: sent.messageId, value: button.value, formValue: {} } });
-      await engine.idle();
-    };
-    return { ...t, store, engine, brain, grants, send, click };
-  }
 
   it('drafts a message the owner asked for and sends it to that conversation only after approval', async () => {
     const t = ownerSetup([{ kind: 'propose_message', conversation: '测试', text: '明天的发版推迟到周五。', summary: '通知测试群推迟发版' }]);
@@ -2601,6 +2603,89 @@ describe('Engine delegation', () => {
       expect(codex.tasks[0]?.session ?? null).toBeNull();
       expect(t.store.auditLog().find((a) => a.type === 'worker.session_skipped')?.data).toEqual({ reason: 'unfit' });
       codex.finish({ report: 'r' });
+    });
+
+    it('starts fresh with the worker the owner named, after the default one otherwise', async () => {
+      const codex = new FakeWorker();
+      const claude = new FakeWorker('claude');
+      const t = ownerSetup([{ kind: 'delegate', worker: 'claude', mode: 'investigate', brief: '用 Claude 查', repo: null, summary: 's', ownerChose: true }], { workers: [codex, claude], config: { fullEnvironment: true } });
+      await t.send('om_o1', { text: '让 Claude 查一下' });
+      expect(codex.tasks).toEqual([]);
+      expect(claude.tasks[0]).toMatchObject({ environment: 'full' });
+      expect(claude.tasks[0]?.session ?? null).toBeNull();
+      claude.finish({ report: 'r' });
+
+      const codex2 = new FakeWorker();
+      const claude2 = new FakeWorker('claude');
+      const u = ownerSetup([{ kind: 'delegate', worker: 'claude', mode: 'investigate', brief: '查一下', repo: null, summary: 's' }], { workers: [codex2, claude2], config: { fullEnvironment: true } });
+      await u.send('om_o1', { text: '查一下' });
+      expect(claude2.tasks).toEqual([]);
+      expect(codex2.tasks).toHaveLength(1);
+      codex2.finish({ report: 'r' });
+
+      const codex3 = new FakeWorker();
+      const claude3 = new FakeWorker('claude');
+      const v = ownerSetup([{ kind: 'delegate', worker: 'codex', mode: 'investigate', brief: '查一下', repo: null, summary: 's' }], { workers: [codex3, claude3], config: { fullEnvironment: true, defaultWorker: 'claude' } });
+      await v.send('om_o1', { text: '查一下' });
+      expect(claude3.tasks).toHaveLength(1);
+      claude3.finish({ report: 'r' });
+    });
+
+    it('does not take a colleague\'s word for which worker to use', async () => {
+      const codex = new FakeWorker();
+      const claude = new FakeWorker('claude');
+      const t = setup([delegate({ worker: 'claude', repo: null, ownerChose: true })], { fullEnvironment: true, autoLocal: true }, [codex, claude], emptyHub, undefined, undefined, undefined, { workSessions: sessions });
+      t.brain.judgements = [safe];
+      await t.receive('om_1', { text: '让 Claude 查' });
+      expect(claude.tasks).toEqual([]);
+      expect(codex.tasks).toHaveLength(1);
+      codex.finish({ report: 'r' });
+    });
+
+    it('keeps to the named worker: a session of the other one is dropped, and when it cannot run the owner is asked', async () => {
+      const codex = new FakeWorker();
+      const claude = new FakeWorker('claude');
+      const t = ownerSetup([{ kind: 'delegate', worker: 'codex', mode: 'investigate', brief: '查', repo: null, summary: 's', ownerChose: true, session: sessionId }], { workers: [codex, claude], config: { fullEnvironment: true }, extra: { workSessions: sessions } });
+      await t.send('om_o1', { text: '用 codex 查' });
+      expect(claude.tasks).toEqual([]);
+      expect(codex.tasks[0]?.session ?? null).toBeNull();
+      codex.finish({ report: 'r' });
+
+      const tired = new FakeWorker('claude');
+      tired.check = async () => '会话目录不是 git 仓库';
+      const u = ownerSetup([{ kind: 'delegate', worker: 'claude', mode: 'investigate', brief: '查', repo: null, summary: 's', ownerChose: true }], { workers: [new FakeWorker(), tired], config: { fullEnvironment: true } });
+      await u.send('om_o1', { text: '用 Claude 查' });
+      expect(tired.tasks).toEqual([]);
+      const card = u.channel.cards.at(-1)?.card;
+      expect(card?.title).toMatch(/^你指定的 claude 用不了/u);
+      expect(card?.sections.map((section) => section.text).join('\n')).toContain('会话目录不是 git 仓库');
+      expect(u.store.auditLog().find((entry) => entry.type === 'worker.refused')?.data).toMatchObject({ worker: 'claude', reason: 'owner_choice_unavailable' });
+
+      const v = ownerSetup([{ kind: 'delegate', worker: 'claude', mode: 'investigate', brief: '查', repo: null, summary: 's', ownerChose: true }], { workers: [new FakeWorker()], config: { fullEnvironment: true } });
+      await v.send('om_o1', { text: '用 Claude 查' });
+      expect(v.channel.cards.at(-1)?.card.title).toMatch(/^你指定的 claude 用不了/u);
+    });
+
+    it('takes the owner\'s choice in a colleague\'s task once the owner has answered there, and asks rather than switching when the full environment is refused', async () => {
+      const codex = new FakeWorker();
+      const claude = new FakeWorker('claude');
+      const t = setup([], { fullEnvironment: true, autoLocal: true }, [codex, claude]);
+      t.brain.run = async (input) => {
+        t.brain.inputs.push(input);
+        t.store.updateTask(input.taskId, { ownerNotes: [{ question: '用谁查？', answer: '用 Claude' }] }, 10_000);
+        return delegate({ worker: 'claude', repo: null, ownerChose: true });
+      };
+      t.brain.judgements = [{ safe: false, reason: '要读生产日志' }];
+      await t.receive('om_1', { text: '帮忙查下' });
+      const ask = t.channel.cards.findIndex((c) => c.card.title.startsWith('用完整环境运行？'));
+      expect(ask).toBeGreaterThanOrEqual(0);
+      const sent = t.channel.cards[ask];
+      await t.engine.handle({ type: 'card_action', action: { eventId: 'ev-sb', operatorId: owner, cardMessageId: sent?.messageId ?? '', value: sent?.card.buttons[1]?.value ?? {}, formValue: {} } });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await t.engine.idle({ workers: false });
+      expect(claude.tasks).toEqual([]);
+      expect(codex.tasks).toEqual([]);
+      expect(t.channel.cards.at(-1)?.card.title).toMatch(/^你指定的 claude 用不了/u);
     });
 
     it('continues a Codex thread with Codex', async () => {

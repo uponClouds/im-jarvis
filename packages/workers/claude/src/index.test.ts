@@ -65,10 +65,10 @@ describe('ClaudeWorker', () => {
       environment: { HOME: '/Users/example', USER: 'example', LOGNAME: 'example', PATH: '/usr/bin', LANG: 'zh_CN.UTF-8', DEEPSEEK_API_KEY: 'synthetic', GITHUB_TOKEN: 'synthetic' },
       hub: { port: 4001, register: (session) => { registered.push(session); return { key: 'k1', revoke() {} }; } },
       exec: async (_file, args, options) => {
-        const resumed = args[args.indexOf('--resume') + 1] ?? '';
+        const resumed = args.includes('--resume') ? args[args.indexOf('--resume') + 1] ?? '' : '';
         runs.push({ args: [...args], cwd: options.cwd, env: options.env, transcriptThere: existsSync(join(projects, projectFolder(options.cwd), `${resumed}.jsonl`)) });
         // A saved run leaves its session (a new fork, or the resumed one) where Claude Code keeps it.
-        const id = args.includes('--fork-session') ? `aaaaaaaa-0000-4000-8000-00000000000${runs.length}` : resumed;
+        const id = args.includes('--fork-session') ? `aaaaaaaa-0000-4000-8000-00000000000${runs.length}` : resumed === '' ? `bbbbbbbb-0000-4000-8000-00000000000${runs.length}` : resumed;
         if (!args.includes('--no-session-persistence')) {
           mkdirSync(join(projects, projectFolder(options.cwd)), { recursive: true });
           writeFileSync(join(projects, projectFolder(options.cwd), `${id}.jsonl`), `{"run":${runs.length}}\n`);
@@ -195,11 +195,52 @@ describe('ClaudeWorker', () => {
   });
 
   it('refuses without an owner session, outside the full environment, or for an unknown session, and reports Claude\'s own errors', async () => {
-    await expect(worker().instance.run(task({ session: null }))).rejects.toThrow(/会话/u);
     await expect(worker().instance.run(task({ environment: 'sandbox' }))).rejects.toThrow(/完整环境/u);
     await expect(worker().instance.run(task({ session: { id: 'not-a-uuid', cwd: ownerCwd } }))).rejects.toThrow();
     await expect(worker().instance.run(task({ session: { id: '99999999-2222-4333-8444-555555555555', cwd: ownerCwd } }))).rejects.toThrow(/找不到/u);
     await expect(worker({ is_error: true, result: 'Not logged in · Please run /login' }).instance.run(task())).rejects.toThrow(/Not logged in/u);
+  });
+
+  it('starts a fresh session when there is none to continue: in the local checkout, a clone, or a scratch directory', async () => {
+    const local = join(root, 'local-app');
+    mkdirSync(local, { recursive: true });
+    const cloned: string[] = [];
+    const t = worker(undefined, {
+      localRepos: { 'example/app': local },
+      snapshot: async (repo, dir) => { cloned.push(repo); mkdirSync(dir, { recursive: true }); },
+    });
+    await t.instance.run(task({ session: null, repo: 'example/app', ticketId: null }));
+    expect(t.runs[0]?.cwd).toBe(local);
+    expect(t.runs[0]?.args).not.toContain('--resume');
+    expect(t.runs[0]?.args).toContain('--no-session-persistence');
+    expect(t.runs[0]?.args[1]).not.toMatch(/接着这个会话/u);
+
+    await t.instance.run(task({ session: null, repo: 'example/other', ticketId: 'k8' }));
+    expect(cloned).toEqual(['example/other']);
+    expect(t.runs[1]?.cwd).toBe(join(root, 'workdirs', 'k8', 'claude-work', 'repo'));
+    await t.instance.run(task({ session: null, repo: 'example/other', ticketId: 'k8' }));
+    // The clone is kept for the item, and the next run carries on in the session the first one started.
+    expect(cloned).toEqual(['example/other']);
+    expect(t.runs[2]?.args.slice(t.runs[2].args.indexOf('--resume'), t.runs[2].args.indexOf('--resume') + 2)).toEqual(['--resume', 'bbbbbbbb-0000-4000-8000-000000000002']);
+
+    await t.instance.run(task({ session: null, repo: null, ticketId: 'k9' }));
+    expect(t.runs[3]?.cwd).toBe(join(root, 'workdirs', 'k9', 'claude-work', 'scratch'));
+  });
+
+  it('fixes from scratch in a worktree of the local checkout, else in its own clone', async () => {
+    const local = join(root, 'local-app');
+    mkdirSync(local, { recursive: true });
+    const worktrees: string[] = [];
+    const t = worker(undefined, {
+      localRepos: { 'example/app': local },
+      snapshot: async (_repo, dir) => { mkdirSync(dir, { recursive: true }); },
+      addWorktree: async (repo, dir) => { worktrees.push(repo); mkdirSync(dir, { recursive: true }); },
+    });
+    await t.instance.run(task({ session: null, mode: 'fix', repo: 'example/app', ticketId: 'k1' }));
+    expect(worktrees).toEqual([local]);
+    expect(t.runs[0]?.cwd).toBe(join(root, 'workdirs', 'k1', 'claude-work', 'worktree'));
+    await t.instance.run(task({ session: null, mode: 'fix', repo: 'example/other', ticketId: 'k2' }));
+    expect(t.runs[1]?.cwd).toBe(join(root, 'workdirs', 'k2', 'claude-work', 'repo'));
   });
 
   it('says up front whether it can take a session: it must be on file, and a fix needs a git repository there', async () => {
@@ -209,6 +250,7 @@ describe('ClaudeWorker', () => {
     expect(await t.instance.check({ mode: 'investigate', session: { id: '99999999-2222-4333-8444-555555555555', cwd: ownerCwd } })).toMatch(/找不到这个会话的记录/u);
     expect(await t.instance.check({ mode: 'investigate', session: { id: sessionId, cwd: null } })).toMatch(/工作目录/u);
     expect(await worker().instance.check({ mode: 'fix', session: { id: sessionId, cwd: ownerCwd } })).toBeNull();
+    expect(await worker().instance.check({ mode: 'investigate', session: null })).toBeNull();
     expect(t.runs).toEqual([]);
   });
 });

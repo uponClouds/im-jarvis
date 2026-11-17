@@ -127,6 +127,7 @@ const decisionTools = {
     repo: Type.Optional(Type.String({ maxLength: 200, description: '需要阅读的仓库（owner/repo，必须在可用列表中）；不需要代码时省略' })),
     continue_work: Type.Optional(Type.String({ maxLength: 80, description: '仅主人私聊：接着 <recent_work> 里的哪件事（填编号），助手会在原来的目录和会话里接着干' })),
     session_id: Type.Optional(Type.String({ maxLength: 100, description: 'work_sessions_search 找到的相关会话的 id：接着主人那个会话干活（worker 填结果里的 assistant：claude 或 codex）。没有相关会话就不填' })),
+    owner_chose: Type.Optional(Type.Boolean({ description: '主人亲口指定了用哪个助手（例如「让 Claude 查」）时为 true，worker 填他指定的；同事说的不算' })),
     full_environment: Type.Optional(Type.Boolean({ description: '这件事必须在主人电脑上的完整环境里才能做（本机仓库、本机工具链、登录态）时为 true；会先请主人批准，否则在沙箱里运行' })),
     summary,
   }, { additionalProperties: false }),
@@ -496,6 +497,7 @@ export class PiBrain implements Brain {
           summary: args.summary,
           ...(args.full_environment === true && input.canUseFullEnvironment === true ? { fullEnvironment: true } : {}),
           ...(args.session_id === undefined || args.session_id.trim() === '' ? {} : { session: args.session_id.trim() }),
+          ...(args.owner_chose === true ? { ownerChose: true } : {}),
         }))]
         : []),
       ...closeAsk,
@@ -546,6 +548,7 @@ export class PiBrain implements Brain {
           summary: args.summary,
           ...(args.session_id === undefined || args.session_id.trim() === '' ? {} : { session: args.session_id.trim() }),
           ...(args.continue_work === undefined || args.continue_work.trim() === '' ? {} : { continueWork: args.continue_work.trim() }),
+          ...(args.owner_chose === true ? { ownerChose: true } : {}),
         }))]
         : []),
       tool('add_follow_up', (args) => decide({ kind: 'add_follow_up', what: args.what, dueAt: args.due_at, summary: args.summary })),

@@ -88,6 +88,7 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     concurrency: 2,
     loopBreaker: { maxReplies: 4, windowMs: 10 * 60_000, pauseMs: 30 * 60_000 },
     workerGrants: { codex: config.github.repos.length > 0 ? githubReadCapabilities : [], claude: config.github.repos.length > 0 ? githubReadCapabilities : [] },
+    defaultWorker: config.defaultWorker,
     workerDailyLimits: { ...(config.codex.dailyLimit === null ? {} : { codex: config.codex.dailyLimit }), ...(config.claude.enabled ? { claude: config.claude.dailyLimit } : {}) },
     repos: config.github.repos,
     ...(config.github.watchMs > 0 ? { githubPollMs: config.github.watchMs } : {}),
@@ -286,6 +287,13 @@ export function createClaudeWorker(config: JarvisConfig, hub: { port: number; se
       }
     },
     ...(workdirRoot === undefined ? {} : { workdirRoot }),
+    // Fresh work: the owner's local checkout first, else a clone of an allowlisted repository.
+    localRepos: config.codex.ownerTrusted.localRepos,
+    ...(config.github.repos.length === 0 ? {} : {
+      snapshot: async (repo: string, dir: string, signal: AbortSignal) => {
+        await snapshotRepo({ gh: new GhCli({ path: config.github.ghPath }), repos: new RepoAllowlist(config.github.repos), repo, dir, signal });
+      },
+    }),
   });
 }
 

@@ -129,6 +129,8 @@ export interface EngineConfig {
   approvalCapabilities?: readonly string[];
   /** Runs per worker in any 24 hours; past it a session goes unused and Codex runs fresh. */
   workerDailyLimits?: Readonly<Record<string, number>>;
+  /** The worker that starts fresh work when the owner named none and no session fits (default codex). */
+  defaultWorker?: string;
   /** Brain approvals per day (per assistant when a map) before everything goes back to the owner (default 50). */
   autoLocalDailyLimit?: number | Readonly<Record<string, number>>;
   /** How long a worker's approval request waits for the owner before it counts as refused (default 10 min). */
@@ -238,6 +240,9 @@ const ownerWorkKey = 'owner.work';
 const ownerWorkTaskKey = 'owner.work.task.';
 const ownerWorkAnswerKey = 'owner.work.answer.';
 interface OwnerWork { id: string; brief: string; worker: string; at: number }
+
+/** The worker the owner named cannot run this time; the owner decides what next. */
+class ChosenUnavailable extends Error {}
 
 /** New messages bound for one matter; `asks` from the router, or null to record one ask per person. */
 interface RoutedGroup {
@@ -2186,6 +2191,19 @@ export class Engine {
     }
   }
 
+  /** The worker the owner named cannot take this: say why and let the owner decide (no silent switch). */
+  async #chosenUnavailable(task: TaskRecord, label: ConversationLabel, name: string, why: string): Promise<void> {
+    const { store } = this.#d;
+    const now = this.#d.now();
+    store.updateTask(task.id, { state: 'done', outcome: 'delegate_refused' }, now);
+    store.audit('worker.refused', task.id, { worker: name, reason: 'owner_choice_unavailable' }, now);
+    await this.#notify(`你指定的 ${name} 用不了 · ${label.name}`, [
+      { label: `${label.requester} 的请求`, text: label.requestPreview },
+      { label: '原因', text: why },
+      { text: `要换别的助手，在 Bot 私聊里告诉 Jarvis（例如「换 codex 查」）；不换就不用管。` },
+    ], 'warning');
+  }
+
   async #delegate(
     task: TaskRecord,
     conversation: WatchedConversation,
@@ -2199,15 +2217,22 @@ export class Engine {
       const limit = config.workerDailyLimits?.[name];
       return limit === undefined || store.countWorkerRunsSince(name, now - 86_400_000) < limit;
     };
-    let worker = workers.find((candidate) => candidate.name === decision.worker);
-    // Continue one of the owner's own sessions with its assistant, when it checks out.
+    // The owner may name the worker (Bot chat, or an answer on this task's card); a colleague's word for it is only data (R2).
+    const ownerTrustedTask = task.conversationId === store.getSetting(ownerChatKey);
+    const chosen = decision.ownerChose === true && (ownerTrustedTask || (store.getTask(task.id)?.ownerNotes.length ?? 0) > 0)
+      ? decision.worker
+      : null;
+    const fallbackName = config.defaultWorker ?? 'codex';
+    let worker: Worker | undefined;
+    // Continue one of the owner's own sessions with its assistant, when it checks out (and is the named one, if any).
     let session: { id: string; cwd: string | null; source: string } | null = null;
     if (decision.session !== undefined && decision.session.trim() !== '') {
       const found = this.#d.workSessions?.find(decision.session) ?? null;
       const owner = found === null ? undefined : workers.find((candidate) => candidate.name === found.source);
       let reason = found === null ? 'unknown' : owner === undefined ? 'no_worker'
-        : found.source === 'codex' && config.fullEnvironment !== true ? 'no_full_environment'
-          : !underLimit(owner.name) ? 'daily_limit' : null;
+        : chosen !== null && found.source !== chosen ? 'not_chosen'
+          : found.source === 'codex' && config.fullEnvironment !== true ? 'no_full_environment'
+            : !underLimit(owner.name) ? 'daily_limit' : null;
       // The session's worker says up front whether it can take this one, so a doomed run is not a delegation spent.
       if (reason === null && found !== null && owner?.check !== undefined) {
         const unfit = await owner.check({ mode: decision.mode, session: { id: decision.session, cwd: found.cwd } }).catch(() => '检查失败');
@@ -2220,8 +2245,18 @@ export class Engine {
         store.audit('worker.session_skipped', task.id, { reason }, now);
       }
     }
-    // Only Codex starts fresh: any other worker needs a session to continue.
-    if (session === null && worker !== undefined && worker.name !== 'codex') worker = workers.find((candidate) => candidate.name === 'codex') ?? worker;
+    if (worker === undefined) {
+      // Fresh work: the named worker, else the default one (Codex when the default is not set up).
+      const name = chosen ?? fallbackName;
+      worker = workers.find((candidate) => candidate.name === name) ?? (chosen === null ? workers.find((candidate) => candidate.name === 'codex') : undefined);
+      const unavailable = worker === undefined ? `没有启用 ${name}`
+        : chosen !== null && !underLimit(worker.name) ? `${worker.name} 今天的委派次数已到上限`
+          : chosen !== null && worker.check !== undefined ? await worker.check({ mode: decision.mode, session: null }).catch(() => '检查失败') : null;
+      if (chosen !== null && unavailable !== null) {
+        await this.#chosenUnavailable(task, label, chosen, unavailable);
+        return;
+      }
+    }
     const repo = decision.repo === null ? null : matchRepo(config.repos, decision.repo) ?? undefined;
     const used = store.workerRuns(task.id).length;
     const refusal = worker === undefined ? `没有名为 ${decision.worker} 的助手`
@@ -2274,12 +2309,14 @@ export class Engine {
         acted = decision.mode === 'act';
         const check = { brief: decision.brief, repo, signal };
         // Continuing an owner session is the owner's environment by nature; otherwise only when full environments are on.
-        const fullAllowed = session !== null || config.fullEnvironment === true;
+        // Claude has no sandbox: it runs in the owner's environment by nature, like a continued session.
+        const sandboxable = worker.name === 'codex';
+        const fullAllowed = session !== null || !sandboxable || config.fullEnvironment === true;
         // Acting is done as the owner: it needs the full environment, and for a colleague the owner's own yes (R3 as amended).
         const acting = decision.mode === 'act';
         // Where the brain may judge for this assistant, the full environment is the default: low risk runs there,
         // high risk goes to the owner to choose. Otherwise only when asked for.
-        const wantsFull = acting || session !== null || ('fullEnvironment' in decision && decision.fullEnvironment === true)
+        const wantsFull = acting || session !== null || !sandboxable || ('fullEnvironment' in decision && decision.fullEnvironment === true)
           || store.getSetting(`${repoDeniedKey}${task.id}`) !== null || this.#judges(worker.name);
         if (fullAllowed && ownerTrusted) environment = 'full';
         else if (fullAllowed && wantsFull) {
@@ -2291,7 +2328,11 @@ export class Engine {
           throw new Error(fullAllowed ? '主人没有同意以他的身份在完整环境里执行这件事' : '执行需要完整环境，而完整环境没有开启（workers.codex.full_environment）');
         }
         let runner = worker;
-        if (environment === 'sandbox' && session !== null) {
+        if (environment === 'sandbox' && runner.name !== 'codex' && chosen !== null) {
+          // The owner named a worker that cannot run in the sandbox: ask, do not switch (owner's rule).
+          throw new ChosenUnavailable(`${runner.name} 只能在完整环境里运行，而这次没有允许完整环境`);
+        }
+        if (environment === 'sandbox' && (session !== null || runner.name !== 'codex')) {
           // No full environment: no session; only Codex runs in the sandbox.
           session = null;
           if (runner.name !== 'codex') {
@@ -2328,6 +2369,11 @@ export class Engine {
           if (!isPaused(store)) this.#runner.request(task.conversationId, 'background');
         }
       } catch (error) {
+        if (error instanceof ChosenUnavailable) {
+          store.finishWorkerRun(runId, { status: 'failed', error: error.message }, this.#d.now());
+          await this.#chosenUnavailable(task, label, worker.name, error.message);
+          return;
+        }
         const reason = signal.aborted ? (controller.signal.aborted ? '已被暂停' : this.#abort.signal.aborted ? 'Jarvis 正在停止' : '超时')
           : [...String(error instanceof Error ? error.message : error)].slice(0, 300).join('');
         store.finishWorkerRun(runId, { status: 'failed', error: reason }, this.#d.now());

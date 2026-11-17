@@ -120,6 +120,8 @@ describe('codex sessions', () => {
       const capability = workSearchCapability({ sessions, now: () => now });
       const found = await capability.execute({ query: 'WebSocket', days: 14, limit: 5 }, { taskId: 't', conversationId: 'c', caller: 'brain', signal: new AbortController().signal }) as { id: string; assistant: string }[];
       expect(found.map((session) => [session.assistant, session.id])).toEqual([['codex', 'thread-a'], ['claude', 'c1']]);
+      const onlyClaude = await capability.execute({ query: 'WebSocket', days: 14, limit: 5, assistant: 'claude' }, { taskId: 't', conversationId: 'c', caller: 'brain', signal: new AbortController().signal }) as { id: string }[];
+      expect(onlyClaude.map((session) => session.id)).toEqual(['c1']);
     } finally {
       rmSync(claudeDir, { recursive: true, force: true });
     }

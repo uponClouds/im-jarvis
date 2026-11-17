@@ -245,6 +245,7 @@ export const workSearchParameters = Type.Object({
   query: Type.String({ maxLength: 200, description: '关键词，空格分隔（任一命中即可）；留空则列出主人最近在做的事' }),
   days: Type.Integer({ minimum: 1, maximum: 30, default: 14, description: '只看最近几天活动过的会话' }),
   limit: Type.Integer({ minimum: 1, maximum: 5, default: 3, description: '最多返回几个会话' }),
+  assistant: Type.Optional(Type.Union([Type.Literal('codex'), Type.Literal('claude')], { description: '只查某一个助手的会话（主人指定了用哪个助手时）；不填两边都查' })),
 }, { additionalProperties: false });
 
 /** `work.sessions.search`: what the owner has been doing in Claude Code, read-only (L0). */
@@ -257,7 +258,8 @@ export function workSearchCapability(options: { sessions: (sinceMs: number) => W
     targets: (args) => [`work:${args.query.trim() === '' ? '(最近)' : args.query.trim()}`],
     async execute(args) {
       const days = Math.min(args.days, options.maxDays ?? 30);
-      const found = searchSessions(options.sessions(options.now() - days * 86_400_000), { query: args.query, limit: args.limit });
+      const sessions = options.sessions(options.now() - days * 86_400_000).filter((session) => args.assistant === undefined || session.source === args.assistant);
+      const found = searchSessions(sessions, { query: args.query, limit: args.limit });
       return found.map((session) => ({
         assistant: session.source,
         id: session.id,

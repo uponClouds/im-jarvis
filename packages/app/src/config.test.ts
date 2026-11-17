@@ -141,6 +141,12 @@ conversations:
     expect(() => parseConfig('owner: { open_id: ou_test_owner, name: 主人, playbook_file: notes.md }')).toThrow(/owner.playbook_file/u);
   });
 
+  it('starts fresh work with Codex unless another default worker is named', () => {
+    expect(parseConfig(minimal).defaultWorker).toBe('codex');
+    expect(parseConfig(`${minimal}\nworkers: { default: claude }\n`).defaultWorker).toBe('claude');
+    expect(() => parseConfig(`${minimal}\nworkers: { default: gemini }\n`)).toThrow(/workers.default/u);
+  });
+
   it('routes with the brain model unless another router model is named or the router is turned off', () => {
     expect(parseConfig(minimal).brain.routerModel).toBe(parseConfig(minimal).brain.model);
     expect(parseConfig(`${minimal}\nbrain: { router_model: 'off' }\n`).brain.routerModel).toBeNull();

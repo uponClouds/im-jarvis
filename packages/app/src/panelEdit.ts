@@ -130,6 +130,7 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'work_context.enabled', group: '工作上下文', label: '让大脑查你在 Claude Code 和 Codex 桌面端里的工作记录', type: bool, fallback: false, optional: true, applies: restart, sensitive: '大脑会读你 Claude Code 会话里你说的话和 Claude 的答复（不含工具输出，像凭据的行会隐藏）；用到它的回复一律要你审批' },
   { path: 'work_context.projects_dir', group: '工作上下文', label: '会话记录目录（绝对路径；空为 ~/.claude/projects）', type: str, fallback: null, optional: true, applies: restart },
   { path: 'work_context.codex_sessions_dir', group: '工作上下文', label: 'Codex 会话记录目录（绝对路径；空为 ~/.codex/sessions）', type: str, fallback: null, optional: true, applies: restart },
+  { path: 'workers.default', group: 'Claude', label: '默认助手（codex 或 claude：你没指定、也没有相关会话时，新开的委派交给它）', type: str, fallback: 'codex', optional: true, applies: restart },
   { path: 'workers.claude.enabled', group: 'Claude', label: '启用 Claude 委派方（接着你的 Claude Code 会话干活；需先打开「工作上下文」里的工作记录）', type: bool, fallback: false, optional: true, applies: restart, sensitive: '修改 R5：Claude 在你本机、用你的登录运行，同事的事默认要你批准；命令和越界操作走同一个审批闸口，回复一律要你审批；用量计入你的订阅' },
   { path: 'workers.claude.model', group: 'Claude', label: '模型（空则跟随你 Claude Code 的设置，再空则用默认）', type: str, fallback: null, optional: true, applies: restart },
   { path: 'workers.claude.timeout_minutes', group: 'Claude', label: '每次运行超时分钟（1–120）', type: num, fallback: 20, optional: true, applies: restart },

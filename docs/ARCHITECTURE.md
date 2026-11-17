@@ -344,7 +344,12 @@ dsh-superagent 的领域模型，按个人助手收窄。
   `claude -p --resume <id> --fork-session --no-session-persistence` 分叉。这必然是完整环境（R5 例外扩展到 Claude）：主人自己的任务直接跑，
   同事的事走完整环境审批（卡片，或开启 `auto_approve` 后由大脑判断）；不批准就丢弃会话、只用 Codex 在沙箱里新开。
   委派前先问该助手能否接（`Worker.check`：会话记录在、目录在，修复时会话目录在 git 仓库里），不能就直接交给 Codex 新开，不白占一次委派。
-  会话目录取 Claude Code 存放这个会话的目录（会话开始时的目录），而不是它中途切换到的 worktree 或子目录。Claude 运行时
+  会话目录取 Claude Code 存放这个会话的目录（会话开始时的目录），而不是它中途切换到的 worktree 或子目录。
+- **选哪个助手**（Codex 与 Claude 同级）：主人指定了助手（主人在 Bot 私聊里的原话，或在这件事的卡片上的答复；同事说的不算，R2），
+  就只用它：会话只在它的会话里找，找不到就让它新开；它用不了（没启用、到每日上限、会话不合适、或同事的事没批完整环境而它不能进沙箱），
+  Kernel 发卡片说明原因、不自动换。没指定时先找相关会话，Codex 与 Claude 都有就选更相关的，一样相关选 Codex；都没有就交给默认助手
+  （`workers.default`，默认 codex）新开。Claude 新开时在主人的本地检出里（修复用它的 worktree），没有就克隆白名单仓库，不涉及仓库就用
+  空目录，均按工作项保留；它没有沙箱，只在完整环境里运行（R5 例外扩展到 Claude 新开），同事的事照常走完整环境审批。Claude 运行时
   不加载主人的设置、钩子与 MCP（`--setting-sources ""`、`--strict-mcp-config`），权限模式为 `manual`，每次权限请求经 Hub 上的
   `jarvis.permission` 交给与 Codex 相同的审批闸口（`alwaysAskLocal` → 大脑判断 → 卡片）；只传登录所需的 `HOME/USER/LOGNAME/PATH/LANG`。
   修复在独立 worktree 里进行，会话记录临时复制到 worktree 对应的位置、结束即删。每个助手可设每日上限（`workers.claude.daily_limit`）。

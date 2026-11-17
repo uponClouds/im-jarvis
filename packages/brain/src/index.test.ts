@@ -773,3 +773,15 @@ describe('PiBrain retitles a matter', () => {
     expect(await brain.run(input())).toMatchObject({ kind: 'ignore', ticket: { title: '新基建推进' } });
   });
 });
+
+describe('PiBrain passes on the worker the owner named', () => {
+  it('marks a delegation whose worker the owner chose, in colleague and owner tasks', async () => {
+    const { faux, brain } = harness();
+    faux.setResponses([() => fauxAssistantMessage([fauxToolCall('delegate', { worker: 'claude', brief: '查', summary: 's', owner_chose: true })], { stopReason: 'toolUse' })]);
+    expect(await brain.run({ ...input(), canDelegate: true })).toMatchObject({ kind: 'delegate', worker: 'claude', ownerChose: true });
+    faux.setResponses([() => fauxAssistantMessage([fauxToolCall('delegate', { worker: 'claude', brief: '查', summary: 's', owner_chose: true })], { stopReason: 'toolUse' })]);
+    expect(await brain.runOwnerTask({ ...ownerInput(), canDelegate: true })).toMatchObject({ kind: 'delegate', worker: 'claude', ownerChose: true });
+    faux.setResponses([() => fauxAssistantMessage([fauxToolCall('delegate', { worker: 'codex', brief: '查', summary: 's' })], { stopReason: 'toolUse' })]);
+    expect(await brain.run({ ...input(), canDelegate: true })).not.toHaveProperty('ownerChose');
+  });
+});

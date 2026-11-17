@@ -295,11 +295,11 @@ export interface Worker {
   /** Drops kept workdirs whose ticket is no longer live. */
   prune?(isLive: (ticketId: string) => boolean): Promise<void>;
   /**
-   * Before continuing one of the owner's sessions: why this worker cannot take
-   * the work (session gone, no repository to fix in), or null when it can. The
-   * kernel then gives the work to a fresh Codex run instead.
+   * Before a run (continuing one of the owner's sessions, or `session` null to
+   * start fresh): why this worker cannot take the work (session gone, no
+   * repository to fix in), or null when it can.
    */
-  check?(input: { mode: WorkerMode; session: { id: string; cwd: string | null } }): Promise<string | null>;
+  check?(input: { mode: WorkerMode; session: { id: string; cwd: string | null } | null }): Promise<string | null>;
 }
 
 // ---------------------------------------------------------------------------
@@ -396,7 +396,8 @@ export type BrainDecision = (
   | { kind: 'ignore'; summary: string }
   /** `fullEnvironment`: ask the owner to let this run use their full environment (M8). */
   /** `session`: one of the owner's own sessions (from `work_sessions_search`) to continue, with that session's assistant. */
-  | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string; fullEnvironment?: boolean; session?: string; continueWork?: string }
+  /** `ownerChose`: the owner named `worker` (counted only where the owner's own words are in the task). */
+  | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string; fullEnvironment?: boolean; session?: string; continueWork?: string; ownerChose?: boolean }
   /** Ask the owner on a card to let this task read another watched conversation, named as the brain knows it. */
   | { kind: 'request_read'; conversation: string; reason: string; summary: string }
 ) & {
@@ -480,7 +481,7 @@ export type OwnerDecision =
   /** A message for a watched conversation, sent as the owner only after the owner approves the card. */
   | { kind: 'propose_message'; conversation: string; text: string; summary: string }
   /** `continueWork`: one of `recentWork`'s IDs, to carry on in that work's directory and worker session. */
-  | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string; session?: string; continueWork?: string }
+  | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string; session?: string; continueWork?: string; ownerChose?: boolean }
   /** `dueAt`: ISO 8601 with offset, as the brain wrote it; the kernel validates it. */
   | { kind: 'add_follow_up'; what: string; dueAt: string; summary: string }
   | { kind: 'cancel_follow_up'; followUpId: string; summary: string }
