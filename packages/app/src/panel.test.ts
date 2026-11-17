@@ -64,6 +64,9 @@ describe('panelData', () => {
     expect(data.playbook.editable).toBe(true);
     expect(data.config.editable).toContainEqual(expect.objectContaining({ path: 'mode', value: 'ask', fallback: 'ask' }));
     expect(data.config.editable).toContainEqual(expect.objectContaining({ path: 'retention_days', value: null, fallback: 7 }));
+    // A setting that moved shows the value still written at its old place.
+    const moved = panelData(input(seeded(), `${config}github:\n  repos: [example/app]\nworkers:\n  codex:\n    owner_trusted:\n      local_repos:\n        example/app: /srv/app\n`));
+    expect(moved.config.editable).toContainEqual(expect.objectContaining({ path: 'workers.local_repos', value: { 'example/app': '/srv/app' } }));
     expect(data.playbook.proposals).toEqual([{ text: '新增：新条目', source: '测试群' }]);
     expect(data.conversations.listed).toContainEqual({ id: 'oc_test_dm', name: '与测试同事的私聊', kind: 'p2p', mode: 'ask', ownMode: null, messages: 1, requests: 1, lastAt: 9_000 });
     expect(data.conversations.listed).toContainEqual(expect.objectContaining({ id: 'oc_test_group', mode: 'auto', messages: 0 }));

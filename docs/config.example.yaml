@@ -14,7 +14,8 @@ mode: ask                          # ask：每条回复都要你在卡片上确�
 report_all_decisions: true         # 测试期建议开：每个决策（含忽略）都私聊告诉你
 
 brain:
-  # router_model: deepseek/deepseek-flash   # 判断每批新消息属于哪件事；不写则用上面的大脑模型，写 off 关闭（关闭后按会话规则归入）
+  # router: true                    # 路由器：判断每批新消息属于哪件事；false 关闭（关闭后按会话规则归入）
+  # router_model: deepseek/deepseek-flash   # 路由用的模型；不写则用上面的大脑模型
   model: deepseek/deepseek-flash   # provider/model；换模型只改这里。凭据用 DEEPSEEK_API_KEY
   max_turns: 6
   timeout_seconds: 120
@@ -72,6 +73,8 @@ groups:
 # 委派 Codex 只读排查（M2b）。启用前先运行 `pnpm jarvis selftest`。
 workers:
   # default: codex                # 你没指定、也没有相关会话时，新开的委派交给谁（codex 或 claude）
+  # local_repos:                   # 本地仓库（Codex 与 Claude 共用）：优先于克隆；须在 github.repos 里
+  #   example/app: /Users/example/Code/app   # 旧写法 codex.owner_trusted.local_repos 仍可用
   codex:
     enabled: false
     binary: codex                  # 命令名或绝对路径
@@ -88,8 +91,6 @@ workers:
     # owner_trusted:
     #   tool_paths: [/opt/homebrew]                  # 额外可执行的工具目录（只读）；不能在家目录里
     #   egress_hosts: [github.com, proxy.golang.org] # 额外出口域名
-    #   local_repos:                                 # 用本机仓库的完整历史（全部分支）代替浅克隆；完整环境下直接读这些检出
-    #     example/app: /Users/example/Code/app       # 仓库须在 github.repos 里；只复制已提交内容
 
 # 完整环境（M8，默认关）：在 workers.codex 下加 full_environment: true。
 #   你在 Bot 私聊下达的委派、以及你在卡片上批准的同事委派，在你的电脑上用你的 Codex 配置运行；

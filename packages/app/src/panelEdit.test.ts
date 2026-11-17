@@ -65,7 +65,7 @@ describe('applySettingEdits', () => {
       { path: 'brain.model', value: 'other-model' },
       { path: 'workers.codex.enabled', value: true },
       { path: 'github.repos', value: ['example/repo'] },
-      { path: 'workers.codex.owner_trusted.local_repos', value: { 'example/repo': '/srv/example-repo' } },
+      { path: 'workers.local_repos', value: { 'example/repo': '/srv/example-repo' } },
       { path: 'owner.profile', value: '负责国内站。\n周末不回消息。' },
       { path: 'topics', value: 'name: 发版\nkeywords: [发版, 上线]' },
     ]);
@@ -77,6 +77,28 @@ describe('applySettingEdits', () => {
     expect(parsed.owner.profile).toBe('负责国内站。\n周末不回消息。');
     expect(parsed.topics).toEqual([{ name: '发版', conversations: [], repos: [], keywords: ['发版', '上线'] }]);
     expect(applySettingEdits(config, [{ path: 'topics', value: '- name: 甲\n- name: 乙' }])).toContain('name: 乙');
+  });
+
+  it('moves local checkouts out of the old place under Codex when they are edited', () => {
+    const old = `${config}github:\n  repos: [example/repo]\nworkers:\n  codex:\n    owner_trusted:\n      local_repos:\n        example/repo: /srv/old\n`;
+    const next = applySettingEdits(old, [{ path: 'workers.local_repos', value: { 'example/repo': '/srv/new' } }]);
+    expect(next).not.toContain('/srv/old');
+    expect(parseConfig(next).codex.ownerTrusted.localRepos).toEqual({ 'example/repo': '/srv/new' });
+  });
+
+  it('groups what both workers share apart from either, and treats Codex and Claude alike', () => {
+    const find = (path: string) => editableSettings.find((setting) => setting.path === path);
+    expect(find('workers.default')?.group).toBe('委派');
+    expect(find('workers.local_repos')?.group).toBe('委派');
+    expect(find('workers.codex.owner_trusted.local_repos')).toBeUndefined();
+    expect(find('workers.codex.reasoning_effort')?.type).toEqual({ kind: 'enum', options: ['minimal', 'low', 'medium', 'high', 'xhigh'] });
+    expect(find('workers.claude.binary')?.sensitive).toBeDefined();
+    expect(find('brain.router')?.type).toEqual({ kind: 'boolean' });
+    expect(find('groups.debounce_seconds')?.group).toBe('群聊');
+    expect(find('retention_days')?.group).toBe(find('log.retention_days')?.group);
+    // Each group's settings sit together, so the panel shows every group once.
+    const order = editableSettings.map((setting) => setting.group);
+    expect(order.filter((group, index) => index > 0 && group !== order[index - 1]).length + 1).toBe(new Set(order).size);
   });
 
   it('knows which settings need a restart and which are sensitive', () => {
@@ -94,8 +116,9 @@ describe('applySettingEdits', () => {
     const refused = (path: string, value: unknown) => expect(() => applySettingEdits(config, [{ path, value }])).toThrow(PanelEditError);
     refused('brain.unknown', 'other');
     refused('conversations', []);
-    refused('workers.codex.owner_trusted.local_repos', { 'example/other': '/srv/x' });
-    refused('workers.codex.owner_trusted.local_repos', ['x']);
+    refused('workers.local_repos', { 'example/other': '/srv/x' });
+    refused('workers.local_repos', ['x']);
+    refused('workers.codex.reasoning_effort', 'turbo');
     refused('topics', 'name: [');
     refused('owner.open_id', '');
     refused('owner.profile', `token: ${fakeKey}`);

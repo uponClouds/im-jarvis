@@ -199,13 +199,16 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
     }
   }
   const trustedEgress = stringList(trustedRaw.egress_hosts, 'workers.codex.owner_trusted.egress_hosts', domain, '域名');
+  // Local checkouts serve both workers: `workers.local_repos`, still read from the old place under Codex.
   const localRepos: Record<string, string> = {};
-  if (trustedRaw.local_repos !== undefined) {
-    if (!isRecord(trustedRaw.local_repos)) {
-      r.errors.push('workers.codex.owner_trusted.local_repos 必须是「owner/repo: 绝对路径」的映射');
+  const sharedRepos = r.section(raw, 'workers').local_repos;
+  const [reposRaw, reposPath] = sharedRepos !== undefined ? [sharedRepos, 'workers.local_repos'] : [trustedRaw.local_repos, 'workers.codex.owner_trusted.local_repos'];
+  if (reposRaw !== undefined) {
+    if (!isRecord(reposRaw)) {
+      r.errors.push(`${reposPath} 必须是「owner/repo: 绝对路径」的映射`);
     } else {
-      for (const [repo, path] of Object.entries(trustedRaw.local_repos)) {
-        if (typeof path !== 'string' || !path.startsWith('/')) r.errors.push(`workers.codex.owner_trusted.local_repos.${repo} 必须是绝对路径`);
+      for (const [repo, path] of Object.entries(reposRaw)) {
+        if (typeof path !== 'string' || !path.startsWith('/')) r.errors.push(`${reposPath}.${repo} 必须是绝对路径`);
         else localRepos[repo] = path;
       }
     }
@@ -260,6 +263,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
   const codexDirRaw = work.codex_sessions_dir;
   if (codexDirRaw !== undefined && (typeof codexDirRaw !== 'string' || !codexDirRaw.startsWith('/'))) r.errors.push('work_context.codex_sessions_dir 必须是绝对路径');
   const claudeWorker = r.section(r.section(raw, 'workers'), 'claude');
+  if (r.section(raw, 'brain').router !== undefined && typeof r.section(raw, 'brain').router !== 'boolean') r.errors.push('brain.router 必须是 true 或 false');
   const defaultWorkerRaw = r.section(raw, 'workers').default ?? 'codex';
   if (defaultWorkerRaw !== 'codex' && defaultWorkerRaw !== 'claude') r.errors.push('workers.default 只能是 codex 或 claude');
   const claudeModel = claudeWorker.model;
@@ -343,7 +347,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       timeoutMs: r.number(brain, 'timeout_seconds', 'brain.timeout_seconds', 120, 10, 900) * 1_000,
       // Every new batch of messages is routed to its matter (design: matters and asks), so the router is on by
       // default with the brain's model; `off` turns it off and messages then follow the conversation rules.
-      routerModel: brain.router_model === 'off' ? null : brain.router_model === undefined ? r.string(brain, 'model', 'brain.model', 'deepseek/deepseek-flash') : r.string(brain, 'router_model', 'brain.router_model'),
+      routerModel: brain.router === false || brain.router_model === 'off' ? null : brain.router_model === undefined || brain.router_model === null ? r.string(brain, 'model', 'brain.model', 'deepseek/deepseek-flash') : r.string(brain, 'router_model', 'brain.router_model'),
     },
     lark: {
       cliPath: r.string(lark, 'cli_path', 'lark.cli_path', 'lark-cli'),
@@ -423,7 +427,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
   };
   const known = { has: (repo: string) => matchRepo(config.github.repos, repo) !== null };
   for (const repo of Object.keys(config.codex.ownerTrusted.localRepos)) {
-    if (!known.has(repo)) r.errors.push(`workers.codex.owner_trusted.local_repos 中的 ${repo} 不在 github.repos 里`);
+    if (!known.has(repo)) r.errors.push(`${reposPath} 中的 ${repo} 不在 github.repos 里`);
   }
   if (config.github.watchMs > 0 && config.github.watchMs < 2 * minute) r.errors.push('github.watch_minutes 至少为 2（0 表示不监视）');
   if (config.github.watchMs > 0 && config.github.repos.length === 0) r.errors.push('github.watch_minutes 需要先在 github.repos 里列出仓库');

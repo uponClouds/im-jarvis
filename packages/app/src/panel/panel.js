@@ -332,14 +332,16 @@ function config(d) {
     '回复': '保存后 Jarvis 约 10 秒内读取，并在 Bot 私聊告诉你是否生效。',
     '你': '名字、别名、时区实时生效；其余要重启。',
     'Codex': 'Codex 的沙箱边界。改动前想清楚它能碰到什么。',
+    '委派': 'Codex 与 Claude 共用的设置。',
   };
   const bar = h('div', { class: 'bar', hidden: draft.size === 0 },
     h('span', {}, `${draft.size} 项改动未保存`),
     h('div', { class: 'bar-actions' },
       h('button', { type: 'button', class: 'btn ghost small', onclick: () => { draft = new Map(); render(); } }, '放弃'),
       h('button', { type: 'button', class: 'btn primary small', onclick: () => saveSettings(d) }, '保存')));
-  const editableSet = new Set(editable.map((s) => s.path));
-  const others = c.settings.filter((s) => !editableSet.has(s.path) && !editable.some((e) => s.path.startsWith(`${e.path}.`) || s.path.startsWith(`${e.path}[`)));
+  const paths = editable.flatMap((s) => (s.legacyPath ? [s.path, s.legacyPath] : [s.path]));
+  const editableSet = new Set(paths);
+  const others = c.settings.filter((s) => !editableSet.has(s.path) && !paths.some((p) => s.path.startsWith(`${p}.`) || s.path.startsWith(`${p}[`)));
   return [
     c.error ? h('div', { class: 'banner bad' }, `配置有问题：${c.error}`) : null,
     restartBanner(),

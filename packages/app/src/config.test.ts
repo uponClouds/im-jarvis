@@ -141,6 +141,18 @@ conversations:
     expect(() => parseConfig('owner: { open_id: ou_test_owner, name: 主人, playbook_file: notes.md }')).toThrow(/owner.playbook_file/u);
   });
 
+  it('reads local checkouts from workers.local_repos, still from the old place under Codex, the new one first', () => {
+    expect(parseConfig(`${minimal}\ngithub: { repos: [example/app] }\nworkers: { local_repos: { example/app: /srv/app } }\n`).codex.ownerTrusted.localRepos).toEqual({ 'example/app': '/srv/app' });
+    expect(parseConfig(`${minimal}\ngithub: { repos: [example/app] }\nworkers: { codex: { owner_trusted: { local_repos: { example/app: /srv/old } } } }\n`).codex.ownerTrusted.localRepos).toEqual({ 'example/app': '/srv/old' });
+    expect(parseConfig(`${minimal}\ngithub: { repos: [example/app] }\nworkers: { local_repos: { example/app: /srv/app }, codex: { owner_trusted: { local_repos: { example/app: /srv/old } } } }\n`).codex.ownerTrusted.localRepos).toEqual({ 'example/app': '/srv/app' });
+    expect(() => parseConfig(`${minimal}\nworkers: { local_repos: { example/app: relative } }\n`)).toThrow(/workers.local_repos/u);
+  });
+
+  it('turns the router off with brain.router: false, as with the old router_model: off', () => {
+    expect(parseConfig(`${minimal}\nbrain: { router: false }\n`).brain.routerModel).toBeNull();
+    expect(parseConfig(`${minimal}\nbrain: { router: true, router_model: other }\n`).brain.routerModel).toBe('other');
+  });
+
   it('starts fresh work with Codex unless another default worker is named', () => {
     expect(parseConfig(minimal).defaultWorker).toBe('codex');
     expect(parseConfig(`${minimal}\nworkers: { default: claude }\n`).defaultWorker).toBe('claude');

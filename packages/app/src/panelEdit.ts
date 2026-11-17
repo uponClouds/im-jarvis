@@ -54,6 +54,8 @@ export interface EditableSetting {
   applies: 'live' | 'restart';
   /** Why changing it deserves care; shown before saving. */
   sensitive?: string;
+  /** Where it used to be written: still shown from there, and removed from there when edited. */
+  legacyPath?: string;
 }
 
 const live = 'live' as const;
@@ -75,11 +77,11 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'reply.auto_confidence_threshold', group: '回复', label: 'auto 自动发送的把握下限（0.5–1）', type: num, fallback: 0.85, optional: true, applies: live },
   { path: 'reply.owner_active_minutes', group: '回复', label: '你刚发言后多少分钟内不自动发送（0–1440）', type: num, fallback: 15, optional: true, applies: live },
   { path: 'reply.ack_reaction', group: '回复', label: '接下同事请求时以你的身份加表情', type: bool, fallback: false, optional: true, applies: live },
-  { path: 'reply.ack_emoji', group: '回复', label: '表情类型（飞书 emoji_type）', type: str, fallback: 'Get', optional: true, applies: live },
-  { path: 'groups.follow_up_minutes', group: '回复', label: '群里有人找你后，跟进他补充的分钟数（1–120）', type: num, fallback: 15, optional: true, applies: live },
-  { path: 'groups.debounce_seconds', group: '回复', label: '群消息静默多少秒后再处理（0–600）', type: num, fallback: 30, optional: true, applies: live },
-  { path: 'digest.interval_minutes', group: '回复', label: '话题汇总间隔分钟（0 为关闭）', type: num, fallback: 120, optional: true, applies: live },
-  { path: 'retention_days', group: '回复', label: '消息与草稿保留天数（1–90）', type: num, fallback: 7, optional: true, applies: live },
+  { path: 'reply.ack_emoji', group: '回复', label: '加的表情（飞书 emoji_type）', type: str, fallback: 'Get', optional: true, applies: live },
+
+  { path: 'groups.follow_up_minutes', group: '群聊', label: '有人找你后，他接着补充的话也算找你的分钟数（1–120）', type: num, fallback: 15, optional: true, applies: live },
+  { path: 'groups.debounce_seconds', group: '群聊', label: '群消息静默多少秒后再处理（0–600）', type: num, fallback: 30, optional: true, applies: live },
+  { path: 'digest.interval_minutes', group: '群聊', label: '话题汇总间隔分钟（0 为关闭）', type: num, fallback: 120, optional: true, applies: live },
 
   { path: 'owner.name', group: '你', label: '你的名字', type: str, fallback: null, optional: false, applies: live },
   { path: 'owner.aliases', group: '你', label: '别名（群里提到即算找你，逗号分隔）', type: list, fallback: [], optional: true, applies: live },
@@ -91,31 +93,48 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'brain.model', group: '大脑', label: '模型', type: str, fallback: 'deepseek/deepseek-flash', optional: true, applies: restart },
   { path: 'brain.max_turns', group: '大脑', label: '每轮最多调用工具次数（1–20）', type: num, fallback: 6, optional: true, applies: restart },
   { path: 'brain.timeout_seconds', group: '大脑', label: '每轮超时秒数（10–900）', type: num, fallback: 120, optional: true, applies: restart },
-  { path: 'brain.router_model', group: '大脑', label: '路由模型（空则用大脑模型，off 关闭）', type: str, fallback: null, optional: true, applies: restart },
+  { path: 'brain.router', group: '大脑', label: '启用路由器（判断每批新消息属于哪件事；关闭后按会话归入）', type: bool, fallback: true, optional: true, applies: restart },
+  { path: 'brain.router_model', group: '大脑', label: '路由模型（空则用上面的大脑模型）', type: str, fallback: null, optional: true, applies: restart },
 
   { path: 'lark.poll_interval_seconds', group: '飞书', label: '轮询间隔秒数（5–600）', type: num, fallback: 30, optional: true, applies: restart },
   { path: 'lark.reactions', group: '飞书', label: '用 👍 回答带选项的问题', type: bool, fallback: false, optional: true, applies: restart },
   { path: 'lark.profile', group: '飞书', label: 'lark-cli 的 profile', type: str, fallback: null, optional: true, applies: restart, sensitive: '决定 Jarvis 用哪套飞书登录身份' },
   { path: 'lark.cli_path', group: '飞书', label: 'lark-cli 程序', type: str, fallback: 'lark-cli', optional: true, applies: restart, sensitive: programWarning },
 
-  { path: 'workers.codex.enabled', group: 'Codex', label: '启用 Codex', type: bool, fallback: false, optional: true, applies: restart, sensitive: '允许 Jarvis 委派 Codex 在沙箱里排查和改代码' },
-  { path: 'workers.codex.model', group: 'Codex', label: '模型（沙箱运行用；空则跟随你本机 Codex 客户端）', type: str, fallback: null, optional: true, applies: restart },
-  { path: 'workers.codex.reasoning_effort', group: 'Codex', label: '思考强度（例如 low、medium、high；空则跟随你本机 Codex 客户端）', type: str, fallback: null, optional: true, applies: restart },
+  { path: 'workers.default', group: '委派', label: '默认助手（你没指定、也没有相关会话时，新开的委派交给它）', type: { kind: 'enum', options: ['codex', 'claude'] }, fallback: 'codex', optional: true, applies: restart },
+  { path: 'workers.local_repos', group: '委派', label: '本地仓库（每行：owner/repo = 绝对路径；Codex 与 Claude 优先用它，不再克隆）', type: { kind: 'map' }, fallback: {}, optional: true, applies: restart, sensitive: '助手会读写你本机的这些仓库（修复时在它的 worktree 里）', legacyPath: 'workers.codex.owner_trusted.local_repos' },
+
+  { path: 'workers.codex.enabled', group: 'Codex', label: '启用 Codex（排查、修复、执行；默认在隔离沙箱里运行）', type: bool, fallback: false, optional: true, applies: restart, sensitive: '允许 Jarvis 委派 Codex 读代码、改代码和执行' },
+  { path: 'workers.codex.model', group: 'Codex', label: '模型（空则跟随你本机 Codex 客户端）', type: str, fallback: null, optional: true, applies: restart },
+  { path: 'workers.codex.reasoning_effort', group: 'Codex', label: '思考强度（空则跟随你本机 Codex 客户端）', type: { kind: 'enum', options: ['minimal', 'low', 'medium', 'high', 'xhigh'] }, fallback: null, optional: true, applies: restart },
   { path: 'workers.codex.timeout_minutes', group: 'Codex', label: '每次运行超时分钟（1–120）', type: num, fallback: 15, optional: true, applies: restart },
-  { path: 'workers.codex.full_environment', group: 'Codex', label: '完整环境（你的委派在你本机环境里运行）', type: bool, fallback: false, optional: true, applies: restart, sensitive: '这是 R5 的例外：打开后，你的委派和你批准的同事委派会在你的完整环境里运行' },
-  { path: 'workers.codex.auto_approve', group: 'Codex', label: '大脑判断无害就放行（同事的事用完整环境、Codex 越界请求）', type: bool, fallback: false, optional: true, applies: restart, sensitive: '修改 R4：改由大脑判断是否放行。凭据、推送、部署、删除等仍永远问你，这类任务的回复一律要你审批；但被诱导时，大脑可能把有风险的操作判为无害' },
+  { path: 'workers.codex.daily_limit', group: 'Codex', label: '每天最多委派次数（1–1000；空为不限）', type: num, fallback: null, optional: true, applies: restart },
+  { path: 'workers.codex.full_environment', group: 'Codex', label: '完整环境（Codex 可在你本机环境里运行，而不只是沙箱）', type: bool, fallback: false, optional: true, applies: restart, sensitive: '这是 R5 的例外：打开后，你的委派和获准的同事委派会在你的完整环境里运行' },
+  { path: 'workers.codex.auto_approve', group: 'Codex', label: '大脑判断无害就放行（同事的事用完整环境、运行中越界的操作）', type: bool, fallback: false, optional: true, applies: restart, sensitive: '修改 R4：改由大脑判断是否放行。凭据、推送、部署、删除等仍永远问你，这类任务的回复一律要你审批；但被诱导时，大脑可能把有风险的操作判为无害' },
   { path: 'workers.codex.auto_approve_daily_limit', group: 'Codex', label: '大脑每天最多放行次数（1–500）', type: num, fallback: 50, optional: true, applies: restart },
-  { path: 'workers.codex.daily_limit', group: 'Codex', label: '每天最多委派次数（空为不限）', type: num, fallback: null, optional: true, applies: restart },
   { path: 'workers.codex.egress_hosts', group: 'Codex', label: '沙箱可访问的域名（空为默认）', type: list, fallback: null, optional: true, applies: restart, sensitive: sandboxWarning },
-  { path: 'workers.codex.package_registries', group: 'Codex', label: '包仓库域名', type: list, fallback: ['registry.npmjs.org'], optional: true, applies: restart, sensitive: sandboxWarning },
-  { path: 'workers.codex.allow_fake_ip', group: 'Codex', label: '允许代理的 Fake IP（198.18.0.0/15）', type: bool, fallback: false, optional: true, applies: restart, sensitive: sandboxWarning },
-  { path: 'workers.codex.owner_trusted.tool_paths', group: 'Codex', label: '你的任务里额外可用的工具目录', type: list, fallback: [], optional: true, applies: restart, sensitive: sandboxWarning },
-  { path: 'workers.codex.owner_trusted.egress_hosts', group: 'Codex', label: '你的任务里额外可访问的域名', type: list, fallback: [], optional: true, applies: restart, sensitive: sandboxWarning },
-  { path: 'workers.codex.owner_trusted.local_repos', group: 'Codex', label: '本地仓库（每行：owner/repo = 绝对路径）', type: { kind: 'map' }, fallback: {}, optional: true, applies: restart, sensitive: sandboxWarning },
+  { path: 'workers.codex.package_registries', group: 'Codex', label: '沙箱可访问的包仓库域名', type: list, fallback: ['registry.npmjs.org'], optional: true, applies: restart, sensitive: sandboxWarning },
+  { path: 'workers.codex.allow_fake_ip', group: 'Codex', label: '沙箱允许代理的 Fake IP（198.18.0.0/15）', type: bool, fallback: false, optional: true, applies: restart, sensitive: sandboxWarning },
+  { path: 'workers.codex.owner_trusted.tool_paths', group: 'Codex', label: '你的任务里沙箱额外可用的工具目录', type: list, fallback: [], optional: true, applies: restart, sensitive: sandboxWarning },
+  { path: 'workers.codex.owner_trusted.egress_hosts', group: 'Codex', label: '你的任务里沙箱额外可访问的域名', type: list, fallback: [], optional: true, applies: restart, sensitive: sandboxWarning },
   { path: 'workers.codex.binary', group: 'Codex', label: 'codex 程序', type: str, fallback: 'codex', optional: true, applies: restart, sensitive: programWarning },
   { path: 'workers.codex.auth_file', group: 'Codex', label: 'Codex 登录文件（绝对路径）', type: str, fallback: null, optional: true, applies: restart, sensitive: '决定交给 Codex 哪个登录凭据' },
 
-  { path: 'github.repos', group: 'GitHub', label: '可读的仓库（owner/repo；owner/* 表示这个组织下的全部仓库）', type: list, fallback: [], optional: true, applies: restart, sensitive: '决定 Jarvis 能读哪些仓库' },
+  { path: 'workers.claude.enabled', group: 'Claude', label: '启用 Claude（在你本机用 Claude Code 干活：接着你的会话，或你指定时新开）', type: bool, fallback: false, optional: true, applies: restart, sensitive: '修改 R5：Claude 没有沙箱，在你本机、用你的登录运行；同事的事默认要你批准，命令和越界操作走同一个审批闸口，回复一律要你审批；用量计入你的订阅' },
+  { path: 'workers.claude.model', group: 'Claude', label: '模型（空则跟随你 Claude Code 的设置，再空则用默认）', type: str, fallback: null, optional: true, applies: restart },
+  { path: 'workers.claude.reasoning_effort', group: 'Claude', label: '思考强度（空则用默认）', type: { kind: 'enum', options: ['low', 'medium', 'high', 'xhigh', 'max'] }, fallback: null, optional: true, applies: restart },
+  { path: 'workers.claude.timeout_minutes', group: 'Claude', label: '每次运行超时分钟（1–120）', type: num, fallback: 20, optional: true, applies: restart },
+  { path: 'workers.claude.daily_limit', group: 'Claude', label: '每天最多委派次数（1–500）', type: num, fallback: 30, optional: true, applies: restart },
+  { path: 'workers.claude.auto_approve', group: 'Claude', label: '大脑判断无害就放行（同事的事用完整环境、运行中越界的操作）', type: bool, fallback: false, optional: true, applies: restart, sensitive: '修改 R4：改由大脑判断是否放行 Claude 的本机操作。凭据、推送、部署、删除等仍永远问你，回复一律要你审批' },
+  { path: 'workers.claude.auto_approve_daily_limit', group: 'Claude', label: '大脑每天最多放行次数（1–500）', type: num, fallback: 50, optional: true, applies: restart },
+  { path: 'workers.claude.binary', group: 'Claude', label: 'claude 程序', type: str, fallback: 'claude', optional: true, applies: restart, sensitive: programWarning },
+
+  { path: 'work_context.enabled', group: '工作上下文', label: '让大脑查你在 Codex 和 Claude Code 里的工作记录（接着你的会话干活也要它）', type: bool, fallback: false, optional: true, applies: restart, sensitive: '大脑会读你 Codex 与 Claude Code 会话里你说的话和助手的答复（不含工具输出，像凭据的行会隐藏）；用到它的回复一律要你审批' },
+  { path: 'work_context.days', group: '工作上下文', label: '只看最近几天的会话（1–30）', type: num, fallback: 14, optional: true, applies: restart },
+  { path: 'work_context.projects_dir', group: '工作上下文', label: 'Claude Code 会话记录目录（绝对路径；空为 ~/.claude/projects）', type: str, fallback: null, optional: true, applies: restart },
+  { path: 'work_context.codex_sessions_dir', group: '工作上下文', label: 'Codex 会话记录目录（绝对路径；空为 ~/.codex/sessions）', type: str, fallback: null, optional: true, applies: restart },
+
+  { path: 'github.repos', group: 'GitHub', label: '可读的仓库（owner/repo；owner/* 表示这个组织下的全部仓库；多个用逗号分隔）', type: list, fallback: [], optional: true, applies: restart, sensitive: '决定 Jarvis 能读哪些仓库' },
   { path: 'github.auto_draft_repos', group: 'GitHub', label: '可以自动开 Draft PR 的仓库', type: list, fallback: [], optional: true, applies: restart, sensitive: '决定 Jarvis 能在哪些仓库开 Draft PR' },
   { path: 'github.watch_minutes', group: 'GitHub', label: '把 GitHub 通知当来源的轮询分钟（0 为关闭）', type: num, fallback: 0, optional: true, applies: restart },
   { path: 'github.gh_path', group: 'GitHub', label: 'gh 程序', type: str, fallback: 'gh', optional: true, applies: restart, sensitive: programWarning },
@@ -123,23 +142,13 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'probes.http_urls', group: '条件等待', label: '可检查的地址（完整地址，或以 / 结尾的前缀）', type: list, fallback: [], optional: true, applies: restart, sensitive: '决定条件等待能访问哪些地址' },
   { path: 'probes.interval_minutes', group: '条件等待', label: '检查间隔分钟（1–60）', type: num, fallback: 2, optional: true, applies: restart },
 
-  { path: 'log.retention_days', group: '日志与服务', label: '日志保留天数（1–90）', type: num, fallback: 7, optional: true, applies: restart },
-  { path: 'log.dir', group: '日志与服务', label: '日志目录（绝对路径；空为状态目录下的 logs）', type: str, fallback: null, optional: true, applies: restart, sensitive: '决定日志写到哪里' },
-  { path: 'service.keychain_env', group: '日志与服务', label: '启动时从钥匙串读取的变量名', type: list, fallback: ['DEEPSEEK_API_KEY'], optional: true, applies: restart, sensitive: '决定 Jarvis 启动时从钥匙串取出哪些密钥' },
-
-  { path: 'work_context.enabled', group: '工作上下文', label: '让大脑查你在 Claude Code 和 Codex 桌面端里的工作记录', type: bool, fallback: false, optional: true, applies: restart, sensitive: '大脑会读你 Claude Code 会话里你说的话和 Claude 的答复（不含工具输出，像凭据的行会隐藏）；用到它的回复一律要你审批' },
-  { path: 'work_context.projects_dir', group: '工作上下文', label: '会话记录目录（绝对路径；空为 ~/.claude/projects）', type: str, fallback: null, optional: true, applies: restart },
-  { path: 'work_context.codex_sessions_dir', group: '工作上下文', label: 'Codex 会话记录目录（绝对路径；空为 ~/.codex/sessions）', type: str, fallback: null, optional: true, applies: restart },
-  { path: 'workers.default', group: 'Claude', label: '默认助手（codex 或 claude：你没指定、也没有相关会话时，新开的委派交给它）', type: str, fallback: 'codex', optional: true, applies: restart },
-  { path: 'workers.claude.enabled', group: 'Claude', label: '启用 Claude 委派方（接着你的 Claude Code 会话干活；需先打开「工作上下文」里的工作记录）', type: bool, fallback: false, optional: true, applies: restart, sensitive: '修改 R5：Claude 在你本机、用你的登录运行，同事的事默认要你批准；命令和越界操作走同一个审批闸口，回复一律要你审批；用量计入你的订阅' },
-  { path: 'workers.claude.model', group: 'Claude', label: '模型（空则跟随你 Claude Code 的设置，再空则用默认）', type: str, fallback: null, optional: true, applies: restart },
-  { path: 'workers.claude.timeout_minutes', group: 'Claude', label: '每次运行超时分钟（1–120）', type: num, fallback: 20, optional: true, applies: restart },
-  { path: 'workers.claude.daily_limit', group: 'Claude', label: '每天最多委派次数（1–500）', type: num, fallback: 30, optional: true, applies: restart },
-  { path: 'workers.claude.reasoning_effort', group: 'Claude', label: '思考强度', type: { kind: 'enum', options: ['low', 'medium', 'high', 'xhigh', 'max'] }, fallback: null, optional: true, applies: restart },
-  { path: 'workers.claude.auto_approve', group: 'Claude', label: '大脑判断无害就放行（同事的事用完整环境、运行中的命令）', type: bool, fallback: false, optional: true, applies: restart, sensitive: '修改 R4：改由大脑判断是否放行 Claude 的本机操作。凭据、推送、部署、删除等仍永远问你，回复一律要你审批' },
-  { path: 'workers.claude.auto_approve_daily_limit', group: 'Claude', label: '大脑每天最多放行次数（1–500）', type: num, fallback: 50, optional: true, applies: restart },
-  { path: 'work_context.days', group: '工作上下文', label: '只看最近几天的会话（1–30）', type: num, fallback: 14, optional: true, applies: restart },
   { path: 'topics', group: '话题', label: '话题种子（YAML：每项 name、conversations、repos、keywords）', type: { kind: 'yaml' }, fallback: [], optional: true, applies: restart },
+
+  { path: 'retention_days', group: '保留与日志', label: '消息与草稿保留天数（1–90）', type: num, fallback: 7, optional: true, applies: live },
+  { path: 'log.retention_days', group: '保留与日志', label: '日志保留天数（1–90）', type: num, fallback: 7, optional: true, applies: restart },
+  { path: 'log.dir', group: '保留与日志', label: '日志目录（绝对路径；空为状态目录下的 logs）', type: str, fallback: null, optional: true, applies: restart, sensitive: '决定日志写到哪里' },
+
+  { path: 'service.keychain_env', group: '服务', label: '启动时从钥匙串读取的变量名', type: list, fallback: ['DEEPSEEK_API_KEY'], optional: true, applies: restart, sensitive: '决定 Jarvis 启动时从钥匙串取出哪些密钥' },
 ];
 
 const conversationMode = /^conversations\.(oc_[A-Za-z0-9_-]{1,64})\.mode$/u;
@@ -214,6 +223,8 @@ export function applySettingEdits(text: string, edits: readonly { path: string; 
     if (setting === undefined) throw bad(`面板不能修改 ${edit.path}`);
     const value = checkValue(setting, edit.value);
     const keys = setting.path.split('.');
+    // A moved setting leaves its old place when edited, so one value is in force.
+    if (setting.legacyPath !== undefined && doc.hasIn(setting.legacyPath.split('.'))) doc.deleteIn(setting.legacyPath.split('.'));
     if (value === null) {
       doc.deleteIn(keys);
     } else if ((typeof value !== 'object' || value === null) && isScalar(doc.getIn(keys, true))) {

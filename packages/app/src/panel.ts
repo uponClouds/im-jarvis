@@ -121,7 +121,7 @@ export function panelData(input: PanelInput) {
       return value;
     };
     editable = editableSettings.map((setting) => {
-      const value = at(setting.path);
+      const value = at(setting.path) ?? (setting.legacyPath === undefined ? undefined : at(setting.legacyPath));
       const shown = value === undefined ? null : setting.type.kind === 'yaml' ? clean(stringify(value).trimEnd()) : clean(value);
       return { ...setting, value: shown };
     });
