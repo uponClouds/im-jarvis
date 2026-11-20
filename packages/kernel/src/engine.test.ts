@@ -2726,6 +2726,51 @@ describe('Engine delegation', () => {
       only.finish({ report: 'r' });
     });
 
+    it('names the assistant on the full-environment card and says what the other button really does', async () => {
+      const cardOf = (t: ReturnType<typeof setup>) => {
+        const card = t.channel.cards.find((c) => c.card.title.startsWith('用完整环境运行？'))?.card;
+        return { card, text: card?.sections.map((section) => `${section.label ?? ''} ${section.text}`).join('\n') ?? '' };
+      };
+      // A Claude session: declining means a fresh Codex run in the sandbox, and the session's context is lost.
+      const claudeSession = setup([delegate({ repo: null, session: sessionId })], { fullEnvironment: true }, [new FakeWorker(), new FakeWorker('claude')], emptyHub, undefined, undefined, undefined, { workSessions: sessions });
+      await claudeSession.receive('om_1');
+      const a = cardOf(claudeSession);
+      expect(a.text).toContain('Claude（接着之前的会话）');
+      expect(a.text).not.toContain('Codex 在你的电脑上运行');
+      expect(a.card?.buttons[1]?.label).toBe('改用 Codex 在沙箱里新开');
+      expect(a.text).toContain('之前会话里的上下文不会带过去');
+      expect(a.card?.footnote).toContain('改用 Codex 在沙箱里新开');
+
+      // A fresh Codex run: the sandbox is the same assistant, isolated.
+      const codex = new FakeWorker();
+      const fresh = setup([delegate({ repo: null, fullEnvironment: true })], { fullEnvironment: true }, [codex], emptyHub, undefined, undefined, undefined, { workSessions: sessions });
+      await fresh.receive('om_1');
+      const b = cardOf(fresh);
+      expect(b.text).toContain('Codex');
+      expect(b.card?.buttons[1]?.label).toBe('在沙箱里');
+      expect(b.text).not.toContain('上下文不会带过去');
+
+      // A Codex thread: the sandbox is Codex again, but fresh.
+      const thread = setup([delegate({ repo: null, session: 'thread-1' })], { fullEnvironment: true }, [new FakeWorker()], emptyHub, undefined, undefined, undefined, { workSessions: sessions });
+      await thread.receive('om_1');
+      const c = cardOf(thread);
+      expect(c.text).toContain('Codex（接着之前的会话）');
+      expect(c.card?.buttons[1]?.label).toBe('在沙箱里新开');
+      expect(c.text).toContain('之前会话里的上下文不会带过去');
+
+      // Claude named by the owner: no switching (owner's rule), so declining means not running.
+      const chosen = setup([delegate({ worker: 'claude', repo: null, ownerChose: true })], { fullEnvironment: true }, [new FakeWorker(), new FakeWorker('claude')]);
+      chosen.brain.run = async (input) => {
+        chosen.brain.inputs.push(input);
+        chosen.store.updateTask(input.taskId, { ownerNotes: [{ question: '用谁查？', answer: '用 Claude' }] }, 10_000);
+        return delegate({ worker: 'claude', repo: null, ownerChose: true });
+      };
+      await chosen.receive('om_1');
+      const d = cardOf(chosen);
+      expect(d.text).toContain('Claude');
+      expect(d.card?.buttons[1]?.label).toBe('不运行');
+    });
+
     it('asks for the full environment when the brain was refused a repository outside the allowlist', async () => {
       const hub: CapabilityHub = {
         session: () => ({ capabilities: [], invoke: async (name) => (name.startsWith('github.') ? { status: 'denied', reason: 'forbidden' } : { status: 'ok', data: [] }) }),

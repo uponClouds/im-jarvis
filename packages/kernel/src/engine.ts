@@ -244,6 +244,20 @@ interface OwnerWork { id: string; brief: string; worker: string; at: number }
 /** The worker the owner named cannot run this time; the owner decides what next. */
 class ChosenUnavailable extends Error {}
 
+/** Who the full-environment card is about, and what declining it really does. */
+interface FullEnvironmentRunner {
+  name: string;
+  /** Continuing one of the owner's sessions. */
+  session: boolean;
+  /** sandbox: the same assistant, isolated; sandbox_fresh: the same, without the session; codex_fresh: Codex instead; stop: not run. */
+  otherwise: 'sandbox' | 'sandbox_fresh' | 'codex_fresh' | 'stop';
+}
+
+/** The owner-facing name of an assistant (config names are lower case). */
+function workerTitle(name: string): string {
+  return ({ codex: 'Codex', claude: 'Claude' } as Record<string, string>)[name] ?? name;
+}
+
 /** New messages bound for one matter; `asks` from the router, or null to record one ask per person. */
 interface RoutedGroup {
   ticket: TicketRecord;
@@ -2322,7 +2336,11 @@ export class Engine {
         else if (fullAllowed && wantsFull) {
           const why = { reason: '' };
           byBrain = await this.#judgeLocal(task, { ...check, kind: 'environment', command: null, cwd: null, reason: null, detail: null }, worker.name, why);
-          environment = byBrain || await this.#askFullEnvironment(task, label, decision.brief, repo, signal, acting, why.reason) ? 'full' : 'sandbox';
+          // What "no" really means for this assistant, so the card can say it (mirrors the sandbox branch below).
+          const otherwise: FullEnvironmentRunner['otherwise'] = sandboxable ? (session === null ? 'sandbox' : 'sandbox_fresh')
+            : chosen === null && workers.some((candidate) => candidate.name === 'codex') ? 'codex_fresh' : 'stop';
+          const runner = { name: worker.name, session: session !== null, otherwise };
+          environment = byBrain || await this.#askFullEnvironment(task, label, decision.brief, repo, signal, runner, acting, why.reason) ? 'full' : 'sandbox';
         }
         if (acting && environment !== 'full') {
           throw new Error(fullAllowed ? '主人没有同意以他的身份在完整环境里执行这件事' : '执行需要完整环境，而完整环境没有开启（workers.codex.full_environment）');
@@ -2583,13 +2601,16 @@ export class Engine {
   }
 
   /** A colleague's delegation asks for the owner's full environment: the owner chooses, the sandbox otherwise. */
-  async #askFullEnvironment(task: TaskRecord, label: ConversationLabel, brief: string, repo: string | null, signal: AbortSignal, acting = false, risk = ''): Promise<boolean> {
+  async #askFullEnvironment(task: TaskRecord, label: ConversationLabel, brief: string, repo: string | null, signal: AbortSignal, runner: FullEnvironmentRunner, acting = false, risk = ''): Promise<boolean> {
     const riskSection = risk === '' ? [] : [{ label: '大脑判断的风险', text: risk }];
+    const name = workerTitle(runner.name);
+    const who = runner.session ? `${name}（接着之前的会话）` : name;
     if (acting) {
       return await this.#ownerChoice(task, 'worker.full_environment', 'act', {
         title: `要以你的身份执行？ · ${label.name}`,
         sections: [
           { label: `${label.requester} 的请求`, text: label.requestPreview },
+          { label: '助手', text: who },
           { label: '要做的事', text: brief },
           ...(repo === null ? [] : [{ label: '代码', text: repo }]),
           ...riskSection,
@@ -2601,19 +2622,29 @@ export class Engine {
         answered: { yes: '已同意执行', no: '已拒绝执行' },
       }, signal);
     }
+    // "No" is not the same for every assistant: say what it really does.
+    const lost = runner.session ? '之前会话里的上下文不会带过去。' : '';
+    const sandbox = '沙箱隔离运行，看不到你的家目录与凭据。';
+    const no = {
+      sandbox: { label: '在沙箱里', text: `在沙箱里：${name} ${sandbox}`, note: '不回复就在沙箱里运行。', answered: '已选择沙箱' },
+      sandbox_fresh: { label: '在沙箱里新开', text: `在沙箱里新开：${name} 在沙箱里从头开始，${sandbox}${lost}`, note: '不回复就在沙箱里新开。', answered: '已选择在沙箱里新开' },
+      codex_fresh: { label: '改用 Codex 在沙箱里新开', text: `改用 Codex 在沙箱里新开：${name} 不能在沙箱里运行，改由 Codex 从头开始，${sandbox}${lost}`, note: '不回复就改用 Codex 在沙箱里新开。', answered: '已选择改用 Codex' },
+      stop: { label: '不运行', text: `不运行：${name} 不能在沙箱里运行，这件事先不办，Jarvis 会告诉你。`, note: '不回复就不运行。', answered: '已选择不运行' },
+    }[runner.otherwise];
     return await this.#ownerChoice(task, 'worker.full_environment', 'full', {
       title: `用完整环境运行？ · ${label.name}`,
       sections: [
         { label: `${label.requester} 的请求`, text: label.requestPreview },
+        { label: '助手', text: who },
         { label: '委派说明', text: brief },
         ...(repo === null ? [] : [{ label: '代码', text: repo }]),
         ...riskSection,
-        { text: '完整环境：Codex 在你的电脑上运行，用你的本机仓库、工具与登录；越界操作仍会逐次问你。沙箱：隔离运行，看不到你的家目录与凭据。' },
+        { text: `用完整环境：${who}在你的电脑上运行，用你的本机仓库、工具与登录；越界操作仍会逐次问你。\n${no.text}` },
       ],
       yes: '用完整环境',
-      no: '在沙箱里',
-      note: '不回复就在沙箱里运行。',
-      answered: { yes: '已选择完整环境', no: '已选择沙箱' },
+      no: no.label,
+      note: no.note,
+      answered: { yes: '已选择完整环境', no: no.answered },
     }, signal);
   }
 
