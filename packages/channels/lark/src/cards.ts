@@ -253,9 +253,9 @@ export function renderReplyCard(text: string, mark: string, mentions: readonly s
     ];
   return {
     schema: '2.0',
-    // Cards do not shrink to their text: compact (~400px) keeps short replies close to a chat bubble,
-    // and a long one takes the full width so it is not drawn out tall.
-    config: { update_multi: true, width_mode: split === null ? 'compact' : 'fill' },
+    // Cards do not shrink to their text: compact (~400px) keeps every reply close to a chat bubble;
+    // a long one folds instead of widening (the owner found full width unsightly).
+    config: { update_multi: true, width_mode: 'compact' },
     body: {
       direction: 'vertical',
       elements: [

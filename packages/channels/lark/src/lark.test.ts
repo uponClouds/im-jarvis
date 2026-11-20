@@ -290,12 +290,12 @@ describe('cards', () => {
     expect(plain.body.elements[0]?.content).toBe('找后端');
   });
 
-  it('folds a long reply: the first paragraph shows, the rest sits in a closed panel, on a full-width card', () => {
+  it('folds a long reply: the first paragraph shows, the rest sits in a closed panel, at the normal reply width', () => {
     type Element = { tag: string; content?: string; expanded?: boolean; header?: { title: { content: string } }; elements?: Element[] };
     const body = (card: Record<string, unknown>) => (card as { body: { elements: Element[] } }).body.elements;
     const details = Array.from({ length: 12 }, (_, i) => `- 第 ${i + 1} 条细节`).join('\n');
     const long = renderReplyCard(`结论：可以切 100%。\n\n${details}`, 'mark');
-    expect((long as { config: Record<string, unknown> }).config.width_mode).toBe('fill');
+    expect((long as { config: Record<string, unknown> }).config.width_mode).toBe('compact');
     expect(body(long)[0]).toEqual({ tag: 'markdown', content: '结论：可以切 100%。' });
     const panel = body(long)[1];
     expect(panel).toMatchObject({ tag: 'collapsible_panel', expanded: false, header: { title: { content: '展开详情' } } });
