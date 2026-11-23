@@ -89,7 +89,17 @@ const branchParameters = Type.Object(
   { additionalProperties: false },
 );
 
-/** `github.branches.list`: branch names (with head SHA), optionally filtered by keyword. */
+const branchLimit = 100;
+const branchQuery = `query($owner: String!, $name: String!, $q: String) {
+  repository(owner: $owner, name: $name) {
+    refs(refPrefix: "refs/heads/", first: ${branchLimit}, query: $q, orderBy: { field: TAG_COMMIT_DATE, direction: DESC }) {
+      totalCount
+      nodes { name target { oid } }
+    }
+  }
+}`;
+
+/** `github.branches.list`: branch names (with head SHA), at most 100, optionally filtered by keyword. */
 export function githubBranchesCapability(options: { gh: GhCli; repos: RepoAllowlist }): Capability<typeof branchParameters> {
   return {
     name: 'github.branches.list',
@@ -100,23 +110,43 @@ export function githubBranchesCapability(options: { gh: GhCli; repos: RepoAllowl
     async execute(args, ctx) {
       const repo = options.repos.resolve(args.repo);
       if (repo === null) throw new Error('repository not allowed');
+      // One request, never paging: big repositories have thousands of branches (a full listing took a minute).
+      // GitHub matches the keyword on the name; at most 100 come back.
+      const needle = args.keyword?.trim() ?? '';
+      const [owner, name] = repo.split('/');
       const stdout = await options.gh.gh(
-        ['api', '--paginate', `repos/${repo}/branches?per_page=100`, '--jq', '.[] | {name: .name, sha: .commit.sha, protected: .protected}'],
+        [
+          'api', 'graphql',
+          '-f', `query=${branchQuery}`,
+          '-f', `owner=${owner ?? ''}`,
+          '-f', `name=${name ?? ''}`,
+          ...(needle === '' ? [] : ['-f', `q=${needle}`]),
+        ],
         { signal: ctx.signal },
       );
-      const branches = stdout.split('\n').filter((line) => line.trim().length > 0).flatMap((line) => {
-        try {
-          const value = JSON.parse(line) as unknown;
-          return isRecord(value) && typeof value.name === 'string'
-            ? [{ name: value.name, sha: typeof value.sha === 'string' ? value.sha.slice(0, 12) : null, protected: value.protected === true }]
-            : [];
-        } catch {
-          return [];
-        }
+      let refs: unknown;
+      try {
+        refs = (JSON.parse(stdout) as { data?: { repository?: { refs?: unknown } } }).data?.repository?.refs;
+      } catch {
+        refs = undefined;
+      }
+      const total = isRecord(refs) && typeof refs.totalCount === 'number' ? refs.totalCount : 0;
+      const nodes = isRecord(refs) && Array.isArray(refs.nodes) ? refs.nodes as unknown[] : [];
+      const branches = nodes.flatMap((node) => {
+        if (!isRecord(node) || typeof node.name !== 'string') return [];
+        const oid = isRecord(node.target) && typeof node.target.oid === 'string' ? node.target.oid.slice(0, 12) : null;
+        return [{ name: node.name, sha: oid }];
       });
-      const needle = args.keyword?.trim().toLowerCase() ?? '';
-      const matched = needle.length === 0 ? branches : branches.filter((branch) => branch.name.toLowerCase().includes(needle));
-      return { total: branches.length, matched: matched.length, branches: matched.slice(0, 100) };
+      if (needle !== '') {
+        const matched = branches.filter((branch) => branch.name.toLowerCase().includes(needle.toLowerCase()));
+        return { matched: matched.length, branches: matched };
+      }
+      return {
+        total,
+        shown: branches.length,
+        ...(total > branches.length ? { note: `分支太多，只列出其中 ${branchLimit} 个；找具体分支请带关键字` } : {}),
+        branches,
+      };
     },
   };
 }

@@ -299,7 +299,7 @@ export interface Worker {
    * start fresh): why this worker cannot take the work (session gone, no
    * repository to fix in), or null when it can.
    */
-  check?(input: { mode: WorkerMode; session: { id: string; cwd: string | null } | null }): Promise<string | null>;
+  check?(input: { mode: WorkerMode; session: { id: string; cwd: string | null } | null; repo?: string | null }): Promise<string | null>;
 }
 
 // ---------------------------------------------------------------------------

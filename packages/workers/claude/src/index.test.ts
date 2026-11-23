@@ -52,7 +52,7 @@ describe('ClaudeWorker', () => {
   afterEach(() => { rmSync(root, { recursive: true, force: true }); });
 
   function worker(reply: Record<string, unknown> = { is_error: false, result: '断连是网关空闲超时，已加心跳。' }, extra: Partial<Omit<ConstructorParameters<typeof ClaudeWorker>[0], 'model'>> & { model?: string | null } = {}) {
-    const runs: { args: string[]; cwd: string; env: NodeJS.ProcessEnv; transcriptThere: boolean }[] = [];
+    const runs: { args: string[]; cwd: string; env: NodeJS.ProcessEnv; transcriptThere: boolean; timeoutMs: number }[] = [];
     const registered: CapabilitySession[] = [];
     const instance = new ClaudeWorker({
       claudeBinary: '/bin/claude',
@@ -66,7 +66,7 @@ describe('ClaudeWorker', () => {
       hub: { port: 4001, register: (session) => { registered.push(session); return { key: 'k1', revoke() {} }; } },
       exec: async (_file, args, options) => {
         const resumed = args.includes('--resume') ? args[args.indexOf('--resume') + 1] ?? '' : '';
-        runs.push({ args: [...args], cwd: options.cwd, env: options.env, transcriptThere: existsSync(join(projects, projectFolder(options.cwd), `${resumed}.jsonl`)) });
+        runs.push({ args: [...args], cwd: options.cwd, env: options.env, timeoutMs: options.timeoutMs, transcriptThere: existsSync(join(projects, projectFolder(options.cwd), `${resumed}.jsonl`)) });
         // A saved run leaves its session (a new fork, or the resumed one) where Claude Code keeps it.
         const id = args.includes('--fork-session') ? `aaaaaaaa-0000-4000-8000-00000000000${runs.length}` : resumed === '' ? `bbbbbbbb-0000-4000-8000-00000000000${runs.length}` : resumed;
         if (!args.includes('--no-session-persistence')) {
@@ -241,6 +241,47 @@ describe('ClaudeWorker', () => {
     expect(t.runs[0]?.cwd).toBe(join(root, 'workdirs', 'k1', 'claude-work', 'worktree'));
     await t.instance.run(task({ session: null, mode: 'fix', repo: 'example/other', ticketId: 'k2' }));
     expect(t.runs[1]?.cwd).toBe(join(root, 'workdirs', 'k2', 'claude-work', 'repo'));
+  });
+
+  it('continues a session started outside a git repository on the task\'s local checkout', async () => {
+    // The owner opened the session in a parent folder (not a repository) and worked in one repository from there.
+    const local = join(root, 'local-app-parent');
+    mkdirSync(local, { recursive: true });
+    const worktrees: string[] = [];
+    const t = worker(undefined, {
+      localRepos: { 'example/app': local },
+      repoRoot: async (dir) => { if (dir === ownerCwd) throw new Error('会话目录不是 git 仓库，无法建修复用的 worktree'); return dir; },
+      addWorktree: async (repo, dir) => { worktrees.push(repo); mkdirSync(dir, { recursive: true }); },
+    });
+    expect(await t.instance.check({ mode: 'fix', session: { id: sessionId, cwd: ownerCwd }, repo: 'example/app' })).toBeNull();
+    // No local checkout for the repository: still refused, with the reason.
+    expect(await t.instance.check({ mode: 'fix', session: { id: sessionId, cwd: ownerCwd }, repo: 'example/other' })).toMatch(/不是 git 仓库/u);
+    await t.instance.run(task({ mode: 'fix', repo: 'example/app', ticketId: 'k9' }));
+    expect(worktrees).toEqual([local]);
+    expect(t.runs[0]?.cwd).toBe(join(root, 'workdirs', 'k9', 'worktree'));
+    expect(t.runs[0]?.args).toEqual(expect.arrayContaining(['--resume', sessionId]));
+    expect(t.runs[0]?.transcriptThere).toBe(true);
+    // Fixing runs builds and gates too: twice the limit of a look.
+    expect(t.runs[0]?.timeoutMs).toBe(120_000);
+  });
+
+  it('finds the repository inside a session\'s parent folder when its origin is the task\'s repository', async () => {
+    const inside = join(ownerCwd, 'app');
+    mkdirSync(inside, { recursive: true });
+    const worktrees: string[] = [];
+    const remotes: Record<string, string> = { [inside]: 'https://github.com/example/app.git' };
+    const make = () => worker(undefined, {
+      repoRoot: async (dir) => { if (dir === ownerCwd) throw new Error('会话目录不是 git 仓库，无法建修复用的 worktree'); return dir; },
+      remoteOf: async (dir) => remotes[dir] ?? '',
+      addWorktree: async (repo, dir) => { worktrees.push(repo); mkdirSync(dir, { recursive: true }); },
+    });
+    const t = make();
+    expect(await t.instance.check({ mode: 'fix', session: { id: sessionId, cwd: ownerCwd }, repo: 'example/app' })).toBeNull();
+    await t.instance.run(task({ mode: 'fix', repo: 'example/app', ticketId: 'k8' }));
+    expect(worktrees).toEqual([inside]);
+    // A folder of that name pointing elsewhere is not taken.
+    remotes[inside] = 'https://github.com/someone/app';
+    expect(await make().instance.check({ mode: 'fix', session: { id: sessionId, cwd: ownerCwd }, repo: 'example/app' })).toMatch(/不是 git 仓库/u);
   });
 
   it('says up front whether it can take a session: it must be on file, and a fix needs a git repository there', async () => {

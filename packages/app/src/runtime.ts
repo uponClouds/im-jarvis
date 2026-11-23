@@ -100,6 +100,7 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     probeUrls: config.probes.httpUrls,
     maxDelegations: 2,
     workerTimeoutMs: config.codex.timeoutMs,
+    workerTimeoutsMs: { claude: config.claude.timeoutMs },
   };
 }
 

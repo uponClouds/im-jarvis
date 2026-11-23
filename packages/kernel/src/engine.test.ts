@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { clarifyInputName } from './approval.ts';
 import { WatchedConversations } from './conversations.ts';
-import { Engine, isPaused, pause, requestControlCard, resume } from './engine.ts';
+import { Engine, isPaused, pause, requestControlCard, resume, workerTimeoutMs } from './engine.ts';
 import { githubKey } from './github.ts';
 import type { GitHubNotice, GitHubWatch, PullState } from './github.ts';
 import type { HttpProbe } from './waits.ts';
@@ -953,7 +953,7 @@ describe('Engine owner requests', () => {
     expect(t.brain.inputs[1]?.workerReports).toEqual([{ worker: 'codex', brief: '查登录崩溃', report: '空指针在 src/a.ts:12' }]);
     expect(t.channel.ownerReplies.map((reply) => reply.text)).toEqual(['查到了：空指针在 src/a.ts:12']);
     // The owner hears at once that Codex took it, before the result.
-    expect(t.channel.cards.some((c) => c.card.title.startsWith('已委派 codex 排查'))).toBe(true);
+    expect(t.channel.cards.some((c) => c.card.title.startsWith('已委派 Codex 排查'))).toBe(true);
   });
 
   it('records a follow-up the owner asked for and confirms the stored time', async () => {
@@ -2326,7 +2326,7 @@ describe('Engine delegation', () => {
     await t.receive('om_1', { text: '登录接口 500 了' });
     expect(t.brain.inputs[0]).toMatchObject({ canDelegate: true, workers: [{ name: 'codex' }], repos: ['example/app'] });
     expect(worker.tasks[0]).toMatchObject({ brief: '查一下登录接口为什么 500', repo: 'example/app', ownerTrusted: false });
-    expect(t.channel.cards[0]?.card.title).toContain('已委派 codex');
+    expect(t.channel.cards[0]?.card.title).toContain('已委派 Codex');
     expect(t.store.activeTask(dm)?.state).toBe('working');
 
     worker.finish({ report: 'src/login.ts:42 未判空' });
@@ -2373,6 +2373,20 @@ describe('Engine delegation', () => {
     expect(failure?.report).toContain('[委派失败]');
     expect(failure?.report).toContain('network_blocked');
     expect(t.channel.cards.at(-1)?.card.title).toContain('回复审批');
+  });
+
+  it('names the assistant that asks on the command card', async () => {
+    const claude = new FakeWorker('claude');
+    const t = setup([delegate({ worker: 'claude', repo: null })], { workerApprovalTimeoutMs: 600_000, fullEnvironment: true, autoLocal: true, defaultWorker: 'claude' }, [new FakeWorker(), claude]);
+    t.brain.judgements = [{ safe: true, reason: '' }];
+    await t.receive('om_1', { text: '帮忙查下' });
+    const approve = claude.tasks[0]?.approve;
+    expect(approve).toBeDefined();
+    void approve?.({ kind: 'command', command: 'git push', cwd: '/work/app', reason: '推送', detail: null });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const card = t.channel.cards.find((c) => c.card.title.includes('想要执行命令'))?.card;
+    expect(card?.title).toMatch(/^Claude 想要执行命令/u);
+    expect(card?.footnote).toContain('Claude 自己写的');
   });
 
   it('turns a worker\'s approval request into an owner card: allowed on 允许, refused on timeout', async () => {
@@ -2597,7 +2611,7 @@ describe('Engine delegation', () => {
       const t = setup([delegate({ mode: 'fix', repo: 'example/app', session: sessionId })], { fullEnvironment: true, autoLocal: true }, [codex, claude], emptyHub, undefined, undefined, undefined, { workSessions: sessions });
       t.brain.judgements = [safe, safe];
       await t.receive('om_1');
-      expect(asked).toEqual([{ mode: 'fix', session: { id: sessionId, cwd: '/work/app' } }]);
+      expect(asked).toEqual([{ mode: 'fix', session: { id: sessionId, cwd: '/work/app' }, repo: 'example/app' }]);
       expect(claude.tasks).toEqual([]);
       expect(codex.tasks[0]).toMatchObject({ mode: 'fix' });
       expect(codex.tasks[0]?.session ?? null).toBeNull();
@@ -3151,5 +3165,16 @@ describe('Engine with every private chat watched', () => {
     expect(t.brain.inputs.map((input) => input.conversation.name)).toEqual(['与同事乙的私聊']);
     expect(t.store.getMessage('om_2')).toBeNull();
     expect(t.store.getMessage('om_3')).toBeNull();
+  });
+});
+
+describe('workerTimeoutMs', () => {
+  it('uses each assistant\'s own limit, doubled for work that changes things', () => {
+    const config = { workerTimeoutMs: 15 * 60_000, workerTimeoutsMs: { claude: 20 * 60_000 } };
+    expect(workerTimeoutMs(config, 'codex', 'investigate')).toBe(15 * 60_000);
+    expect(workerTimeoutMs(config, 'claude', 'investigate')).toBe(20 * 60_000);
+    expect(workerTimeoutMs(config, 'claude', 'fix')).toBe(40 * 60_000);
+    expect(workerTimeoutMs(config, 'codex', 'act')).toBe(30 * 60_000);
+    expect(workerTimeoutMs({ workerTimeoutMs: 60_000 }, 'claude', 'investigate')).toBe(60_000);
   });
 });

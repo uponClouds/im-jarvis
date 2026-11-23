@@ -150,6 +150,8 @@ export interface EngineConfig {
   repos: readonly string[];
   maxDelegations: number;
   workerTimeoutMs: number;
+  /** Per-assistant limits (by worker name); others use `workerTimeoutMs`. */
+  workerTimeoutsMs?: Readonly<Record<string, number>>;
 }
 
 export interface Logger {
@@ -251,6 +253,15 @@ interface FullEnvironmentRunner {
   session: boolean;
   /** sandbox: the same assistant, isolated; sandbox_fresh: the same, without the session; codex_fresh: Codex instead; stop: not run. */
   otherwise: 'sandbox' | 'sandbox_fresh' | 'codex_fresh' | 'stop';
+}
+
+/**
+ * How long a worker run may take: the assistant's own limit (the shared one
+ * otherwise), doubled for fixing or acting, which run builds and gates too.
+ */
+export function workerTimeoutMs(config: Pick<EngineConfig, 'workerTimeoutMs' | 'workerTimeoutsMs'>, worker: string, mode: string): number {
+  const base = config.workerTimeoutsMs?.[worker] ?? config.workerTimeoutMs;
+  return mode === 'investigate' ? base : base * 2;
 }
 
 /** The owner-facing name of an assistant (config names are lower case). */
@@ -2249,7 +2260,9 @@ export class Engine {
             : !underLimit(owner.name) ? 'daily_limit' : null;
       // The session's worker says up front whether it can take this one, so a doomed run is not a delegation spent.
       if (reason === null && found !== null && owner?.check !== undefined) {
-        const unfit = await owner.check({ mode: decision.mode, session: { id: decision.session, cwd: found.cwd } }).catch(() => '检查失败');
+        // The repository too: a session opened outside one can still fix in the task's local checkout.
+        const checkRepo = decision.repo === null ? null : matchRepo(config.repos, decision.repo) ?? null;
+        const unfit = await owner.check({ mode: decision.mode, session: { id: decision.session, cwd: found.cwd }, repo: checkRepo }).catch(() => '检查失败');
         if (unfit !== null) reason = 'unfit';
       }
       if (found !== null && owner !== undefined && reason === null) {
@@ -2295,14 +2308,14 @@ export class Engine {
     store.insertWorkerRun({ id: runId, taskId: task.id, worker: worker.name, repo, brief: decision.brief, createdAt: now });
     store.updateTask(task.id, { state: 'working', outcome: 'delegated' }, now);
     store.audit('worker.started', task.id, { worker: worker.name, mode: decision.mode, repo, brief: decision.brief, ...(session === null ? {} : { session: session.source }) }, now);
-    await this.#notify(`已委派 ${worker.name}${decision.mode === 'fix' ? ' 修复' : decision.mode === 'act' ? ' 执行' : ' 排查'} · ${conversation.name}`, [
+    await this.#notify(`已委派 ${workerTitle(worker.name)}${decision.mode === 'fix' ? ' 修复' : decision.mode === 'act' ? ' 执行' : ' 排查'} · ${conversation.name}`, [
       { label: `${label.requester} 的请求`, text: label.requestPreview },
       { label: '委派说明', text: decision.brief },
       ...(repo === null ? [] : [{ label: '代码', text: repo }]),
     ], 'neutral');
 
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, this.#abort.signal, AbortSignal.timeout(config.workerTimeoutMs)]);
+    const signal = AbortSignal.any([controller.signal, this.#abort.signal, AbortSignal.timeout(workerTimeoutMs(config, worker.name, decision.mode))]);
     const capabilities = this.#d.hub.session(
       { taskId: task.id, conversationId: task.conversationId, caller: 'worker', signal },
       config.workerGrants[worker.name] ?? [],
@@ -2368,7 +2381,7 @@ export class Engine {
             brainApproved.push(request.command ?? request.detail ?? request.kind);
             return true;
           }
-          return await this.#askWorkerApproval(task, label, request, signal);
+          return await this.#askWorkerApproval(task, label, request, signal, runner.name);
         };
         const result = await runner.run({
           taskId: task.id, ticketId: workKey, mode: decision.mode, brief: decision.brief, repo, ownerTrusted, environment, capabilities, signal, approve,
@@ -2426,10 +2439,11 @@ export class Engine {
    * owner decides on a card, as in the Codex desktop app. No answer within the
    * timeout, a stop or a failed card all count as refused.
    */
-  async #askWorkerApproval(task: TaskRecord, label: ConversationLabel, request: WorkerApprovalRequest, signal: AbortSignal): Promise<boolean> {
+  async #askWorkerApproval(task: TaskRecord, label: ConversationLabel, request: WorkerApprovalRequest, signal: AbortSignal, workerName: string): Promise<boolean> {
+    const name = workerTitle(workerName);
     const titles: Record<WorkerApprovalRequest['kind'], string> = { command: '执行命令', file: '写入文件', permissions: '更多权限' };
     return await this.#ownerChoice(task, `worker.approval`, request.kind, {
-      title: `Codex 想要${titles[request.kind]} · ${label.name}`,
+      title: `${name} 想要${titles[request.kind]} · ${label.name}`,
       sections: [
         { label: `${label.requester} 的请求`, text: label.requestPreview },
         ...(request.command === null ? [] : [{ label: '命令', text: request.command }]),
@@ -2439,7 +2453,7 @@ export class Engine {
       ],
       yes: '允许',
       no: '拒绝',
-      note: '命令和原因是 Codex 自己写的，请看清再允许。',
+      note: `命令和原因是 ${name} 自己写的，请看清再允许。`,
       answered: { yes: '已允许', no: '已拒绝' },
     }, signal);
   }

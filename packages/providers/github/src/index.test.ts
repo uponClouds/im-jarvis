@@ -60,18 +60,28 @@ describe('github.issue.read', () => {
 });
 
 describe('github.branches.list', () => {
-  it('lists branches of an allowlisted repo and filters by keyword', async () => {
-    const { gh, calls } = fakeGh(() => ({
-      stdout: [
-        JSON.stringify({ name: 'main', sha: 'aaaaaaaaaaaaaaaa', protected: true }),
-        JSON.stringify({ name: 'feat/agent-api', sha: 'bbbbbbbbbbbbbbbb', protected: false }),
-        JSON.stringify({ name: 'fix/AgentAPI-timeout', sha: 'cccccccccccccccc', protected: false }),
-      ].join('\n'),
-    }));
+  it('asks GitHub for at most 100 matching branches in one request (no paging through them all)', async () => {
+    const response = (nodes: { name: string; oid: string }[], totalCount: number) => ({
+      stdout: JSON.stringify({ data: { repository: { refs: { totalCount, nodes: nodes.map((n) => ({ name: n.name, target: { oid: n.oid } })) } } } }),
+    });
+    const { gh, calls } = fakeGh(() => response([
+      { name: 'fix/AgentAPI-timeout', oid: 'cccccccccccccccc' },
+      // Whatever GitHub's own matching lets through, the keyword still has to be in the name.
+      { name: 'feat/agent-api', oid: 'bbbbbbbbbbbbbbbb' },
+    ], 2));
     const capability = githubBranchesCapability({ gh, repos: new RepoAllowlist(['example/app']) });
     const result = await capability.execute({ repo: 'example/app', keyword: 'agentapi' }, ctx);
-    expect(calls[0]?.args.slice(0, 3)).toEqual(['api', '--paginate', 'repos/example/app/branches?per_page=100']);
-    expect(result).toEqual({ total: 3, matched: 1, branches: [{ name: 'fix/AgentAPI-timeout', sha: 'cccccccccccc', protected: false }] });
+    const args = calls[0]?.args ?? [];
+    expect(args.slice(0, 2)).toEqual(['api', 'graphql']);
+    expect(args).not.toContain('--paginate');
+    expect(args).toEqual(expect.arrayContaining(['-f', 'owner=example', '-f', 'name=app', '-f', 'q=agentapi']));
+    expect(args.join(' ')).toMatch(/first: ?100/u);
+    expect(result).toEqual({ matched: 1, branches: [{ name: 'fix/AgentAPI-timeout', sha: 'cccccccccccc' }] });
+
+    const all = fakeGh(() => response([{ name: 'main', oid: 'aaaaaaaaaaaaaaaa' }], 3200));
+    const listed = await githubBranchesCapability({ gh: all.gh, repos: new RepoAllowlist(['example/app']) }).execute({ repo: 'example/app' }, ctx);
+    expect(all.calls[0]?.args.some((arg) => arg.startsWith('q='))).toBe(false);
+    expect(listed).toEqual({ total: 3200, shown: 1, note: '分支太多，只列出其中 100 个；找具体分支请带关键字', branches: [{ name: 'main', sha: 'aaaaaaaaaaaa' }] });
     expect(capability.risk({ repo: 'other/repo' }, ctx)).toBe(3);
   });
 });

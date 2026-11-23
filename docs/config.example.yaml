@@ -79,7 +79,7 @@ workers:
     enabled: false
     binary: codex                  # 命令名或绝对路径
     # auth_file: /Users/example/.codex/auth.json   # 默认是家目录下的 .codex/auth.json；每次复制进沙箱，用完销毁
-    timeout_minutes: 15
+    timeout_minutes: 15 # 每次运行的时限；修复、执行加倍（Claude 用自己的 timeout_minutes）
     # model: example-model           # 沙箱里 Codex 用的模型；不写则跟随你本机 Codex 客户端（~/.codex/config.toml）
     # reasoning_effort: high         # 思考强度，例如 low / medium / high；不写同样跟随本机客户端
     # auto_approve: false            # 设为 true：大脑判断无害就放行完整环境与 Codex 越界请求（修改 R4，见 OPERATIONS.md）
@@ -126,5 +126,5 @@ probes:
 #     # model: opus                  # 不写则跟随你 ~/.claude/settings.json 的 model，再不写用默认
 #     # reasoning_effort: high       # low / medium / high / xhigh / max
 #     # auto_approve: false          # 大脑判断无害就放行（和 Codex 的同名开关各管各的）
-#     timeout_minutes: 20
+#     timeout_minutes: 20 # 修复、执行加倍
 #     daily_limit: 30

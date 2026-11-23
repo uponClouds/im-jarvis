@@ -54,6 +54,8 @@ export interface ClaudeWorkerOptions {
   exec?: ClaudeExec;
   addWorktree?: (repoRoot: string, dir: string, signal: AbortSignal) => Promise<void>;
   repoRoot?: (dir: string, signal: AbortSignal) => Promise<string>;
+  /** The `origin` remote URL of a checkout ('' when it has none). */
+  remoteOf?: (dir: string, signal: AbortSignal) => Promise<string>;
   /** The owner's local checkouts by repository (`owner/repo` → absolute path), used before cloning. */
   localRepos?: Readonly<Record<string, string>>;
   /** Clones an allowlisted repository into an empty directory (a fresh run with no local checkout). */
@@ -132,6 +134,17 @@ const gitWorktree = async (repoRoot: string, dir: string, signal: AbortSignal): 
     execFile('git', ['-C', repoRoot, 'worktree', 'add', '--detach', dir, 'HEAD'], { signal, timeout: 120_000 }, (error) => (error === null ? done() : fail(new Error('git worktree add failed'))));
   });
 
+const gitRemote = async (dir: string, signal: AbortSignal): Promise<string> =>
+  await new Promise((done) => {
+    execFile('git', ['-C', dir, 'remote', 'get-url', 'origin'], { signal, timeout: 30_000 }, (error, stdout) => done(error === null ? String(stdout).trim() : ''));
+  });
+
+/** Whether a remote URL is the GitHub repository `owner/name` (SSH or HTTPS, with or without .git). */
+function remoteIs(url: string, repo: string): boolean {
+  const path = /^(?:git@[^:]+:|[a-z+]+:\/\/(?:[^@/]+@)?[^/]+\/)(.+?)(?:\.git)?\/?$/iu.exec(url.trim())?.[1];
+  return path !== undefined && path.toLowerCase() === repo.toLowerCase();
+}
+
 const gitRoot = async (dir: string, signal: AbortSignal): Promise<string> =>
   await new Promise((done, fail) => {
     execFile('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { signal, timeout: 30_000 }, (error, stdout) => (error === null ? done(String(stdout).trim()) : fail(new Error('会话目录不是 git 仓库，无法建修复用的 worktree'))));
@@ -183,11 +196,11 @@ export class ClaudeWorker implements Worker {
   }
 
   /** Why this session cannot be continued (as `run` would find), or null; nothing is started. */
-  async check(input: { mode: WorkerTask['mode']; session: { id: string; cwd: string | null } | null }): Promise<string | null> {
+  async check(input: { mode: WorkerTask['mode']; session: { id: string; cwd: string | null } | null; repo?: string | null }): Promise<string | null> {
     if (input.session === null) return null;
     try {
       const ownerCwd = this.#located(input.session);
-      if (input.mode === 'fix') await (this.#o.repoRoot ?? gitRoot)(ownerCwd, AbortSignal.timeout(30_000));
+      if (input.mode === 'fix') await this.#fixRoot(ownerCwd, input.repo ?? null, AbortSignal.timeout(30_000));
       return null;
     } catch (error) {
       return error instanceof Error ? error.message : String(error);
@@ -228,6 +241,27 @@ export class ClaudeWorker implements Worker {
   }
 
   /** The session's directory, once its id, directory and transcript check out. */
+  /**
+   * The repository a session's fix is made in: the session's own, else (a
+   * session opened in a parent folder that is not a repository) the task's
+   * repository checked out on this computer: the configured checkout, or its
+   * folder inside the session's folder when its origin is that repository.
+   */
+  async #fixRoot(ownerCwd: string, repo: string | null, signal: AbortSignal): Promise<string> {
+    const root = this.#o.repoRoot ?? gitRoot;
+    try {
+      return await root(ownerCwd, signal);
+    } catch (error) {
+      if (repo === null) throw error;
+      const local = this.#o.localRepos?.[repo];
+      if (local !== undefined && existsSync(local)) return await root(local, signal);
+      // Opened in a folder of checkouts (say ~/Code): the repository's folder there, if its origin really is that repository.
+      const inside = join(ownerCwd, repo.split('/').at(-1) ?? '');
+      if (existsSync(inside) && remoteIs(await (this.#o.remoteOf ?? gitRemote)(inside, signal), repo)) return await root(inside, signal);
+      throw error;
+    }
+  }
+
   #located(session: { id: string; cwd: string | null }): string {
     if (!sessionIdPattern.test(session.id)) throw new Error('会话 ID 格式不对');
     const ownerCwd = session.cwd;
@@ -266,7 +300,7 @@ export class ClaudeWorker implements Worker {
       cwd = join(base, 'worktree');
       if (!existsSync(cwd)) {
         await mkdir(base, { recursive: true, mode: 0o700 });
-        await (o.addWorktree ?? gitWorktree)(await (o.repoRoot ?? gitRoot)(ownerCwd, task.signal), cwd, task.signal);
+        await (o.addWorktree ?? gitWorktree)(await this.#fixRoot(ownerCwd, task.repo, task.signal), cwd, task.signal);
       }
       // Claude Code finds a session by its directory: a copy beside the worktree, removed afterwards.
       const folder = join(o.projectsDir, projectFolder(cwd));
@@ -327,7 +361,7 @@ export class ClaudeWorker implements Worker {
       for (const key of passedEnv) if (source[key] !== undefined) env[key] = source[key];
       // No background tasks: the result must be the run's conclusion (see `foreground`).
       env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = '1';
-      const result = await (o.exec ?? nodeExec)(o.claudeBinary, args, { cwd, env, signal: task.signal, timeoutMs: o.timeoutMs });
+      const result = await (o.exec ?? nodeExec)(o.claudeBinary, args, { cwd, env, signal: task.signal, timeoutMs: task.mode === 'investigate' ? o.timeoutMs : o.timeoutMs * 2 });
       let output: { is_error?: unknown; result?: unknown; session_id?: unknown } = {};
       try {
         output = JSON.parse(result.stdout) as typeof output;
