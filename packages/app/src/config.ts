@@ -67,6 +67,8 @@ export interface JarvisConfig {
   workContext: { enabled: boolean; projectsDir: string; codexSessionsDir: string; days: number };
   /** The worker that starts fresh work when the owner named none and no session fits (`workers.default`). */
   defaultWorker: 'codex' | 'claude';
+  /** Check Codex and Claude Code for updates once a week and offer them on cards (the update runs only on the owner's yes). */
+  updateCheck: boolean;
   /**
    * Claude Code as a worker in the owner's environment (R5 exception, like
    * Codex's full environment): continuing the owner's sessions, or fresh when
@@ -402,6 +404,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
         : stringList(codex.package_registries, 'workers.codex.package_registries', /^[a-z0-9.-]+\.[a-z]{2,}$/u, '域名'),
     },
     defaultWorker: defaultWorkerRaw === 'claude' ? 'claude' : 'codex',
+    updateCheck: r.boolean(r.section(raw, 'workers'), 'update_check', 'workers.update_check', true),
     claude: {
       enabled: r.boolean(claudeWorker, 'enabled', 'workers.claude.enabled', false),
       binary: r.string(claudeWorker, 'binary', 'workers.claude.binary', 'claude'),

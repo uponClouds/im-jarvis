@@ -73,6 +73,7 @@ groups:
 # 委派 Codex 只读排查（M2b）。启用前先运行 `pnpm jarvis selftest`。
 workers:
   # default: codex                # 你没指定、也没有相关会话时，新开的委派交给谁（codex 或 claude）
+  # update_check: true            # 每周检查 Codex 与 Claude Code 的新版本，有更新时发卡片；点「更新」才会更新
   # local_repos:                   # 本地仓库（Codex 与 Claude 共用）：优先于克隆；须在 github.repos 里
   #   example/app: /Users/example/Code/app   # 旧写法 codex.owner_trusted.local_repos 仍可用
   codex:

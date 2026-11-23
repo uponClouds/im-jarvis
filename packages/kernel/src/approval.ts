@@ -170,6 +170,19 @@ export function buildActionApprovalCard(
   label: ConversationLabel,
 ): OwnerCard {
   const level = payload.level as RiskLevel;
+  if (payload.display !== undefined) {
+    // Raised by Jarvis itself (no request behind it): the card says what it is about.
+    return {
+      title: payload.display.title,
+      tone: 'info',
+      sections: [...payload.display.sections, { label: '会做什么', text: payload.description }],
+      buttons: [
+        { label: payload.display.yes, style: 'primary', value: buttonValue(approval, 'approve') },
+        { label: payload.display.no, style: 'default', value: buttonValue(approval, 'reject') },
+      ],
+      footnote: `审批编号 ${approval.id.slice(0, 8)}`,
+    };
+  }
   return {
     title: `操作审批 · ${label.name}`,
     tone: 'warning',

@@ -150,6 +150,8 @@ export interface EngineConfig {
   repos: readonly string[];
   maxDelegations: number;
   workerTimeoutMs: number;
+  /** Check the command-line tools (Codex, Claude Code) for updates once a week and offer them on cards. */
+  toolUpdateCheck?: boolean;
   /** Per-assistant limits (by worker name); others use `workerTimeoutMs`. */
   workerTimeoutsMs?: Readonly<Record<string, number>>;
 }
@@ -262,6 +264,44 @@ interface FullEnvironmentRunner {
 export function workerTimeoutMs(config: Pick<EngineConfig, 'workerTimeoutMs' | 'workerTimeoutsMs'>, worker: string, mode: string): number {
   const base = config.workerTimeoutsMs?.[worker] ?? config.workerTimeoutMs;
   return mode === 'investigate' ? base : base * 2;
+}
+
+const toolCheckCapability = 'jarvis.tools.check';
+const toolUpdateCapability = 'jarvis.tools.update';
+const toolCheckedKey = 'tools.update.checked_at';
+const toolSkippedKey = 'tools.update.skipped.';
+
+/** The tools `jarvis.tools.check` reports; anything malformed is left out. */
+function toolVersions(data: unknown): { name: string; title: string; current: string; latest: string }[] {
+  const tools = typeof data === 'object' && data !== null ? (data as { tools?: unknown }).tools : undefined;
+  if (!Array.isArray(tools)) return [];
+  return tools.flatMap((tool: unknown) => {
+    if (typeof tool !== 'object' || tool === null) return [];
+    const { name, title, current, latest } = tool as Record<string, unknown>;
+    return typeof name === 'string' && typeof title === 'string' && typeof current === 'string' && typeof latest === 'string'
+      ? [{ name, title, current, latest }]
+      : [];
+  });
+}
+
+/** The tool and versions of a `jarvis.tools.update` approval, or null for any other action. */
+function toolUpdateArgs(payload: ActionPayload | null): { tool: string; to: string } | null {
+  if (payload?.capability !== toolUpdateCapability) return null;
+  const args = payload.args as { tool?: unknown; to?: unknown } | null;
+  return typeof args?.tool === 'string' && typeof args.to === 'string' ? { tool: args.tool, to: args.to } : null;
+}
+
+/** Whether version `a` is newer than `b` (dotted numbers; anything else is never newer). */
+export function isNewerVersion(a: string, b: string): boolean {
+  const parse = (v: string) => (/^\d+(?:\.\d+)*$/u.test(v) ? v.split('.').map(Number) : null);
+  const x = parse(a);
+  const y = parse(b);
+  if (x === null || y === null) return false;
+  for (let i = 0; i < Math.max(x.length, y.length); i += 1) {
+    const d = (x[i] ?? 0) - (y[i] ?? 0);
+    if (d !== 0) return d > 0;
+  }
+  return false;
 }
 
 /** The owner-facing name of an assistant (config names are lower case). */
@@ -568,6 +608,7 @@ export class Engine {
     for (const approval of store.unsyncedApprovals()) await this.#syncCard(approval);
     await this.#remindFollowUps(now);
     if (!isPaused(store)) await this.#proposeTopics(now);
+    if (!isPaused(store)) await this.#checkToolUpdates(now);
     if (!isPaused(store)) await this.#remindOwedAnswers(now);
     if (!isPaused(store)) await this.#digest(now);
     if (!isPaused(store)) await this.#pollGitHub(now);
@@ -1628,6 +1669,59 @@ export class Engine {
       if (trigger.kind !== 'github') continue;
       if (trigger.repo !== null && trigger.repo.toLowerCase() !== repo.toLowerCase()) continue;
       if (kinds.some((kind) => trigger.events.includes(kind))) this.#fireRule(rule.id, event);
+    }
+  }
+
+  /**
+   * Once a week: the command-line tools the assistants run (Codex, Claude
+   * Code) against their latest release. Each newer one is offered on a card;
+   * the update itself is an L2 capability call that runs only on the owner's
+   * yes, exactly as approved (R3, R4). A version the owner declined is not
+   * offered again; a tool whose card still waits gets no second one.
+   */
+  async #checkToolUpdates(now: number): Promise<void> {
+    const { store, config } = this.#d;
+    if (config.toolUpdateCheck !== true) return;
+    const chat = store.getSetting(ownerChatKey);
+    if (chat === null || chat === '') return;
+    const last = store.getSetting(toolCheckedKey);
+    if (last !== null && now - Number(last) < 7 * 86_400_000) return;
+    store.setSetting(toolCheckedKey, String(now));
+    // A task only to hold the approvals: it never blocks the owner's chat.
+    const task = store.createTask(this.#d.newId(), chat, now);
+    let display: ActionPayload['display'];
+    try {
+      const session = this.#d.hub.session({
+        taskId: task.id,
+        conversationId: chat,
+        caller: 'kernel',
+        signal: this.#abort.signal,
+        requestApproval: async (intent) => await this.#requestActionApproval(task.id, intent, false, display),
+      }, [toolCheckCapability, toolUpdateCapability]);
+      const result = await session.invoke(toolCheckCapability, {});
+      const tools = result.status === 'ok' ? toolVersions(result.data) : [];
+      const waiting = new Set(store.pendingApprovals().flatMap((approval) => {
+        const update = approval.kind === 'action' ? toolUpdateArgs(approval.payload as ActionPayload | null) : null;
+        return update === null ? [] : [update.tool];
+      }));
+      let offered = 0;
+      for (const tool of tools) {
+        if (!isNewerVersion(tool.latest, tool.current) || waiting.has(tool.name)) continue;
+        if (store.getSetting(`${toolSkippedKey}${tool.name}`) === tool.latest) continue;
+        display = {
+          title: `${tool.title} 有新版本`,
+          sections: [{ label: '现在', text: tool.current }, { label: '最新', text: tool.latest }],
+          yes: '更新',
+          no: '不更新',
+        };
+        const invoked = await session.invoke(toolUpdateCapability, { tool: tool.name, from: tool.current, to: tool.latest });
+        if (invoked.status === 'pending_approval') offered += 1;
+      }
+      store.audit('tools.checked', task.id, { tools: tools.length, offered }, now);
+    } catch (error) {
+      this.#d.log.error('tools.check_failed', { error: String(error) });
+    } finally {
+      store.updateTask(task.id, { state: 'done', outcome: 'tools_checked' }, this.#d.now());
     }
   }
 
@@ -2779,7 +2873,7 @@ export class Engine {
   }
 
   /** Registers an L2 capability call as an owner approval; deduplicated by its hash. */
-  async #requestActionApproval(taskId: string, intent: CapabilityIntent, resumeTask: boolean): Promise<string> {
+  async #requestActionApproval(taskId: string, intent: CapabilityIntent, resumeTask: boolean, display?: ActionPayload['display']): Promise<string> {
     const { store } = this.#d;
     const task = store.getTask(taskId);
     if (task === null) throw new Error('unknown task');
@@ -2793,6 +2887,7 @@ export class Engine {
       level: intent.level,
       description: intent.description,
       resumeTask,
+      ...(display === undefined ? {} : { display }),
     };
     return await this.#requestApproval(task, 'action', hash, payload, this.#labelFor(task, store.taskMessages(task.id)), resumeTask);
   }
@@ -3061,6 +3156,9 @@ export class Engine {
     if (!store.resolveApproval(approval.id, approved ? 'approved' : 'rejected', now)) return;
     store.audit(approved ? 'approval.approved' : 'approval.rejected', task.id, { kind: 'action', capability: payload.capability }, now);
     if (!approved) {
+      const update = toolUpdateArgs(payload);
+      // The owner said no to this version: not offered again (a newer one is).
+      if (update !== null) store.setSetting(`${toolSkippedKey}${update.tool}`, update.to);
       await this.#syncCard(store.getApproval(approval.id) ?? approval);
       this.#actionDecided(approval, `[主人拒绝] ${payload.description}`);
       return;

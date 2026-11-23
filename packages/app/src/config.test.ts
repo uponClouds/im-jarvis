@@ -148,6 +148,11 @@ conversations:
     expect(() => parseConfig(`${minimal}\nworkers: { local_repos: { example/app: relative } }\n`)).toThrow(/workers.local_repos/u);
   });
 
+  it('checks the assistants\' command-line tools for updates weekly unless workers.update_check is false', () => {
+    expect(parseConfig(minimal).updateCheck).toBe(true);
+    expect(parseConfig(`${minimal}\nworkers: { update_check: false }\n`).updateCheck).toBe(false);
+  });
+
   it('turns the router off with brain.router: false, as with the old router_model: off', () => {
     expect(parseConfig(`${minimal}\nbrain: { router: false }\n`).brain.routerModel).toBeNull();
     expect(parseConfig(`${minimal}\nbrain: { router: true, router_model: other }\n`).brain.routerModel).toBe('other');

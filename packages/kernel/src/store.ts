@@ -74,6 +74,8 @@ export interface ActionPayload {
   description: string;
   /** Re-think the task once the owner decides (the task waits meanwhile). */
   resumeTask: boolean;
+  /** How the card reads, for approvals Jarvis raises itself rather than for a request (display only; not in the hash). */
+  display?: { title: string; sections: { label: string; text: string }[]; yes: string; no: string };
 }
 
 export interface ApprovalRecord {

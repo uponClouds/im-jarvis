@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { clarifyInputName } from './approval.ts';
 import { WatchedConversations } from './conversations.ts';
-import { Engine, isPaused, pause, requestControlCard, resume, workerTimeoutMs } from './engine.ts';
+import { Engine, isNewerVersion, isPaused, pause, requestControlCard, resume, workerTimeoutMs } from './engine.ts';
 import { githubKey } from './github.ts';
 import type { GitHubNotice, GitHubWatch, PullState } from './github.ts';
 import type { HttpProbe } from './waits.ts';
@@ -14,7 +14,7 @@ import { Store } from './store.ts';
 import { FakeChannel, MemoryLearnedPlaybook, emptyHub, fakeSecrets, makeMessage } from './testing.ts';
 import { DeliveryRejectedError } from './types.ts';
 import type { UserLoginResult } from './types.ts';
-import type { Brain, BrainDecision, BrainInput, LocalActionCheck, LocalActionVerdict, RouteAsk, RouteDecision, RouteInput, RouteTarget, CapabilityContext, CapabilityHub, CardAction, Message, OwnerDecision, OwnerTaskInput, ProposedChange, Worker, WorkerTask } from './types.ts';
+import type { Brain, BrainDecision, BrainInput, LocalActionCheck, LocalActionVerdict, RouteAsk, RouteDecision, RouteInput, RouteTarget, CapabilityContext, CapabilityHub, CardAction, Message, OwnerCard, OwnerDecision, OwnerTaskInput, ProposedChange, Worker, WorkerTask } from './types.ts';
 
 const owner = 'ou_test_owner';
 const dm = 'oc_test_dm';
@@ -3176,5 +3176,124 @@ describe('workerTimeoutMs', () => {
     expect(workerTimeoutMs(config, 'claude', 'fix')).toBe(40 * 60_000);
     expect(workerTimeoutMs(config, 'codex', 'act')).toBe(30 * 60_000);
     expect(workerTimeoutMs({ workerTimeoutMs: 60_000 }, 'claude', 'investigate')).toBe(60_000);
+  });
+});
+
+describe('Engine CLI update check', () => {
+  const day = 86_400_000;
+  type Tool = { name: string; title: string; current: string; latest: string };
+  function updateHub(tools: Tool[]) {
+    const executed: { name: string; args: unknown; caller: string }[] = [];
+    const checks: string[] = [];
+    const hub: CapabilityHub = {
+      session: (ctx, grant) => ({
+        capabilities: [],
+        invoke: async (name, args) => {
+          if (!grant.includes(name)) return { status: 'denied', reason: 'not_granted' };
+          if (name === 'jarvis.tools.check') {
+            checks.push(ctx.caller);
+            return { status: 'ok', data: { tools } };
+          }
+          if (name === 'jarvis.tools.update' && ctx.requestApproval !== undefined) {
+            const approvalId = await ctx.requestApproval({ capability: name, args, targets: ['本机'], level: 2, description: '更新' });
+            return { status: 'pending_approval', reason: 'owner_approval_required', approvalId };
+          }
+          return { status: 'denied', reason: 'x' };
+        },
+      }),
+      executeApproved: async (ctx, name, args) => {
+        executed.push({ name, args, caller: ctx.caller });
+        return { status: 'ok', data: { before: '0.171.0', after: '0.172.0' } };
+      },
+    };
+    return { hub, executed, checks };
+  }
+  const offers = (t: ReturnType<typeof setup>) => t.channel.cards.filter((c) => c.card.title.includes('有新版本'));
+  const cardText = (card: OwnerCard | undefined) => card?.sections.map((section) => `${section.label ?? ''} ${section.text}`).join('\n') ?? '';
+
+  it('checks once a week and offers each newer CLI on a card; approving runs exactly that update', async () => {
+    const tools: Tool[] = [
+      { name: 'codex', title: 'Codex CLI', current: '0.171.0', latest: '0.172.0' },
+      { name: 'claude', title: 'Claude Code', current: '2.1.330', latest: '2.1.330' },
+    ];
+    const { hub, executed, checks } = updateHub(tools);
+    // Cards live longer than a week here, so the second check finds this one still waiting.
+    const t = setup([], { toolUpdateCheck: true, approvalTtlMs: 30 * day }, [], hub);
+    t.store.setSetting('jarvis.owner_chat', ownerChat);
+    await t.engine.tick();
+    expect(checks).toEqual(['kernel']);
+    expect(offers(t)).toHaveLength(1);
+    const offer = offers(t)[0];
+    expect(offer?.card.title).toBe('Codex CLI 有新版本');
+    expect(cardText(offer?.card)).toContain('0.171.0');
+    expect(cardText(offer?.card)).toContain('0.172.0');
+    expect(offer?.card.buttons.map((button) => button.label)).toEqual(['更新', '不更新']);
+
+    // The same week: no second check.
+    t.advance(6 * day);
+    await t.engine.tick();
+    expect(checks).toHaveLength(1);
+    // A week on, the card still waits: no second card for it.
+    t.advance(day);
+    await t.engine.tick();
+    expect(checks).toHaveLength(2);
+    expect(offers(t)).toHaveLength(1);
+
+    await t.click(t.channel.cards.indexOf(offer as never), 0);
+    expect(executed).toEqual([{ name: 'jarvis.tools.update', args: { tool: 'codex', from: '0.171.0', to: '0.172.0' }, caller: 'kernel' }]);
+    // The owner's chat is free again: the offer holds no task open.
+    expect(t.store.activeTask(ownerChat)).toBeNull();
+  });
+
+  it('does not offer a version the owner said no to, but offers the next one', async () => {
+    const tools: Tool[] = [{ name: 'claude', title: 'Claude Code', current: '2.1.330', latest: '2.1.331' }];
+    const { hub, executed } = updateHub(tools);
+    const t = setup([], { toolUpdateCheck: true }, [], hub);
+    t.store.setSetting('jarvis.owner_chat', ownerChat);
+    await t.engine.tick();
+    await t.click(t.channel.cards.indexOf(offers(t)[0] as never), 1);
+    expect(executed).toEqual([]);
+    t.advance(7 * day);
+    await t.engine.tick();
+    expect(offers(t)).toHaveLength(1);
+    tools[0] = { name: 'claude', title: 'Claude Code', current: '2.1.330', latest: '2.1.340' };
+    t.advance(7 * day);
+    await t.engine.tick();
+    expect(offers(t)).toHaveLength(2);
+    expect(cardText(offers(t)[1]?.card)).toContain('2.1.340');
+  });
+
+  it('stays quiet when the check is off, the owner chat is unknown, or Jarvis is paused', async () => {
+    const tools: Tool[] = [{ name: 'codex', title: 'Codex CLI', current: '0.1.0', latest: '0.2.0' }];
+    const off = updateHub(tools);
+    const a = setup([], {}, [], off.hub);
+    a.store.setSetting('jarvis.owner_chat', ownerChat);
+    await a.engine.tick();
+    expect(off.checks).toEqual([]);
+
+    const noChat = updateHub(tools);
+    const b = setup([], { toolUpdateCheck: true }, [], noChat.hub);
+    await b.engine.tick();
+    expect(noChat.checks).toEqual([]);
+
+    const paused = updateHub(tools);
+    const c = setup([], { toolUpdateCheck: true }, [], paused.hub);
+    c.store.setSetting('jarvis.owner_chat', ownerChat);
+    pause(c.store, 1);
+    await c.engine.tick();
+    expect(paused.checks).toEqual([]);
+  });
+});
+
+describe('isNewerVersion', () => {
+  it('compares dotted numbers and never calls anything else newer', () => {
+    expect(isNewerVersion('0.172.0', '0.171.0')).toBe(true);
+    expect(isNewerVersion('2.1.330', '2.1.301')).toBe(true);
+    expect(isNewerVersion('2.10.0', '2.9.9')).toBe(true);
+    expect(isNewerVersion('1.0', '1.0.0')).toBe(false);
+    expect(isNewerVersion('0.171.0', '0.171.0')).toBe(false);
+    expect(isNewerVersion('0.170.9', '0.171.0')).toBe(false);
+    expect(isNewerVersion('1.0.0-beta', '0.9.0')).toBe(false);
+    expect(isNewerVersion('', '0.1.0')).toBe(false);
   });
 });

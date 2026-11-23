@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -6,8 +7,8 @@ import { resolveModel, PiBrain } from '@im-jarvis/brain';
 import { LarkChannel, LarkCli } from '@im-jarvis/channel-lark';
 import type { LarkChannelSettings } from '@im-jarvis/channel-lark';
 import { Hub, HubMcpServer, mcpBridgePath } from '@im-jarvis/hub';
-import { eraseCapability, Engine, jarvisStatusCapability } from '@im-jarvis/kernel';
-import type { Brain, Capability, Channel, ConfigEditor, EngineConfig, LearnedPlaybook, Logger, ProposedChange, Store, Worker } from '@im-jarvis/kernel';
+import { eraseCapability, Engine, jarvisStatusCapability, toolCapabilities } from '@im-jarvis/kernel';
+import type { Brain, Capability, Channel, ConfigEditor, EngineConfig, LearnedPlaybook, Logger, ProposedChange, Store, ToolDeps, UpdatableTool, Worker } from '@im-jarvis/kernel';
 import {
   GhCli,
   GhWatch,
@@ -101,6 +102,7 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     maxDelegations: 2,
     workerTimeoutMs: config.codex.timeoutMs,
     workerTimeoutsMs: { claude: config.claude.timeoutMs },
+    ...(config.updateCheck && updatableTools(config).length > 0 ? { toolUpdateCheck: true } : {}),
   };
 }
 
@@ -138,6 +140,8 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
   // The owner's Claude Code and Codex sessions, for the brain's search and the kernel's check of a delegation's session.
   const workSessions: (sinceMs: number) => WorkSession[] = combineSessions(claudeSessions(config.workContext.projectsDir), codexSessions(config.workContext.codexSessionsDir));
   const directory = () => current().conversations.entries().map(([id, conversation]) => ({ id, name: conversation.name, kind: conversation.kind }));
+  // Weekly update offers (granted to the kernel's check only; the update itself is L2).
+  if (config.updateCheck && updatableTools(config).length > 0) capabilities.push(...toolCapabilities(updatableTools(config), toolDeps()).map((capability) => eraseCapability(capability)));
   capabilities.push(
     eraseCapability(imConversationsCapability({ conversations: directory })),
     eraseCapability(imConversationReadCapability({
@@ -455,4 +459,43 @@ export async function runJarvis(input: {
     store.releaseLease(holder);
     log.info('jarvis.stopped');
   }
+}
+
+/** The assistants' command-line tools that are switched on, with where their releases are published. */
+export function updatableTools(config: JarvisConfig): UpdatableTool[] {
+  // Found the way the workers find them (launchd's PATH may lack ~/.local/bin).
+  const path = { ...process.env, PATH: `${process.env.PATH ?? ''}:${join(process.env.HOME ?? homedir(), '.local', 'bin')}` };
+  const found = (binary: string) => findExecutable(binary, path) ?? binary;
+  return [
+    ...(config.codex.enabled ? [{ name: 'codex', title: 'Codex CLI', binary: found(config.codex.binary), npmPackage: '@openai/codex' }] : []),
+    ...(config.claude.enabled ? [{ name: 'claude', title: 'Claude Code', binary: found(config.claude.binary), npmPackage: '@anthropic-ai/claude-code' }] : []),
+  ];
+}
+
+/**
+ * Runs a tool with an argument array (no shell) and only what it needs from
+ * the environment: the updaters download and run an installer, which must
+ * not see Jarvis's own keys. Latest versions come from the npm registry.
+ */
+function toolDeps(): ToolDeps {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of ['HOME', 'PATH', 'USER', 'LOGNAME', 'LANG', 'TMPDIR', 'SHELL']) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  return {
+    run: async (binary, args, signal, timeoutMs) => await new Promise((resolve, reject) => {
+      execFile(binary, [...args], { env, signal, timeout: timeoutMs, maxBuffer: 1 << 20 }, (error, stdout) => {
+        if (error === null) resolve(String(stdout));
+        else reject(new Error(`${binary} ${args.join(' ')} 失败`));
+      });
+    }),
+    latest: async (npmPackage, signal) => {
+      const response = await fetch(`https://registry.npmjs.org/${npmPackage}/latest`, { signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]) });
+      if (!response.ok) throw new Error(`registry ${response.status}`);
+      const version = ((await response.json()) as { version?: unknown }).version;
+      if (typeof version !== 'string') throw new Error('no version');
+      return version;
+    },
+  };
 }

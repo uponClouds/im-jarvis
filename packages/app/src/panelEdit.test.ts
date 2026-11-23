@@ -89,6 +89,7 @@ describe('applySettingEdits', () => {
   it('groups what both workers share apart from either, and treats Codex and Claude alike', () => {
     const find = (path: string) => editableSettings.find((setting) => setting.path === path);
     expect(find('workers.default')?.group).toBe('委派');
+    expect(find('workers.update_check')).toMatchObject({ group: '委派', fallback: true });
     expect(find('workers.local_repos')?.group).toBe('委派');
     expect(find('workers.codex.owner_trusted.local_repos')).toBeUndefined();
     expect(find('workers.codex.reasoning_effort')?.type).toEqual({ kind: 'enum', options: ['minimal', 'low', 'medium', 'high', 'xhigh'] });

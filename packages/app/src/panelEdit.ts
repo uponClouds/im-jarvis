@@ -103,6 +103,7 @@ export const editableSettings: readonly EditableSetting[] = [
 
   { path: 'workers.default', group: '委派', label: '默认助手（你没指定、也没有相关会话时，新开的委派交给它）', type: { kind: 'enum', options: ['codex', 'claude'] }, fallback: 'codex', optional: true, applies: restart },
   { path: 'workers.local_repos', group: '委派', label: '本地仓库（每行：owner/repo = 绝对路径；Codex 与 Claude 优先用它，不再克隆）', type: { kind: 'map' }, fallback: {}, optional: true, applies: restart, sensitive: '助手会读写你本机的这些仓库（修复时在它的 worktree 里）', legacyPath: 'workers.codex.owner_trusted.local_repos' },
+  { path: 'workers.update_check', group: '委派', label: '每周检查 Codex 与 Claude Code 的新版本（有更新时发卡片，你点「更新」才更新）', type: bool, fallback: true, optional: true, applies: restart },
 
   { path: 'workers.codex.enabled', group: 'Codex', label: '启用 Codex（排查、修复、执行；默认在隔离沙箱里运行）', type: bool, fallback: false, optional: true, applies: restart, sensitive: '允许 Jarvis 委派 Codex 读代码、改代码和执行' },
   { path: 'workers.codex.model', group: 'Codex', label: '模型（空则跟随你本机 Codex 客户端）', type: str, fallback: null, optional: true, applies: restart },
