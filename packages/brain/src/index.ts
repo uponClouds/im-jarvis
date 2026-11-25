@@ -311,7 +311,7 @@ function ticketUpdate(args: { ticket_title?: string; ticket_note?: string; ticke
 const routeTool = Type.Object({
   items: Type.Array(Type.Object({
     messages: Type.Array(Type.String({ maxLength: 8 }), { minItems: 1, maxItems: 50, description: '这一组消息的编号，如 m1、m2' }),
-    to: Type.String({ minLength: 1, maxLength: 64, description: 'new：一件新的事；ignore：只是道谢、好的这类，且这里已有工单（here）；否则填 <tickets> 里方括号中的工单编号' }),
+    to: Type.String({ minLength: 1, maxLength: 64, description: 'new：一件新的事；ignore：只是道谢、好的这类，且这里已有工单（here）；not_for_owner：标了「拿不准是否找主人」的消息其实不是找主人；否则填 <tickets> 里方括号中的工单编号' }),
     title: Type.Optional(Type.String({ maxLength: 40, description: 'to 为 new 时：这件事的简短标题' })),
     asks: Type.Optional(Type.Array(Type.Object({
       message: Type.String({ maxLength: 8, description: '提出诉求的那条消息的编号（发消息的人就是在等主人回应的人）' }),
@@ -356,7 +356,8 @@ export class PiBrain implements Brain {
           items: args.items.map((item) => ({
             refs: item.messages,
             target: item.to === 'new' ? { kind: 'new' as const, ...(item.title === undefined ? {} : { title: item.title }) }
-              : item.to === 'ignore' ? { kind: 'ignore' as const } : { kind: 'join' as const, ticketId: item.to },
+              : item.to === 'ignore' ? { kind: 'ignore' as const }
+                : item.to === 'not_for_owner' ? { kind: 'not_for_owner' as const } : { kind: 'join' as const, ticketId: item.to },
             ...(item.asks === undefined || item.asks.length === 0 ? {} : {
               asks: item.asks.map((ask) => ({ ref: ask.message, summary: ask.summary, ...(ask.extend === undefined ? {} : { extend: ask.extend }) })),
             }),

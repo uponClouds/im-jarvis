@@ -386,6 +386,7 @@ export function routerSystemPrompt(): string {
     '- 工单编号：在说 <tickets> 里的某件事（同一个问题的追问、补充、进展、对它的答复或决定）；',
     '- `new`：是另一件事（另一个问题、另一项工作、找主人要另一样东西），即使发生在同一个对话、同一个话题里；给它一个简短标题；',
     '- `ignore`：只是道谢、「好的」「收到」这类不需要处理的话，并且这个对话里已有标 here 的工单。',
+    '- `not_for_owner`：只用于标了「拿不准是否找主人」的消息——看谁说的、对谁说（对X说）、回复谁、在说哪件事，判断它其实不是找主人：同事之间的讨论、对别人的请求或答复、与主人的事无关的闲聊。这样的消息只留作上下文，不处理、不记诉求。拿不准的消息里有在问主人、找主人要东西、或在推进主人在跟的事的，照常归到那件事或 `new`。',
     '按内容判断，不按位置：同一个话题里也可能冒出新的事，例如大家在讨论 A 的时候，有人转而问主人 B 要谁配合，这条就属于 B。',
     '拿不准时：同一个人对 here 那件事的补充归到那件事；其余拿不准就 `new`。',
     '',
@@ -412,7 +413,7 @@ export function routerUserPrompt(input: RouteInput): string {
     '</tickets>',
     '',
     '<messages>（新消息）',
-    ...input.messages.map((message) => `[${message.ref}] ${message.from}${message.to === undefined || message.to.length === 0 ? '' : ` 对${message.to.join('、')}说`}：${message.text}`),
+    ...input.messages.map((message) => `[${message.ref}] ${message.from}${message.to === undefined || message.to.length === 0 ? '' : ` 对${message.to.join('、')}说`}${message.unsure === true ? '（拿不准是否找主人）' : ''}：${message.text}`),
     '</messages>',
   ].join('\n');
 }

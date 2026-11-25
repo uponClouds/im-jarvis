@@ -67,5 +67,6 @@ describe('router prompt', () => {
     expect(text).toContain('[m2] 同事甲 对主人说：CI 挂了');
     expect(text).toContain('[m3] 同事甲：大家好');
     expect(routerSystemPrompt()).toMatch(/对别人说的/u);
+    expect(routerSystemPrompt()).toMatch(/not_for_owner/u);
   });
 });

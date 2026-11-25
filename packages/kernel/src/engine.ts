@@ -671,44 +671,44 @@ export class Engine {
       return (conversation.testBots ?? []).includes(message.senderId)
         && message.mentions.some((mention) => mention.id === ownerId);
     }
-    return conversation.kind === 'p2p' || this.#addressesOwner(message);
+    return conversation.kind === 'p2p' || this.#groupAddressing(message) !== 'no';
   }
 
   /**
-   * A group message addresses the owner when it @s the owner or everyone,
-   * names the owner (name or alias) in its own text, replies to the owner's
-   * message, or sits in a topic the owner has written in. Decided here, not by
-   * the brain: a conversation among others must not wake it at all.
+   * Whether a group message is for the owner (approved 2026-11-25: sure cases
+   * here, unsure ones to the router). Yes: it @s the owner or everyone, names
+   * the owner (name or alias) in its own text, or replies to the owner's
+   * message. No: it @s only others (written @s in cards count), or has nothing
+   * to do with the owner. Unsure, when it @s no one: a follow-up in a thread a
+   * live ticket follows, a reply to a message that was for the owner, a topic
+   * the owner wrote in, or the same person following up soon after asking.
+   * Unsure messages wake the brain only through the router, which may say they
+   * are not for the owner. A conversation among others never wakes it at all.
    */
-  #addressesOwner(message: Message): boolean {
+  #groupAddressing(message: Message): 'yes' | 'no' | 'unsure' {
     const { store, config } = this.#d;
     const ownerId = config.owner.id;
-    // A thread a live ticket follows belongs to that ticket: follow-ups need no new @ (subscriptions, 6.1).
-    // On the main timeline the thread is the requester: only an open ticket, and not once they @ someone else.
-    const key = threadKey(message, 'group');
-    const onMainTimeline = message.threadId === null;
-    const live = this.#liveTicket(key, this.#d.now());
-    const turnedAway = message.mentions.length > 0 && !message.mentions.some((mention) => mention.id === ownerId);
-    if (live !== null && (onMainTimeline ? live.state === 'open' && !turnedAway : true)) return true;
-    // A thread whose latest ticket the owner stopped takes nothing on follow-up grounds.
-    const stopped = store.ticketsForThread(key)[0]?.state === 'stopped';
-    if (message.mentions.some((mention) => mention.id === ownerId)) return true;
+    if (message.mentions.some((mention) => mention.id === ownerId)) return 'yes';
     // Only the message's own words: a quote appended by the channel does not count.
     const own = (message.text ?? '').split('\n[引用 ')[0]?.toLocaleLowerCase() ?? '';
-    if (/@_all\b|@所有人/u.test(own)) return true;
+    if (/@_all\b|@所有人/u.test(own)) return 'yes';
     const names = [config.owner.name, ...config.owner.aliases].map((name) => name.trim().toLocaleLowerCase()).filter((name) => [...name].length >= 2);
-    if (names.some((name) => own.includes(name))) return true;
-    if (message.parentId !== null) {
-      const parent = store.getMessage(message.parentId);
-      // Replying to the owner, or to a message that addressed the owner, keeps the exchange going.
-      if (parent !== null && (parent.senderId === ownerId || store.isRequestMessage(parent.id))) return true;
-    }
-    if (message.threadId !== null && store.ownerWroteInThread(message.threadId, ownerId)) return true;
-    // A follow-up in the same topic from someone who just addressed the owner, unless they now @ someone else.
-    if (message.mentions.length > 0 || stopped) return false;
+    if (names.some((name) => own.includes(name))) return 'yes';
+    const parent = message.parentId === null ? null : store.getMessage(message.parentId);
+    if (parent !== null && parent.senderId === ownerId) return 'yes';
+    // Turned to someone else: not the owner's, whatever thread it sits in.
+    if (message.mentions.length > 0) return 'no';
+    // A thread a live ticket follows: on the main timeline the thread is the requester, and only an open ticket counts.
+    const key = threadKey(message, 'group');
+    const live = this.#liveTicket(key, this.#d.now());
+    if (live !== null && (message.threadId === null ? live.state === 'open' : true)) return 'unsure';
+    if (parent !== null && store.isRequestMessage(parent.id)) return 'unsure';
+    if (message.threadId !== null && store.ownerWroteInThread(message.threadId, ownerId)) return 'unsure';
+    // A thread whose latest ticket the owner stopped takes nothing on follow-up grounds.
+    if (store.ticketsForThread(key)[0]?.state === 'stopped') return 'no';
     const followUpMs = config.groupFollowUpMs ?? 15 * 60_000;
     const last = store.lastRequestAt(message.conversationId, message.threadId, message.senderId, message.createdAt);
-    return last !== null && message.createdAt - last <= followUpMs;
+    return last !== null && message.createdAt - last <= followUpMs ? 'unsure' : 'no';
   }
 
   /** True while replies to bots in this conversation are suspended; trips the breaker if needed. */
@@ -900,12 +900,14 @@ export class Engine {
       parent: message.parentId === null ? null : store.getMessage(message.parentId),
       counterpart,
     });
+    // A group request not surely for the owner (a follow-up, a reply in a chain): the router says whether it is.
+    const unsure = new Set(conversation.kind === 'group' ? fresh.filter((message) => this.#groupAddressing(message) !== 'yes').map((message) => message.id) : []);
     let decision: RouteDecision;
     try {
       decision = await brain.route({
         messages: [...refs].map(([ref, message]) => {
           const to = toOf(message);
-          return { ref, from: message.senderName ?? '未知成员', ...(to.length === 0 ? {} : { to }), text: message.text ?? '' };
+          return { ref, from: message.senderName ?? '未知成员', ...(to.length === 0 ? {} : { to }), ...(unsure.has(message.id) ? { unsure: true } : {}), text: message.text ?? '' };
         }),
         conversation: { name: conversation.name, kind: conversation.kind },
         tickets: candidates.map((ticket) => ({
@@ -940,6 +942,18 @@ export class Engine {
         return message === undefined || !messages.includes(message) ? [] : [{ message, summary: ask.summary, ...(ask.extend === undefined ? {} : { extend: ask.extend }) }];
       });
       const target = item.target;
+      if (target.kind === 'not_for_owner') {
+        // Only an unsure message can be turned away; a sure one goes on to the fallback matter.
+        const away = messages.filter((message) => unsure.has(message.id));
+        for (const message of messages) if (!unsure.has(message.id)) taken.delete(message.id);
+        if (away.length > 0) {
+          // No longer a request: no task, no ask, and replies to it are not carried to the owner.
+          store.demoteRequests(away.map((message) => message.id));
+          for (const message of away) this.#hold(message);
+          store.audit('router.not_for_owner', null, { messages: away.length }, now);
+        }
+        continue;
+      }
       if (target.kind === 'ignore') {
         if (usableLive === null) {
           for (const message of messages) taken.delete(message.id);

@@ -493,8 +493,11 @@ export type OwnerDecision =
 
 /** What the router sees: the new request and the open tickets it might belong to. */
 export interface RouteInput {
-  /** The new messages, `ref` m1, m2… in order; untrusted data. `to`: whom each is for ('主人' for the owner), when known. */
-  messages: { ref: string; from: string; to?: string[]; text: string }[];
+  /**
+   * The new messages, `ref` m1, m2… in order; untrusted data. `to`: whom each is for ('主人' for the owner), when known.
+   * `unsure`: not surely for the owner (a follow-up, a reply in a chain); the router may say it is not (`not_for_owner`).
+   */
+  messages: { ref: string; from: string; to?: string[]; unsure?: true; text: string }[];
   conversation: { name: string; kind: ConversationKind };
   /** `here`: the ticket already follows this thread. `asks`: who still waits on the owner there, and for what. */
   tickets: { id: string; title: string; notes: string | null; where: string[]; here: boolean; asks: { id: string; from: string; summary: string }[] }[];
@@ -505,7 +508,9 @@ export interface RouteInput {
 export type RouteTarget =
   | { kind: 'join'; ticketId: string }
   | { kind: 'new'; title?: string }
-  | { kind: 'ignore' };
+  | { kind: 'ignore' }
+  /** An unsure message that is not for the owner after all: kept as history only. */
+  | { kind: 'not_for_owner' };
 
 /**
  * Someone in these messages waits on the owner: a new ask opened by the message

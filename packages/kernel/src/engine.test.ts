@@ -428,6 +428,34 @@ describe('Engine router', () => {
     t.store.subscribe(id, thread, 1);
   };
 
+  it('lets the router decide unsure messages: not for the owner means no task, no ask, and no chain', async () => {
+    const inGroup = (overrides: Partial<Message> = {}) => ({ conversationId: group, ...overrides });
+    const t = setup([ignoreDecision(), ignoreDecision()]);
+    t.brain.routes = [to({ kind: 'new' }), to({ kind: 'not_for_owner' }), to({ kind: 'new' })];
+    await t.receive('om_a', inGroup({ text: '@主人 CI 挂了', mentions: [{ id: owner }] }));
+    // The sure one is not marked unsure.
+    expect(t.brain.routeInputs[0]?.messages[0]?.unsure).toBeUndefined();
+    t.advance(60_000);
+    // A follow-up without @ from the same person: unsure, the router decides.
+    await t.receive('om_b', inGroup({ text: '午饭吃什么', createdAt: 70_000 }));
+    expect(t.brain.routeInputs[1]?.messages[0]).toMatchObject({ text: '午饭吃什么', unsure: true });
+    expect(t.brain.inputs).toHaveLength(1);
+    expect(t.store.isRequestMessage('om_b')).toBe(false);
+    expect(t.store.auditLog().some((entry) => entry.type === 'router.not_for_owner')).toBe(true);
+    // A reply to it is not carried to the owner either.
+    t.advance(60_000);
+    await t.receive('om_c', inGroup({ text: '吃面', senderId: 'ou_test_b', senderName: '同事乙', parentId: 'om_b', createdAt: 130_000 }));
+    expect(t.brain.routeInputs).toHaveLength(2);
+  });
+
+  it('does not let the router turn away a message that is surely for the owner', async () => {
+    const inGroup = (overrides: Partial<Message> = {}) => ({ conversationId: group, ...overrides });
+    const t = setup([ignoreDecision()]);
+    t.brain.routes = [to({ kind: 'not_for_owner' })];
+    await t.receive('om_a', inGroup({ text: '@主人 CI 挂了', mentions: [{ id: owner }] }));
+    expect(t.brain.inputs).toHaveLength(1);
+  });
+
   it('tells the router whom each message is for, the way the brain is told', async () => {
     const t = setup([ignoreDecision()]);
     t.brain.routes = [to({ kind: 'new' }, ['m1', 'm2'])];
@@ -818,6 +846,24 @@ describe('Engine group addressing', () => {
     await t.receive('om_a', inGroup({ text: '@主人 CI 挂了', mentions: [{ id: owner }] }));
     await t.receive('om_r', inGroup({ text: '我这边也挂了', senderId: 'ou_test_b', senderName: '同事乙', parentId: 'om_a' }));
     expect(t.brain.inputs.at(-1)?.requests.map((m) => m.text)).toEqual(['@主人 CI 挂了', '我这边也挂了']);
+  });
+
+  it('does not take a reply that turns to someone else, so a reply chain cannot carry a matter to the owner', async () => {
+    const t = setup([reply('a'), reply('b')]);
+    await t.receive('om_a', inGroup({ text: '@主人 CI 挂了', mentions: [{ id: owner }] }));
+    await t.receive('om_r', inGroup({ text: '@同事丙 你看下', senderId: 'ou_test_b', senderName: '同事乙', parentId: 'om_a', mentions: [{ id: 'ou_test_c', name: '同事丙' }] }));
+    await t.receive('om_s', inGroup({ text: '好的我看', senderId: 'ou_test_c', senderName: '同事丙', parentId: 'om_r' }));
+    expect(t.brain.inputs).toHaveLength(1);
+    expect(t.store.isRequestMessage('om_r')).toBe(false);
+    expect(t.store.isRequestMessage('om_s')).toBe(false);
+  });
+
+  it('does not take a message in a followed topic that only @s someone else', async () => {
+    const t = setup([ignoreDecision(), ignoreDecision()]);
+    const topic = { conversationId: group, threadId: 'omt_test_8', rootId: 'om_root', parentId: 'om_root' };
+    await t.receive('om_1', { ...topic, text: '@主人 看下这个', mentions: [{ id: owner }] });
+    await t.receive('om_2', { ...topic, senderId: 'ou_test_b', senderName: '同事乙', text: '@同事丙 合入前补两处', mentions: [{ id: 'ou_test_c', name: '同事丙' }] });
+    expect(t.brain.inputs).toHaveLength(1);
   });
 
   it('waits until a group conversation has been quiet for the debounce period', async () => {
