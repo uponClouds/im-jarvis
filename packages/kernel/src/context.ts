@@ -9,6 +9,25 @@ export function splitQuote(text: string): { own: string; quote: { from: string; 
   return { own: text.slice(0, match.index).trimEnd(), quote: { from: match[1] ?? '', text: (match[2] ?? '').trim() } };
 }
 
+/**
+ * Whom a message is for, as names ('主人' for the owner): whoever it mentions,
+ * the sender of the message it replies to (or quotes), and in a private chat
+ * the other side. The brain and the router are both told this.
+ */
+export function addressees(message: Message, input: { ownerId: string; kind?: ConversationKind | undefined; parent: Message | null; counterpart: string | null }): string[] {
+  const nameOf = (other: Message) => (other.senderId === input.ownerId ? '主人' : other.senderName ?? '成员');
+  const others = message.mentions.filter((mention) => mention.id !== input.ownerId).map((mention) => mention.name ?? '成员');
+  const quoted = splitQuote(message.text ?? '').quote;
+  const repliedTo = input.parent !== null ? nameOf(input.parent) : quoted?.from ?? null;
+  const fromOwner = message.senderId === input.ownerId;
+  return [...new Set([
+    ...(message.mentions.some((mention) => mention.id === input.ownerId) ? ['主人'] : []),
+    ...others,
+    ...(repliedTo !== null && repliedTo !== nameOf(message) ? [repliedTo] : []),
+    ...(input.kind === 'p2p' ? [fromOwner ? input.counterpart : '主人'].filter((name): name is string => name !== null) : []),
+  ])];
+}
+
 export interface ContextLimits {
   maxHistory: number;
   maxRequests: number;
@@ -109,20 +128,12 @@ export function buildContext(input: {
   const byId = new Map(input.messages.map((message) => [message.id, message]));
   // The other side of a private chat: whoever else speaks in it.
   const counterpart = input.kind === 'p2p' ? input.messages.find((message) => message.senderId !== input.ownerId && !message.senderIsBot)?.senderName ?? null : null;
-  const nameOf = (message: Message) => (message.senderId === input.ownerId ? '主人' : message.senderName ?? '成员');
   const toContext = ({ message, text, aside }: { message: Message; text: string; aside: boolean }): ContextMessage => {
     const replyToRef = message.parentId === null ? undefined : refs.get(message.parentId);
     const others = message.mentions.filter((mention) => mention.id !== input.ownerId).map((mention) => mention.name ?? '成员');
     const quoted = splitQuote(message.text ?? '').quote;
     const parent = message.parentId === null ? undefined : byId.get(message.parentId);
-    const repliedTo = parent !== undefined ? nameOf(parent) : quoted?.from ?? null;
-    const fromOwner = message.senderId === input.ownerId;
-    const to = [...new Set([
-      ...(message.mentions.some((mention) => mention.id === input.ownerId) ? ['主人'] : []),
-      ...others,
-      ...(repliedTo !== null && repliedTo !== nameOf(message) ? [repliedTo] : []),
-      ...(input.kind === 'p2p' ? [fromOwner ? counterpart : '主人'].filter((name): name is string => name !== null) : []),
-    ])];
+    const to = addressees(message, { ownerId: input.ownerId, kind: input.kind, parent: parent ?? null, counterpart });
     return {
       ref: refs.get(message.id) ?? '',
       role: message.senderId === input.ownerId ? 'owner' : message.senderIsBot ? 'bot' : 'member',

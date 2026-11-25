@@ -183,6 +183,16 @@ describe('cardText', () => {
     expect(normalizeMessage(raw)?.text).toBe('[卡片] 标题\n正文');
     expect(normalizeMessage({ ...raw, body: { content: '{}' } })?.text).toBe('[卡片消息]');
   });
+
+  it('counts @s written inside a card (another assistant posting as a person) as mentions', () => {
+    const card = (text: string) => ({ message_id: 'om_c', chat_id: 'oc_test_group', msg_type: 'interactive', create_time: '1', sender: { id: 'ou_test_b', sender_type: 'user' }, body: { content: JSON.stringify({ elements: [[{ tag: 'text', text }]] }) } });
+    expect(normalizeMessage(card('@同事丙(ou_test_c0000001) 审过了，合入前补两处'))?.mentions).toEqual([{ id: 'ou_test_c0000001', name: '同事丙' }]);
+    expect(normalizeMessage(card('请 <at id=ou_test_d0000001>同事丁</at> 看下'))?.mentions).toEqual([{ id: 'ou_test_d0000001', name: '同事丁' }]);
+    // Plain text that only looks like it, and messages that are not cards, add nothing.
+    expect(normalizeMessage(card('邮件 a@b(c) 与 @所有人'))?.mentions).toEqual([]);
+    const text = { message_id: 'om_t', chat_id: 'oc_test_group', msg_type: 'text', create_time: '1', sender: { id: 'ou_test_b', sender_type: 'user' }, body: { content: JSON.stringify({ text: '@同事丙(ou_test_c0000001) 你好' }) } };
+    expect(normalizeMessage(text)?.mentions).toEqual([]);
+  });
 });
 
 describe('safeMarkdown', () => {
@@ -551,13 +561,15 @@ describe('LarkChannel', () => {
         ], has_more: false });
       }
       if (args.includes('+messages-mget')) {
-        return ok({ messages: [{ message_id: 'om_1', sender: { name: 'Sammy Shi' }, content: 'PR #929 验收范围：只验收登录模块' }] });
+        return ok({ messages: [{ message_id: 'om_1', sender: { name: 'Sammy Shi' }, content: '@同事丙(ou_test_c0000001) PR #929 验收范围：只验收登录模块' }] });
       }
       return { stdout: '{"ok":false,"error":{"code":99991672,"message":"no permission"}}', failed: true };
     });
     const messages = await t.instance.history({ conversationId: 'oc_test_dm', sinceMs: 0, signal });
     expect(messages.map((m) => m.senderName)).toEqual(['Sammy Shi', 'Sammy Shi', '同事丙']);
-    expect(messages[0]?.text).toBe('[卡片] PR #929 验收范围：只验收登录模块');
+    expect(messages[0]?.text).toBe('[卡片] @同事丙(ou_test_c0000001) PR #929 验收范围：只验收登录模块');
+    // The richer rendering's @s count too.
+    expect(messages[0]?.mentions).toEqual([{ id: 'ou_test_c0000001', name: '同事丙' }]);
     const mget = t.calls.find((call) => call.includes('+messages-mget'));
     expect(mget?.[mget.indexOf('--message-ids') + 1]).toBe('om_1');
     expect(t.calls.filter((call) => call.join(' ').includes('/open-apis/contact/'))).toEqual([]);

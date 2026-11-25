@@ -235,6 +235,32 @@ function messageText(type: string, raw: Record<string, unknown>, mentions: { key
   return null;
 }
 
+/**
+ * @s written into a card's text: assistants that post cards as a person
+ * (`@名字(ou_…)`, as lark-cli renders them, or `<at id=ou_…>名字</at>`).
+ * Without them a card meant for someone else would look addressed to no one.
+ */
+export function cardMentions(text: string): Mention[] {
+  const found = new Map<string, Mention>();
+  for (const match of text.matchAll(/@([^\s@()（）<>][^@()（）<>\n]{0,40}?)\((ou_[A-Za-z0-9_]{8,64})\)/gu)) {
+    const id = match[2] ?? '';
+    if (!found.has(id)) found.set(id, { id, name: (match[1] ?? '').trim() });
+  }
+  for (const match of text.matchAll(/<at\b[^>]*?\b(?:id|user_id|open_id)=["']?(ou_[A-Za-z0-9_]{8,64})["']?[^>]*>([^<]{0,40})<\/at>/gu)) {
+    const id = match[1] ?? '';
+    const name = (match[2] ?? '').trim();
+    if (!found.has(id)) found.set(id, name === '' ? { id } : { id, name });
+  }
+  return [...found.values()];
+}
+
+/** A message's mentions with those written into its card text added (cards only). */
+export function withCardMentions(mentions: readonly Mention[], text: string | null): Mention[] {
+  if (text === null || !text.startsWith('[卡片] ')) return [...mentions];
+  const known = new Set(mentions.map((mention) => mention.id));
+  return [...mentions, ...cardMentions(text).filter((mention) => !known.has(mention.id))];
+}
+
 /** Converts one raw Lark message item into a kernel message; undefined if malformed. */
 export function normalizeMessage(raw: unknown): Message | undefined {
   if (!isRecord(raw) || !isRecord(raw.sender)) return undefined;
@@ -257,13 +283,14 @@ export function normalizeMessage(raw: unknown): Message | undefined {
   const senderType = nonempty(raw.sender.sender_type);
   const recalled = raw.deleted === true;
   const images = recalled ? [] : imageKeys(type, raw);
+  const text = recalled ? null : messageText(type, raw, keyed);
   return {
     id,
     conversationId,
     senderId,
     senderIsBot: senderType === 'app' || senderType === 'bot',
-    text: recalled ? null : messageText(type, raw, keyed),
-    mentions,
+    text,
+    mentions: withCardMentions(mentions, text),
     parentId: nonempty(raw.parent_id) ?? null,
     rootId: nonempty(raw.root_id) ?? null,
     threadId: nonempty(raw.thread_id) ?? null,

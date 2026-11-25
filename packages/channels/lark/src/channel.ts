@@ -6,7 +6,7 @@ import type { CardAction, Channel, ChannelEvent, Message, OwnerCard, UserLogin, 
 import { renderOwnerCard, renderReplyCard, parseButtonName } from './cards.ts';
 import { LarkApiError } from './cli.ts';
 import type { LarkCli } from './cli.ts';
-import { cardText, isPlaceholderOnly, mergeForwardPlaceholder, normalizeMessage, parseHistoryPage, tidyCardText } from './normalize.ts';
+import { cardText, isPlaceholderOnly, mergeForwardPlaceholder, normalizeMessage, parseHistoryPage, tidyCardText, withCardMentions } from './normalize.ts';
 
 function isCard(message: Message): boolean {
   return message.text === '[卡片消息]' || (message.text ?? '').startsWith('[卡片] ');
@@ -655,7 +655,10 @@ export class LarkChannel implements Channel {
             // lark-cli renders cards itself; prefer whichever reading says more.
             const rendered = renderedCardText(item.content);
             const current = message.text === '[卡片消息]' ? '' : (message.text ?? '').replace(/^\[卡片\] /u, '');
-            if (!isPlaceholderOnly(rendered) && [...rendered].length > [...current].length) message.text = `[卡片] ${rendered.slice(0, 16_000)}`;
+            if (!isPlaceholderOnly(rendered) && [...rendered].length > [...current].length) {
+              message.text = `[卡片] ${rendered.slice(0, 16_000)}`;
+              message.mentions = withCardMentions(message.mentions, message.text);
+            }
           }
         }
       } catch (error) {

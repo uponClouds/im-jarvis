@@ -15,7 +15,7 @@ import {
 } from './approval.ts';
 import type { ConversationLabel } from './approval.ts';
 import { hashOf } from './canonical.ts';
-import { buildContext } from './context.ts';
+import { addressees, buildContext } from './context.ts';
 import { findConversation } from './conversations.ts';
 import { buildFollowUpCard, formatLocalTime, localNow, parseDueAt, snoozeMs } from './followups.ts';
 import { describeTicketReport, ticketReport } from './tickets.ts';
@@ -892,10 +892,21 @@ export class Engine {
       if (ticket !== null && !candidates.some((candidate) => candidate.id === ticket.id)) candidates.push(ticket);
     }
     const refs = new Map(fresh.map((message, index) => [`m${index + 1}`, message]));
+    // Whom each message is for, worked out as for the brain: a request to someone else is not the owner's to answer.
+    const counterpart = conversation.kind === 'p2p' ? fresh.find((message) => message.senderId !== config.owner.id && !message.senderIsBot)?.senderName ?? null : null;
+    const toOf = (message: Message) => addressees(message, {
+      ownerId: config.owner.id,
+      kind: conversation.kind,
+      parent: message.parentId === null ? null : store.getMessage(message.parentId),
+      counterpart,
+    });
     let decision: RouteDecision;
     try {
       decision = await brain.route({
-        messages: [...refs].map(([ref, message]) => ({ ref, from: message.senderName ?? '未知成员', text: message.text ?? '' })),
+        messages: [...refs].map(([ref, message]) => {
+          const to = toOf(message);
+          return { ref, from: message.senderName ?? '未知成员', ...(to.length === 0 ? {} : { to }), text: message.text ?? '' };
+        }),
         conversation: { name: conversation.name, kind: conversation.kind },
         tickets: candidates.map((ticket) => ({
           id: ticket.id,

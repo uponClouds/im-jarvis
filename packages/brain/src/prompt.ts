@@ -391,6 +391,7 @@ export function routerSystemPrompt(): string {
     '',
     '`asks`：消息里有人在等主人回应（问主人、找主人要东西、等主人拍板），就在它所在的组里记一条：哪条消息、一句话他在等什么；',
     '是那件事里已有诉求（<tickets> 里每件事下列出的 [编号]）的继续时，填 `extend`。别人之间的讨论、机器人的回执、只是告知的话不算诉求。',
+    '消息标了「对X说」的，是说给 X 的（他 @ 了谁、回复的是谁的消息）：对别人说的请求、交给别人去做的事，不是在等主人，不记诉求；只有对主人说的、或没标收件人却明显在找主人的，才算。',
     '',
     '`affects`：一条消息归到一件事，却改变了另一件事（例如推翻了那边的问题、做出了新决定），就在 `affects` 里写下那件事的编号和变化。',
     '',
@@ -411,7 +412,7 @@ export function routerUserPrompt(input: RouteInput): string {
     '</tickets>',
     '',
     '<messages>（新消息）',
-    ...input.messages.map((message) => `[${message.ref}] ${message.from}：${message.text}`),
+    ...input.messages.map((message) => `[${message.ref}] ${message.from}${message.to === undefined || message.to.length === 0 ? '' : ` 对${message.to.join('、')}说`}：${message.text}`),
     '</messages>',
   ].join('\n');
 }

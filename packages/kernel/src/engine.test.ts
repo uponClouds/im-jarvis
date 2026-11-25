@@ -428,6 +428,27 @@ describe('Engine router', () => {
     t.store.subscribe(id, thread, 1);
   };
 
+  it('tells the router whom each message is for, the way the brain is told', async () => {
+    const t = setup([ignoreDecision()]);
+    t.brain.routes = [to({ kind: 'new' }, ['m1', 'm2'])];
+    // 同事乙 answers 同事丙's message (already on file), mentioning nobody: it is for 同事丙, not the owner.
+    // (The message it replies to was itself taken as a request, so the reply reaches the router.)
+    t.store.upsertMessage(makeMessage({ id: 'om_0', conversationId: group, senderId: 'ou_test_c', senderName: '同事丙', text: 'PR 提好了，麻烦审一下', createdAt: 9_000 }), 9_000, true);
+    await t.receive('om_1', { conversationId: group, senderId: 'ou_test_b', senderName: '同事乙', text: '审过了，合入前补两处', parentId: 'om_0', rootId: 'om_0' });
+    const reply = t.brain.routeInputs[0]?.messages.find((message) => message.from === '同事乙');
+    expect(reply).toMatchObject({ to: ['同事丙'], text: '审过了，合入前补两处' });
+  });
+
+  it('marks the owner as the one addressed when the owner is mentioned or it is a private chat', async () => {
+    const t = setup([ignoreDecision(), ignoreDecision()]);
+    t.brain.routes = [to({ kind: 'new' }), to({ kind: 'new' })];
+    await t.receive('om_1', { conversationId: group, text: '@主人 CI 挂了', mentions: [{ id: owner }] });
+    expect(t.brain.routeInputs[0]?.messages[0]?.to).toEqual(['主人']);
+    t.advance(1_000);
+    await t.receive('om_2', { text: '报销怎么走' });
+    expect(t.brain.routeInputs[1]?.messages[0]?.to).toEqual(['主人']);
+  });
+
   it('routes a request with candidate tickets: a new ticket, a join elsewhere, or an ignore beside a live one', async () => {
     const t = setup([ignoreDecision(), ignoreDecision()]);
     t.brain.routes = [to({ kind: 'new' }), to({ kind: 'join', ticketId: 'kg' }), to({ kind: 'ignore' })];

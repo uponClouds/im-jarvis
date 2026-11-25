@@ -493,8 +493,8 @@ export type OwnerDecision =
 
 /** What the router sees: the new request and the open tickets it might belong to. */
 export interface RouteInput {
-  /** The new messages, `ref` m1, m2… in order; untrusted data. */
-  messages: { ref: string; from: string; text: string }[];
+  /** The new messages, `ref` m1, m2… in order; untrusted data. `to`: whom each is for ('主人' for the owner), when known. */
+  messages: { ref: string; from: string; to?: string[]; text: string }[];
   conversation: { name: string; kind: ConversationKind };
   /** `here`: the ticket already follows this thread. `asks`: who still waits on the owner there, and for what. */
   tickets: { id: string; title: string; notes: string | null; where: string[]; here: boolean; asks: { id: string; from: string; summary: string }[] }[];

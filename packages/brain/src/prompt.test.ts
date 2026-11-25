@@ -1,6 +1,6 @@
 import type { BrainInput } from '@im-jarvis/kernel';
 import { describe, expect, it } from 'vitest';
-import { systemPrompt, userPrompt } from './prompt.ts';
+import { routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
 
 const input: BrainInput = {
   taskId: 't1',
@@ -48,5 +48,24 @@ describe('prompt', () => {
 
   it('tells the brain that a message @ing only others is not addressed to the owner', () => {
     expect(systemPrompt({ name: '主人', aliases: [] }, '')).toContain('只 @ 了别人、没有 @ 主人');
+  });
+});
+
+describe('router prompt', () => {
+  it('says whom each new message is for, and that a request to someone else is not the owner\'s to answer', () => {
+    const text = routerUserPrompt({
+      messages: [
+        { ref: 'm1', from: '同事乙', to: ['同事丙'], text: '审过了，合入前补两处' },
+        { ref: 'm2', from: '同事甲', to: ['主人'], text: 'CI 挂了' },
+        { ref: 'm3', from: '同事甲', text: '大家好' },
+      ],
+      conversation: { name: '工程群', kind: 'group' },
+      tickets: [],
+      signal: new AbortController().signal,
+    });
+    expect(text).toContain('[m1] 同事乙 对同事丙说：审过了，合入前补两处');
+    expect(text).toContain('[m2] 同事甲 对主人说：CI 挂了');
+    expect(text).toContain('[m3] 同事甲：大家好');
+    expect(routerSystemPrompt()).toMatch(/对别人说的/u);
   });
 });
