@@ -8,7 +8,6 @@ import {
   sanitizeDraft,
 } from './policy.ts';
 import { fakeSecrets } from './testing.ts';
-import { alwaysAskLocal } from './policy.ts';
 
 const base = {
   conversationKind: 'p2p' as const,
@@ -111,39 +110,3 @@ describe('looksLikeCredential', () => {
   });
 });
 
-describe('alwaysAskLocal', () => {
-  const command = (text: string) => alwaysAskLocal({ kind: 'command', command: text, cwd: '/work/app', reason: null, detail: null });
-
-  it('leaves ordinary work, including normal outward steps, to the brain', () => {
-    for (const text of [
-      'git log --oneline -20', 'git status', 'git fetch origin', 'ls -la src', 'rg "TODO" src', 'cat src/a.ts', 'npm run build', 'env FOO=1 npm test',
-      'git commit --allow-empty -m "trigger"', 'git push origin stage', 'gh release create v1.2.3 --target main', 'gh pr merge 12', 'gh api -X POST repos/a/b/issues',
-      'curl -X POST https://example.com/hook', 'kubectl apply -f x.yaml -n stage', 'kubectl get pods -n app', 'helm upgrade api ./chart --namespace stage', 'rm -rf build', 'ssh dev-box uptime',
-    ]) {
-      expect(command(text), text).toBeNull();
-    }
-  });
-
-  it('always asks for credentials, lost history, deletes outside the work, root and system changes, publishing and production', () => {
-    for (const text of [
-      'cat ~/.ssh/id_ed25519', 'cat $HOME/.aws/credentials', 'cat ~/.kube/config', 'cat .env', 'security find-generic-password -s x -w', 'printenv', 'env',
-      'git push --force origin main', 'git push -f origin stage', 'git push origin --delete feat', 'git push origin :feat', 'git reset --hard HEAD~3', 'git clean -fdx', 'git branch -D old', 'git tag -d v1',
-      'gh repo delete a/b', 'gh release delete v1', 'gh api -X DELETE repos/a/b/git/refs/heads/x',
-      'rm -rf /tmp/other', 'rm -rf ~/projects', 'rm -rf ../sibling', 'sudo ls', 'launchctl unload x', 'crontab -e', 'chown -R me .',
-      'npm publish', 'docker push registry.example.com/app:1', 'twine upload dist/*',
-      'kubectl apply -f x.yaml --context prod-cluster', 'kubectl delete pod api -n production', 'helm upgrade api ./chart -n prod', 'terraform apply -var env=prod',
-    ]) {
-      expect(command(text), text).not.toBeNull();
-    }
-  });
-
-  it('always asks for writes to the home directory or system paths, and full disk access', () => {
-    expect(alwaysAskLocal({ kind: 'file', command: null, cwd: null, reason: null, detail: '/Users/example' })).not.toBeNull();
-    expect(alwaysAskLocal({ kind: 'file', command: null, cwd: null, reason: null, detail: '/etc' })).not.toBeNull();
-    expect(alwaysAskLocal({ kind: 'file', command: null, cwd: null, reason: null, detail: '/Users/example/.ssh' })).not.toBeNull();
-    expect(alwaysAskLocal({ kind: 'file', command: null, cwd: null, reason: null, detail: '/work/app/build' })).toBeNull();
-    expect(alwaysAskLocal({ kind: 'permissions', command: null, cwd: null, reason: null, detail: '{"fileSystem":{"fullDiskAccess":true}}' })).not.toBeNull();
-    expect(alwaysAskLocal({ kind: 'permissions', command: null, cwd: null, reason: null, detail: '{"network":{"enabled":true}}' })).toBeNull();
-    expect(alwaysAskLocal({ kind: 'command', command: null, cwd: null, reason: null, detail: null })).not.toBeNull();
-  });
-});

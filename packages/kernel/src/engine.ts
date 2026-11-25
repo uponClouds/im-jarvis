@@ -29,7 +29,7 @@ import { describeOwnerDecision, describeTrigger, isUpgrade, localClock, minutesO
 import type { RuleMode, RuleTrigger } from './rules.ts';
 import type { HttpProbe, WaitSpec } from './waits.ts';
 import type { ConversationDirectory } from './conversations.ts';
-import { alwaysAskLocal, assessReply, decideReply, looksLikeCredential, sanitizeDraft } from './policy.ts';
+import { assessReply, decideReply, looksLikeCredential, sanitizeDraft } from './policy.ts';
 import { KeyedRunner } from './queue.ts';
 import { redact } from './redact.ts';
 import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, FollowUpRecord, ReadPayload, ReplyPayload, Store, TaskRecord, TicketRecord } from './store.ts';
@@ -53,7 +53,6 @@ import type {
   RouteDecision,
   TicketContext,
   Worker,
-  WorkerApprovalRequest,
   LocalActionCheck,
   CapabilitySession,
   LocalActionVerdict,
@@ -115,10 +114,10 @@ export interface EngineConfig {
    */
   fullEnvironment?: boolean;
   /**
-   * R4 as amended at the owner's request: the brain may approve local actions
-   * it judges harmless (a colleague's full-environment run, Codex's requests
-   * beyond its sandbox), except those `alwaysAskLocal` keeps for the owner.
-   * Off by default.
+   * R4 as amended at the owner's request: the brain may let a colleague's
+   * delegation run in the owner's full environment when it judges that
+   * harmless; otherwise the owner decides on a card. Off by default. (Commands
+   * inside a run are the assistant's own reviewer's, 2026-11-25.)
    */
   autoLocal?: boolean | readonly string[];
   /**
@@ -131,9 +130,7 @@ export interface EngineConfig {
   workerDailyLimits?: Readonly<Record<string, number>>;
   /** The worker that starts fresh work when the owner named none and no session fits (default codex). */
   defaultWorker?: string;
-  /** Brain approvals per day (per assistant when a map) before everything goes back to the owner (default 50). */
-  autoLocalDailyLimit?: number | Readonly<Record<string, number>>;
-  /** How long a worker's approval request waits for the owner before it counts as refused (default 10 min). */
+  /** How long an owner choice on a worker run (full environment) waits before it counts as no (default 10 min). */
   workerApprovalTimeoutMs?: number;
   /** How often each open condition wait is checked (default 2 min). */
   probeIntervalMs?: number;
@@ -144,8 +141,6 @@ export interface EngineConfig {
   concurrency: number;
   /** Talking to bots: after `maxReplies` sends within `windowMs`, stop for `pauseMs`. */
   loopBreaker: LoopBreaker;
-  /** Capabilities granted to each worker, by worker name. */
-  workerGrants: Readonly<Record<string, readonly string[]>>;
   /** Repositories workers may snapshot (canonical owner/repo). */
   repos: readonly string[];
   maxDelegations: number;
@@ -330,7 +325,6 @@ export function officialLoginPage(url: string): boolean {
     return false;
   }
 }
-const autoLocalCountKey = 'worker.auto_local_count';
 
 /** A topic proposal waiting for the owner, stored by its card message ID. */
 interface TopicProposal {
@@ -2410,13 +2404,8 @@ export class Engine {
 
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, this.#abort.signal, AbortSignal.timeout(workerTimeoutMs(config, worker.name, decision.mode))]);
-    const capabilities = this.#d.hub.session(
-      { taskId: task.id, conversationId: task.conversationId, caller: 'worker', signal },
-      config.workerGrants[worker.name] ?? [],
-    );
+    // Workers run with their own setup (their MCP servers, tools, reviewer): no hub session (the hub is the brain's).
     // Registered before the run starts: a run that fails before its first await must still be removed.
-    // What ran on the brain's word while acting, for the owner's after-the-fact card.
-    const brainApproved: string[] = [];
     let acted = false;
     let outcome = '';
     const entry = { controller, done: Promise.resolve() };
@@ -2428,7 +2417,7 @@ export class Engine {
         let environment: 'sandbox' | 'full' = 'sandbox';
         let byBrain = false;
         acted = decision.mode === 'act';
-        const check = { brief: decision.brief, repo, signal };
+        const check = { brief: decision.brief, repo, mode: decision.mode, ownerTask: ownerTrusted, continuesSession: session !== null, signal };
         // Continuing an owner session is the owner's environment by nature; otherwise only when full environments are on.
         // Claude has no sandbox: it runs in the owner's environment by nature, like a continued session.
         const sandboxable = worker.name === 'codex';
@@ -2442,7 +2431,7 @@ export class Engine {
         if (fullAllowed && ownerTrusted) environment = 'full';
         else if (fullAllowed && wantsFull) {
           const why = { reason: '' };
-          byBrain = await this.#judgeLocal(task, { ...check, kind: 'environment', command: null, cwd: null, reason: null, detail: null }, worker.name, why);
+          byBrain = await this.#judgeLocal(task, { ...check, kind: 'environment' }, worker.name, why);
           // What "no" really means for this assistant, so the card can say it (mirrors the sandbox branch below).
           const otherwise: FullEnvironmentRunner['otherwise'] = sandboxable ? (session === null ? 'sandbox' : 'sandbox_fresh')
             : chosen === null && workers.some((candidate) => candidate.name === 'codex') ? 'codex_fresh' : 'stop';
@@ -2468,17 +2457,9 @@ export class Engine {
           }
         }
         store.audit('worker.environment', task.id, { worker: runner.name, environment, ...(byBrain ? { via: 'brain' } : {}) }, this.#d.now());
-        const approve = async (request: WorkerApprovalRequest) => {
-          // The brain approves what it judges low-risk; the owner's floor always goes to the owner.
-          if (alwaysAskLocal(request) === null && await this.#judgeLocal(task, { ...check, ...request }, runner.name)) {
-            store.audit('worker.approval', task.id, { kind: request.kind, approved: true, via: 'brain' }, this.#d.now());
-            brainApproved.push(request.command ?? request.detail ?? request.kind);
-            return true;
-          }
-          return await this.#askWorkerApproval(task, label, request, signal, runner.name);
-        };
+        // Its commands beyond its own sandbox are for the assistant's own automatic reviewer (owner's amendment, 2026-11-25).
         const result = await runner.run({
-          taskId: task.id, ticketId: workKey, mode: decision.mode, brief: decision.brief, repo, ownerTrusted, environment, capabilities, signal, approve,
+          taskId: task.id, ticketId: workKey, mode: decision.mode, brief: decision.brief, repo, ownerTrusted, environment, signal,
           ...(session === null ? {} : { session: { id: session.id, cwd: session.cwd } }),
         });
         const report = [...result.report].slice(0, 8_000).join('');
@@ -2520,36 +2501,11 @@ export class Engine {
           await this.#notify(`已代你执行 · ${conversation.name}`, [
             { label: `${label.requester} 的请求`, text: label.requestPreview },
             { label: '要做的事', text: decision.brief },
-            ...(brainApproved.length === 0 ? [] : [{ label: 'Jarvis 判断后放行', text: brainApproved.slice(0, 10).map((step) => (looksLikeCredential(step) ? '[疑似凭据，已隐藏]' : step)).join('\n') }]),
             { label: '结果', text: [...outcome].slice(0, 600).join('') },
           ], outcome.startsWith('没有办成') ? 'warning' : 'neutral');
         }
       }
     })();
-  }
-
-  /**
-   * A worker wants to go beyond its sandbox (a command, a write, network): the
-   * owner decides on a card, as in the Codex desktop app. No answer within the
-   * timeout, a stop or a failed card all count as refused.
-   */
-  async #askWorkerApproval(task: TaskRecord, label: ConversationLabel, request: WorkerApprovalRequest, signal: AbortSignal, workerName: string): Promise<boolean> {
-    const name = workerTitle(workerName);
-    const titles: Record<WorkerApprovalRequest['kind'], string> = { command: '执行命令', file: '写入文件', permissions: '更多权限' };
-    return await this.#ownerChoice(task, `worker.approval`, request.kind, {
-      title: `${name} 想要${titles[request.kind]} · ${label.name}`,
-      sections: [
-        { label: `${label.requester} 的请求`, text: label.requestPreview },
-        ...(request.command === null ? [] : [{ label: '命令', text: request.command }]),
-        ...(request.cwd === null ? [] : [{ label: '目录', text: request.cwd }]),
-        ...(request.reason === null ? [] : [{ label: '原因', text: request.reason }]),
-        ...(request.detail === null ? [] : [{ label: request.kind === 'file' ? '要写入的范围' : '申请的权限', text: request.detail }]),
-      ],
-      yes: '允许',
-      no: '拒绝',
-      note: `命令和原因是 ${name} 自己写的，请看清再允许。`,
-      answered: { yes: '已允许', no: '已拒绝' },
-    }, signal);
   }
 
   /**
@@ -2566,20 +2522,9 @@ export class Engine {
   }
 
   async #judgeLocal(task: TaskRecord, check: Omit<LocalActionCheck, 'signal'> & { signal: AbortSignal }, workerName = 'codex', why?: { reason: string }): Promise<boolean> {
-    const { store, config, brain } = this.#d;
+    const { store, brain } = this.#d;
     const judge = brain.judgeLocal;
     if (!this.#judges(workerName) || judge === undefined) return false;
-    const now = this.#d.now();
-    const day = new Date(now).toISOString().slice(0, 10);
-    const countKey = workerName === 'codex' ? autoLocalCountKey : `${autoLocalCountKey}.${workerName}`;
-    const [countedDay, countedRaw] = (store.getSetting(countKey) ?? '').split(':');
-    const count = countedDay === day ? Number(countedRaw ?? '0') : 0;
-    const limits = config.autoLocalDailyLimit;
-    const limit = typeof limits === 'number' ? limits : limits?.[workerName] ?? 50;
-    if (count >= limit) {
-      store.audit('worker.judge_limit', task.id, { kind: check.kind }, now);
-      return false;
-    }
     let verdict: LocalActionVerdict;
     try {
       verdict = await judge(check);
@@ -2588,12 +2533,12 @@ export class Engine {
       return false;
     }
     const safe = verdict.safe === true;
-    if (why !== undefined) why.reason = [...String(verdict.reason ?? '')].slice(0, 300).join('');
-    store.audit('worker.judged', task.id, { kind: check.kind, safe }, this.#d.now());
-    if (safe) {
-      store.setSetting(countKey, `${day}:${count + 1}`);
-      store.setSetting(`${autoLocalKey}${task.id}`, '1');
-    }
+    // The reason is the brain's own words: kept short, any line that looks like a credential hidden.
+    const reason = [...String(verdict.reason ?? '')].slice(0, 300).join('').split('\n')
+      .map((line) => (looksLikeCredential(line) ? '[疑似凭据，已隐藏]' : line)).join('\n');
+    if (why !== undefined) why.reason = reason;
+    store.audit('worker.judged', task.id, { kind: check.kind, safe, reason }, this.#d.now());
+    if (safe) store.setSetting(`${autoLocalKey}${task.id}`, '1');
     return safe;
   }
 
@@ -2722,7 +2667,7 @@ export class Engine {
           { label: '要做的事', text: brief },
           ...(repo === null ? [] : [{ label: '代码', text: repo }]),
           ...riskSection,
-          { text: '同意后，助手在你的电脑上、用你的登录去办这件事；其中每一步对外操作（推送、发版、调用接口等）都会再发卡片给你确认，大脑不能代批。' },
+          { text: '同意后，助手在你的电脑上、用你自己的配置和登录去办这件事；运行中的每一步由它自带的自动审查决定，Jarvis 不再逐条问你。' },
         ],
         yes: '同意执行',
         no: '不执行',
@@ -2747,7 +2692,7 @@ export class Engine {
         { label: '委派说明', text: brief },
         ...(repo === null ? [] : [{ label: '代码', text: repo }]),
         ...riskSection,
-        { text: `用完整环境：${who}在你的电脑上运行，用你的本机仓库、工具与登录；越界操作仍会逐次问你。\n${no.text}` },
+        { text: `用完整环境：${who}在你的电脑上运行，用你的本机仓库、工具与登录；越界操作由它自带的自动审查决定。\n${no.text}` },
       ],
       yes: '用完整环境',
       no: no.label,

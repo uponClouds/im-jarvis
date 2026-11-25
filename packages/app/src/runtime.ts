@@ -6,7 +6,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { resolveModel, PiBrain } from '@im-jarvis/brain';
 import { LarkChannel, LarkCli } from '@im-jarvis/channel-lark';
 import type { LarkChannelSettings } from '@im-jarvis/channel-lark';
-import { Hub, HubMcpServer, mcpBridgePath } from '@im-jarvis/hub';
+import { Hub } from '@im-jarvis/hub';
 import { eraseCapability, Engine, jarvisStatusCapability, toolCapabilities } from '@im-jarvis/kernel';
 import type { Brain, Capability, Channel, ConfigEditor, EngineConfig, LearnedPlaybook, Logger, ProposedChange, Store, ToolDeps, UpdatableTool, Worker } from '@im-jarvis/kernel';
 import {
@@ -88,7 +88,6 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     ownerGrant: ownerGrant(config),
     concurrency: 2,
     loopBreaker: { maxReplies: 4, windowMs: 10 * 60_000, pauseMs: 30 * 60_000 },
-    workerGrants: { codex: config.github.repos.length > 0 ? githubReadCapabilities : [], claude: config.github.repos.length > 0 ? githubReadCapabilities : [] },
     defaultWorker: config.defaultWorker,
     workerDailyLimits: { ...(config.codex.dailyLimit === null ? {} : { codex: config.codex.dailyLimit }), ...(config.claude.enabled ? { claude: config.claude.dailyLimit } : {}) },
     repos: config.github.repos,
@@ -96,7 +95,6 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     ...(config.codex.enabled && config.codex.fullEnvironment ? { fullEnvironment: true } : {}),
     // Per assistant: the brain approves harmless local actions only where the owner switched it on.
     autoLocal: [...(config.codex.enabled && config.codex.autoApprove ? ['codex'] : []), ...(config.claude.enabled && config.claude.autoApprove ? ['claude'] : [])],
-    autoLocalDailyLimit: { codex: config.codex.autoApproveDailyLimit, claude: config.claude.autoApproveDailyLimit },
     probeIntervalMs: config.probes.intervalMs,
     probeUrls: config.probes.httpUrls,
     maxDelegations: 2,
@@ -269,20 +267,17 @@ export function createLarkChannel(config: JarvisConfig, store: Store, log: Logge
   });
 }
 
-/** The Codex worker, sandboxed; needs a running hub MCP server. */
-/** Claude Code continuing the owner's own sessions; its login is the CLI's own (never read here). */
-export function createClaudeWorker(config: JarvisConfig, hub: { port: number; server: HubMcpServer }, workdirRoot?: string): ClaudeWorker {
+/** Claude Code with the owner's own setup (settings, MCP servers, plugins, login: the CLI's own, never read here). */
+export function createClaudeWorker(config: JarvisConfig, workdirRoot?: string): ClaudeWorker {
   const binary = findExecutable(config.claude.binary, { ...process.env, PATH: `${process.env.PATH ?? ''}:${join(process.env.HOME ?? homedir(), '.local', 'bin')}` });
   if (binary === null) throw new Error(`找不到 claude（${config.claude.binary}）`);
   return new ClaudeWorker({
     claudeBinary: binary,
-    bridgeScript: mcpBridgePath,
     projectsDir: config.workContext.projectsDir,
     timeoutMs: config.claude.timeoutMs,
-    hub: { port: hub.port, register: (session) => hub.server.register(session) },
     ...(config.claude.model === null ? {} : { model: config.claude.model }),
     ...(config.claude.reasoningEffort === null ? {} : { reasoningEffort: config.claude.reasoningEffort }),
-    // Jarvis loads none of the owner's settings, so the owner's chosen model is read here (that key only).
+    // The owner's chosen model, read here too (that key only), so a fork keeps it even where the CLI's default differs.
     localModel: () => {
       try {
         const settings = JSON.parse(readFileSync(join(process.env.HOME ?? homedir(), '.claude', 'settings.json'), 'utf8')) as { model?: unknown };
@@ -302,7 +297,8 @@ export function createClaudeWorker(config: JarvisConfig, hub: { port: number; se
   });
 }
 
-export function createCodexWorker(config: JarvisConfig, hub: { port: number; server: HubMcpServer }, log: Logger, store: Store, workdirRoot?: string): CodexWorker {
+/** The Codex worker: sandboxed, or with the owner's own Codex setup in the full environment. */
+export function createCodexWorker(config: JarvisConfig, log: Logger, store: Store, workdirRoot?: string): CodexWorker {
   const binary = findExecutable(config.codex.binary);
   if (binary === null) throw new Error(`找不到 codex（${config.codex.binary}）`);
   const home = process.env.HOME ?? homedir();
@@ -324,8 +320,6 @@ export function createCodexWorker(config: JarvisConfig, hub: { port: number; ser
     egressHosts: config.codex.egressHosts ?? [...codexEgressHosts],
     allowFakeIp: config.codex.allowFakeIp,
     ownerHome: home,
-    hub: { port: hub.port, register: (session) => hub.server.register(session) },
-    bridgeScript: mcpBridgePath,
     probeScript: probeWorkerPath,
     snapshot: async (repo, dir, signal) => await snapshotRepo({ gh, repos, repo, dir, signal }),
     // Only for tasks the owner gives in the bot chat; empty unless configured.
@@ -381,14 +375,10 @@ export async function runJarvis(input: {
   const holder = `${process.pid}-${randomUUID()}`;
   const ttl = input.leaseTtlMs ?? 30_000;
   if (!store.acquireLease(holder, Date.now(), ttl)) throw new Error('另一个 Jarvis 实例正在运行');
-  let hubServer: HubMcpServer | null = null;
+  // Workers run with their own setup; the hub is the brain's (owner's decision, 2026-11-25).
   const workers: Worker[] = [];
-  if (input.config.codex.enabled || input.config.claude.enabled) {
-    hubServer = new HubMcpServer();
-    const port = await hubServer.start();
-    if (input.config.codex.enabled) workers.push(createCodexWorker(input.config, { port, server: hubServer }, log, store, input.workdirRoot));
-    if (input.config.claude.enabled) workers.push(createClaudeWorker(input.config, { port, server: hubServer }, input.workdirRoot));
-  }
+  if (input.config.codex.enabled) workers.push(createCodexWorker(input.config, log, store, input.workdirRoot));
+  if (input.config.claude.enabled) workers.push(createClaudeWorker(input.config, input.workdirRoot));
   // Topic seeds from config: added once, never overwriting a topic the owner already confirmed.
   for (const seed of input.config.topics) {
     if (store.topicByName(seed.name) === null) store.upsertTopic({ id: randomUUID(), ...seed }, Date.now());
@@ -455,7 +445,6 @@ export async function runJarvis(input: {
   } finally {
     clearInterval(timer);
     signal.removeEventListener('abort', stop);
-    await hubServer?.stop();
     store.releaseLease(holder);
     log.info('jarvis.stopped');
   }

@@ -244,16 +244,6 @@ export interface FollowAction {
 
 export type WorkerMode = 'investigate' | 'fix' | 'act';
 
-/** Something a worker asks to do beyond its sandbox (Codex's own words: untrusted, shown to the owner only). */
-export interface WorkerApprovalRequest {
-  kind: 'command' | 'file' | 'permissions';
-  command: string | null;
-  cwd: string | null;
-  reason: string | null;
-  /** For file writes the extra root asked for; for permissions the requested profile as JSON. */
-  detail: string | null;
-}
-
 export interface WorkerTask {
   taskId: string;
   mode: WorkerMode;
@@ -269,9 +259,10 @@ export interface WorkerTask {
   /** The ticket this run is part of; a worker may keep a workdir per ticket and pick it up again. */
   ticketId?: string | null;
   /**
-   * `full`: run in the owner's own environment (R5 exception: the owner gave or
-   * approved this run); anything beyond the worker's own sandbox goes to `approve`.
-   * Absent or `sandbox`: the isolated sandbox.
+   * `full`: run in the owner's own environment with the assistant's own setup
+   * (R5 exception: the owner gave or approved this run); what it may do beyond
+   * its own sandbox is for its own automatic reviewer. Absent or `sandbox`: the
+   * isolated sandbox.
    */
   environment?: 'sandbox' | 'full';
   /**
@@ -280,9 +271,6 @@ export interface WorkerTask {
    * Resolved and checked by the kernel; only honoured in the full environment.
    */
   session?: { id: string; cwd: string | null } | null;
-  /** Asks the owner (a card) whether the worker may go beyond its sandbox; false on refusal or timeout. */
-  approve?: (request: WorkerApprovalRequest) => Promise<boolean>;
-  capabilities: CapabilitySession;
   signal: AbortSignal;
 }
 
@@ -546,13 +534,16 @@ export interface RouteDecision {
  * requests to go beyond its sandbox. Everything here is untrusted.
  */
 export interface LocalActionCheck {
-  kind: 'environment' | WorkerApprovalRequest['kind'];
+  /** Whether a colleague's delegation may run in the owner's full environment. */
+  kind: 'environment';
   brief: string;
   repo: string | null;
-  command: string | null;
-  cwd: string | null;
-  reason: string | null;
-  detail: string | null;
+  /** investigate: read-only; fix: changes in its own worktree; act: does things as the owner. */
+  mode: WorkerMode;
+  /** The owner gave this task (private chat with the bot); false: a colleague's message led to it. */
+  ownerTask: boolean;
+  /** It continues one of the owner's own sessions. */
+  continuesSession: boolean;
   signal: AbortSignal;
 }
 

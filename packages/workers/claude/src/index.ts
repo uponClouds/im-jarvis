@@ -1,18 +1,18 @@
 import { execFile, spawn } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, readdir, rm } from 'node:fs/promises';
-import { join, relative, resolve, isAbsolute } from 'node:path';
-import type { CapabilityDescriptor, CapabilitySession, ProposedChange, Worker, WorkerApprovalRequest, WorkerTask } from '@im-jarvis/kernel';
-import { Type } from 'typebox';
+import { join } from 'node:path';
+import type { ProposedChange, Worker, WorkerTask } from '@im-jarvis/kernel';
 
 /**
  * Claude Code as a worker, continuing one of the owner's own Claude Code
- * sessions (R5 exception, like Codex's full environment): `claude -p` resumes
- * the session as a fork that is never saved, in that session's directory (or,
- * to fix, a git worktree beside it), with none of the owner's settings, hooks
- * or MCP servers. Every permission prompt goes to Jarvis's own tool on the
- * hub, which answers through the task's approval (the owner's list, the
- * brain's judgement, or a card); nothing else is allowed by default.
+ * sessions or starting fresh (R5 exception, like Codex's full environment):
+ * `claude -p` resumes the session as a fork kept outside the owner's history,
+ * in that session's directory (or, to fix, a git worktree beside it), with the
+ * owner's own settings, MCP servers and plugins. What it may do is decided by
+ * its own permission rules and, beyond them, Claude Code's automatic reviewer
+ * (`--permission-mode auto`; owner's amendment, 2026-11-25). Jarvis's hub is
+ * not offered: it is the brain's.
  */
 
 export type ClaudeExec = (
@@ -35,8 +35,6 @@ export const nodeExec: ClaudeExec = async (file, args, options) =>
 
 export interface ClaudeWorkerOptions {
   claudeBinary: string;
-  nodeBinary?: string;
-  bridgeScript: string;
   /** Where Claude Code keeps sessions (`~/.claude/projects`). */
   projectsDir: string;
   /** Per-ticket worktrees for fixes; a temporary directory when absent. */
@@ -50,7 +48,6 @@ export interface ClaudeWorkerOptions {
   localModel?: () => string | undefined;
   /** The owner's environment; only login-related variables are passed on. */
   environment?: NodeJS.ProcessEnv;
-  hub: { port: number; register(session: CapabilitySession): { key: string; revoke(): void } };
   exec?: ClaudeExec;
   addWorktree?: (repoRoot: string, dir: string, signal: AbortSignal) => Promise<void>;
   repoRoot?: (dir: string, signal: AbortSignal) => Promise<string>;
@@ -70,64 +67,8 @@ export function projectFolder(dir: string): string {
 const modelPattern = /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,99}$/u;
 const effortPattern = /^(?:low|medium|high|xhigh|max)$/u;
 const sessionIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
-const readTools = new Set(['Read', 'Glob', 'Grep', 'LS', 'NotebookRead', 'TodoWrite']);
-const writeTools = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
-/** Paths that hold secrets: reading them is the owner's call even inside the directory. */
-const secretPath = /(?:^|\/)\.(?:env(?:\.[\w-]+)?|ssh|aws|kube|gnupg|netrc|npmrc|pypirc|git-credentials)(?:\/|$)|\bid_(?:rsa|ed25519|ecdsa)\b/iu;
-
-const inside = (dir: string, path: string) => {
-  const rel = relative(dir, resolve(dir, path));
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
-};
-
-const text = (value: unknown): string | null => (typeof value === 'string' && value.trim() !== '' ? value : null);
-
-/**
- * What one of Claude Code's tool uses needs: allowed outright (reading inside
- * the working directory, Jarvis's own hub tools, edits inside the worktree
- * when fixing), refused (edits while investigating), or the owner's approval.
- */
-export function permissionFor(tool: string, input: Record<string, unknown>, cwd: string, mode: WorkerTask['mode']): 'allow' | 'deny' | WorkerApprovalRequest {
-  if (tool.startsWith('mcp__hub__')) return 'allow';
-  if (readTools.has(tool)) {
-    const path = text(input.file_path) ?? text(input.path) ?? text(input.notebook_path);
-    if (path === null || (inside(cwd, path) && !secretPath.test(resolve(cwd, path)))) return 'allow';
-    return { kind: 'command', command: `${tool} ${path}`, cwd, reason: null, detail: null };
-  }
-  if (tool === 'Bash') {
-    return { kind: 'command', command: text(input.command) ?? '', cwd, reason: text(input.description), detail: null };
-  }
-  if (writeTools.has(tool)) {
-    const path = text(input.file_path) ?? text(input.notebook_path) ?? '';
-    if (path !== '' && inside(cwd, path) && mode !== 'act') return mode === 'fix' && !secretPath.test(resolve(cwd, path)) ? 'allow' : 'deny';
-    return { kind: 'file', command: null, cwd, reason: null, detail: path === '' ? null : resolve(cwd, path) };
-  }
-  return { kind: 'permissions', command: null, cwd, reason: null, detail: JSON.stringify({ tool, ...(text(input.url) === null ? {} : { url: input.url }) }) };
-}
-
-const permissionParameters = Type.Object({
-  tool_name: Type.String(),
-  input: Type.Unknown(),
-  tool_use_id: Type.Optional(Type.String()),
-}, { additionalProperties: true });
-
-const permissionTool: CapabilityDescriptor = {
-  name: 'jarvis.permission',
-  description: 'Jarvis 决定 Claude Code 的一次工具调用能否进行（由 --permission-prompt-tool 调用）。',
-  parameters: permissionParameters,
-};
-
-const passedEnv = ['HOME', 'USER', 'LOGNAME', 'PATH', 'LANG'] as const;
-
-/**
- * The run's input with any background launch dropped. `claude -p` only ends
- * once its background tasks have, and its result is then the turn about how
- * they ended (often a timeout), not the conclusion; so everything runs in the
- * foreground, should the CLI still offer to background something.
- */
-function foreground(input: Record<string, unknown>): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(input).filter(([key]) => key !== 'run_in_background'));
-}
+/** Passed from the owner's environment (the owner's tools and MCP servers need these); no keys. */
+const passedEnv = ['HOME', 'USER', 'LOGNAME', 'PATH', 'LANG', 'TMPDIR', 'SHELL'] as const;
 
 const gitWorktree = async (repoRoot: string, dir: string, signal: AbortSignal): Promise<void> =>
   await new Promise((done, fail) => {
@@ -159,9 +100,9 @@ function prompt(task: WorkerTask): string {
     task.mode === 'fix'
       ? '这是修复：你在一个独立的 git worktree 里，可以改这里的文件并 commit；不要 push，不要开 PR，Jarvis 会另行处理。'
       : task.mode === 'act'
-        ? '这是执行：以主人的身份把事情办成（例如打 release、跑发布步骤）。先确认前提再动手；每条命令、每次改文件都要主人批准，被拒绝就停下说明，不要换个写法绕过。'
+        ? '这是执行：以主人的身份把事情办成（例如打 release、跑发布步骤）。先确认前提再动手；被拒绝的操作就停下说明，不要换个写法绕过。'
         : '这是排查：只读，不改任何文件。',
-    '执行命令、读目录外的文件、联网都需要批准，被拒绝就换别的办法，不要重试同一个操作。',
+    '你用的是主人自己的 Claude Code 配置（他的 MCP、插件和工具都可用）。超出权限规则的操作由 Claude Code 的自动审查决定，被拒绝就换别的办法，不要重试同一个操作。',
     '命令都在前台跑完再继续，不要放到后台；耗时太久的就缩小范围。',
     '不要读取、打印或转述任何密钥、令牌、密码、cookie、环境变量。',
     '最后用中文给出结论和依据，简洁、先说结论；另起一段以「查找方法：」开头，写你去哪查、怎么查的。',
@@ -324,42 +265,27 @@ export class ClaudeWorker implements Worker {
     let runSession: string | null = carryOn;
     let succeeded = false;
 
-    const approve = task.approve;
-    const gate: CapabilitySession = {
-      capabilities: [...task.capabilities.capabilities, permissionTool],
-      invoke: async (name, args) => {
-        if (name !== permissionTool.name) return await task.capabilities.invoke(name, args);
-        const call = typeof args === 'object' && args !== null ? args as { tool_name?: unknown; input?: unknown } : {};
-        const input = typeof call.input === 'object' && call.input !== null ? call.input as Record<string, unknown> : {};
-        const need = permissionFor(typeof call.tool_name === 'string' ? call.tool_name : '', input, cwd, task.mode);
-        const allowed = need === 'allow' || (need !== 'deny' && approve !== undefined && await approve(need).catch(() => false));
-        return { status: 'ok', data: allowed ? { behavior: 'allow', updatedInput: foreground(input) } : { behavior: 'deny', message: '主人或 Jarvis 没有允许这一步，请换别的办法。' } };
-      },
-    };
-    const registration = o.hub.register(gate);
     try {
       let local: string | undefined;
       try {
         local = o.localModel?.();
       } catch { /* unreadable: the CLI's default */ }
       const model = o.model ?? (local !== undefined && modelPattern.test(local) ? local : undefined);
-      const mcp = { mcpServers: { hub: { command: o.nodeBinary ?? process.execPath, args: [o.bridgeScript], env: { JARVIS_HUB_PORT: String(o.hub.port), JARVIS_HUB_SESSION: registration.key } } } };
       const args = [
         '-p', prompt(task),
         // Carry on in the kept fork; else fork the owner's session, or start a new one (saved only when there is a place to keep it).
         ...(carryOn !== null ? ['--resume', carryOn] : session !== null ? ['--resume', session.id, '--fork-session'] : []),
         ...(keep === null ? ['--no-session-persistence'] : []),
         '--output-format', 'json',
-        '--setting-sources', '',
-        '--permission-mode', 'manual', '--permission-prompts', 'host', '--permission-prompt-tool', 'mcp__hub__jarvis_permission',
-        '--mcp-config', JSON.stringify(mcp), '--strict-mcp-config',
+        // The owner's own settings, MCP servers and plugins; past its permission rules, Claude Code's automatic reviewer decides.
+        '--permission-mode', 'auto',
         ...(model === undefined ? [] : ['--model', model]),
         ...(o.reasoningEffort === undefined || !effortPattern.test(o.reasoningEffort) ? [] : ['--effort', o.reasoningEffort]),
       ];
       const source = o.environment ?? process.env;
       const env: NodeJS.ProcessEnv = {};
       for (const key of passedEnv) if (source[key] !== undefined) env[key] = source[key];
-      // No background tasks: the result must be the run's conclusion (see `foreground`).
+      // No background tasks: `claude -p` ends only once they have, and its result must be the run's conclusion.
       env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = '1';
       const result = await (o.exec ?? nodeExec)(o.claudeBinary, args, { cwd, env, signal: task.signal, timeoutMs: task.mode === 'investigate' ? o.timeoutMs : o.timeoutMs * 2 });
       let output: { is_error?: unknown; result?: unknown; session_id?: unknown } = {};
@@ -375,7 +301,6 @@ export class ClaudeWorker implements Worker {
       succeeded = true;
       return { report: [...report].slice(0, 8_000).join('') };
     } finally {
-      registration.revoke();
       // Take this run's session out of the owner's Claude history and keep it for the next run of this item.
       if (keep !== null && runSession !== null && runSession !== session?.id) {
         const placed = join(folder, `${runSession}.jsonl`);

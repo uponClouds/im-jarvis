@@ -146,7 +146,6 @@ function engineConfig(dataset: ReplayDataset, conversation: WatchedConversation)
     brainGrant: [],
     concurrency: 1,
     loopBreaker: { maxReplies: 4, windowMs: 600_000, pauseMs: 1_800_000 },
-    workerGrants: {},
     repos: [],
     maxDelegations: 2,
     workerTimeoutMs: 60_000,

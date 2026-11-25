@@ -144,32 +144,25 @@ function turnErrorDetail(turn: JsonObject): string | null {
   return [...parts.join(' · ')].slice(0, 300).join('');
 }
 
-/** What Codex asks to do beyond its sandbox; the command and reason are Codex's own words (untrusted). */
-export interface CodexApprovalRequest {
-  kind: 'command' | 'file' | 'permissions';
-  command: string | null;
-  cwd: string | null;
-  reason: string | null;
-  /** For file writes the extra root asked for; for permissions the requested profile as JSON. */
-  detail: string | null;
-}
-
 export interface AppServerContract {
-  gatewayServer: string;
-  enabledTools: readonly string[];
+  /** An MCP server whose calls are expected (none in Jarvis's runs: the hub is the brain's). */
+  gatewayServer?: string;
+  enabledTools?: readonly string[];
   sandbox: 'read-only' | 'workspace-write';
   /**
    * False for a full-environment run: calls to the owner's own MCP servers and
    * item types this client does not know are recorded instead of failing the run.
    */
   strict?: boolean;
-  /** Decides Codex's approval requests (the owner, through a card); without it every request is declined. */
-  approve?: (request: CodexApprovalRequest) => Promise<boolean>;
   /** `on-request` lets Codex ask (full environment); `never` (default) keeps it inside its sandbox. */
   approvalPolicy?: 'never' | 'on-request';
+  /**
+   * Who answers what Codex asks: `auto_review`, Codex's own automatic review
+   * (full environment, owner's amendment 2026-11-25); `user` (default), the
+   * client, which declines everything.
+   */
+  approvalsReviewer?: 'user' | 'auto_review';
 }
-
-const text = (value: unknown, max: number): string | null => (typeof value === 'string' && value.length > 0 ? [...value].slice(0, max).join('') : null);
 
 export class AppServerProtocolClient {
   private nextRequestId = 1;
@@ -186,7 +179,7 @@ export class AppServerProtocolClient {
   constructor(connection: AppServerConnection, contract: AppServerContract) {
     this.connection = connection;
     this.contract = contract;
-    this.enabledTools = new Set(contract.enabledTools);
+    this.enabledTools = new Set(contract.enabledTools ?? []);
     connection.onMessage((message) => this.handleMessage(message));
     connection.onClose((error) => this.failAll(error));
   }
@@ -215,7 +208,7 @@ export class AppServerProtocolClient {
       'thread/start',
       {
         approvalPolicy: this.contract.approvalPolicy ?? 'never',
-        approvalsReviewer: 'user',
+        approvalsReviewer: this.contract.approvalsReviewer ?? 'user',
         cwd,
         ephemeral: true,
         sandbox: this.contract.sandbox,
@@ -238,7 +231,7 @@ export class AppServerProtocolClient {
       'thread/fork',
       {
         approvalPolicy: this.contract.approvalPolicy ?? 'never',
-        approvalsReviewer: 'user',
+        approvalsReviewer: this.contract.approvalsReviewer ?? 'user',
         cwd,
         ephemeral: true,
         sandbox: this.contract.sandbox,
@@ -261,7 +254,7 @@ export class AppServerProtocolClient {
       'thread/resume',
       {
         approvalPolicy: this.contract.approvalPolicy ?? 'never',
-        approvalsReviewer: 'user',
+        approvalsReviewer: this.contract.approvalsReviewer ?? 'user',
         cwd,
         sandbox: this.contract.sandbox,
         threadId,
@@ -377,7 +370,7 @@ export class AppServerProtocolClient {
     const id = responseId(value.id);
     const method = typeof value.method === 'string' ? value.method : undefined;
     if (id !== undefined && method !== undefined) {
-      this.handleServerRequest(id, method, isObject(value.params) ? value.params : {});
+      this.handleServerRequest(id, method);
       return;
     }
     if (id !== undefined) {
@@ -410,23 +403,8 @@ export class AppServerProtocolClient {
     }
   }
 
-  private handleServerRequest(id: RequestId, method: string, params: JsonObject): void {
-    const approve = this.contract.approve;
-    if (approve !== undefined && (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval' || method === 'item/permissions/requestApproval')) {
-      const request: CodexApprovalRequest = method === 'item/commandExecution/requestApproval'
-        ? { kind: 'command', command: text(params.command, 2_000), cwd: text(params.cwd, 500), reason: text(params.reason, 500), detail: null }
-        : method === 'item/fileChange/requestApproval'
-          ? { kind: 'file', command: null, cwd: null, reason: text(params.reason, 500), detail: text(params.grantRoot, 500) }
-          : { kind: 'permissions', command: null, cwd: text(params.cwd, 500), reason: text(params.reason, 500), detail: isObject(params.permissions) ? [...JSON.stringify(params.permissions)].slice(0, 500).join('') : null };
-      void approve(request).catch(() => false).then((approved) => {
-        if (method === 'item/permissions/requestApproval') {
-          this.connection.send({ id, result: { permissions: approved && isObject(params.permissions) ? params.permissions : {}, scope: 'turn' } });
-        } else {
-          this.connection.send({ id, result: { decision: approved ? 'accept' : 'decline' } });
-        }
-      });
-      return;
-    }
+  /** Jarvis answers no request itself: approvals are declined (Codex's own reviewer decides, where it is on), anything else is refused. */
+  private handleServerRequest(id: RequestId, method: string): void {
     if (
       method === 'item/commandExecution/requestApproval' ||
       method === 'item/fileChange/requestApproval'
@@ -480,7 +458,7 @@ export class AppServerProtocolClient {
       const strict = this.contract.strict !== false;
       if (!strict && item.server !== this.contract.gatewayServer) {
         safe = { method, itemType: item.type, ...(typeof item.status === 'string' ? { status: item.status } : {}), server, tool };
-      } else if (item.server !== this.contract.gatewayServer || typeof item.tool !== 'string' || typeof item.status !== 'string') {
+      } else if (typeof item.server !== 'string' || item.server !== this.contract.gatewayServer || typeof item.tool !== 'string' || typeof item.status !== 'string') {
         this.failAll(new Error(`gateway MCP contract violation (server: ${server}, tool: ${tool})`));
         return;
       } else {

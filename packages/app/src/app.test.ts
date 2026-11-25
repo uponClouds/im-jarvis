@@ -110,7 +110,7 @@ describe('commands', () => {
 });
 
 describe('wiring', () => {
-  it('grants GitHub read tools to the brain and Codex only when repositories are configured', () => {
+  it('grants GitHub read tools to the brain only, and only when repositories are configured', () => {
     expect(brainGrant(config)).toEqual(['im.history.read']);
     const withRepos = parseConfig(`
 owner: { open_id: ou_test_owner, name: 主人 }
@@ -119,8 +119,10 @@ workers: { codex: { enabled: true } }
 `);
     const github = ['github.issue.read', 'github.branches.list', 'github.pr.list'];
     expect(brainGrant(withRepos)).toEqual(['im.history.read', ...github, 'github.pr.ready']);
-    expect(engineConfig(withRepos)).toMatchObject({ workerGrants: { codex: github, claude: github }, repos: ['example/app'], maxDelegations: 2 });
-    expect(engineConfig(config).workerGrants).toEqual({ codex: [], claude: [] });
+    expect(engineConfig(withRepos)).toMatchObject({ repos: ['example/app'], maxDelegations: 2 });
+    // Workers get nothing from the hub: it is the brain's (owner's decision, 2026-11-25).
+    expect(engineConfig(withRepos)).not.toHaveProperty('workerGrants');
+    expect(engineConfig(config)).not.toHaveProperty('autoLocalDailyLimit');
   });
 
   it('passes the configured time zone to the engine, and none when unset', () => {

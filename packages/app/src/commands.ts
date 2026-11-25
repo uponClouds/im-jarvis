@@ -3,7 +3,6 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { modelAuthSource } from '@im-jarvis/brain';
-import { HubMcpServer } from '@im-jarvis/hub';
 import { isPaused, pause, requestControlCard, resume, Store } from '@im-jarvis/kernel';
 import type { Logger } from '@im-jarvis/kernel';
 import { GhCli } from '@im-jarvis/provider-github';
@@ -109,21 +108,15 @@ const selfTestLabels: Record<SelfTestCheck, string> = {
 
 /** Runs the Codex sandbox self-test on this machine without starting a Codex turn. */
 export async function selftestCommand(config: JarvisConfig, store: Store, log: Logger, output: Output): Promise<number> {
-  const server = new HubMcpServer();
-  try {
-    const port = await server.start();
-    const worker = createCodexWorker(config, { port, server }, log, store);
-    const report = await worker.selfTest({ fix: true });
-    for (const check of report.checks) output.out(`${check.ok ? '✓' : '✗'} ${selfTestLabels[check.id] ?? check.id}`);
-    for (const tool of report.tools) output.out(`${tool.ok ? '✓' : '✗'} 修复模式：${tool.name} 可在沙箱内运行`);
-    const toolsOk = report.tools.every((tool) => tool.ok);
-    output.out(report.passed
-      ? toolsOk ? '沙箱自检通过，可以启用 Codex 委派（含修复模式）。' : '沙箱自检通过；修复模式的包管理工具无法运行，修复时将无法安装依赖或跑测试。'
-      : '沙箱自检未通过：Jarvis 不会拉起 Codex。');
-    return report.passed ? 0 : 1;
-  } finally {
-    await server.stop();
-  }
+  const worker = createCodexWorker(config, log, store);
+  const report = await worker.selfTest({ fix: true });
+  for (const check of report.checks) output.out(`${check.ok ? '✓' : '✗'} ${selfTestLabels[check.id] ?? check.id}`);
+  for (const tool of report.tools) output.out(`${tool.ok ? '✓' : '✗'} 修复模式：${tool.name} 可在沙箱内运行`);
+  const toolsOk = report.tools.every((tool) => tool.ok);
+  output.out(report.passed
+    ? toolsOk ? '沙箱自检通过，可以启用 Codex 委派（含修复模式）。' : '沙箱自检通过；修复模式的包管理工具无法运行，修复时将无法安装依赖或跑测试。'
+    : '沙箱自检未通过：Jarvis 不会拉起 Codex。');
+  return report.passed ? 0 : 1;
 }
 
 export async function doctorCommand(paths: Paths, output: Output): Promise<number> {

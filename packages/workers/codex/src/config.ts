@@ -7,14 +7,6 @@ function inlineArray(values: readonly string[]): string {
   return `[${values.map(tomlString).join(',')}]`;
 }
 
-function inlineEnv(env: Readonly<Record<string, string>>): string {
-  const entries = Object.entries(env).sort(([a], [b]) => a.localeCompare(b));
-  for (const [key] of entries) if (!/^[A-Z][A-Z0-9_]{0,63}$/u.test(key)) throw new Error('invalid MCP env key');
-  return `{${entries.map(([key, value]) => `${key}=${tomlString(value)}`).join(',')}}`;
-}
-
-export const hubServerName = 'hub';
-
 /** A model name: letters, digits and `._:/-`. */
 export const codexModelPattern = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/u;
 /** A reasoning effort as Codex names them (minimal, low, medium, high, …). */
@@ -79,22 +71,16 @@ export function codexModelSettings(text: string): CodexModelSettings {
 }
 
 /**
- * `codex app-server` arguments. The shell stays available (bounded by the
- * outer Seatbelt profile and Codex's own sandbox mode); every other optional
- * tool surface is off, and the only MCP server is the hub bridge.
+ * `codex app-server` arguments for the sandbox. The shell stays available
+ * (bounded by the outer Seatbelt profile and Codex's own sandbox mode); every
+ * other optional tool surface is off, and there is no MCP server: Jarvis's hub
+ * is the brain's, not the workers'.
  */
 export function buildAppServerArgs(input: {
-  bridgeCommand: string;
-  bridgeArgs: readonly string[];
-  bridgeEnv: Readonly<Record<string, string>>;
-  enabledTools: readonly string[];
   /** Unset: Codex's own default. */
   model?: string;
   reasoningEffort?: string;
 }): string[] {
-  if (!input.enabledTools.every((tool) => /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(tool))) {
-    throw new Error('invalid hub tool name');
-  }
   if (input.model !== undefined && !codexModelPattern.test(input.model)) throw new Error('invalid Codex model');
   if (input.reasoningEffort !== undefined && !codexEffortPattern.test(input.reasoningEffort)) throw new Error('invalid Codex reasoning effort');
   const config = [
@@ -115,41 +101,22 @@ export function buildAppServerArgs(input: {
     'features.plugins=false',
     'features.remote_plugin=false',
     'features.skill_search=false',
-    `mcp_servers.${hubServerName}.command=${tomlString(input.bridgeCommand)}`,
-    `mcp_servers.${hubServerName}.args=${inlineArray(input.bridgeArgs)}`,
-    `mcp_servers.${hubServerName}.env=${inlineEnv(input.bridgeEnv)}`,
-    `mcp_servers.${hubServerName}.required=${input.enabledTools.length > 0 ? 'true' : 'false'}`,
-    `mcp_servers.${hubServerName}.enabled_tools=${inlineArray([...new Set(input.enabledTools)].sort())}`,
-    `mcp_servers.${hubServerName}.default_tools_approval_mode="approve"`,
   ];
   return ['app-server', '--listen', 'stdio://', '--strict-config', ...config.flatMap((value) => ['-c', value])];
 }
 
 /**
  * `codex app-server` arguments for a full-environment run: the owner's own
- * Codex config and login, asking (through the approver) whenever it needs to go
- * beyond its sandbox, plus the hub for Jarvis's tools. No `--strict-config`:
- * the owner's config may use keys this version does not know.
+ * Codex config, login, MCP servers and plugins as they are. Beyond its sandbox,
+ * Codex's own automatic review decides (`approvals_reviewer = "auto_review"`,
+ * as `--approve-for-me` does; owner's amendment, 2026-11-25). No
+ * `--strict-config`: the owner's config may use keys this version does not know.
  */
-export function buildFullEnvironmentArgs(input: {
-  bridgeCommand: string;
-  bridgeArgs: readonly string[];
-  bridgeEnv: Readonly<Record<string, string>>;
-  enabledTools: readonly string[];
-  writableRoots: readonly string[];
-}): string[] {
-  if (!input.enabledTools.every((tool) => /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(tool))) {
-    throw new Error('invalid hub tool name');
-  }
+export function buildFullEnvironmentArgs(input: { writableRoots: readonly string[] }): string[] {
   const config = [
     'approval_policy="on-request"',
+    'approvals_reviewer="auto_review"',
     ...(input.writableRoots.length === 0 ? [] : [`sandbox_workspace_write.writable_roots=${inlineArray(input.writableRoots)}`]),
-    `mcp_servers.${hubServerName}.command=${tomlString(input.bridgeCommand)}`,
-    `mcp_servers.${hubServerName}.args=${inlineArray(input.bridgeArgs)}`,
-    `mcp_servers.${hubServerName}.env=${inlineEnv(input.bridgeEnv)}`,
-    `mcp_servers.${hubServerName}.required=false`,
-    `mcp_servers.${hubServerName}.enabled_tools=${inlineArray([...new Set(input.enabledTools)].sort())}`,
-    `mcp_servers.${hubServerName}.default_tools_approval_mode="approve"`,
   ];
   return ['app-server', '--listen', 'stdio://', ...config.flatMap((value) => ['-c', value])];
 }

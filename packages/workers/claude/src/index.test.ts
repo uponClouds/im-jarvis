@@ -2,40 +2,9 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { CapabilitySession, WorkerApprovalRequest } from '@im-jarvis/kernel';
-import { ClaudeWorker, nodeExec, permissionFor, projectFolder } from './index.ts';
+import { ClaudeWorker, nodeExec, projectFolder } from './index.ts';
 
 const sessionId = '11111111-2222-4333-8444-555555555555';
-
-describe('permissionFor', () => {
-  const cwd = '/work/app';
-  it('lets reads inside the working directory and Jarvis\'s own tools through', () => {
-    expect(permissionFor('Read', { file_path: '/work/app/src/a.ts' }, cwd, 'investigate')).toBe('allow');
-    expect(permissionFor('Grep', { pattern: 'x', path: '/work/app/src' }, cwd, 'investigate')).toBe('allow');
-    expect(permissionFor('Glob', { pattern: '**/*.ts' }, cwd, 'investigate')).toBe('allow');
-    expect(permissionFor('mcp__hub__github_issue_read', {}, cwd, 'investigate')).toBe('allow');
-  });
-
-  it('turns commands, outside reads, outside writes and anything else into an approval request', () => {
-    expect(permissionFor('Bash', { command: 'git log -5', description: '看提交' }, cwd, 'investigate')).toEqual({ kind: 'command', command: 'git log -5', cwd, reason: '看提交', detail: null });
-    expect(permissionFor('Read', { file_path: '/Users/example/.ssh/id_ed25519' }, cwd, 'investigate')).toMatchObject({ kind: 'command', command: 'Read /Users/example/.ssh/id_ed25519' });
-    expect(permissionFor('Read', { file_path: '/work/app/.env' }, cwd, 'investigate')).toMatchObject({ kind: 'command', command: 'Read /work/app/.env' });
-    expect(permissionFor('Edit', { file_path: '/etc/hosts' }, cwd, 'fix')).toMatchObject({ kind: 'file', detail: '/etc/hosts' });
-    expect(permissionFor('WebFetch', { url: 'https://example.com' }, cwd, 'investigate')).toMatchObject({ kind: 'permissions' });
-    expect(permissionFor('SomethingNew', {}, cwd, 'investigate')).toMatchObject({ kind: 'permissions' });
-  });
-
-  it('asks before any edit while acting, even inside the directory', () => {
-    expect(permissionFor('Edit', { file_path: '/work/app/package.json' }, cwd, 'act')).toMatchObject({ kind: 'file', detail: '/work/app/package.json' });
-    expect(permissionFor('Read', { file_path: '/work/app/package.json' }, cwd, 'act')).toBe('allow');
-  });
-
-  it('allows edits inside the worktree only when fixing', () => {
-    expect(permissionFor('Edit', { file_path: '/work/app/src/a.ts' }, cwd, 'fix')).toBe('allow');
-    expect(permissionFor('Write', { file_path: '/work/app/src/a.ts' }, cwd, 'investigate')).toBe('deny');
-    expect(permissionFor('Edit', { file_path: '/work/app/../other/a.ts' }, cwd, 'fix')).toMatchObject({ kind: 'file' });
-  });
-});
 
 describe('ClaudeWorker', () => {
   let root: string;
@@ -53,17 +22,13 @@ describe('ClaudeWorker', () => {
 
   function worker(reply: Record<string, unknown> = { is_error: false, result: '断连是网关空闲超时，已加心跳。' }, extra: Partial<Omit<ConstructorParameters<typeof ClaudeWorker>[0], 'model'>> & { model?: string | null } = {}) {
     const runs: { args: string[]; cwd: string; env: NodeJS.ProcessEnv; transcriptThere: boolean; timeoutMs: number }[] = [];
-    const registered: CapabilitySession[] = [];
     const instance = new ClaudeWorker({
       claudeBinary: '/bin/claude',
-      nodeBinary: '/bin/node',
-      bridgeScript: '/r/mcp-bridge.ts',
       projectsDir: projects,
       workdirRoot: join(root, 'workdirs'),
       timeoutMs: 60_000,
       ...(extra.model === null ? {} : { model: extra.model ?? 'test-model' }),
-      environment: { HOME: '/Users/example', USER: 'example', LOGNAME: 'example', PATH: '/usr/bin', LANG: 'zh_CN.UTF-8', DEEPSEEK_API_KEY: 'synthetic', GITHUB_TOKEN: 'synthetic' },
-      hub: { port: 4001, register: (session) => { registered.push(session); return { key: 'k1', revoke() {} }; } },
+      environment: { HOME: '/Users/example', USER: 'example', LOGNAME: 'example', PATH: '/usr/bin', LANG: 'zh_CN.UTF-8', TMPDIR: '/tmp/example', SHELL: '/bin/zsh', DEEPSEEK_API_KEY: 'synthetic', GITHUB_TOKEN: 'synthetic' },
       exec: async (_file, args, options) => {
         const resumed = args.includes('--resume') ? args[args.indexOf('--resume') + 1] ?? '' : '';
         runs.push({ args: [...args], cwd: options.cwd, env: options.env, timeoutMs: options.timeoutMs, transcriptThere: existsSync(join(projects, projectFolder(options.cwd), `${resumed}.jsonl`)) });
@@ -79,43 +44,36 @@ describe('ClaudeWorker', () => {
       repoRoot: async (dir) => dir,
       ...Object.fromEntries(Object.entries(extra).filter(([key]) => key !== 'model')),
     });
-    return { instance, runs, registered };
+    return { instance, runs };
   }
 
-  const capabilities: CapabilitySession = { capabilities: [], invoke: async () => ({ status: 'denied', reason: 'x' }) };
   const task = (extra: Record<string, unknown> = {}) => ({
     taskId: 't1', ticketId: 'k1', mode: 'investigate' as const, brief: '查 WebSocket 断连', repo: null, ownerTrusted: true, environment: 'full' as const,
-    session: { id: sessionId, cwd: ownerCwd }, capabilities, signal: new AbortController().signal, ...extra,
+    session: { id: sessionId, cwd: ownerCwd }, signal: new AbortController().signal, ...extra,
   });
 
-  it('forks the owner\'s session in its own directory, gated by Jarvis, with none of the owner\'s settings or secrets', async () => {
+  it('forks the owner\'s session in its own directory with the owner\'s own Claude Code setup and its auto reviewer, no hub, no secrets', async () => {
     const t = worker();
     // Without a work item to keep it under, the fork is never saved.
     expect(await t.instance.run(task({ ticketId: null }))).toEqual({ report: '断连是网关空闲超时，已加心跳。' });
     const run = t.runs[0];
     expect(run?.cwd).toBe(ownerCwd);
-    expect(run?.args).toEqual(expect.arrayContaining(['-p', '--resume', sessionId, '--fork-session', '--no-session-persistence', '--strict-mcp-config', '--model', 'test-model']));
+    expect(run?.args).toEqual(expect.arrayContaining(['-p', '--resume', sessionId, '--fork-session', '--no-session-persistence', '--model', 'test-model']));
     const flag = (name: string) => run?.args[(run.args.indexOf(name)) + 1];
-    expect(flag('--setting-sources')).toBe('');
-    expect(flag('--permission-mode')).toBe('manual');
-    expect(flag('--permission-prompts')).toBe('host');
-    expect(flag('--permission-prompt-tool')).toBe('mcp__hub__jarvis_permission');
-    expect(JSON.parse(flag('--mcp-config') ?? '{}')).toEqual({ mcpServers: { hub: { command: '/bin/node', args: ['/r/mcp-bridge.ts'], env: { JARVIS_HUB_PORT: '4001', JARVIS_HUB_SESSION: 'k1' } } } });
-    expect(Object.keys(run?.env ?? {}).sort()).toEqual(['CLAUDE_CODE_DISABLE_BACKGROUND_TASKS', 'HOME', 'LANG', 'LOGNAME', 'PATH', 'USER']);
+    // Its own permission rules, with Claude Code's automatic reviewer for the rest.
+    expect(flag('--permission-mode')).toBe('auto');
+    // The owner's settings, MCP servers and plugins load as usual; nothing of Jarvis's hub.
+    for (const absent of ['--setting-sources', '--strict-mcp-config', '--mcp-config', '--permission-prompt-tool', '--permission-prompts']) expect(run?.args).not.toContain(absent);
+    expect(Object.keys(run?.env ?? {}).sort()).toEqual(['CLAUDE_CODE_DISABLE_BACKGROUND_TASKS', 'HOME', 'LANG', 'LOGNAME', 'PATH', 'SHELL', 'TMPDIR', 'USER']);
   });
 
   it('keeps every command in the foreground, so the run ends on its conclusion rather than a background task\'s aftermath', async () => {
     const t = worker(undefined, { environment: { HOME: '/home/o', CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '0' } });
-    await t.instance.run(task({ approve: async () => true }));
+    await t.instance.run(task());
     expect(t.runs[0]?.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS).toBe('1');
     const brief = t.runs[0]?.args[(t.runs[0].args.indexOf('-p')) + 1] ?? '';
     expect(brief).toContain('不要放到后台');
-    const gate = t.registered[0];
-    // Should a background launch still be asked for, it is allowed only as a foreground run.
-    expect(await gate?.invoke('jarvis.permission', { tool_name: 'Bash', input: { command: 'find / -name x', run_in_background: true } }))
-      .toEqual({ status: 'ok', data: { behavior: 'allow', updatedInput: { command: 'find / -name x' } } });
-    expect(await gate?.invoke('jarvis.permission', { tool_name: 'Agent', input: { prompt: 'look', run_in_background: true } }))
-      .toEqual({ status: 'ok', data: { behavior: 'allow', updatedInput: { prompt: 'look' } } });
+    expect(brief).toContain('自动审查');
   });
 
   it('passes the effort, and follows the owner\'s Claude Code model when Jarvis sets none', async () => {
@@ -128,23 +86,6 @@ describe('ClaudeWorker', () => {
     const none = worker(undefined, { model: null, localModel: () => 'bad model' });
     await none.instance.run(task());
     expect(none.runs[0]?.args).not.toContain('--model');
-  });
-
-  it('answers permission prompts through the task\'s approval, denying without one', async () => {
-    const asked: WorkerApprovalRequest[] = [];
-    const t = worker();
-    await t.instance.run(task({ approve: async (request: WorkerApprovalRequest) => { asked.push(request); return request.command !== 'rm -rf build'; } }));
-    const gate = t.registered[0];
-    expect(gate?.capabilities.map((capability) => capability.name)).toContain('jarvis.permission');
-    const ask = async (tool_name: string, input: Record<string, unknown>) => (await gate?.invoke('jarvis.permission', { tool_name, input, tool_use_id: 'u' }));
-    expect(await ask('Bash', { command: 'git status' })).toEqual({ status: 'ok', data: { behavior: 'allow', updatedInput: { command: 'git status' } } });
-    expect(await ask('Bash', { command: 'rm -rf build' })).toMatchObject({ status: 'ok', data: { behavior: 'deny' } });
-    expect(await ask('Read', { file_path: join(ownerCwd, 'a.ts') })).toMatchObject({ data: { behavior: 'allow' } });
-    expect(asked.map((request) => request.command)).toEqual(['git status', 'rm -rf build']);
-
-    const none = worker();
-    await none.instance.run(task());
-    expect(await none.registered[0]?.invoke('jarvis.permission', { tool_name: 'Bash', input: { command: 'ls' } })).toMatchObject({ data: { behavior: 'deny' } });
   });
 
   it('fixes in a worktree with a copy of the transcript next to it, removed afterwards', async () => {

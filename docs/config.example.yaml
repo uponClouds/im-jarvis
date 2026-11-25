@@ -83,8 +83,7 @@ workers:
     timeout_minutes: 15 # 每次运行的时限；修复、执行加倍（Claude 用自己的 timeout_minutes）
     # model: example-model           # 沙箱里 Codex 用的模型；不写则跟随你本机 Codex 客户端（~/.codex/config.toml）
     # reasoning_effort: high         # 思考强度，例如 low / medium / high；不写同样跟随本机客户端
-    # auto_approve: false            # 设为 true：大脑判断无害就放行完整环境与 Codex 越界请求（修改 R4，见 OPERATIONS.md）
-    # auto_approve_daily_limit: 50   # 每天最多放行次数，超过后照旧问你
+    # auto_approve: false            # 设为 true：同事的委派由大脑判断能否用你的电脑（修改 R4，见 OPERATIONS.md）
     # daily_limit: 100               # 每天最多委派次数（不写为不限）
     allow_fake_ip: false           # 系统代理使用 fake-IP（198.18.0.0/15）时设为 true
     package_registries: [registry.npmjs.org]   # 修复模式下沙箱可访问的包源
@@ -95,7 +94,7 @@ workers:
 
 # 完整环境（M8，默认关）：在 workers.codex 下加 full_environment: true。
 #   你在 Bot 私聊下达的委派、以及你在卡片上批准的同事委派，在你的电脑上用你的 Codex 配置运行；
-#   Codex 要联网、写工作区外、推送等越界操作时，逐次发卡片问你（10 分钟不回视为拒绝）。
+#   Codex 要联网、写工作区外、推送等越界操作时，由 Codex 自己的自动审查决定（用你自己的 Codex 配置，不接 Jarvis 的 Hub）。
 
 # GitHub（经 gh CLI，先运行 gh auth login）。只允许操作这里列出的仓库。
 github:
@@ -126,6 +125,6 @@ probes:
 #     enabled: false
 #     # model: opus                  # 不写则跟随你 ~/.claude/settings.json 的 model，再不写用默认
 #     # reasoning_effort: high       # low / medium / high / xhigh / max
-#     # auto_approve: false          # 大脑判断无害就放行（和 Codex 的同名开关各管各的）
+#     # auto_approve: false          # 同事交给 Claude 的委派由大脑判断能否用你的电脑（和 Codex 的同名开关各管各的）
 #     timeout_minutes: 20 # 修复、执行加倍
 #     daily_limit: 30

@@ -103,9 +103,11 @@ conversations:
   });
 
   it('leaves local approvals to the owner unless the brain is explicitly allowed', () => {
-    expect(parseConfig(minimal).codex).toMatchObject({ autoApprove: false, autoApproveDailyLimit: 50 });
-    expect(parseConfig(`${minimal}\nworkers: { codex: { auto_approve: true, auto_approve_daily_limit: 20 } }\n`).codex).toMatchObject({ autoApprove: true, autoApproveDailyLimit: 20 });
-    expect(() => parseConfig(`${minimal}\nworkers: { codex: { auto_approve_daily_limit: 0 } }\n`)).toThrow(/auto_approve_daily_limit/u);
+    expect(parseConfig(minimal).codex).toMatchObject({ autoApprove: false });
+    expect(parseConfig(`${minimal}\nworkers: { codex: { auto_approve: true } }\n`).codex).toMatchObject({ autoApprove: true });
+    // The daily cap is gone (owner's decision, 2026-11-25): an old setting is ignored, not an error.
+    const old = parseConfig(`${minimal}\nworkers: { codex: { auto_approve: true, auto_approve_daily_limit: 20 } }\n`).codex as unknown as Record<string, unknown>;
+    expect(old.autoApproveDailyLimit).toBeUndefined();
   });
 
   it('keeps the owner\'s work sessions out unless enabled', () => {
@@ -121,7 +123,7 @@ conversations:
   });
 
   it('keeps the Claude worker off unless enabled', () => {
-    expect(parseConfig(minimal).claude).toEqual({ enabled: false, binary: 'claude', timeoutMs: 20 * 60_000, model: null, reasoningEffort: null, dailyLimit: 30, autoApprove: false, autoApproveDailyLimit: 50 });
+    expect(parseConfig(minimal).claude).toEqual({ enabled: false, binary: 'claude', timeoutMs: 20 * 60_000, model: null, reasoningEffort: null, dailyLimit: 30, autoApprove: false });
     expect(parseConfig(`${minimal}\nworkers: { claude: { reasoning_effort: xhigh, auto_approve: true } }\n`).claude).toMatchObject({ reasoningEffort: 'xhigh', autoApprove: true });
     expect(() => parseConfig(`${minimal}\nworkers: { claude: { reasoning_effort: extreme } }\n`)).toThrow(/workers.claude.reasoning_effort/u);
     expect(parseConfig(minimal).codex.dailyLimit).toBeNull();

@@ -368,43 +368,18 @@ describe('AppServerProtocolClient event contract', () => {
     ]);
   });
 
-  it('with an approver, asks it about commands, file writes and permissions and answers as told', async () => {
-    const asked: unknown[] = [];
+  it('names the approvals reviewer on every thread: Codex\'s own automatic review in the full environment', async () => {
     const connection = new FakeConnection();
-    const answers = [true, false, true];
-    new AppServerProtocolClient(connection, {
-      gatewayServer: 'gateway',
-      enabledTools: [],
-      sandbox: 'workspace-write',
-      approve: async (request) => {
-        asked.push(request);
-        return answers.shift() ?? false;
-      },
-    });
-    connection.emit({ id: 'a1', method: 'item/commandExecution/requestApproval', params: { threadId: 't', turnId: 'u', itemId: 'i', command: 'git push origin fix/login', cwd: '/work', reason: '需要推送分支' } });
-    connection.emit({ id: 'a2', method: 'item/fileChange/requestApproval', params: { threadId: 't', turnId: 'u', itemId: 'i', reason: '写入工作区外', grantRoot: '/etc' } });
-    connection.emit({ id: 'a3', method: 'item/permissions/requestApproval', params: { threadId: 't', turnId: 'u', itemId: 'i', cwd: '/work', reason: '联网', permissions: { network: { enabled: true } } } });
-    connection.emit({ id: 'a4', method: 'execCommandApproval', params: {} });
+    const auto = new AppServerProtocolClient(connection, { gatewayServer: 'gateway', enabledTools: [], sandbox: 'read-only', strict: false, approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' });
+    void auto.startThread('/work', 1_000);
+    void auto.forkThread('owner-thread', '/work', 1_000);
+    void auto.resumeThread('thread-1', '/work', 1_000);
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(asked).toEqual([
-      { kind: 'command', command: 'git push origin fix/login', cwd: '/work', reason: '需要推送分支', detail: null },
-      { kind: 'file', command: null, cwd: null, reason: '写入工作区外', detail: '/etc' },
-      { kind: 'permissions', command: null, cwd: '/work', reason: '联网', detail: '{"network":{"enabled":true}}' },
-    ]);
-    expect(connection.sent).toEqual([
-      { id: 'a4', result: { decision: { denied: { rejection: 'policy_denied' } } } },
-      { id: 'a1', result: { decision: 'accept' } },
-      { id: 'a2', result: { decision: 'decline' } },
-      { id: 'a3', result: { permissions: { network: { enabled: true } }, scope: 'turn' } },
-    ]);
-  });
-
-  it('declines when the approver fails', async () => {
-    const connection = new FakeConnection();
-    new AppServerProtocolClient(connection, { gatewayServer: 'gateway', enabledTools: [], sandbox: 'workspace-write', approve: async () => { throw new Error('card failed'); } });
-    connection.emit({ id: 'a1', method: 'item/commandExecution/requestApproval', params: { threadId: 't', turnId: 'u', itemId: 'i', command: 'rm -rf build' } });
+    expect(connection.sent.map((message) => (message.params as { approvalsReviewer?: string } | undefined)?.approvalsReviewer)).toEqual(['auto_review', 'auto_review', 'auto_review']);
+    // A request that still reaches the client has no one to answer it: declined.
+    connection.emit({ id: 'a1', method: 'item/commandExecution/requestApproval', params: { threadId: 't', turnId: 'u', itemId: 'i', command: 'git push' } });
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(connection.sent).toEqual([{ id: 'a1', result: { decision: 'decline' } }]);
+    expect(connection.sent.at(-1)).toEqual({ id: 'a1', result: { decision: 'decline' } });
   });
 
   it('in the open (full environment) contract, records calls to other MCP servers and unknown items instead of failing', async () => {

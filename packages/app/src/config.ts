@@ -55,7 +55,6 @@ export interface JarvisConfig {
      * judges harmless, within a daily limit; some always go to the owner. Off by default.
      */
     autoApprove: boolean;
-    autoApproveDailyLimit: number;
     /** Delegations per 24 hours; null is unlimited. */
     dailyLimit: number | null;
   };
@@ -77,7 +76,7 @@ export interface JarvisConfig {
   claude: {
     enabled: boolean; binary: string; timeoutMs: number; model: string | null; reasoningEffort: string | null; dailyLimit: number;
     /** Like Codex's: the brain may approve this assistant's harmless local actions (R4 as amended). */
-    autoApprove: boolean; autoApproveDailyLimit: number;
+    autoApprove: boolean;
   };
   /** `watchMs`: how often GitHub is polled as a source (M7); 0 is off. */
   github: { ghPath: string; repos: string[]; autoDraftRepos: string[]; watchMs: number };
@@ -397,7 +396,6 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       ownerTrusted: { toolPaths, egressHosts: trustedEgress, localRepos },
       fullEnvironment: r.boolean(codex, 'full_environment', 'workers.codex.full_environment', false),
       autoApprove: r.boolean(codex, 'auto_approve', 'workers.codex.auto_approve', false),
-      autoApproveDailyLimit: r.number(codex, 'auto_approve_daily_limit', 'workers.codex.auto_approve_daily_limit', 50, 1, 500),
       dailyLimit: codex.daily_limit === undefined ? null : r.number(codex, 'daily_limit', 'workers.codex.daily_limit', 50, 1, 1000),
       packageRegistries: codex.package_registries === undefined
         ? ['registry.npmjs.org']
@@ -413,7 +411,6 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       reasoningEffort: typeof claudeEffort === 'string' && /^(?:low|medium|high|xhigh|max)$/u.test(claudeEffort) ? claudeEffort : null,
       dailyLimit: r.number(claudeWorker, 'daily_limit', 'workers.claude.daily_limit', 30, 1, 500),
       autoApprove: r.boolean(claudeWorker, 'auto_approve', 'workers.claude.auto_approve', false),
-      autoApproveDailyLimit: r.number(claudeWorker, 'auto_approve_daily_limit', 'workers.claude.auto_approve_daily_limit', 50, 1, 500),
     },
     workContext: {
       enabled: r.boolean(work, 'enabled', 'work_context.enabled', false),

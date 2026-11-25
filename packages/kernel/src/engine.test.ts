@@ -120,7 +120,6 @@ function setup(decisions: (BrainDecision | Error | ((input: BrainInput) => Brain
       brainGrant: [],
       concurrency: 2,
       loopBreaker: { maxReplies: 4, windowMs: 600_000, pauseMs: 1_800_000 },
-      workerGrants: { codex: ['github.issue.read'] },
       repos: ['example/app'],
       maxDelegations: 2,
       workerTimeoutMs: 60_000,
@@ -2375,51 +2374,6 @@ describe('Engine delegation', () => {
     expect(t.channel.cards.at(-1)?.card.title).toContain('回复审批');
   });
 
-  it('names the assistant that asks on the command card', async () => {
-    const claude = new FakeWorker('claude');
-    const t = setup([delegate({ worker: 'claude', repo: null })], { workerApprovalTimeoutMs: 600_000, fullEnvironment: true, autoLocal: true, defaultWorker: 'claude' }, [new FakeWorker(), claude]);
-    t.brain.judgements = [{ safe: true, reason: '' }];
-    await t.receive('om_1', { text: '帮忙查下' });
-    const approve = claude.tasks[0]?.approve;
-    expect(approve).toBeDefined();
-    void approve?.({ kind: 'command', command: 'git push', cwd: '/work/app', reason: '推送', detail: null });
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    const card = t.channel.cards.find((c) => c.card.title.includes('想要执行命令'))?.card;
-    expect(card?.title).toMatch(/^Claude 想要执行命令/u);
-    expect(card?.footnote).toContain('Claude 自己写的');
-  });
-
-  it('turns a worker\'s approval request into an owner card: allowed on 允许, refused on timeout', async () => {
-    const answers: boolean[] = [];
-    const worker = new FakeWorker();
-    const t = setup([delegate()], { workerApprovalTimeoutMs: 600_000 }, [worker]);
-    await t.receive('om_1', { text: '登录接口 500 了' });
-    const approve = worker.tasks[0]?.approve;
-    expect(approve).toBeDefined();
-    const first = approve?.({ kind: 'command', command: 'git push origin fix/login', cwd: '/work/app', reason: '推送修复分支', detail: null }).then((ok) => answers.push(ok));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    const index = t.channel.cards.findIndex((c) => c.card.title.startsWith('Codex 想要执行命令'));
-    expect(index).toBeGreaterThanOrEqual(0);
-    expect(t.channel.cards[index]?.card.sections).toEqual(expect.arrayContaining([{ label: '命令', text: 'git push origin fix/login' }, { label: '原因', text: '推送修复分支' }]));
-    const sent = t.channel.cards[index];
-    await t.engine.handle({ type: 'card_action', action: { eventId: 'ev-approve', operatorId: owner, cardMessageId: sent?.messageId ?? '', value: sent?.card.buttons[0]?.value ?? {}, formValue: {} } });
-    await first;
-    expect(answers).toEqual([true]);
-
-    const second = approve?.({ kind: 'permissions', command: null, cwd: '/work/app', reason: '需要联网', detail: '{"network":{"enabled":true}}' }).then((ok) => answers.push(ok));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    t.advance(600_001);
-    await t.engine.tick();
-    await second;
-    expect(answers).toEqual([true, false]);
-    expect(t.store.auditLog().filter((a) => a.type === 'worker.approval').map((a) => a.data)).toEqual([
-      { kind: 'command', approved: true, via: 'owner' },
-      { kind: 'permissions', approved: false, via: 'timeout' },
-    ]);
-    expect(JSON.stringify(t.store.auditLog())).not.toContain('git push');
-    worker.finish({ report: 'r' });
-  });
-
   it('keeps a colleague\'s delegation in the sandbox unless the owner approves the full environment on a card', async () => {
     const plain = new FakeWorker();
     const a = setup([delegate({ fullEnvironment: true })], {}, [plain]);
@@ -2493,7 +2447,6 @@ describe('Engine delegation', () => {
 
   describe('acting on the owner\'s behalf', () => {
     const safe = { safe: true, reason: '看起来无害' };
-    const tick = async () => { await new Promise((resolve) => setTimeout(resolve, 0)); };
     const act = (extra: Partial<Extract<BrainDecision, { kind: 'delegate' }>> = {}) => delegate({ mode: 'act', brief: '给 example/app 打 v1.2.3 的 release', ...extra });
 
     it('acts on the brain\'s judgement when the owner allows it, asks only past the floor, and reports what it did', async () => {
@@ -2504,17 +2457,14 @@ describe('Engine delegation', () => {
       expect(t.brain.judgeInputs[0]).toMatchObject({ kind: 'environment' });
       expect(t.channel.cards.some((c) => c.card.title.startsWith('要以你的身份执行？'))).toBe(false);
       expect(worker.tasks[0]).toMatchObject({ mode: 'act', environment: 'full' });
-      const approve = worker.tasks[0]?.approve;
-      expect(await approve?.({ kind: 'command', command: 'gh release create v1.2.3 --target main', cwd: '/work/app', reason: '打 release', detail: null })).toBe(true);
-      void approve?.({ kind: 'command', command: 'git push --force origin main', cwd: '/work/app', reason: '覆盖', detail: null });
-      await tick();
-      expect(t.channel.cards.some((c) => c.card.title.startsWith('Codex 想要执行命令'))).toBe(true);
+      // Its own commands are the assistant's own reviewer's to allow: no approver, no command cards.
+      expect((worker.tasks[0] as unknown as Record<string, unknown> | undefined)?.approve).toBeUndefined();
       worker.finish({ report: '已创建 release v1.2.3' });
       await t.engine.idle();
+      expect(t.channel.cards.some((c) => c.card.title.includes('想要执行命令'))).toBe(false);
       const summary = t.channel.cards.find((c) => c.card.title.startsWith('已代你执行'));
       expect(summary?.card.sections).toEqual(expect.arrayContaining([
         { label: '要做的事', text: '给 example/app 打 v1.2.3 的 release' },
-        { label: 'Jarvis 判断后放行', text: 'gh release create v1.2.3 --target main' },
       ]));
     });
 
@@ -2591,12 +2541,11 @@ describe('Engine delegation', () => {
 
     it('lets the brain approve a Claude run when the owner switched it on for Claude only', async () => {
       const claude = new FakeWorker('claude');
-      const t = setup([delegate({ repo: null, session: sessionId })], { autoLocal: ['claude'], autoLocalDailyLimit: { claude: 5 } }, [new FakeWorker(), claude], emptyHub, undefined, undefined, undefined, { workSessions: sessions });
+      const t = setup([delegate({ repo: null, session: sessionId })], { autoLocal: ['claude'] }, [new FakeWorker(), claude], emptyHub, undefined, undefined, undefined, { workSessions: sessions });
       t.brain.judgements = [safe];
       await t.receive('om_1');
       expect(claude.tasks[0]).toMatchObject({ environment: 'full' });
       expect(t.channel.cards.some((c) => c.card.title.startsWith('用完整环境运行？'))).toBe(false);
-      expect(t.store.getSetting('worker.auto_local_count.claude')).toMatch(/:1$/u);
       claude.finish({ report: 'r' });
     });
 
@@ -2812,7 +2761,6 @@ describe('Engine delegation', () => {
   describe('brain-judged local runs (owner opted in)', () => {
     const safe: LocalActionVerdict = { safe: true, reason: '只读查看日志' };
     const unsafe: LocalActionVerdict = { safe: false, reason: '会改动仓库外的文件' };
-    const tick = async () => { await new Promise((resolve) => setTimeout(resolve, 0)); };
 
     it('runs a colleague\'s full-environment delegation without a card when the brain judges it safe', async () => {
       const worker = new FakeWorker();
@@ -2838,54 +2786,6 @@ describe('Engine delegation', () => {
       }
     });
 
-    it('lets the brain approve Codex\'s requests, but never those that always need the owner', async () => {
-      const worker = new FakeWorker();
-      const t = setup([delegate()], { autoLocal: true }, [worker]);
-      t.brain.judgements = [safe, unsafe];
-      await t.receive('om_1');
-      const approve = worker.tasks[0]?.approve;
-      expect(await approve?.({ kind: 'command', command: 'git log --oneline -20', cwd: '/work/app', reason: '看最近提交', detail: null })).toBe(true);
-      expect(t.channel.cards.some((c) => c.card.title.startsWith('Codex 想要'))).toBe(false);
-      expect(t.brain.judgeInputs[0]).toMatchObject({ kind: 'command', command: 'git log --oneline -20', brief: '查一下登录接口为什么 500' });
-
-      void approve?.({ kind: 'command', command: 'cat ~/.ssh/id_ed25519', cwd: '/work/app', reason: '看配置', detail: null });
-      await tick();
-      expect(t.brain.judgeInputs).toHaveLength(1);
-      expect(t.channel.cards.filter((c) => c.card.title.startsWith('Codex 想要执行命令'))).toHaveLength(1);
-
-      void approve?.({ kind: 'command', command: 'npm run build', cwd: '/work/app', reason: '复现', detail: null });
-      await tick();
-      expect(t.channel.cards.filter((c) => c.card.title.startsWith('Codex 想要执行命令'))).toHaveLength(2);
-      expect(t.store.auditLog().filter((a) => a.type === 'worker.approval').map((a) => a.data)).toEqual([{ kind: 'command', approved: true, via: 'brain' }]);
-      worker.finish({ report: 'r' });
-    });
-
-    it('judges only for the assistants the owner switched it on for', async () => {
-      const worker = new FakeWorker();
-      const t = setup([delegate()], { autoLocal: ['claude'] }, [worker]);
-      t.brain.judgements = [safe];
-      await t.receive('om_1');
-      void worker.tasks[0]?.approve?.({ kind: 'command', command: 'git log -5', cwd: null, reason: null, detail: null });
-      await tick();
-      expect(t.brain.judgeInputs).toEqual([]);
-      expect(t.channel.cards.some((c) => c.card.title.startsWith('Codex 想要执行命令'))).toBe(true);
-      worker.finish({ report: 'r' });
-    });
-
-    it('stops judging after the daily limit and asks the owner again', async () => {
-      const worker = new FakeWorker();
-      const t = setup([delegate()], { autoLocal: true, autoLocalDailyLimit: 1 }, [worker]);
-      t.brain.judgements = [safe, safe];
-      await t.receive('om_1');
-      const approve = worker.tasks[0]?.approve;
-      expect(await approve?.({ kind: 'command', command: 'ls', cwd: null, reason: null, detail: null })).toBe(true);
-      void approve?.({ kind: 'command', command: 'ls -la', cwd: null, reason: null, detail: null });
-      await tick();
-      expect(t.brain.judgeInputs).toHaveLength(1);
-      expect(t.channel.cards.some((c) => c.card.title.startsWith('Codex 想要执行命令'))).toBe(true);
-      worker.finish({ report: 'r' });
-    });
-
     it('lets a confident reply go out in auto mode after the brain approved local steps (the owner trusts its judgement)', async () => {
       const worker = new FakeWorker();
       const t = setup([delegate({ fullEnvironment: true }), reply('查到了：是配置写错了')], { mode: 'auto', fullEnvironment: true, autoLocal: true }, [worker]);
@@ -2903,23 +2803,6 @@ describe('Engine delegation', () => {
     await t.receive('om_1');
     expect(worker.tasks[0]?.environment).toBe('sandbox');
     expect(t.channel.cards.some((c) => c.card.title.startsWith('用完整环境运行？'))).toBe(false);
-    worker.finish({ report: 'r' });
-  });
-
-  it('ignores clicks on a worker approval card by anyone but the owner or with a wrong nonce', async () => {
-    const worker = new FakeWorker();
-    const t = setup([delegate()], {}, [worker]);
-    await t.receive('om_1');
-    let answered: boolean | null = null;
-    void worker.tasks[0]?.approve?.({ kind: 'command', command: 'curl example.com', cwd: null, reason: null, detail: null }).then((ok) => { answered = ok; });
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    const sent = t.channel.cards.find((c) => c.card.title.startsWith('Codex 想要执行命令'));
-    const value = sent?.card.buttons[0]?.value ?? {};
-    await t.engine.handle({ type: 'card_action', action: { eventId: 'ev-1', operatorId: 'ou_test_colleague', cardMessageId: sent?.messageId ?? '', value, formValue: {} } });
-    await t.engine.handle({ type: 'card_action', action: { eventId: 'ev-2', operatorId: owner, cardMessageId: sent?.messageId ?? '', value: { ...value, nonce: 'forged' }, formValue: {} } });
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(answered).toBeNull();
-    expect(t.store.auditLog().filter((a) => a.type === 'card.rejected')).toHaveLength(2);
     worker.finish({ report: 'r' });
   });
 
@@ -3144,7 +3027,7 @@ describe('Engine fixes and action approvals', () => {
       owner: { id: owner, name: '主人', aliases: [] }, mode: 'ask', conversations: new Map([[dm, { kind: 'p2p', name: '私聊' }]]), reportAllDecisions: false,
       approvalTtlMs: 60_000, autoConfidenceThreshold: 0.8, ownerActiveWindowMs: 5_000, historyWindowMs: 86_400_000, retentionMs: 86_400_000,
       maxClarifyRounds: 3, replyMark: 'Agent Reply', brainGrant: [], concurrency: 1, loopBreaker: { maxReplies: 4, windowMs: 1, pauseMs: 1 },
-      workerGrants: {}, repos: [], maxDelegations: 2, workerTimeoutMs: 1_000,
+      repos: [], maxDelegations: 2, workerTimeoutMs: 1_000,
     } });
     await engine.handle({ type: 'message', message: makeMessage({ id: 'om_1', conversationId: dm, createdAt: 10_000 }) });
     await engine.idle();
@@ -3295,5 +3178,47 @@ describe('isNewerVersion', () => {
     expect(isNewerVersion('0.170.9', '0.171.0')).toBe(false);
     expect(isNewerVersion('1.0.0-beta', '0.9.0')).toBe(false);
     expect(isNewerVersion('', '0.1.0')).toBe(false);
+  });
+});
+
+describe('Engine workers on their own configuration', () => {
+  const safe = { safe: true, reason: '只读排查' };
+
+  it('hands a worker no hub session and no approver: its own setup and its own reviewer decide', async () => {
+    const sessions: string[] = [];
+    const hub: CapabilityHub = {
+      session: (ctx, grant) => {
+        sessions.push(ctx.caller);
+        return emptyHub.session(ctx, grant);
+      },
+      executeApproved: emptyHub.executeApproved,
+    };
+    const worker = new FakeWorker();
+    const t = setup([delegate()], { fullEnvironment: true, autoLocal: true }, [worker], hub);
+    t.brain.judgements = [safe];
+    await t.receive('om_1');
+    const task = worker.tasks[0] as unknown as Record<string, unknown> | undefined;
+    expect(task).toBeDefined();
+    expect(task?.approve).toBeUndefined();
+    expect(task?.capabilities).toBeUndefined();
+    expect(sessions).not.toContain('worker');
+    worker.finish({ report: 'r' });
+  });
+
+  it('judges a run\'s environment with what the run is for and whose task it is, every time (no daily cap), and keeps the reason', async () => {
+    const worker = new FakeWorker();
+    const t = setup([delegate(), delegate()], { fullEnvironment: true, autoLocal: true }, [worker]);
+    // A count left by the old daily limit changes nothing.
+    t.store.setSetting('worker.auto_local_count', '1970-01-01:9999');
+    t.brain.judgements = [{ safe: false, reason: '要读生产库\ntoken=abc123def456ghi789' }];
+    await t.receive('om_1', { text: '帮忙查下' });
+    expect(t.brain.judgeInputs[0]).toMatchObject({ kind: 'environment', mode: 'investigate', ownerTask: false, repo: 'example/app' });
+    const judged = t.store.auditLog().find((a) => a.type === 'worker.judged')?.data as { safe?: boolean; reason?: string } | undefined;
+    expect(judged?.safe).toBe(false);
+    expect(judged?.reason).toContain('要读生产库');
+    expect(judged?.reason).not.toContain('abc123def456ghi789');
+    const card = t.channel.cards.find((c) => c.card.title.startsWith('用完整环境运行？'));
+    expect(card?.card.sections).toEqual(expect.arrayContaining([expect.objectContaining({ label: '大脑判断的风险' })]));
+    expect(t.store.auditLog().some((a) => a.type === 'worker.judge_limit')).toBe(false);
   });
 });

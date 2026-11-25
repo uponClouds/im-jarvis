@@ -1,4 +1,4 @@
-export { buildAppServerArgs, codexModelSettings, hubServerName } from './config.ts';
+export { buildAppServerArgs, codexModelSettings } from './config.ts';
 export type { CodexModelSettings } from './config.ts';
 export { CodexLogin } from './login.ts';
 export { AppServerProtocolClient } from './protocol.ts';
