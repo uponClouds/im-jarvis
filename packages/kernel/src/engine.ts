@@ -145,6 +145,8 @@ export interface EngineConfig {
   repos: readonly string[];
   maxDelegations: number;
   workerTimeoutMs: number;
+  /** Waits before each retry of a model call that failed on the network (default 5 s, then 20 s); empty: no retries. */
+  brainRetryDelaysMs?: readonly number[];
   /** Check the command-line tools (Codex, Claude Code) for updates once a week and offer them on cards. */
   toolUpdateCheck?: boolean;
   /** Per-assistant limits (by worker name); others use `workerTimeoutMs`. */
@@ -297,6 +299,31 @@ export function isNewerVersion(a: string, b: string): boolean {
     if (d !== 0) return d > 0;
   }
   return false;
+}
+
+/**
+ * Whether a model call failed on the way there (connection, rate limit, the
+ * provider overloaded or down) rather than in what the model answered: only
+ * those are worth trying again. A model that made no decision, or the brain's
+ * own time limit, is not.
+ */
+export function isTransientModelError(error: unknown): boolean {
+  const text = String(error instanceof Error ? error.message : error);
+  return /connection error|econnreset|econnrefused|etimedout|enotfound|eai_again|socket hang up|fetch failed|network error|\b429\b|too many requests|rate.?limit|overloaded|\b50[0234]\b|service unavailable|bad gateway|gateway timeout/iu.test(text);
+}
+
+/** Waits `ms`, or less if `signal` aborts first. */
+async function pause_(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(done, ms);
+    function done() {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    }
+    signal.addEventListener('abort', done, { once: true });
+  });
 }
 
 /** The owner-facing name of an assistant (config names are lower case). */
@@ -628,6 +655,26 @@ export class Engine {
 
   // -- ingest ----------------------------------------------------------------
 
+  /**
+   * A model call (brain, router, judge), tried again after a network error:
+   * nothing acts before the model decides, so a second try repeats only reads
+   * (and approval requests, which are deduplicated). Each retry is audited.
+   */
+  async #retrying<T>(kind: string, taskId: string | null, signal: AbortSignal, call: () => Promise<T>): Promise<T> {
+    const delays = this.#d.config.brainRetryDelaysMs ?? [5_000, 20_000];
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await call();
+      } catch (error) {
+        const delay = delays[attempt];
+        if (delay === undefined || signal.aborted || !isTransientModelError(error)) throw error;
+        this.#d.log.warn('model.retry', { kind, attempt: attempt + 1, error: String(error) });
+        this.#d.store.audit('brain.retried', taskId, { kind, attempt: attempt + 1 }, this.#d.now());
+        await pause_(delay, signal);
+      }
+    }
+  }
+
   #ingest(message: Message): void {
     const { store, config } = this.#d;
     const conversation = config.conversations.get(message.conversationId);
@@ -881,7 +928,8 @@ export class Engine {
     const first = fresh[0];
     if (conversation === undefined || first === undefined) return [];
     const fallback = (messages: Message[]): RoutedGroup[] => messages.length === 0 ? [] : [{ ticket: this.#fallbackTicket(first, conversationId, now), messages, asks: null }];
-    if (brain.route === undefined) return fallback(fresh);
+    const route = brain.route;
+    if (route === undefined) return fallback(fresh);
     const key = threadKey(first, conversation.kind);
     const live = this.#liveTicket(key, now);
     const usableLive = live !== null && (live.state === 'open' || !key.includes('@')) ? live : null;
@@ -904,7 +952,7 @@ export class Engine {
     const unsure = new Set(conversation.kind === 'group' ? fresh.filter((message) => this.#groupAddressing(message) !== 'yes').map((message) => message.id) : []);
     let decision: RouteDecision;
     try {
-      decision = await brain.route({
+      decision = await this.#retrying('router', null, this.#abort.signal, async () => await route({
         messages: [...refs].map(([ref, message]) => {
           const to = toOf(message);
           return { ref, from: message.senderName ?? '未知成员', ...(to.length === 0 ? {} : { to }), ...(unsure.has(message.id) ? { unsure: true } : {}), text: message.text ?? '' };
@@ -919,7 +967,7 @@ export class Engine {
           asks: store.openAsks(ticket.id).map((ask) => ({ id: ask.id, from: ask.askerName ?? '对方', summary: ask.summary })),
         })),
         signal: this.#abort.signal,
-      });
+      }));
     } catch (error) {
       this.#d.log.warn('router.failed', { error: String(error) });
       store.audit('router.failed', null, {}, now);
@@ -1094,7 +1142,9 @@ export class Engine {
     const runs = store.workerRuns(task.id);
     let decision: OwnerDecision;
     try {
-      decision = await brain.runOwnerTask({
+      const runOwnerTask = brain.runOwnerTask;
+      if (runOwnerTask === undefined) return;
+      decision = await this.#retrying('owner_task', task.id, signal, async () => await runOwnerTask.call(brain, {
         taskId: task.id,
         owner: { name: config.owner.name, aliases: config.owner.aliases },
         history: context.history,
@@ -1138,7 +1188,7 @@ export class Engine {
         contextIncomplete: context.contextIncomplete,
         capabilities,
         signal,
-      });
+      }));
     } catch (error) {
       if (signal.aborted) {
         store.updateTask(task.id, { state: 'open' }, this.#d.now());
@@ -2064,7 +2114,7 @@ export class Engine {
     const runs = store.workerRuns(task.id);
     let decision: BrainDecision;
     try {
-      decision = await this.#d.brain.run({
+      decision = await this.#retrying('brain', task.id, signal, async () => await this.#d.brain.run({
         taskId: task.id,
         conversation: { kind: conversation.kind, name: conversation.name },
         owner: { name: config.owner.name, aliases: config.owner.aliases },
@@ -2092,7 +2142,7 @@ export class Engine {
         contextIncomplete: context.contextIncomplete,
         capabilities,
         signal,
-      });
+      }));
     } catch (error) {
       if (signal.aborted) {
         store.updateTask(task.id, { state: 'open' }, this.#d.now());
@@ -2552,7 +2602,7 @@ export class Engine {
     if (!this.#judges(workerName) || judge === undefined) return false;
     let verdict: LocalActionVerdict;
     try {
-      verdict = await judge(check);
+      verdict = await this.#retrying('judge', task.id, check.signal, async () => await judge(check));
     } catch (error) {
       store.audit('worker.judge_failed', task.id, { kind: check.kind, error: String(error) }, this.#d.now());
       return false;

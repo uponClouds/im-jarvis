@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { clarifyInputName } from './approval.ts';
 import { WatchedConversations } from './conversations.ts';
-import { Engine, isNewerVersion, isPaused, pause, requestControlCard, resume, workerTimeoutMs } from './engine.ts';
+import { Engine, isNewerVersion, isPaused, isTransientModelError, pause, requestControlCard, resume, workerTimeoutMs } from './engine.ts';
 import { githubKey } from './github.ts';
 import type { GitHubNotice, GitHubWatch, PullState } from './github.ts';
 import type { HttpProbe } from './waits.ts';
@@ -3287,5 +3287,55 @@ describe('Engine workers on their own configuration', () => {
     const card = t.channel.cards.find((c) => c.card.title.startsWith('用完整环境运行？'));
     expect(card?.card.sections).toEqual(expect.arrayContaining([expect.objectContaining({ label: '大脑判断的风险' })]));
     expect(t.store.auditLog().some((a) => a.type === 'worker.judge_limit')).toBe(false);
+  });
+});
+
+describe('Engine retries the model on network errors', () => {
+  const down = () => new Error('brain made no decision: Connection error.');
+
+  it('retries a colleague\'s round after a connection error, then goes on as usual', async () => {
+    const t = setup([down(), reply('好的')], { brainRetryDelaysMs: [0, 0] });
+    await t.receive('om_1', { text: '帮我看下' });
+    expect(t.brain.inputs).toHaveLength(2);
+    expect(t.channel.cards.some((c) => c.card.title.startsWith('Jarvis 处理失败'))).toBe(false);
+    expect(t.store.auditLog().filter((entry) => entry.type === 'brain.retried')).toHaveLength(1);
+    expect(t.store.auditLog().some((entry) => entry.type === 'brain.failed')).toBe(false);
+  });
+
+  it('gives up after the last retry, and never retries an error that is not the network\'s', async () => {
+    const a = setup([down(), down(), down()], { brainRetryDelaysMs: [0, 0] });
+    await a.receive('om_1', { text: '帮我看下' });
+    expect(a.brain.inputs).toHaveLength(3);
+    expect(a.store.auditLog().some((entry) => entry.type === 'brain.failed')).toBe(true);
+
+    const b = setup([new Error('brain made no decision'), reply('好的')], { brainRetryDelaysMs: [0, 0] });
+    await b.receive('om_1', { text: '帮我看下' });
+    expect(b.brain.inputs).toHaveLength(1);
+    expect(b.store.auditLog().some((entry) => entry.type === 'brain.failed')).toBe(true);
+  });
+
+  it('retries the owner\'s own requests too', async () => {
+    const t = ownerSetup([down(), { kind: 'respond', text: '在', summary: 's' }], { config: { brainRetryDelaysMs: [0] } });
+    await t.send('om_o1', { text: '在吗' });
+    expect(t.channel.ownerReplies.map((r) => r.text)).toEqual(['在']);
+  });
+
+  it('retries the router, falling back only if it keeps failing', async () => {
+    const t = setup([reply('好的')], { brainRetryDelaysMs: [0] });
+    t.brain.routes = [new Error('fetch failed: ECONNRESET'), { items: [{ refs: ['m1'], target: { kind: 'new', title: '报销' } }], reason: 'r' }];
+    await t.receive('om_1', { text: '报销怎么走' });
+    expect(t.brain.routeInputs).toHaveLength(2);
+    expect(t.store.auditLog().some((entry) => entry.type === 'router.failed')).toBe(false);
+  });
+});
+
+describe('isTransientModelError', () => {
+  it('knows network failures from model answers', () => {
+    for (const text of ['brain made no decision: Connection error.', 'fetch failed', 'read ECONNRESET', 'getaddrinfo ENOTFOUND api.example.test', '429 Too Many Requests', '503 Service Unavailable', 'Overloaded', 'socket hang up']) {
+      expect(isTransientModelError(new Error(text))).toBe(true);
+    }
+    for (const text of ['brain made no decision', 'router made no decision', 'brain made no decision: timeout', 'invalid tool arguments']) {
+      expect(isTransientModelError(new Error(text))).toBe(false);
+    }
   });
 });

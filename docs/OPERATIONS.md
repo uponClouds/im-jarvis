@@ -378,6 +378,8 @@ pnpm jarvis replay docs/replay/sample.yaml               # 再加上大脑决策
   目录里的其他文件不动。
 - 写文件失败（磁盘满、目录不可写）时在终端提示一次，Jarvis 照常运行。
 - 找问题时常用：`grep codex.turn_failed ~/.local/state/im-jarvis/logs/jarvis-*.log`。
+- 调用模型（大脑、路由器、风险判断）遇到网络类错误（连接失败、限流 429、服务端 5xx、过载）时，等 5 秒、20 秒各重试一次，
+  日志记 `model.retry`、审计记 `brain.retried`；重试都失败才发「Jarvis 处理失败」卡片。模型本身没给出决定不重试。
 
 ## 手册：告诉 Jarvis 去哪查什么
 
