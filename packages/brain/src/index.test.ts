@@ -5,6 +5,17 @@ import { describe, expect, it, vi } from 'vitest';
 import type { PiBrainOptions } from './index.ts';
 import { PiBrain, resolveModel, toolName } from './index.ts';
 
+/** The tools a provider request offers: added and removed along the transcript's system messages. */
+function availableTools(messages: readonly unknown[]): string[] {
+  const names = new Set<string>();
+  for (const message of messages as { role?: string; toolsAdded?: { name: string }[]; toolsRemoved?: (string | { name: string })[] }[]) {
+    if (message.role !== 'system') continue;
+    for (const tool of message.toolsAdded ?? []) names.add(tool.name);
+    for (const tool of message.toolsRemoved ?? []) names.delete(typeof tool === 'string' ? tool : tool.name);
+  }
+  return [...names];
+}
+
 function harness() {
   const faux = fauxProvider();
   const models = createModels();
@@ -523,6 +534,55 @@ describe('PiBrain', () => {
     expect(logs[0]).toContain('"number":7');
     expect(logs[0]?.length).toBeLessThan(1_500);
     expect(logs[0]).toContain('决定：ignore（已有 PR 在修）');
+  });
+
+  it('gives the last turn only decision tools and says it is the last, so reading cannot use up the budget', async () => {
+    const { faux, brain } = harness();
+    const session: CapabilitySession = {
+      capabilities: [{ name: 'im.history.read', description: '读历史', parameters: Type.Object({ days: Type.Integer() }) }],
+      invoke: async () => ({ status: 'ok' as const, data: [] }),
+    };
+    let lastContext = '';
+    let lastTools: string[] = [];
+    const read = () => fauxAssistantMessage([fauxToolCall(toolName('im.history.read'), { days: 1 })], { stopReason: 'toolUse' });
+    faux.setResponses([
+      read,
+      read,
+      (context) => {
+        lastContext = JSON.stringify(context.messages);
+        lastTools = availableTools(context.messages);
+        return fauxAssistantMessage([fauxToolCall('ignore', { summary: '没找到' })], { stopReason: 'toolUse' });
+      },
+    ]);
+    expect(await brain.run(input(session))).toMatchObject({ kind: 'ignore', summary: '没找到' });
+    expect(lastContext).toContain('最后一轮');
+    expect(lastTools).not.toContain(toolName('im.history.read'));
+    expect(lastTools).toEqual(expect.arrayContaining(['reply', 'ignore']));
+  });
+
+  it('does the same for the owner\'s own requests', async () => {
+    const { faux, brain } = harness();
+    const owner = ownerInput();
+    owner.capabilities = {
+      capabilities: [{ name: 'im.conversation.read', description: '读会话', parameters: Type.Object({ conversation: Type.String() }) }],
+      invoke: async () => ({ status: 'ok' as const, data: [] }),
+    };
+    let lastContext = '';
+    let lastTools: string[] = [];
+    const read = () => fauxAssistantMessage([fauxToolCall(toolName('im.conversation.read'), { conversation: '某群' })], { stopReason: 'toolUse' });
+    faux.setResponses([
+      read,
+      read,
+      (context) => {
+        lastContext = JSON.stringify(context.messages);
+        lastTools = availableTools(context.messages);
+        return fauxAssistantMessage([fauxToolCall('respond_to_owner', { text: '没找到叫「某群」的群，它不在监听列表里', summary: 's' })], { stopReason: 'toolUse' });
+      },
+    ]);
+    expect(await brain.runOwnerTask(owner)).toMatchObject({ kind: 'respond' });
+    expect(lastContext).toContain('最后一轮');
+    expect(lastTools).not.toContain(toolName('im.conversation.read'));
+    expect(lastTools).toContain('respond_to_owner');
   });
 
   it('relays granted capabilities through the hub session', async () => {

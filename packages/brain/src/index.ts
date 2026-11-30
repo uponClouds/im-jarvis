@@ -221,6 +221,9 @@ const ownerDecisionTools = {
 /** A rule firing may only report, draft (owner-approved), delegate, remind or do nothing (7.3). */
 const ruleTools: ReadonlySet<string> = new Set(['respond_to_owner', 'propose_message', 'delegate', 'add_follow_up', 'ignore']);
 
+/** Said before the last turn, when only decision tools are left. */
+const lastTurnNote = '这是最后一轮：查询工具已收起，现在必须用已有的信息调用一个决策工具。没找到的东西，就在答复里如实说明找了哪里、没找到什么（例如某个群不在监听列表里），不要再去查。';
+
 const ownerDecisionDescriptions: Record<keyof typeof ownerDecisionTools, string> = {
   respond_to_owner: '在你与主人的私聊里答复主人。',
   propose_message: '替主人起草一条发到某个监听会话的消息；一定会先发审批卡片，主人同意后才以主人身份发送。',
@@ -506,7 +509,7 @@ export class PiBrain implements Brain {
     ];
 
     const canSee = this.#canSeeImages;
-    const transcript = await this.#runAgent(input.taskId, systemPrompt(input.owner, this.#options.ownerProfile ?? ''), `${userPrompt(input)}${imagesNote(input.images, canSee)}`, tools, input.signal, () => decision !== null, canSee ? input.images ?? [] : []);
+    const transcript = await this.#runAgent(input.taskId, systemPrompt(input.owner, this.#options.ownerProfile ?? ''), `${userPrompt(input)}${imagesNote(input.images, canSee)}`, tools, input.signal, () => decision !== null, new Set(Object.keys(decisionTools)), canSee ? input.images ?? [] : []);
     // Assigned inside tool callbacks, which flow analysis does not see.
     const made = decision as BrainDecision | null;
     if (made === null) throw new Error('brain made no decision');
@@ -581,7 +584,7 @@ export class PiBrain implements Brain {
     ].filter((candidate) => input.rule === undefined || ruleTools.has(candidate.name));
     tools.push(...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities, this.#canSeeImages)));
     const canSee = this.#canSeeImages;
-    await this.#runAgent(input.taskId, ownerSystemPrompt(input.owner, this.#options.ownerProfile ?? ''), `${ownerUserPrompt(input)}${imagesNote(input.images, canSee)}`, tools, input.signal, () => decision !== null, canSee ? input.images ?? [] : []);
+    await this.#runAgent(input.taskId, ownerSystemPrompt(input.owner, this.#options.ownerProfile ?? ''), `${ownerUserPrompt(input)}${imagesNote(input.images, canSee)}`, tools, input.signal, () => decision !== null, new Set(Object.keys(ownerDecisionTools)), canSee ? input.images ?? [] : []);
     if (decision === null) throw new Error('brain made no decision');
     return decision;
   }
@@ -599,10 +602,12 @@ export class PiBrain implements Brain {
     tools: AgentTool[],
     signal: AbortSignal,
     decided: () => boolean,
+    decisionNames: ReadonlySet<string>,
     images: readonly { mimeType: string; data: string }[] = [],
   ): Promise<readonly unknown[]> {
     const maxTurns = this.#options.maxTurns ?? 6;
     let turns = 0;
+    let lastTurn = false;
     const agent = new Agent({
       initialState: {
         systemPrompt: system,
@@ -617,6 +622,15 @@ export class PiBrain implements Brain {
       finishTurn: async () => {
         turns += 1;
         return decided() || turns >= maxTurns ? { action: 'end' } : undefined;
+      },
+      // The last turn may only decide: reading cannot use up the budget, and what was not found is said, not failed on.
+      prepareNextTurnWithContext: (turn) => {
+        if (lastTurn || decided() || turns < maxTurns - 1) return undefined;
+        lastTurn = true;
+        return {
+          context: { ...turn.context, tools: tools.filter((tool) => decisionNames.has(tool.name)) },
+          messages: [{ role: 'user', content: lastTurnNote, timestamp: Date.now() }],
+        };
       },
     });
 

@@ -312,6 +312,19 @@ export function isTransientModelError(error: unknown): boolean {
   return /connection error|econnreset|econnrefused|etimedout|enotfound|eai_again|socket hang up|fetch failed|network error|\b429\b|too many requests|rate.?limit|overloaded|\b50[0234]\b|service unavailable|bad gateway|gateway timeout/iu.test(text);
 }
 
+/**
+ * Why the brain failed, in words for the owner's card: a network failure
+ * (already retried), its own time limit, or the model not deciding. Only the
+ * first two are worth sending again.
+ */
+function brainFailure(error: unknown): { why: string; again: boolean } {
+  const text = String(error instanceof Error ? error.message : error);
+  if (isTransientModelError(error)) return { why: '连不上模型服务（已自动重试过）', again: true };
+  if (/\btimeout\b/iu.test(text)) return { why: '大脑思考超时', again: true };
+  if (/no decision/iu.test(text)) return { why: '大脑没有给出决定', again: false };
+  return { why: '大脑出错', again: false };
+}
+
 /** Waits `ms`, or less if `signal` aborts first. */
 async function pause_(ms: number, signal: AbortSignal): Promise<void> {
   if (ms <= 0 || signal.aborted) return;
@@ -1198,9 +1211,10 @@ export class Engine {
       this.#d.log.error('brain.failed', { taskId: task.id, error: String(error) });
       store.updateTask(task.id, { state: 'failed', outcome: 'brain_failed' }, this.#d.now());
       store.audit('brain.failed', task.id, {}, this.#d.now());
+      const failure = brainFailure(error);
       await this.#notify('Jarvis 处理失败 · 你的请求', [
         { label: '请求', text: preview(requests) },
-        { text: '大脑调用失败，请稍后再发一次。' },
+        { text: `${failure.why}。${failure.again ? '可以稍后再发一次。' : '再发一次多半还是这样，换个说法或说得更具体些（比如群名、时间）。'}` },
       ], 'danger');
       return;
     }
@@ -2153,7 +2167,7 @@ export class Engine {
       store.audit('brain.failed', task.id, {}, this.#d.now());
       await this.#notify(`Jarvis 处理失败 · ${conversation.name}`, [
         { label: '请求', text: preview(requests) },
-        { text: '大脑调用失败，这条消息需要你亲自处理。' },
+        { text: `${brainFailure(error).why}，这条消息需要你亲自处理。` },
       ], 'danger');
       return;
     }

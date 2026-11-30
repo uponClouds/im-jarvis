@@ -3329,6 +3329,40 @@ describe('Engine retries the model on network errors', () => {
   });
 });
 
+describe('failure cards say why', () => {
+  const failed = (t: { channel: { cards: { card: OwnerCard }[] } }) => {
+    const card = t.channel.cards.find((c) => c.card.title.startsWith('Jarvis 处理失败'))?.card;
+    return card?.sections.map((section) => section.text).join('\n') ?? '';
+  };
+
+  it('tells a network failure (already retried) from a timeout and from the model not deciding', async () => {
+    const network = setup([new Error('brain made no decision: Connection error.')], { brainRetryDelaysMs: [] });
+    await network.receive('om_1', { text: '帮我看下' });
+    expect(failed(network)).toContain('连不上模型服务');
+    expect(failed(network)).toContain('这条消息需要你亲自处理');
+
+    const slow = setup([new Error('brain made no decision: timeout')]);
+    await slow.receive('om_1', { text: '帮我看下' });
+    expect(failed(slow)).toContain('超时');
+
+    const stuck = setup([new Error('brain made no decision: no decision after 6 turns')]);
+    await stuck.receive('om_1', { text: '帮我看下' });
+    expect(failed(stuck)).toContain('没有给出决定');
+    expect(failed(stuck)).not.toContain('连不上');
+  });
+
+  it('only suggests sending again to the owner when that could help', async () => {
+    const network = ownerSetup([new Error('fetch failed')], { config: { brainRetryDelaysMs: [] } });
+    await network.send('om_o1', { text: '在吗' });
+    expect(failed(network)).toContain('稍后再发一次');
+
+    const stuck = ownerSetup([new Error('brain made no decision: no decision after 6 turns')]);
+    await stuck.send('om_o1', { text: '在吗' });
+    expect(failed(stuck)).not.toContain('稍后再发一次');
+    expect(failed(stuck)).toContain('换个说法');
+  });
+});
+
 describe('isTransientModelError', () => {
   it('knows network failures from model answers', () => {
     for (const text of ['brain made no decision: Connection error.', 'fetch failed', 'read ECONNRESET', 'getaddrinfo ENOTFOUND api.example.test', '429 Too Many Requests', '503 Service Unavailable', 'Overloaded', 'socket hang up']) {
