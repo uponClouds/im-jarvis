@@ -11,6 +11,7 @@
     "@im-jarvis/hub": "workspace:*",
     "@im-jarvis/brain": "workspace:*",
     "@im-jarvis/channel-lark": "workspace:*",
+    "@im-jarvis/channel-slack": "workspace:*",
     "@im-jarvis/provider-im": "workspace:*",
     "yaml": "^2.8.0",
     "@im-jarvis/provider-github": "workspace:*",

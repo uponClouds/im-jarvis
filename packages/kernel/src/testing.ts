@@ -101,7 +101,7 @@ export class FakeChannel implements Channel {
   downloadImage?: (input: { messageId: string; imageKey: string; signal: AbortSignal }) => Promise<{ mimeType: string; data: string }>;
 
   /** Group chats `searchGroups` can find, by name. */
-  groups: { id: string; name: string }[] = [];
+  groups: { id: string; name: string; platform?: 'lark' | 'slack' }[] = [];
 
   async searchGroups(input: { query: string }) {
     return this.groups.filter((group) => group.name.includes(input.query));

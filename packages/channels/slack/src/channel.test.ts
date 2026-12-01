@@ -1,0 +1,110 @@
+import { DeliveryRejectedError } from '@im-jarvis/kernel';
+import type { ChannelEvent } from '@im-jarvis/kernel';
+import { describe, expect, it } from 'vitest';
+import { SlackChannel } from './channel.ts';
+import type { SlackCalls } from './channel.ts';
+import type { SocketSignal } from './socket.ts';
+
+type Page = Record<string, unknown>;
+
+function fakeApi(pages: Record<string, (params: Record<string, unknown>) => Page>) {
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const api: SlackCalls = {
+    call: async (method, params) => {
+      calls.push({ method, params });
+      const page = pages[method];
+      if (page === undefined) throw new Error(`unexpected ${method}`);
+      return { ok: true, ...page(params) };
+    },
+    async *paginate(method, params, key) {
+      calls.push({ method, params });
+      const page = pages[method];
+      if (page === undefined) throw new Error(`unexpected ${method}`);
+      const items = page(params)[key];
+      if (Array.isArray(items)) yield* items;
+    },
+    download: async () => ({ mimeType: 'image/png', data: 'aGk=' }),
+  };
+  return { api, calls };
+}
+
+const users: Record<string, string> = { U0TESTA: '同事甲', U0TESTB: '同事乙' };
+const userInfo = (params: Record<string, unknown>) => ({ user: { id: params.user, profile: { display_name: users[String(params.user)] ?? '' }, real_name: users[String(params.user)] } });
+
+function cursors() {
+  const saved = new Map<string, string>();
+  return { saved, store: { get: (key: string) => saved.get(key) ?? null, set: (key: string, value: string) => { saved.set(key, value); } } };
+}
+
+const watched = ['C0TEST1'];
+
+describe('SlackChannel', () => {
+  it('catches up on watched channels when connected, then passes on their live messages with names', async () => {
+    const { api } = fakeApi({
+      'users.info': userInfo,
+      'conversations.history': () => ({ messages: [{ type: 'message', user: 'U0TESTA', text: '早上的消息', ts: '1700000000.000100' }] }),
+    });
+    const signals: SocketSignal[] = [
+      { kind: 'connected' },
+      { kind: 'event', payload: { event: { type: 'message', channel: 'C0TEST1', user: 'U0TESTB', text: '<@U0TESTA> 看下', ts: '1700000100.000200' } } },
+      { kind: 'event', payload: { event: { type: 'message', channel: 'C0OTHER', user: 'U0TESTB', text: '别的频道', ts: '1700000101.000300' } } },
+    ];
+    const c = cursors();
+    const channel = new SlackChannel({
+      api,
+      socket: { async *signals() { yield* signals; } },
+      watched: () => watched,
+      cursors: c.store,
+      now: () => 1_700_000_200_000,
+    });
+    const seen: ChannelEvent[] = [];
+    for await (const event of channel.events(new AbortController().signal)) seen.push(event);
+    expect(seen.map((event) => (event.type === 'message' ? [event.message.id, event.message.senderName, event.message.text] : event.type))).toEqual([
+      ['C0TEST1/1700000000.000100', '同事甲', '早上的消息'],
+      ['C0TEST1/1700000100.000200', '同事乙', '@同事甲 看下'],
+    ]);
+    expect(c.saved.get('slack.cursor.C0TEST1')).toBe('1700000100.000200');
+  });
+
+  it('catches up from where it left off, never further back than a day', async () => {
+    const { api, calls } = fakeApi({ 'users.info': userInfo, 'conversations.history': () => ({ messages: [] }) });
+    const c = cursors();
+    c.saved.set('slack.cursor.C0TEST1', '1700000050.000000');
+    const channel = new SlackChannel({ api, socket: { async *signals() { yield { kind: 'connected' }; } }, watched: () => watched, cursors: c.store, now: () => 1_700_000_200_000 });
+    for await (const event of channel.events(new AbortController().signal)) void event;
+    expect(calls.find((call) => call.method === 'conversations.history')?.params.oldest).toBe('1700000050.000000');
+
+    const fresh = cursors();
+    const first = fakeApi({ 'users.info': userInfo, 'conversations.history': () => ({ messages: [] }) });
+    const channel2 = new SlackChannel({ api: first.api, socket: { async *signals() { yield { kind: 'connected' }; } }, watched: () => watched, cursors: fresh.store, now: () => 1_700_086_400_000 });
+    for await (const event of channel2.events(new AbortController().signal)) void event;
+    expect(first.calls.find((call) => call.method === 'conversations.history')?.params.oldest).toBe('1700000000.000000');
+  });
+
+  it('reads history in time order with the replies of its threads', async () => {
+    const { api } = fakeApi({
+      'users.info': userInfo,
+      'conversations.history': () => ({ messages: [
+        { type: 'message', user: 'U0TESTB', text: '后一条', ts: '1700000200.000000' },
+        { type: 'message', user: 'U0TESTA', text: '有回复的', ts: '1700000100.000000', thread_ts: '1700000100.000000', reply_count: 1 },
+      ] }),
+      'conversations.replies': () => ({ messages: [
+        { type: 'message', user: 'U0TESTA', text: '有回复的', ts: '1700000100.000000', thread_ts: '1700000100.000000' },
+        { type: 'message', user: 'U0TESTB', text: '回复', ts: '1700000150.000000', thread_ts: '1700000100.000000' },
+      ] }),
+    });
+    const channel = new SlackChannel({ api, socket: { async *signals() {} }, watched: () => watched, cursors: cursors().store, now: () => 1_700_000_300_000 });
+    const history = await channel.history({ conversationId: 'C0TEST1', sinceMs: 1_700_000_000_000, signal: new AbortController().signal });
+    expect(history.map((message) => message.text)).toEqual(['有回复的', '回复', '后一条']);
+    expect(history[1]?.threadId).toBe('1700000100.000000');
+  });
+
+  it('finds the owner\'s channels by name, and does not answer yet (read-only step)', async () => {
+    const { api } = fakeApi({
+      'users.conversations': () => ({ channels: [{ id: 'C0TEST1', name: 'eng-quality-voice' }, { id: 'C0TEST2', name: 'dev-multi-agent' }] }),
+    });
+    const channel = new SlackChannel({ api, socket: { async *signals() {} }, watched: () => watched, cursors: cursors().store, now: () => 0 });
+    expect(await channel.searchGroups({ query: 'multi', signal: new AbortController().signal })).toEqual([{ id: 'C0TEST2', name: 'dev-multi-agent' }]);
+    await expect(channel.reply({ conversationId: 'C0TEST1', text: '好', idempotencyKey: 'k', signal: new AbortController().signal })).rejects.toBeInstanceOf(DeliveryRejectedError);
+  });
+});

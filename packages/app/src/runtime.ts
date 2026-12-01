@@ -6,6 +6,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { resolveModel, PiBrain } from '@im-jarvis/brain';
 import { LarkChannel, LarkCli } from '@im-jarvis/channel-lark';
 import type { LarkChannelSettings } from '@im-jarvis/channel-lark';
+import { SlackApi, SlackChannel, SocketMode } from '@im-jarvis/channel-slack';
 import { Hub } from '@im-jarvis/hub';
 import { eraseCapability, Engine, jarvisStatusCapability, RoutedChannel, toolCapabilities } from '@im-jarvis/kernel';
 import type { Brain, Capability, Channel, ConfigEditor, EngineConfig, LearnedPlaybook, Logger, ProposedChange, Store, ToolDeps, UpdatableTool, Worker } from '@im-jarvis/kernel';
@@ -260,17 +261,56 @@ export async function httpStatus(url: string, signal: AbortSignal, fetcher: type
  * a reload that moves or adds conversations takes effect at once; the
  * owner's Slack ID is known to the kernel by their Lark ID.
  */
-export function routedChannel(lark: Channel, store: Store, config: () => JarvisConfig): RoutedChannel {
+export function routedChannel(lark: Channel, store: Store, config: () => JarvisConfig, slack?: Channel | null): RoutedChannel {
   const platformOf = (conversationId: string) => config().conversations.get(conversationId)?.platform ?? 'lark';
   const slackOwner = config().owner.slackUserId;
   return new RoutedChannel({
     lark,
+    ...(slack === undefined || slack === null ? {} : { others: { slack } }),
     platformOf,
     platformOfMessage: (messageId) => {
       const message = store.getMessage(messageId);
       return message === null ? 'lark' : platformOf(message.conversationId);
     },
     ownerAliases: new Map(slackOwner === null ? [] : [[slackOwner, config().owner.openId]]),
+  });
+}
+
+/**
+ * The Slack channel (DESIGN-SLACK.md 5.2) when Slack is switched on and both
+ * tokens are in the environment (filled from the Keychain); otherwise null,
+ * and Lark runs on alone. Tokens never reach a log: errors carry Slack's codes.
+ */
+export function createSlackChannel(
+  config: JarvisConfig,
+  store: Store,
+  log: Logger,
+  current: () => JarvisConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): SlackChannel | null {
+  if (!config.slack.enabled) return null;
+  const userToken = env.SLACK_USER_TOKEN;
+  const appToken = env.SLACK_APP_TOKEN;
+  if (userToken === undefined || userToken === '' || appToken === undefined || appToken === '') {
+    log.error('slack.tokens_missing', {});
+    return null;
+  }
+  const app = new SlackApi({ token: appToken });
+  const warn = (event: string, data: Record<string, unknown>) => log.warn(event, data);
+  return new SlackChannel({
+    api: new SlackApi({ token: userToken }),
+    socket: new SocketMode({
+      openConnection: async (signal) => {
+        const data = await app.call('apps.connections.open', {}, signal);
+        if (typeof data.url !== 'string') throw new Error('slack apps.connections.open: no url');
+        return data.url;
+      },
+      warn,
+    }),
+    watched: () => current().conversations.entries().filter(([, conversation]) => conversation.platform === 'slack').map(([id]) => id),
+    cursors: { get: (key) => store.getSetting(key), set: (key, value) => store.setSetting(key, value) },
+    now: Date.now,
+    warn,
   });
 }
 

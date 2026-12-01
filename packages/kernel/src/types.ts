@@ -130,8 +130,8 @@ export interface Channel {
   }): Promise<Message[]>;
   /** One image of a message, base64; optional (without it images stay [图片] placeholders). */
   downloadImage?(input: { messageId: string; imageKey: string; signal: AbortSignal }): Promise<{ mimeType: string; data: string }>;
-  /** Group chats the owner can see whose name matches (for watching one); optional. */
-  searchGroups?(input: { query: string; signal: AbortSignal }): Promise<{ id: string; name: string }[]>;
+  /** Group chats the owner can see whose name matches (for watching one); optional. `platform` when not Lark's own. */
+  searchGroups?(input: { query: string; signal: AbortSignal }): Promise<{ id: string; name: string; platform?: 'lark' | 'slack' }[]>;
 }
 
 /** Thrown by `Channel.reply` when the platform definitely did not deliver the message. */

@@ -24,6 +24,14 @@ conversations:
     expect(() => parseConfig(`${minimal}conversations:\n  - { id: '*', kind: p2p, platform: slack }\n`)).toThrow(/通配/u);
   });
 
+  it('keeps Slack off unless switched on, and then reads its two tokens from the Keychain too', () => {
+    expect(parseConfig(minimal).slack.enabled).toBe(false);
+    expect(parseConfig(minimal).service.keychainEnv).not.toContain('SLACK_USER_TOKEN');
+    const on = parseConfig(`${minimal}slack: { enabled: true }\n`);
+    expect(on.slack.enabled).toBe(true);
+    expect(on.service.keychainEnv).toEqual(expect.arrayContaining(['DEEPSEEK_API_KEY', 'SLACK_USER_TOKEN', 'SLACK_APP_TOKEN']));
+  });
+
   it('fills safe defaults: ask mode, nothing watched, DeepSeek brain', () => {
     const config = parseConfig(minimal);
     expect(config.mode).toBe('ask');

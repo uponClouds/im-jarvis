@@ -1266,6 +1266,17 @@ describe('Engine owner requests', () => {
       expect(t.store.auditLog().map((a) => a.type)).toEqual(expect.arrayContaining(['conversation.watched', 'card.rejected']));
     });
 
+    it('says which platform a found group is on, and writes a Slack channel as Slack', async () => {
+      const e = editor();
+      const t = ownerSetup([{ kind: 'watch_group', query: 'agent', summary: 's' }], { editor: e.editor });
+      t.channel.groups = [{ id: 'C0TESTSL', name: 'dev-multi-agent', platform: 'slack' }];
+      await t.send('om_o1', { text: '监听 dev-multi-agent' });
+      const card = t.channel.cards.find((c) => c.card.title.startsWith('开始监听群聊？'));
+      expect(card?.card.sections[0]?.text).toContain('Slack');
+      await press(t, '开始监听群聊？', 0);
+      expect(e.added).toEqual([{ id: 'C0TESTSL', kind: 'group', name: 'dev-multi-agent', platform: 'slack' }]);
+    });
+
     it('says so when nothing new is found, and points to the config file without an editor', async () => {
       const e = editor();
       const t = ownerSetup([{ kind: 'watch_group', query: '测试群', summary: 's' }, { kind: 'watch_group', query: '不存在', summary: 's' }], { editor: e.editor });

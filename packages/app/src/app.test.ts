@@ -11,7 +11,7 @@ import { parseConfig } from './config.ts';
 import { createLogger } from './log.ts';
 import { main } from './main.ts';
 import { resolvePaths } from './paths.ts';
-import { brainGrant, createEngine, engineConfig, findExecutable, httpStatus, routedChannel } from './runtime.ts';
+import { brainGrant, createEngine, createSlackChannel, engineConfig, findExecutable, httpStatus, routedChannel } from './runtime.ts';
 
 const config = parseConfig(`
 owner: { open_id: ou_test_owner, name: 主人 }
@@ -193,6 +193,27 @@ conversations:
 `);
     await expect(channel.reply({ conversationId: 'C0TEST1', text: '好', idempotencyKey: 'k2', signal: new AbortController().signal })).rejects.toThrow(/slack/u);
     expect(lark.replies).toHaveLength(1);
+    // With Slack set up, the same reply goes there.
+    const slack = new FakeChannel();
+    const both = routedChannel(lark, store, () => current, slack);
+    await both.reply({ conversationId: 'C0TEST1', text: '好', idempotencyKey: 'k3', signal: new AbortController().signal });
+    expect(slack.replies.map((reply) => reply.conversationId)).toEqual(['C0TEST1']);
+    store.close();
+  });
+
+  it('builds the Slack channel only with both tokens, never failing Lark for want of them', () => {
+    const store = Store.open(':memory:');
+    const on = parseConfig(`
+owner: { open_id: ou_test_owner, name: 主人, slack_user_id: U0TESTOWNER }
+slack: { enabled: true }
+`);
+    const logged: string[] = [];
+    const log = { info() {}, warn() {}, error: (event: string) => { logged.push(event); } };
+    expect(createSlackChannel(on, store, log, () => on, {})).toBeNull();
+    expect(logged).toEqual(['slack.tokens_missing']);
+    const tokens = { SLACK_USER_TOKEN: ['xoxp', 'test'].join('-'), SLACK_APP_TOKEN: ['xapp', 'test'].join('-') };
+    expect(createSlackChannel(on, store, log, () => on, tokens)).not.toBeNull();
+    expect(createSlackChannel(parseConfig('owner: { open_id: ou_test_owner, name: 主人 }\n'), store, log, () => on, tokens)).toBeNull();
     store.close();
   });
 });

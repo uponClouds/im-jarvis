@@ -28,6 +28,8 @@ export interface JarvisConfig {
   digest: { intervalMs: number };
   /** Running as a launchd service (7.4): variables `jarvis run` fills from the Keychain when missing. */
   service: { keychainEnv: string[] };
+  /** Slack beside Lark (DESIGN-SLACK.md); its tokens are SLACK_USER_TOKEN and SLACK_APP_TOKEN from the Keychain. */
+  slack: { enabled: boolean };
   /** Condition waits (M7): URLs a wait may check (exact, or prefixes ending in `/`), and how often. */
   probes: { httpUrls: string[]; intervalMs: number };
   /** Daily log files: `dir` null means `<state dir>/logs`. */
@@ -276,6 +278,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
   const logDir = log.dir;
   if (logDir !== undefined && (typeof logDir !== 'string' || !logDir.startsWith('/'))) r.errors.push('log.dir 必须是绝对路径');
 
+  const slackEnabled = r.boolean(r.section(raw, 'slack'), 'enabled', 'slack.enabled', false);
   const slackRaw = owner.slack_user_id;
   if (slackRaw !== undefined && (typeof slackRaw !== 'string' || !/^[UW][A-Z0-9]{2,20}$/u.test(slackRaw))) r.errors.push('owner.slack_user_id 必须是 Slack 成员 ID（U 或 W 开头）');
   const slackUserId = typeof slackRaw === 'string' && /^[UW][A-Z0-9]{2,20}$/u.test(slackRaw) ? slackRaw : null;
@@ -377,10 +380,15 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
     topics,
     digest: { intervalMs: r.number(digest, 'interval_minutes', 'digest.interval_minutes', 120, 0, 24 * 60) * minute },
     service: {
-      keychainEnv: service.keychain_env === undefined
-        ? ['DEEPSEEK_API_KEY']
-        : stringList(service.keychain_env, 'service.keychain_env', /^[A-Z][A-Z0-9_]{0,63}$/u, '环境变量名'),
+      // With Slack on, its two tokens come from the Keychain as well (names only are ever logged).
+      keychainEnv: [...new Set([
+        ...(service.keychain_env === undefined
+          ? ['DEEPSEEK_API_KEY']
+          : stringList(service.keychain_env, 'service.keychain_env', /^[A-Z][A-Z0-9_]{0,63}$/u, '环境变量名')),
+        ...(slackEnabled ? ['SLACK_USER_TOKEN', 'SLACK_APP_TOKEN'] : []),
+      ])],
     },
+    slack: { enabled: slackEnabled },
     probes: {
       httpUrls: stringList(probes.http_urls, 'probes.http_urls', /^https?:\/\/[^\s@]+$/u, ' http(s) 地址（不含账号密码）'),
       intervalMs: r.number(probes, 'interval_minutes', 'probes.interval_minutes', 2, 1, 60) * minute,

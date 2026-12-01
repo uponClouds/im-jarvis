@@ -129,6 +129,7 @@ service:
       Slack 私聊的通配条目留到第 2 步。
 - [ ] **第 2 步 Slack 只读**：Web API 客户端（分页、429）、Socket Mode（确认、重连、补读）、规范化与姓名缓存，全部用录制的合成数据测试；
       接入后先只读运行，观察「是不是找主人」与路由在 Slack 上的表现。
+      代码已完成（`packages/channels/slack`；配置 `slack.enabled`；Bot 私聊「监听 X」可找到并写入 Slack 频道）；待真实联调确认用户事件能经 Socket Mode 到达。
 - [ ] **第 3 步 Slack 回复**：`chat.postMessage`（话题、@、代回标记、mrkdwn）、表情；与审批、幂等、`uncertain` 联调。
 - [ ] **第 4 步 配置与运维**：配置解析、面板分组、`doctor` / `health`、`OPERATIONS.md` 的安装与令牌说明、`ARCHITECTURE.md` 更新。
 

@@ -165,13 +165,13 @@ export interface Logger {
 
 /** Edits the owner's config file on the owner's card approval; the hot reload applies them. */
 export interface ConfigEditor {
-  addConversation(entry: { id: string; kind: 'group'; name: string }): Promise<void>;
+  addConversation(entry: { id: string; kind: 'group'; name: string; platform?: ChatPlatform }): Promise<void>;
   removeConversation(id: string): Promise<void>;
 }
 
 /** A watch card waiting for the owner, stored by its card message ID. */
 type WatchCardData =
-  | { action: 'add'; nonce: string; candidates: { id: string; name: string }[]; card: OwnerCard }
+  | { action: 'add'; nonce: string; candidates: { id: string; name: string; platform?: ChatPlatform }[]; card: OwnerCard }
   | { action: 'remove'; nonce: string; target: { id: string; name: string }; card: OwnerCard };
 
 export interface EngineDeps {
@@ -1395,7 +1395,7 @@ export class Engine {
           await this.#answerOwner(task, requests, '要监听哪个群？告诉我群名里的关键词。', 'watch_refused');
           return;
         }
-        let found: { id: string; name: string }[];
+        let found: { id: string; name: string; platform?: ChatPlatform }[];
         try {
           found = await this.#d.channel.searchGroups({ query, signal: this.#abort.signal });
         } catch (error) {
@@ -1414,7 +1414,7 @@ export class Engine {
           title: '开始监听群聊？',
           tone: 'warning',
           sections: [
-            { label: '找到的群', text: candidates.map((candidate, index) => `${index + 1}. ${candidate.name}（${candidate.id}）`).join('\n') },
+            { label: '找到的群', text: candidates.map((candidate, index) => `${index + 1}. ${candidate.platform === 'slack' ? 'Slack · ' : ''}${candidate.name}（${candidate.id}）`).join('\n') },
             { text: '开始后，Jarvis 会读取这个群里找你的消息（@ 你、提到你、回复你等），按当前模式处理（ask 模式下回复都要你审批），并写入你的配置文件。' },
           ],
           buttons: [
@@ -1551,7 +1551,7 @@ export class Engine {
         if (saved.action === 'add') {
           const chosen = saved.candidates[Number(action.value.option ?? '0')];
           if (chosen === undefined) throw new Error('没有这个选项');
-          await editor.addConversation({ id: chosen.id, kind: 'group', name: chosen.name });
+          await editor.addConversation({ id: chosen.id, kind: 'group', name: chosen.name, ...(chosen.platform === 'slack' ? { platform: 'slack' as const } : {}) });
           store.audit('conversation.watched', null, { conversation: chosen.id }, now);
           footnote = `已加入监听：${chosen.name}，几秒内生效`;
         } else {

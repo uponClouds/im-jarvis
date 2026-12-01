@@ -14,7 +14,7 @@ import { createPanelLoader } from './panel.ts';
 import { createPanelEditor } from './panelEdit.ts';
 import { startPanel } from './panelServer.ts';
 import { formatReplayReport, parseReplayDataset, runReplay } from './replay.ts';
-import { createBrain, createLarkChannel, larkChannelSettings, routedChannel, runJarvis } from './runtime.ts';
+import { createBrain, createLarkChannel, createSlackChannel, larkChannelSettings, routedChannel, runJarvis } from './runtime.ts';
 import { fillFromKeychain, installService, restartService, serviceLabels, servicePlists, uninstallService } from './service.ts';
 
 const usage = `用法：jarvis <命令>
@@ -62,7 +62,7 @@ export async function main(argv: string[], output: Output): Promise<number> {
           config,
           store,
           log,
-          channel: routedChannel(channel, store, () => current),
+          channel: routedChannel(channel, store, () => current, createSlackChannel(config, store, log, () => current)),
           brain: createBrain(config),
           signal: controller.signal,
           workdirRoot: join(paths.stateDir, 'workdirs'),

@@ -13,17 +13,20 @@ import { parseConfig } from './config.ts';
  */
 
 const chatIdPattern = /^oc_[A-Za-z0-9_-]{1,64}$/u;
+/** A Slack public or private channel. */
+const slackChannelPattern = /^[CG][A-Z0-9]{2,20}$/u;
 
 function conversationIds(text: string): string[] {
   return [...parseConfig(text).conversations.listed.keys()];
 }
 
-export function addConversation(text: string, entry: { id: string; kind: 'group'; name: string }): string {
-  if (!chatIdPattern.test(entry.id)) throw new Error('群聊 ID 格式不对');
+export function addConversation(text: string, entry: { id: string; kind: 'group'; name: string; platform?: 'lark' | 'slack' }): string {
+  const slack = entry.platform === 'slack';
+  if (!(slack ? slackChannelPattern : chatIdPattern).test(entry.id)) throw new Error('群聊 ID 格式不对');
   if (conversationIds(text).includes(entry.id)) throw new Error('这个群已在监听');
   const doc = parseDocument(text);
   const name = [...entry.name.replace(/[\r\n]+/gu, ' ').trim()].slice(0, 100).join('');
-  const item = doc.createNode(name === '' ? { id: entry.id, kind: entry.kind } : { id: entry.id, kind: entry.kind, name });
+  const item = doc.createNode({ id: entry.id, kind: entry.kind, ...(name === '' ? {} : { name }), ...(slack ? { platform: 'slack' } : {}) });
   item.flow = true;
   const list = doc.get('conversations', true);
   if (isSeq(list)) list.add(item);

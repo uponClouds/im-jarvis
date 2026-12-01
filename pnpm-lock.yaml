@@ -35,6 +35,9 @@ importers:
       '@im-jarvis/channel-lark':
         specifier: workspace:*
         version: link:../channels/lark
+      '@im-jarvis/channel-slack':
+        specifier: workspace:*
+        version: link:../channels/slack
       '@im-jarvis/hub':
         specifier: workspace:*
         version: link:../hub
@@ -83,6 +86,12 @@ importers:
         version: 1.3.27
 
   packages/channels/lark:
+    dependencies:
+      '@im-jarvis/kernel':
+        specifier: workspace:*
+        version: link:../../kernel
+
+  packages/channels/slack:
     dependencies:
       '@im-jarvis/kernel':
         specifier: workspace:*

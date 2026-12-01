@@ -93,9 +93,14 @@ export class RoutedChannel implements Channel {
     return await channel.downloadImage(input);
   }
 
-  async searchGroups(input: { query: string; signal: AbortSignal }): Promise<{ id: string; name: string }[]> {
-    const channels = [this.#o.lark, ...Object.values(this.#o.others ?? {}).filter((channel): channel is Channel => channel !== undefined)];
-    const found = await Promise.all(channels.map(async (channel) => (channel.searchGroups === undefined ? [] : await channel.searchGroups(input))));
+  async searchGroups(input: { query: string; signal: AbortSignal }): Promise<{ id: string; name: string; platform: ChatPlatform }[]> {
+    const channels: [ChatPlatform, Channel][] = [
+      ['lark', this.#o.lark],
+      ...Object.entries(this.#o.others ?? {}).flatMap(([platform, channel]) => (channel === undefined ? [] : [[platform as ChatPlatform, channel] as [ChatPlatform, Channel]])),
+    ];
+    // Each result says which platform it is on, so watching it writes the right one.
+    const found = await Promise.all(channels.map(async ([platform, channel]) =>
+      (channel.searchGroups === undefined ? [] : (await channel.searchGroups(input)).map((group) => ({ id: group.id, name: group.name, platform })))));
     return found.flat();
   }
 

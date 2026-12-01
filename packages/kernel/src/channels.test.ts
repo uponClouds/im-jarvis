@@ -85,6 +85,9 @@ describe('RoutedChannel', () => {
     const { lark, slack, routed } = setup();
     lark.searchGroups = async () => [{ id: 'oc_test_g', name: '测试群' }];
     slack.searchGroups = async () => [{ id: 'C0TESTG', name: 'test-channel' }];
-    expect(await routed.searchGroups?.({ query: 'test', signal })).toEqual([{ id: 'oc_test_g', name: '测试群' }, { id: 'C0TESTG', name: 'test-channel' }]);
+    expect(await routed.searchGroups?.({ query: 'test', signal })).toEqual([
+      { id: 'oc_test_g', name: '测试群', platform: 'lark' },
+      { id: 'C0TESTG', name: 'test-channel', platform: 'slack' },
+    ]);
   });
 });

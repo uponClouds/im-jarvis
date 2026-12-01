@@ -29,6 +29,12 @@ describe('addConversation / removeConversation', () => {
     expect(config.conversations.get('oc_test_new')).toMatchObject({ kind: 'group', name: '新项目群' });
   });
 
+  it('writes the platform of a Slack channel, and leaves Lark groups as they were written', () => {
+    const next = addConversation(base, { id: 'C0TESTNEW', kind: 'group', name: 'dev-multi-agent', platform: 'slack' });
+    expect(parseConfig(next).conversations.get('C0TESTNEW')).toMatchObject({ kind: 'group', name: 'dev-multi-agent', platform: 'slack' });
+    expect(addConversation(base, { id: 'oc_test_new', kind: 'group', name: '新群', platform: 'lark' })).not.toContain('platform');
+  });
+
   it('starts a conversations list when there is none, and refuses one already listed', () => {
     const bare = 'owner: { open_id: ou_test_owner, name: 主人 }\n';
     expect([...parseConfig(addConversation(bare, { id: 'oc_test_new', kind: 'group', name: '新群' })).conversations.listed.keys()]).toEqual(['oc_test_new']);
