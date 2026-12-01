@@ -1,6 +1,6 @@
 import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { DeliveryRejectedError } from '@im-jarvis/kernel';
+import { DeliveryRejectedError, OwnerCardExpiredError } from '@im-jarvis/kernel';
 import type { OwnerCard } from '@im-jarvis/kernel';
 import { describe, expect, it } from 'vitest';
 import { buttonName, escapeMarkdown, renderOwnerCard, renderReplyCard, safeMarkdown } from './cards.ts';
@@ -953,6 +953,12 @@ describe('LarkChannel', () => {
     const t = channel(() => ({ stdout: '{"ok":false,"error":{"code":1}}', failed: true }));
     await expect(t.instance.reply({ conversationId: 'oc_test_dm', text: 'x', idempotencyKey: 'k', signal }))
       .rejects.toBeInstanceOf(DeliveryRejectedError);
+  });
+
+  it('says so distinctly when a card is too old for Lark to edit', async () => {
+    const expired = { stdout: '{"ok":false,"error":{"type":"api","code":230031,"message":"lark api 230031: Message has expired when updating message"}}', failed: true };
+    const t = channel(() => expired);
+    await expect(t.instance.updateOwnerCard({ messageId: 'om_c', card: { title: 't', tone: 'info', sections: [], buttons: [] }, signal })).rejects.toBeInstanceOf(OwnerCardExpiredError);
   });
 
   it('retries bot calls the platform rate-limits (it did nothing), with backoff, and gives up after three tries', async () => {

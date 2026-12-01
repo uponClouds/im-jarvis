@@ -37,6 +37,7 @@ import { redact } from './redact.ts';
 import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, FollowUpRecord, ReadPayload, ReplyPayload, Store, TaskRecord, TicketRecord } from './store.ts';
 import {
   DeliveryRejectedError,
+  OwnerCardExpiredError,
 } from './types.ts';
 import type {
   Brain,
@@ -3871,18 +3872,26 @@ export class Engine {
     if (isPaused(store)) return;
     const card = this.#buildBoard(now);
     const fingerprint = hashOf({ tone: card.tone, sections: card.sections });
-    const existing = store.getSetting('board.card');
+    let existing = store.getSetting('board.card');
     try {
+      if (existing !== null && existing !== '' && store.getSetting('board.request') !== '1' && store.getSetting('board.hash') !== fingerprint) {
+        try {
+          await this.#d.channel.updateOwnerCard({ messageId: existing, card, signal: this.#abort.signal });
+          store.setSetting('board.hash', fingerprint);
+          return;
+        } catch (error) {
+          if (!(error instanceof OwnerCardExpiredError)) throw error;
+          // Too old to edit (Lark allows edits for a limited time): a fresh card replaces it, once.
+          store.audit('board.renewed', null, {}, now);
+          existing = null;
+        }
+      }
       if (existing === null || existing === '' || store.getSetting('board.request') === '1') {
         const sent = await this.#d.channel.sendOwnerCard({ card, idempotencyKey: this.#d.newId(), signal: this.#abort.signal });
         store.setSetting('board.card', sent.messageId);
         store.setSetting('board.hash', fingerprint);
         store.setSetting('board.request', '');
-        return;
       }
-      if (store.getSetting('board.hash') === fingerprint) return;
-      await this.#d.channel.updateOwnerCard({ messageId: existing, card, signal: this.#abort.signal });
-      store.setSetting('board.hash', fingerprint);
     } catch (error) {
       this.#d.log.error('board.sync_failed', { error: String(error) });
     }

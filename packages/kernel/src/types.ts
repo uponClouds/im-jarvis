@@ -139,6 +139,11 @@ export class DeliveryRejectedError extends Error {
   override readonly name = 'DeliveryRejectedError';
 }
 
+/** Thrown by `Channel.updateOwnerCard` when the card is too old for the platform to edit: send a new one instead. */
+export class OwnerCardExpiredError extends Error {
+  override readonly name = 'OwnerCardExpiredError';
+}
+
 // ---------------------------------------------------------------------------
 // Capabilities (implemented by providers, enforced by the hub).
 

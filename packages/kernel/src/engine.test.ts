@@ -12,7 +12,7 @@ import type { HttpProbe } from './waits.ts';
 import type { ConfigEditor, EngineConfig, EngineDeps } from './engine.ts';
 import { Store } from './store.ts';
 import { FakeChannel, MemoryLearnedPlaybook, emptyHub, fakeSecrets, makeMessage } from './testing.ts';
-import { DeliveryRejectedError } from './types.ts';
+import { DeliveryRejectedError, OwnerCardExpiredError } from './types.ts';
 import type { UserLoginResult } from './types.ts';
 import type { Brain, BrainDecision, BrainInput, LocalActionCheck, LocalActionVerdict, RouteAsk, RouteDecision, RouteInput, RouteTarget, CapabilityContext, CapabilityHub, CardAction, Message, OwnerCard, OwnerDecision, OwnerTaskInput, ProposedChange, Worker, WorkerTask } from './types.ts';
 
@@ -1816,6 +1816,33 @@ describe('Engine board', () => {
       { label: '24 小时内的提醒（1）', text: expect.stringContaining('跟进 CI 迁移') as unknown },
     ]);
     expect(latest?.tone).toBe('warning');
+  });
+
+  it('sends a fresh board once the old card is too old to edit, and goes on updating the new one', async () => {
+    const t = setup([ignoreDecision()]);
+    await t.engine.tick();
+    const old = board(t)[0]?.messageId;
+    const update = t.channel.updateOwnerCard.bind(t.channel);
+    let refused = 0;
+    t.channel.updateOwnerCard = async (input) => {
+      if (input.messageId === old) {
+        refused += 1;
+        throw new OwnerCardExpiredError('too old to edit');
+      }
+      await update(input);
+    };
+    await t.receive('om_1', { text: '登录 500 了' });
+    const taskId = t.brain.inputs[0]?.taskId ?? '';
+    t.store.updateTask(taskId, { state: 'failed', outcome: 'send_failed' }, 10_000);
+    await t.engine.tick();
+    expect(board(t)).toHaveLength(2);
+    expect(board(t)[1]?.card.sections).toEqual([{ label: '受阻（1）', text: '登录 500 了：回复发送失败' }]);
+    // The next change goes to the new card; the old one is not tried again.
+    t.store.updateTask(taskId, { state: 'done', outcome: 'replied' }, 10_000);
+    await t.engine.tick();
+    expect(refused).toBe(1);
+    expect(board(t)).toHaveLength(2);
+    expect(t.channel.updates.at(-1)?.messageId).toBe(board(t)[1]?.messageId);
   });
 
   it('lists tickets whose last round failed or got stuck under 受阻', async () => {

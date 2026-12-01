@@ -1,7 +1,7 @@
 import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DeliveryRejectedError } from '@im-jarvis/kernel';
+import { DeliveryRejectedError, OwnerCardExpiredError } from '@im-jarvis/kernel';
 import type { CardAction, Channel, ChannelEvent, Message, OwnerCard, UserLogin, UserLoginResult } from '@im-jarvis/kernel';
 import { renderOwnerCard, renderReplyCard, parseButtonName } from './cards.ts';
 import { LarkApiError } from './cli.ts';
@@ -889,11 +889,17 @@ export class LarkChannel implements Channel {
   }
 
   async updateOwnerCard(input: { messageId: string; card: OwnerCard; signal: AbortSignal }) {
-    await this.#botCall(
-      ['api', 'PATCH', `/open-apis/im/v1/messages/${encodeURIComponent(input.messageId)}`, '--as', 'bot',
-        '--data', JSON.stringify({ content: JSON.stringify(renderOwnerCard(input.card)) }), '--format', 'json'],
-      input.signal,
-    );
+    try {
+      await this.#botCall(
+        ['api', 'PATCH', `/open-apis/im/v1/messages/${encodeURIComponent(input.messageId)}`, '--as', 'bot',
+          '--data', JSON.stringify({ content: JSON.stringify(renderOwnerCard(input.card)) }), '--format', 'json'],
+        input.signal,
+      );
+    } catch (error) {
+      // 230031: the message is past the time Lark allows edits; only a new card can show the change.
+      if (error instanceof LarkApiError && /\b230031\b/u.test(error.message)) throw new OwnerCardExpiredError(error.message);
+      throw error;
+    }
   }
 
   async history(input: { conversationId: string; sinceMs: number; signal: AbortSignal }) {
