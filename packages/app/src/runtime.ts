@@ -311,6 +311,7 @@ export function createSlackChannel(
     cursors: { get: (key) => store.getSetting(key), set: (key, value) => store.setSetting(key, value) },
     now: Date.now,
     warn,
+    info: (event, data) => log.info(event, data),
   });
 }
 

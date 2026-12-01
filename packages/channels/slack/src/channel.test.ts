@@ -50,15 +50,17 @@ describe('SlackChannel', () => {
       { kind: 'event', payload: { event: { type: 'message', channel: 'C0OTHER', user: 'U0TESTB', text: '别的频道', ts: '1700000101.000300' } } },
     ];
     const c = cursors();
+    const controller = new AbortController();
     const channel = new SlackChannel({
       api,
-      socket: { async *signals() { yield* signals; } },
+      // The script ends the run when it runs out (otherwise the channel keeps listening).
+      socket: { async *signals() { yield* signals; controller.abort(); } },
       watched: () => watched,
       cursors: c.store,
       now: () => 1_700_000_200_000,
     });
     const seen: ChannelEvent[] = [];
-    for await (const event of channel.events(new AbortController().signal)) seen.push(event);
+    for await (const event of channel.events(controller.signal)) seen.push(event);
     expect(seen.map((event) => (event.type === 'message' ? [event.message.id, event.message.senderName, event.message.text] : event.type))).toEqual([
       ['C0TEST1/1700000000.000100', '同事甲', '早上的消息'],
       ['C0TEST1/1700000100.000200', '同事乙', '@同事甲 看下'],
@@ -66,19 +68,48 @@ describe('SlackChannel', () => {
     expect(c.saved.get('slack.cursor.C0TEST1')).toBe('1700000100.000200');
   });
 
+  it('catches up a conversation watched after connecting, without waiting for a reconnect', async () => {
+    const { api } = fakeApi({
+      'users.info': userInfo,
+      'conversations.history': () => ({ messages: [{ type: 'message', user: 'U0TESTA', text: '加入监听前的消息', ts: '1700000000.000100' }] }),
+    });
+    let now: string[] = [];
+    const controller = new AbortController();
+    const logged: string[] = [];
+    const channel = new SlackChannel({
+      api,
+      socket: { async *signals() { yield { kind: 'connected' }; now = ['C0TEST1']; } },
+      watched: () => now,
+      cursors: cursors().store,
+      now: () => 1_700_000_200_000,
+      sleep: async () => {},
+      info: (event) => { logged.push(event); },
+    });
+    const seen: string[] = [];
+    for await (const event of channel.events(controller.signal)) {
+      if (event.type === 'message') seen.push(event.message.text ?? '');
+      controller.abort();
+    }
+    expect(seen).toEqual(['加入监听前的消息']);
+    expect(logged).toContain('slack.connected');
+  });
+
   it('catches up from where it left off, never further back than a day', async () => {
     const { api, calls } = fakeApi({ 'users.info': userInfo, 'conversations.history': () => ({ messages: [] }) });
     const c = cursors();
     c.saved.set('slack.cursor.C0TEST1', '1700000050.000000');
-    const channel = new SlackChannel({ api, socket: { async *signals() { yield { kind: 'connected' }; } }, watched: () => watched, cursors: c.store, now: () => 1_700_000_200_000 });
-    for await (const event of channel.events(new AbortController().signal)) void event;
+    const once = (controller: AbortController) => ({ async *signals() { yield { kind: 'connected' as const }; controller.abort(); } });
+    const first = new AbortController();
+    const channel = new SlackChannel({ api, socket: once(first), watched: () => watched, cursors: c.store, now: () => 1_700_000_200_000 });
+    for await (const event of channel.events(first.signal)) void event;
     expect(calls.find((call) => call.method === 'conversations.history')?.params.oldest).toBe('1700000050.000000');
 
     const fresh = cursors();
-    const first = fakeApi({ 'users.info': userInfo, 'conversations.history': () => ({ messages: [] }) });
-    const channel2 = new SlackChannel({ api: first.api, socket: { async *signals() { yield { kind: 'connected' }; } }, watched: () => watched, cursors: fresh.store, now: () => 1_700_086_400_000 });
-    for await (const event of channel2.events(new AbortController().signal)) void event;
-    expect(first.calls.find((call) => call.method === 'conversations.history')?.params.oldest).toBe('1700000000.000000');
+    const second = fakeApi({ 'users.info': userInfo, 'conversations.history': () => ({ messages: [] }) });
+    const stop = new AbortController();
+    const channel2 = new SlackChannel({ api: second.api, socket: once(stop), watched: () => watched, cursors: fresh.store, now: () => 1_700_086_400_000 });
+    for await (const event of channel2.events(stop.signal)) void event;
+    expect(second.calls.find((call) => call.method === 'conversations.history')?.params.oldest).toBe('1700000000.000000');
   });
 
   it('reads history in time order with the replies of its threads', async () => {

@@ -20,6 +20,45 @@ export interface SlackChannelOptions {
   cursors: { get(key: string): string | null; set(key: string, value: string): void };
   now: () => number;
   warn?: (event: string, data: Record<string, unknown>) => void;
+  info?: (event: string, data: Record<string, unknown>) => void;
+  /** How often to look for newly watched conversations (default 30 s). */
+  tickMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/** Waits `ms`, or less if `signal` aborts first. */
+async function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(done, ms);
+    function done() {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    }
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
+
+/** Two streams as one, in arrival order, until both end. */
+async function* merge<A, B>(a: AsyncIterable<A>, b: AsyncIterable<B>): AsyncIterable<A | B> {
+  const sources: AsyncIterator<A | B>[] = [a[Symbol.asyncIterator](), b[Symbol.asyncIterator]()];
+  const pending = new Map<number, Promise<{ index: number; result: IteratorResult<A | B> }>>();
+  const pull = (index: number) => {
+    const source = sources[index];
+    if (source !== undefined) pending.set(index, source.next().then((result) => ({ index, result })));
+  };
+  pull(0);
+  pull(1);
+  while (pending.size > 0) {
+    const { index, result } = await Promise.race(pending.values());
+    if (result.done === true) {
+      pending.delete(index);
+      continue;
+    }
+    pull(index);
+    yield result.value;
+  }
 }
 
 /** Never catch up further back than this, however long Jarvis was away. */
@@ -46,21 +85,20 @@ export class SlackChannel implements Channel {
   }
 
   async *events(signal: AbortSignal): AsyncIterable<ChannelEvent> {
-    for await (const item of this.#o.socket.signals(signal)) {
-      if (item.kind === 'connected') {
-        for (const conversationId of this.#o.watched()) {
-          const since = Math.max(this.#o.now() - catchUpMs, Number(this.#o.cursors.get(cursorKey(conversationId)) ?? 0) * 1_000);
-          let missed: Message[];
-          try {
-            missed = await this.history({ conversationId, sinceMs: since, signal });
-          } catch (error) {
-            this.#o.warn?.('slack.catch_up_failed', { error: String(error) });
-            continue;
-          }
-          for (const message of missed) {
-            this.#advance(message);
-            yield { type: 'message', message };
-          }
+    // Conversations read up to now since the last (re)connection; one watched later is caught up on the next tick.
+    const caughtUp = new Set<string>();
+    let connected = false;
+    for await (const item of merge(this.#o.socket.signals(signal), this.#ticks(signal))) {
+      if (item.kind === 'connected' || item.kind === 'tick') {
+        if (item.kind === 'connected') {
+          connected = true;
+          caughtUp.clear();
+          this.#o.info?.('slack.connected', { watched: this.#o.watched().length });
+        }
+        if (!connected) continue;
+        for (const conversationId of this.#o.watched().filter((id) => !caughtUp.has(id))) {
+          caughtUp.add(conversationId);
+          yield* this.#catchUp(conversationId, signal);
         }
         continue;
       }
@@ -134,6 +172,32 @@ export class SlackChannel implements Channel {
 
   async updateOwnerCard(): Promise<void> {
     throw new Error('Slack is not an owner surface');
+  }
+
+  /** What a conversation missed since reading stopped there (at most a day back). */
+  async *#catchUp(conversationId: string, signal: AbortSignal): AsyncIterable<ChannelEvent> {
+    const since = Math.max(this.#o.now() - catchUpMs, Number(this.#o.cursors.get(cursorKey(conversationId)) ?? 0) * 1_000);
+    let missed: Message[];
+    try {
+      missed = await this.history({ conversationId, sinceMs: since, signal });
+    } catch (error) {
+      this.#o.warn?.('slack.catch_up_failed', { error: String(error) });
+      return;
+    }
+    for (const message of missed) {
+      this.#advance(message);
+      yield { type: 'message', message };
+    }
+  }
+
+  /** A beat to notice conversations watched since the last look. */
+  async *#ticks(signal: AbortSignal): AsyncIterable<{ kind: 'tick' }> {
+    const sleep = this.#o.sleep ?? ((ms: number) => abortableSleep(ms, signal));
+    while (!signal.aborted) {
+      await sleep(this.#o.tickMs ?? 30_000);
+      if (signal.aborted) return;
+      yield { kind: 'tick' };
+    }
   }
 
   /** The newest message seen in a conversation is where the next catch-up starts. */
