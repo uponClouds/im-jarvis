@@ -14,7 +14,7 @@ import { createPanelLoader } from './panel.ts';
 import { createPanelEditor } from './panelEdit.ts';
 import { startPanel } from './panelServer.ts';
 import { formatReplayReport, parseReplayDataset, runReplay } from './replay.ts';
-import { createBrain, createLarkChannel, larkChannelSettings, runJarvis } from './runtime.ts';
+import { createBrain, createLarkChannel, larkChannelSettings, routedChannel, runJarvis } from './runtime.ts';
 import { fillFromKeychain, installService, restartService, serviceLabels, servicePlists, uninstallService } from './service.ts';
 
 const usage = `用法：jarvis <命令>
@@ -56,16 +56,25 @@ export async function main(argv: string[], output: Output): Promise<number> {
         const filled = await fillFromKeychain(config.service.keychainEnv, process.env);
         if (filled.length > 0) log.info('keychain.filled', { names: filled });
         const channel = createLarkChannel(config, store, log);
+        // Routing follows the config as reloaded (conversations may move between platforms).
+        let current = config;
         await runJarvis({
           config,
           store,
           log,
-          channel,
+          channel: routedChannel(channel, store, () => current),
           brain: createBrain(config),
           signal: controller.signal,
           workdirRoot: join(paths.stateDir, 'workdirs'),
           configFile: paths.configFile,
-          reload: { text, read: () => readFileSync(paths.configFile, 'utf8'), reconfigureChannel: (next) => channel.reconfigure(larkChannelSettings(next)) },
+          reload: {
+            text,
+            read: () => readFileSync(paths.configFile, 'utf8'),
+            reconfigureChannel: (next) => {
+              current = next;
+              channel.reconfigure(larkChannelSettings(next));
+            },
+          },
         });
       } finally {
         store.close();

@@ -19,7 +19,9 @@ import { addressees, buildContext } from './context.ts';
 import { findConversation } from './conversations.ts';
 import { buildFollowUpCard, formatLocalTime, localNow, parseDueAt, snoozeMs } from './followups.ts';
 import { describeTicketReport, ticketReport } from './tickets.ts';
-import { githubKey, larkConversationOf, matchRepo, noticeLabels, parseGithubKey, pullChangeKinds, pullChanges, pullLinks } from './github.ts';
+import { githubKey, matchRepo, noticeLabels, parseGithubKey, pullChangeKinds, pullChanges, pullLinks } from './github.ts';
+import { conversationOfKey, parseThreadKey, threadKey } from './threads.ts';
+import type { ChatPlatform } from './threads.ts';
 import type { GitHubEventKind } from './github.ts';
 import type { GitHubNotice, GitHubWatch, PullState } from './github.ts';
 import { describeWait, normalizeWait } from './waits.ts';
@@ -62,6 +64,8 @@ import type {
 export interface WatchedConversation {
   kind: ConversationKind;
   name: string;
+  /** Where it lives; absent means Lark. */
+  platform?: ChatPlatform;
   mode?: Mode;
   /**
    * Bots (by sender ID) allowed to trigger processing in this conversation,
@@ -373,16 +377,6 @@ interface TopicProposal {
   conversations: string[];
   repos: string[];
   card: OwnerCard;
-}
-
-/**
- * The thread a message belongs to (6.1): a private chat as a whole, a group
- * topic, or on a group's main timeline the sender in that group.
- */
-export function threadKey(message: Pick<Message, 'conversationId' | 'threadId' | 'senderId'>, kind: ConversationKind): string {
-  if (kind === 'p2p') return `lark:${message.conversationId}`;
-  if (message.threadId !== null) return `lark:${message.conversationId}#${message.threadId}`;
-  return `lark:${message.conversationId}@${message.senderId}`;
 }
 
 /** What the brain sees of a worker run: its report, or why it failed and what to do instead. */
@@ -759,7 +753,7 @@ export class Engine {
     // Turned to someone else: not the owner's, whatever thread it sits in.
     if (message.mentions.length > 0) return 'no';
     // A thread a live ticket follows: on the main timeline the thread is the requester, and only an open ticket counts.
-    const key = threadKey(message, 'group');
+    const key = this.#threadKeyOf(message, 'group');
     const live = this.#liveTicket(key, this.#d.now());
     if (live !== null && (message.threadId === null ? live.state === 'open' : true)) return 'unsure';
     if (parent !== null && store.isRequestMessage(parent.id)) return 'unsure';
@@ -841,7 +835,7 @@ export class Engine {
     const kind = config.conversations.get(conversationId)?.kind ?? 'p2p';
     const ids = messages.map((message) => message.id);
     for (const message of messages) {
-      store.subscribe(ticket.id, threadKey(message, kind), now);
+      store.subscribe(ticket.id, this.#threadKeyOf(message, kind), now);
       // A pull request named in the conversation is followed by the ticket (M7).
       for (const link of pullLinks(message.text ?? '', config.repos)) store.subscribe(ticket.id, githubKey(link.repo, link.number), now);
     }
@@ -943,7 +937,7 @@ export class Engine {
     const fallback = (messages: Message[]): RoutedGroup[] => messages.length === 0 ? [] : [{ ticket: this.#fallbackTicket(first, conversationId, now), messages, asks: null }];
     const route = brain.route;
     if (route === undefined) return fallback(fresh);
-    const key = threadKey(first, conversation.kind);
+    const key = this.#threadKeyOf(first, conversation.kind);
     const live = this.#liveTicket(key, now);
     const usableLive = live !== null && (live.state === 'open' || !key.includes('@')) ? live : null;
     const candidates = store.openTickets().slice(-10);
@@ -1032,7 +1026,7 @@ export class Engine {
           store.audit('router.joined', null, { ticket: ticket.id, messages: messages.length }, now);
         }
       } else {
-        ticket = this.#openTicket(lead, threadKey(lead, conversation.kind), now, target.title);
+        ticket = this.#openTicket(lead, this.#threadKeyOf(lead, conversation.kind), now, target.title);
         store.audit('router.new', null, { ticket: ticket.id, messages: messages.length }, now);
       }
       if (ticket === null) {
@@ -1085,10 +1079,15 @@ export class Engine {
     return (byConversation ?? byRepo ?? byKeyword)?.id ?? null;
   }
 
+  /** A message's thread key on its conversation's platform (Lark unless the conversation says otherwise). */
+  #threadKeyOf(message: Pick<Message, 'conversationId' | 'threadId' | 'senderId'>, kind: ConversationKind): string {
+    return threadKey(message, kind, this.#d.config.conversations.get(message.conversationId)?.platform ?? 'lark');
+  }
+
   /** The ticket a new request starts or continues; a resumed ticket is reopened. */
   #ticketFor(request: Message, kind: ConversationKind, now: number): TicketRecord {
     const { store } = this.#d;
-    const key = threadKey(request, kind);
+    const key = this.#threadKeyOf(request, kind);
     const live = this.#liveTicket(key, now);
     // On a group's main timeline a new request is new work unless a ticket is still open there.
     if (live !== null && (live.state === 'open' || !key.includes('@'))) {
@@ -1108,7 +1107,7 @@ export class Engine {
       id: this.#d.newId(),
       title: [...(title ?? request.text ?? '').replace(/\s+/gu, ' ').trim()].slice(0, 40).join('') || '（无标题）',
       topicId: this.#topicFor(request),
-      basis: { source: 'lark', thread: key, requesterId: request.senderId, strength: 'explicit', requestedAt: request.createdAt },
+      basis: { source: parseThreadKey(key)?.platform ?? 'lark', thread: key, requesterId: request.senderId, strength: 'explicit', requestedAt: request.createdAt },
       createdAt: now,
     });
     store.subscribe(ticket.id, key, now);
@@ -1301,7 +1300,7 @@ export class Engine {
           await this.#answerOwner(task, requests, `没有挂上：${found.reason}。`, 'ticket_attach_failed');
           return;
         }
-        let key = `lark:${found.entry.id}`;
+        let key = this.#threadKeyOf({ conversationId: found.entry.id, threadId: null, senderId: '' }, 'p2p');
         let where = found.entry.name;
         if (found.entry.kind === 'group') {
           const wanted = decision.person?.trim().toLocaleLowerCase() ?? '';
@@ -1310,7 +1309,7 @@ export class Engine {
             await this.#answerOwner(task, requests, `没有挂上：群聊要指明是群里的谁（例如「${found.entry.name} 里的某人」）。`, 'ticket_attach_failed');
             return;
           }
-          key = `lark:${found.entry.id}@${person.id}`;
+          key = this.#threadKeyOf({ conversationId: found.entry.id, threadId: null, senderId: person.id }, 'group');
           where = `${found.entry.name} 里的 ${person.name}`;
         }
         store.subscribe(target.id, key, this.#d.now());
@@ -1819,7 +1818,7 @@ export class Engine {
     const last = store.getSetting('topic.proposal.last');
     if (last !== null && now - Number(last) < day) return;
     store.setSetting('topic.proposal.last', String(now));
-    const chatOf = (ticket: TicketRecord) => /^lark:([^#@]+)/u.exec(ticket.basis.thread)?.[1];
+    const chatOf = (ticket: TicketRecord) => conversationOfKey(ticket.basis.thread) ?? undefined;
     const declined = (chat: string) => Number(store.getSetting(`topic.proposal.declined.${chat}`) ?? 0) > now;
     const unfiled = store.ticketsCreatedSince(now - 14 * day).filter((ticket) => {
       const chat = chatOf(ticket);
@@ -1887,7 +1886,7 @@ export class Engine {
       const id = this.#d.newId();
       store.upsertTopic({ id, name, conversations: proposal.conversations, repos: proposal.repos, keywords: [] }, now);
       for (const ticket of store.openTickets()) {
-        const chat = /^lark:([^#@]+)/u.exec(ticket.basis.thread)?.[1] ?? '';
+        const chat = conversationOfKey(ticket.basis.thread) ?? '';
         const byRepo = proposal.repos.some((repo) => ticket.title.toLocaleLowerCase().includes(repo.toLocaleLowerCase()));
         if (ticket.topicId === null && (proposal.conversations.includes(chat) || byRepo)) store.updateTicket(ticket.id, { topicId: id }, now);
       }
@@ -1907,13 +1906,13 @@ export class Engine {
 
   /** A thread key in words for the owner, or null when it is not a watched conversation. */
   #threadLabel(key: string): string | null {
-    const match = /^lark:([^#@]+)(?:#(.+)|@(.+))?$/u.exec(key);
-    const chat = match?.[1];
-    if (chat === undefined) return null;
+    const parsed = parseThreadKey(key);
+    if (parsed === null) return null;
+    const chat = parsed.conversationId;
     const name = this.#d.config.conversations.get(chat)?.name;
     if (name === undefined) return null;
-    if (match?.[2] !== undefined) return `${name} · 话题`;
-    if (match?.[3] !== undefined) return `${name} · ${this.#d.store.senderNameIn(chat, match[3]) ?? '某人'}`;
+    if (parsed.threadId !== null) return `${name} · 话题`;
+    if (parsed.personId !== null) return `${name} · ${this.#d.store.senderNameIn(chat, parsed.personId) ?? '某人'}`;
     return name;
   }
 
@@ -3442,7 +3441,7 @@ export class Engine {
       const owed = JSON.parse(saved) as { dueAt: number; request: string; reminded: boolean };
       if (owed.reminded || owed.dueAt > now) continue;
       store.setSetting(`ticket.owed.${ticket.id}`, JSON.stringify({ ...owed, reminded: true }));
-      const chat = /^lark:([^#@]+)/u.exec(ticket.basis.thread)?.[1] ?? '';
+      const chat = conversationOfKey(ticket.basis.thread) ?? '';
       await this.#reportOnTicket(ticket.id, `答应稍后回复 · ${this.#label(chat)}`, [
         { label: '对方的请求', text: owed.request },
         { text: '当时答应了对方稍后回复，现在到时间了，还没有给出答复。可以在私聊里让 Jarvis 跟进，或亲自回复。' },
@@ -3775,8 +3774,8 @@ export class Engine {
   async #ticketEvent(ticket: TicketRecord, text: string, url: string, finished: boolean): Promise<void> {
     const { store, config } = this.#d;
     const now = this.#d.now();
-    const chat = larkConversationOf(ticket.basis.thread);
-    if (ticket.basis.source === 'lark' && chat !== null && config.conversations.has(chat)) {
+    const chat = conversationOfKey(ticket.basis.thread);
+    if ((ticket.basis.source === 'lark' || ticket.basis.source === 'slack') && chat !== null && config.conversations.has(chat)) {
       const active = store.activeTask(chat);
       if (active === null) {
         const task = store.createTask(this.#d.newId(), chat, now, ticket.id);

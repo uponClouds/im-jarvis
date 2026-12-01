@@ -13,6 +13,8 @@ export * from './tools.ts';
 export * from './followups.ts';
 export * from './tickets.ts';
 export * from './github.ts';
+export * from './threads.ts';
+export * from './channels.ts';
 export * from './waits.ts';
 export * from './rules.ts';
 export * from './playbook.ts';

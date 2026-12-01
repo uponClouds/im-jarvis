@@ -58,8 +58,9 @@
   - 主人面：`replyToOwner`、`sendOwnerCard`、`updateOwnerCard`、`renewLogin`、`owner_message` / `card_action` 事件只来自、只发往**飞书**。
   - `searchGroups`：合并各平台结果，每项标明平台（「监听 X 群」的确认卡片写明是飞书群还是 Slack 频道）。
   - Engine 那 36 处调用不用改。
-- **主人身份**：配置里每个平台一个 ID（`owner.open_id` 飞书，新增 `owner.slack_user_id`）。Engine 改用 `isOwner(senderId)`，
-  判断是否属于这一组 ID。`mentions` 里 @ 主人的判断同样改用它。
+- **主人身份**：配置里每个平台一个 ID（`owner.open_id` 飞书，新增 `owner.slack_user_id`）。组合 Channel 在消息进来时
+  （事件与读历史）把主人的 Slack ID 换成 Kernel 认的那一个主人 ID（发送人与 @ 都换），所以 Engine 里「是不是主人」的判断不用改。
+  （实现时由原先设想的 `isOwner()` 改为这种入口归一：改动面小，也不会漏改某一处比较。）
 - **线程键**：按会话所属平台加前缀，`slack:<频道>`、`slack:<频道>#<thread_ts>`、`slack:<频道>@<人>`。解析统一到一个
   `parseThreadKey()`，取代 6 处正则；已存的 `lark:` 键保持原样，无需迁移。`TicketBasis.source` 增加 `'slack'`。
 - **监听列表**：`conversations` 每项新增 `platform`（`lark` | `slack`，缺省 `lark`，旧配置不变）。
@@ -122,8 +123,10 @@ service:
 
 ## 7. 实施步骤（每步先写失败的测试，`pnpm check` 通过后提交）
 
-- [ ] **第 1 步 Kernel 多平台**：监听列表加 `platform`；`isOwner()` 取代单一主人 ID；`threadKey` / `parseThreadKey` 按平台；
-      `TicketBasis.source` 加 `slack`；组合 Channel 与路由测试（主人面只走飞书）。飞书行为零变化（现有测试全过）。
+- [x] **第 1 步 Kernel 多平台**：监听列表加 `platform`；主人的 Slack ID 在入口归一为主人 ID；`threadKey` / `parseThreadKey` 按平台
+      （`packages/kernel/src/threads.ts`）；`TicketBasis.source` 加 `slack`；组合 Channel（`packages/kernel/src/channels.ts`，主人面只走飞书）；
+      配置 `conversations[].platform`、`owner.slack_user_id`；运行时由 `routedChannel()` 包住飞书 Channel。飞书行为不变（现有测试全过）。
+      Slack 私聊的通配条目留到第 2 步。
 - [ ] **第 2 步 Slack 只读**：Web API 客户端（分页、429）、Socket Mode（确认、重连、补读）、规范化与姓名缓存，全部用录制的合成数据测试；
       接入后先只读运行，观察「是不是找主人」与路由在 Slack 上的表现。
 - [ ] **第 3 步 Slack 回复**：`chat.postMessage`（话题、@、代回标记、mrkdwn）、表情；与审批、幂等、`uncertain` 联调。

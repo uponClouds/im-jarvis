@@ -160,6 +160,31 @@ function engineDeps(t: ReturnType<typeof setup>) {
 describe('Engine tickets', () => {
   const day = 86_400_000;
 
+  it('keys a Slack conversation\'s threads and tickets as Slack, and follows them there', async () => {
+    const slackDm = 'D0TESTDM1';
+    const slackChannel = 'C0TESTCH1';
+    const t = setup([ignoreDecision(), ignoreDecision(), ignoreDecision()], {
+      conversations: new Map([
+        [dm, { kind: 'p2p', name: '与同事甲的私聊' }],
+        [slackDm, { kind: 'p2p', name: '与同事乙的 Slack 私聊', platform: 'slack' }],
+        [slackChannel, { kind: 'group', name: 'Slack 频道', platform: 'slack' }],
+      ]),
+    });
+    await t.receive('m1', { conversationId: slackDm, senderId: 'U0TESTB', senderName: '同事乙', text: '登录接口 500 了' });
+    const ticket = t.store.getTicket(t.store.getTask('id1')?.ticketId ?? '');
+    expect(ticket).toMatchObject({ basis: { source: 'slack', thread: `slack:${slackDm}`, requesterId: 'U0TESTB' } });
+    expect(t.store.ticketSubscriptions(ticket?.id ?? '')).toEqual([`slack:${slackDm}`]);
+    // A follow-up in the same Slack chat stays on that ticket.
+    t.advance(60_000);
+    await t.receive('m2', { conversationId: slackDm, senderId: 'U0TESTB', senderName: '同事乙', text: '日志在这里', createdAt: 70_000 });
+    expect(t.store.openTickets()).toHaveLength(1);
+    // A topic in a Slack channel, addressed to the owner.
+    t.advance(60_000);
+    await t.receive('m3', { conversationId: slackChannel, senderId: 'U0TESTC', senderName: '同事丙', text: '@主人 看下', mentions: [{ id: owner }], threadId: '1700000000.000100', createdAt: 130_000 });
+    const topic = t.store.openTickets().find((open) => open.basis.thread.startsWith(`slack:${slackChannel}`));
+    expect(topic?.basis.thread).toBe(`slack:${slackChannel}#1700000000.000100`);
+  });
+
   it('opens a ticket for a private-chat request and resumes it within a day, then opens a new one', async () => {
     const t = setup([ignoreDecision(), ignoreDecision(), ignoreDecision()]);
     await t.receive('om_1', { text: '登录接口 500 了' });

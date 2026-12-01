@@ -82,12 +82,6 @@ export function pullLinks(text: string, repos: readonly string[]): { repo: strin
   return [...found.values()];
 }
 
-/** The watched conversation a Lark thread key belongs to, or null for other sources. */
-export function larkConversationOf(key: string): string | null {
-  const match = /^lark:([^#@]+)/u.exec(key);
-  return match === null ? null : match[1] ?? null;
-}
-
 /** Kinds of GitHub events proactive rules can trigger on (7.3). */
 export type GitHubEventKind = 'merged' | 'closed' | 'reopened' | 'ci_failed' | 'ci_recovered' | 'approved' | 'changes_requested' | NoticeReason;
 

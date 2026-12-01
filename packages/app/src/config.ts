@@ -7,7 +7,8 @@ import type { AllP2pRule, Mode, WatchedConversation } from '@im-jarvis/kernel';
 export interface JarvisConfig {
   /** `timeZone`: IANA name for follow-up times; null means this machine's zone. */
   /** `playbookFile`: the owner's playbook (where to find what); null means `playbook.md` next to the config file. */
-  owner: { openId: string; name: string; aliases: string[]; profile: string; timeZone: string | null; playbookFile: string | null };
+  /** `slackUserId`: the owner on Slack, known to the kernel by `openId` (DESIGN-SLACK.md 5.1). */
+  owner: { openId: string; slackUserId: string | null; name: string; aliases: string[]; profile: string; timeZone: string | null; playbookFile: string | null };
   mode: Mode;
   reportAllDecisions: boolean;
   /** `routerModel`: the model that routes new messages to matters (5.1); the brain's model unless set, null when `off`. */
@@ -275,6 +276,9 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
   const logDir = log.dir;
   if (logDir !== undefined && (typeof logDir !== 'string' || !logDir.startsWith('/'))) r.errors.push('log.dir 必须是绝对路径');
 
+  const slackRaw = owner.slack_user_id;
+  if (slackRaw !== undefined && (typeof slackRaw !== 'string' || !/^[UW][A-Z0-9]{2,20}$/u.test(slackRaw))) r.errors.push('owner.slack_user_id 必须是 Slack 成员 ID（U 或 W 开头）');
+  const slackUserId = typeof slackRaw === 'string' && /^[UW][A-Z0-9]{2,20}$/u.test(slackRaw) ? slackRaw : null;
   const conversations = new Map<string, WatchedConversation>();
   const unnamed = new Set<string>();
   let allP2p: AllP2pRule | null = null;
@@ -288,8 +292,11 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
         r.errors.push(`${path} 必须是对象`);
         return;
       }
+      const platform = item.platform ?? 'lark';
+      if (platform !== 'lark' && platform !== 'slack') r.errors.push(`${path}.platform 只能是 lark 或 slack`);
       if (item.id === '*') {
         // Wildcard: every private chat, discovered as it becomes active.
+        if (platform !== 'lark') r.errors.push(`${path}：通配条目目前只支持飞书私聊，Slack 会话需要逐个列出`);
         if (item.kind !== 'p2p') r.errors.push(`${path}：通配条目只支持 kind: p2p，群聊需要逐个列出`);
         if (allP2p !== null) r.errors.push(`${path}：只能有一条通配条目`);
         for (const key of ['name', 'test_bots']) if (item[key] !== undefined) r.errors.push(`${path}：通配条目不能设置 ${key}`);
@@ -322,6 +329,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
         kind: kind === 'group' ? 'group' : 'p2p',
         // Without a name, a placeholder shows until the channel looks up the real one.
         name: r.string(item, 'name', `${path}.name`, kind === 'group' ? '群聊' : '私聊'),
+        ...(platform === 'slack' ? { platform: 'slack' as const } : {}),
         ...(mode === undefined ? {} : { mode }),
         ...(bots.length === 0 ? {} : { testBots: bots }),
       });
@@ -334,6 +342,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
   const config: JarvisConfig = {
     owner: {
       openId: r.string(owner, 'open_id', 'owner.open_id'),
+      slackUserId,
       name: r.string(owner, 'name', 'owner.name'),
       aliases,
       profile: typeof profile === 'string' ? profile : '',

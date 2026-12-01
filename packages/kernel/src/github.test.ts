@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { githubKey, larkConversationOf, matchRepo, parseGithubKey, pullChanges, pullLinks } from './github.ts';
+import { githubKey, matchRepo, parseGithubKey, pullChanges, pullLinks } from './github.ts';
 import type { PullState } from './github.ts';
 
 const pull = (extra: Partial<PullState> = {}): PullState => ({ state: 'open', title: 't', url: 'u', checks: 'pending', review: 'none', ...extra });
@@ -15,13 +15,6 @@ describe('github helpers', () => {
   it('finds pull request links of allowlisted repositories only', () => {
     const text = '看下 https://github.com/Example/App/pull/12 和 https://github.com/someone/else/pull/3，还有 github.com/example/app/pull/12 与 /issues/4';
     expect(pullLinks(text, ['example/app'])).toEqual([{ repo: 'example/app', number: 12 }]);
-  });
-
-  it('takes the conversation out of Lark thread keys', () => {
-    expect(larkConversationOf('lark:oc_test_dm')).toBe('oc_test_dm');
-    expect(larkConversationOf('lark:oc_test_group#omt_1')).toBe('oc_test_group');
-    expect(larkConversationOf('lark:oc_test_group@ou_test_a')).toBe('oc_test_group');
-    expect(larkConversationOf('github:example/app#1')).toBeNull();
   });
 
   it('describes what changed between two polls', () => {

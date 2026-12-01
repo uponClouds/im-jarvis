@@ -7,7 +7,7 @@ import { resolveModel, PiBrain } from '@im-jarvis/brain';
 import { LarkChannel, LarkCli } from '@im-jarvis/channel-lark';
 import type { LarkChannelSettings } from '@im-jarvis/channel-lark';
 import { Hub } from '@im-jarvis/hub';
-import { eraseCapability, Engine, jarvisStatusCapability, toolCapabilities } from '@im-jarvis/kernel';
+import { eraseCapability, Engine, jarvisStatusCapability, RoutedChannel, toolCapabilities } from '@im-jarvis/kernel';
 import type { Brain, Capability, Channel, ConfigEditor, EngineConfig, LearnedPlaybook, Logger, ProposedChange, Store, ToolDeps, UpdatableTool, Worker } from '@im-jarvis/kernel';
 import {
   GhCli,
@@ -252,6 +252,26 @@ export async function httpStatus(url: string, signal: AbortSignal, fetcher: type
   } catch {
     return null;
   }
+}
+
+/**
+ * The kernel's one channel over every chat platform (DESIGN-SLACK.md 5.1):
+ * Lark now, Slack once it is set up. Routing follows the current config, so
+ * a reload that moves or adds conversations takes effect at once; the
+ * owner's Slack ID is known to the kernel by their Lark ID.
+ */
+export function routedChannel(lark: Channel, store: Store, config: () => JarvisConfig): RoutedChannel {
+  const platformOf = (conversationId: string) => config().conversations.get(conversationId)?.platform ?? 'lark';
+  const slackOwner = config().owner.slackUserId;
+  return new RoutedChannel({
+    lark,
+    platformOf,
+    platformOfMessage: (messageId) => {
+      const message = store.getMessage(messageId);
+      return message === null ? 'lark' : platformOf(message.conversationId);
+    },
+    ownerAliases: new Map(slackOwner === null ? [] : [[slackOwner, config().owner.openId]]),
+  });
 }
 
 export function createLarkChannel(config: JarvisConfig, store: Store, log: Logger): LarkChannel {

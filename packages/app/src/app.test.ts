@@ -11,7 +11,7 @@ import { parseConfig } from './config.ts';
 import { createLogger } from './log.ts';
 import { main } from './main.ts';
 import { resolvePaths } from './paths.ts';
-import { brainGrant, createEngine, engineConfig, findExecutable, httpStatus } from './runtime.ts';
+import { brainGrant, createEngine, engineConfig, findExecutable, httpStatus, routedChannel } from './runtime.ts';
 
 const config = parseConfig(`
 owner: { open_id: ou_test_owner, name: 主人 }
@@ -170,5 +170,29 @@ describe('httpStatus', () => {
     expect(seen[0]).toMatchObject({ method: 'GET', redirect: 'manual' });
     const failing = async () => { throw new Error('offline'); };
     expect(await httpStatus('https://status.example.com/health', new AbortController().signal, failing as typeof fetch)).toBeNull();
+  });
+});
+
+describe('routedChannel', () => {
+  it('sends Lark conversations to Lark, follows config reloads, and knows the owner by one ID', async () => {
+    const lark = new FakeChannel();
+    const store = Store.open(':memory:');
+    let current = parseConfig(`
+owner: { open_id: ou_test_owner, name: 主人, slack_user_id: U0TESTOWNER }
+conversations:
+  - { id: oc_test_dm, kind: p2p, name: 私聊 }
+`);
+    const channel = routedChannel(lark, store, () => current);
+    await channel.reply({ conversationId: 'oc_test_dm', text: '好', idempotencyKey: 'k1', signal: new AbortController().signal });
+    expect(lark.replies).toHaveLength(1);
+    // A Slack conversation with no Slack set up yet is refused, never sent to Lark.
+    current = parseConfig(`
+owner: { open_id: ou_test_owner, name: 主人, slack_user_id: U0TESTOWNER }
+conversations:
+  - { id: C0TEST1, kind: group, name: 频道, platform: slack }
+`);
+    await expect(channel.reply({ conversationId: 'C0TEST1', text: '好', idempotencyKey: 'k2', signal: new AbortController().signal })).rejects.toThrow(/slack/u);
+    expect(lark.replies).toHaveLength(1);
+    store.close();
   });
 });

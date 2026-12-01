@@ -8,6 +8,22 @@ owner:
 `;
 
 describe('parseConfig', () => {
+  it('takes a conversation\'s platform (Lark when not said) and the owner\'s Slack ID', () => {
+    const config = parseConfig(`${minimal}  slack_user_id: U0TESTOWNER
+conversations:
+  - { id: oc_test_g, kind: group, name: 飞书群 }
+  - { id: C0TEST1, kind: group, name: Slack 频道, platform: slack }
+`);
+    expect(config.owner.slackUserId).toBe('U0TESTOWNER');
+    expect(config.conversations.get('oc_test_g')?.platform ?? 'lark').toBe('lark');
+    expect(config.conversations.get('C0TEST1')?.platform).toBe('slack');
+    expect(parseConfig(minimal).owner.slackUserId).toBeNull();
+    expect(() => parseConfig(`${minimal}conversations:\n  - { id: C0TEST1, kind: group, platform: teams }\n`)).toThrow(/platform/u);
+    expect(() => parseConfig(`${minimal}  slack_user_id: not-an-id\n`)).toThrow(/slack_user_id/u);
+    // The every-private-chat wildcard is Lark's for now.
+    expect(() => parseConfig(`${minimal}conversations:\n  - { id: '*', kind: p2p, platform: slack }\n`)).toThrow(/通配/u);
+  });
+
   it('fills safe defaults: ask mode, nothing watched, DeepSeek brain', () => {
     const config = parseConfig(minimal);
     expect(config.mode).toBe('ask');

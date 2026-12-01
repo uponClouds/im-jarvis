@@ -503,7 +503,7 @@ export type TicketState = 'open' | 'ended' | 'stopped';
 /** Why a ticket may exist: where the request came from and how strongly it was made. */
 export interface TicketBasis {
   /** `github`: one of the owner's GitHub notifications (M7). */
-  source: 'lark' | 'owner' | 'github';
+  source: 'lark' | 'slack' | 'owner' | 'github';
   /** The thread the request arrived on, e.g. `lark:<chat>` or `lark:<chat>#<thread>`. */
   thread: string;
   requesterId: string;
