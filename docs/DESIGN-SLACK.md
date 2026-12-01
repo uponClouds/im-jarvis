@@ -127,10 +127,11 @@ service:
       （`packages/kernel/src/threads.ts`）；`TicketBasis.source` 加 `slack`；组合 Channel（`packages/kernel/src/channels.ts`，主人面只走飞书）；
       配置 `conversations[].platform`、`owner.slack_user_id`；运行时由 `routedChannel()` 包住飞书 Channel。飞书行为不变（现有测试全过）。
       Slack 私聊的通配条目留到第 2 步。
-- [ ] **第 2 步 Slack 只读**：Web API 客户端（分页、429）、Socket Mode（确认、重连、补读）、规范化与姓名缓存，全部用录制的合成数据测试；
-      接入后先只读运行，观察「是不是找主人」与路由在 Slack 上的表现。
-      代码已完成（`packages/channels/slack`；配置 `slack.enabled`；Bot 私聊「监听 X」可找到并写入 Slack 频道）；待真实联调确认用户事件能经 Socket Mode 到达。
-- [ ] **第 3 步 Slack 回复**：`chat.postMessage`（话题、@、代回标记、mrkdwn）、表情；与审批、幂等、`uncertain` 联调。
+- [x] **第 2 步 Slack 只读**：Web API 客户端（分页、429）、Socket Mode（确认、重连、补读）、规范化与姓名缓存，全部用录制的合成数据测试；
+      代码在 `packages/channels/slack`；配置 `slack.enabled`；Bot 私聊「监听 X」可找到并写入 Slack 频道；新加入监听的会话 30 秒内补读。
+      2026-12-01 真实联调：无 bot 用户时，用户事件经 Socket Mode 正常到达（§8 第 1 条已确认）。
+- [x] **第 3 步 Slack 回复**：`chat.postMessage`（频道里回到该消息的话题、私聊在主时间线、@、代发标识 `slack.reply_mark`、Markdown 转 mrkdwn 并转义）、表情；
+      Slack 明确拒绝视为未送达，5xx 或断连视为结果不明（R6，不自动重发）。
 - [ ] **第 4 步 配置与运维**：配置解析、面板分组、`doctor` / `health`、`OPERATIONS.md` 的安装与令牌说明、`ARCHITECTURE.md` 更新。
 
 ## 8. 还需确认

@@ -29,7 +29,7 @@ export interface JarvisConfig {
   /** Running as a launchd service (7.4): variables `jarvis run` fills from the Keychain when missing. */
   service: { keychainEnv: string[] };
   /** Slack beside Lark (DESIGN-SLACK.md); its tokens are SLACK_USER_TOKEN and SLACK_APP_TOKEN from the Keychain. */
-  slack: { enabled: boolean };
+  slack: { enabled: boolean; replyMark: string };
   /** Condition waits (M7): URLs a wait may check (exact, or prefixes ending in `/`), and how often. */
   probes: { httpUrls: string[]; intervalMs: number };
   /** Daily log files: `dir` null means `<state dir>/logs`. */
@@ -278,7 +278,11 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
   const logDir = log.dir;
   if (logDir !== undefined && (typeof logDir !== 'string' || !logDir.startsWith('/'))) r.errors.push('log.dir 必须是绝对路径');
 
-  const slackEnabled = r.boolean(r.section(raw, 'slack'), 'enabled', 'slack.enabled', false);
+  const slackSection = r.section(raw, 'slack');
+  const slackEnabled = r.boolean(slackSection, 'enabled', 'slack.enabled', false);
+  // The colleagues must be able to tell a reply was sent for the owner: the mark can change, never vanish.
+  const slackReplyMark = slackSection.reply_mark === undefined ? "_— Gentle's Agent 代发_" : String(slackSection.reply_mark).trim();
+  if (slackReplyMark === '') r.errors.push('slack.reply_mark 不能为空：代发的消息必须带标识');
   const slackRaw = owner.slack_user_id;
   if (slackRaw !== undefined && (typeof slackRaw !== 'string' || !/^[UW][A-Z0-9]{2,20}$/u.test(slackRaw))) r.errors.push('owner.slack_user_id 必须是 Slack 成员 ID（U 或 W 开头）');
   const slackUserId = typeof slackRaw === 'string' && /^[UW][A-Z0-9]{2,20}$/u.test(slackRaw) ? slackRaw : null;
@@ -388,7 +392,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
         ...(slackEnabled ? ['SLACK_USER_TOKEN', 'SLACK_APP_TOKEN'] : []),
       ])],
     },
-    slack: { enabled: slackEnabled },
+    slack: { enabled: slackEnabled, replyMark: slackReplyMark },
     probes: {
       httpUrls: stringList(probes.http_urls, 'probes.http_urls', /^https?:\/\/[^\s@]+$/u, ' http(s) 地址（不含账号密码）'),
       intervalMs: r.number(probes, 'interval_minutes', 'probes.interval_minutes', 2, 1, 60) * minute,

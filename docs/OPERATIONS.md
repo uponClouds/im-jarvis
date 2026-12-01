@@ -476,6 +476,24 @@ Jarvis 不经手令牌、密码、密钥：同事要凭据时，它会给你处�
 - 说「不用再看 XX 群了」会发「停止监听？」卡片，确认后从配置里移除。通配发现的私聊不在配置列表里，不能这样移除。
 - 只有你本人能点这些卡片；Bot 私聊里的话本身不会直接改配置。
 
+## Slack（与飞书并行）
+
+Jarvis 也能读 Slack、以你的身份在 Slack 回复；审批、通知和你下达的任务仍只在飞书 Bot 私聊（设计见 [DESIGN-SLACK.md](DESIGN-SLACK.md)）。
+
+1. 在公司工作区建一个内部应用（不分发），用户权限：`channels:history` `groups:history` `im:history` `mpim:history`
+   `channels:read` `groups:read` `im:read` `mpim:read` `users:read` `chat:write` `reactions:write` `files:read`；
+   用户事件 `message.channels` `message.groups` `message.im` `message.mpim`；开启 Socket Mode。不需要 bot 用户。
+2. 安装应用，把两个令牌存进钥匙串（由你本人运行，Jarvis 只读环境变量、从不打印）：
+   `security add-generic-password -s im-jarvis -a SLACK_USER_TOKEN -w`（`xoxp-`，安装后得到）、
+   `security add-generic-password -s im-jarvis -a SLACK_APP_TOKEN -w`（`xapp-`，App-Level Token，权限 `connections:write`）。
+3. 面板「Slack」分组：打开「开启 Slack」，填你的 Slack 成员 ID（个人资料 → 复制成员 ID），按需改代发标识，重启生效。
+4. 在 Bot 私聊里说「监听 <频道名关键词>」，卡片上标着「Slack ·」的就是 Slack 频道；只能找到你已加入的频道。
+
+- Slack 频道与飞书群用同一套「是不是找你」的判断：@ 你、提到你的名字、回复你的消息才处理，别人之间的讨论只作上下文。
+- 回复：频道里回到被回复消息的话题，私聊在主时间线；末尾带代发标识（`slack.reply_mark`，默认「_— Gentle's Agent 代发_」，不能为空）。
+- 连上 Slack 时日志记 `slack.connected`；断线自动重连（`slack.socket_dropped`），重连与新加入监听时都会补读，最多补一天。
+- 没有令牌时只记 `slack.tokens_missing`，飞书照常运行。
+
 ## 修改配置（无需重启）
 
 `pnpm jarvis run` 运行期间，Jarvis 每 10 秒检查一次 `~/.config/im-jarvis/config.yaml`，内容变了就重新读取：

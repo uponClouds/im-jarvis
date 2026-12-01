@@ -1,6 +1,7 @@
 import { DeliveryRejectedError } from '@im-jarvis/kernel';
 import type { ChannelEvent } from '@im-jarvis/kernel';
 import { describe, expect, it } from 'vitest';
+import { SlackApiError } from './api.ts';
 import { SlackChannel } from './channel.ts';
 import type { SlackCalls } from './channel.ts';
 import type { SocketSignal } from './socket.ts';
@@ -130,12 +131,59 @@ describe('SlackChannel', () => {
     expect(history[1]?.threadId).toBe('1700000100.000000');
   });
 
-  it('finds the owner\'s channels by name, and does not answer yet (read-only step)', async () => {
+  it('finds the owner\'s channels by name', async () => {
     const { api } = fakeApi({
       'users.conversations': () => ({ channels: [{ id: 'C0TEST1', name: 'eng-quality-voice' }, { id: 'C0TEST2', name: 'dev-multi-agent' }] }),
     });
     const channel = new SlackChannel({ api, socket: { async *signals() {} }, watched: () => watched, cursors: cursors().store, now: () => 0 });
     expect(await channel.searchGroups({ query: 'multi', signal: new AbortController().signal })).toEqual([{ id: 'C0TEST2', name: 'dev-multi-agent' }]);
-    await expect(channel.reply({ conversationId: 'C0TEST1', text: '好', idempotencyKey: 'k', signal: new AbortController().signal })).rejects.toBeInstanceOf(DeliveryRejectedError);
+  });
+});
+
+describe('SlackChannel replies', () => {
+  const signal = new AbortController().signal;
+  const mark = "_— Gentle's Agent 代发_";
+  const posting = (respond: (params: Record<string, unknown>) => Page = (params) => ({ channel: params.channel, ts: '1700000300.000400' })) => {
+    const { api, calls } = fakeApi({ 'chat.postMessage': respond, 'reactions.add': () => ({}), 'reactions.remove': () => ({}) });
+    const threads = new Map([['C0TEST1/1700000150.000000', '1700000100.000000']]);
+    const channel = new SlackChannel({ api, socket: { async *signals() {} }, watched: () => watched, cursors: cursors().store, now: () => 0, replyMark: mark, threadOf: (id) => threads.get(id) ?? null });
+    return { channel, calls };
+  };
+
+  it('answers in a channel inside the thread of the message, with the people @ed, in Slack markup, marked', async () => {
+    const { channel, calls } = posting();
+    const sent = await channel.reply({ conversationId: 'C0TEST1', text: '**好的**，我看下', replyToMessageId: 'C0TEST1/1700000200.000000', mentions: ['U0TESTB'], idempotencyKey: 'k1', signal });
+    expect(sent).toEqual({ messageId: 'C0TEST1/1700000300.000400' });
+    expect(calls[0]).toEqual({ method: 'chat.postMessage', params: { channel: 'C0TEST1', text: `<@U0TESTB> *好的*，我看下\n\n${mark}`, thread_ts: '1700000200.000000', unfurl_links: false, unfurl_media: false } });
+  });
+
+  it('stays in the thread a reply is already in, and keeps private chats on the main timeline', async () => {
+    const { channel, calls } = posting();
+    await channel.reply({ conversationId: 'C0TEST1', text: '收到', replyToMessageId: 'C0TEST1/1700000150.000000', idempotencyKey: 'k2', signal });
+    expect(calls[0]?.params.thread_ts).toBe('1700000100.000000');
+    await channel.reply({ conversationId: 'D0TESTDM', text: '收到', replyToMessageId: 'D0TESTDM/1700000200.000000', idempotencyKey: 'k3', signal });
+    expect(calls[1]?.params.thread_ts).toBeUndefined();
+    await channel.reply({ conversationId: 'C0TEST1', text: '大家好', idempotencyKey: 'k4', signal });
+    expect(calls[2]?.params.thread_ts).toBeUndefined();
+  });
+
+  it('calls a refusal by Slack not delivered, and a server error or lost connection uncertain (no retry, R6)', async () => {
+    const refused = posting(() => { throw new SlackApiError('chat.postMessage', 'not_in_channel'); });
+    await expect(refused.channel.reply({ conversationId: 'C0TEST1', text: 'x', idempotencyKey: 'k', signal })).rejects.toBeInstanceOf(DeliveryRejectedError);
+    const broken = posting(() => { throw new SlackApiError('chat.postMessage', 'http_502'); });
+    const error = await broken.channel.reply({ conversationId: 'C0TEST1', text: 'x', idempotencyKey: 'k', signal }).catch((caught: unknown) => caught);
+    expect(error).not.toBeInstanceOf(DeliveryRejectedError);
+    const lost = posting(() => { throw new TypeError('fetch failed'); });
+    await expect(lost.channel.reply({ conversationId: 'C0TEST1', text: 'x', idempotencyKey: 'k', signal })).rejects.not.toBeInstanceOf(DeliveryRejectedError);
+  });
+
+  it('adds and removes reactions under Slack\'s names', async () => {
+    const { channel, calls } = posting();
+    const { reactionId } = await channel.addReaction({ messageId: 'C0TEST1/1700000200.000000', emoji: 'Get', signal });
+    await channel.removeReaction({ messageId: 'C0TEST1/1700000200.000000', reactionId, signal });
+    expect(calls.map((call) => [call.method, call.params])).toEqual([
+      ['reactions.add', { channel: 'C0TEST1', timestamp: '1700000200.000000', name: 'eyes' }],
+      ['reactions.remove', { channel: 'C0TEST1', timestamp: '1700000200.000000', name: 'eyes' }],
+    ]);
   });
 });

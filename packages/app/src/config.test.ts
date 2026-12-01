@@ -30,6 +30,10 @@ conversations:
     const on = parseConfig(`${minimal}slack: { enabled: true }\n`);
     expect(on.slack.enabled).toBe(true);
     expect(on.service.keychainEnv).toEqual(expect.arrayContaining(['DEEPSEEK_API_KEY', 'SLACK_USER_TOKEN', 'SLACK_APP_TOKEN']));
+    // Every Slack reply carries a mark; it can be changed, not removed.
+    expect(on.slack.replyMark).toBe("_— Gentle's Agent 代发_");
+    expect(parseConfig(`${minimal}slack: { enabled: true, reply_mark: '[代发]' }\n`).slack.replyMark).toBe('[代发]');
+    expect(() => parseConfig(`${minimal}slack: { enabled: true, reply_mark: '' }\n`)).toThrow(/reply_mark/u);
   });
 
   it('fills safe defaults: ask mode, nothing watched, DeepSeek brain', () => {

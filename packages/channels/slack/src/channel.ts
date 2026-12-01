@@ -1,5 +1,7 @@
 import { DeliveryRejectedError } from '@im-jarvis/kernel';
 import type { Channel, ChannelEvent, Message } from '@im-jarvis/kernel';
+import { SlackApiError } from './api.ts';
+import { toMrkdwn } from './mrkdwn.ts';
 import { messageIdOf, normalizeSlackMessage } from './normalize.ts';
 import type { SocketSignal } from './socket.ts';
 
@@ -23,7 +25,17 @@ export interface SlackChannelOptions {
   info?: (event: string, data: Record<string, unknown>) => void;
   /** How often to look for newly watched conversations (default 30 s). */
   tickMs?: number;
+  /** Appended to every reply, so colleagues can tell it was sent for the owner. */
+  replyMark?: string;
+  /** The thread (`thread_ts`) a stored message sits in, if any. */
+  threadOf?: (messageId: string) => string | null;
   sleep?: (ms: number) => Promise<void>;
+}
+
+/** Lark-style reaction names (what the kernel uses) as Slack's; anything else lower-cased. */
+function slackEmoji(emoji: string): string {
+  const names: Record<string, string> = { Get: 'eyes', OK: 'ok_hand', DONE: 'white_check_mark', THUMBSUP: '+1', Typing: 'hourglass_flowing_sand' };
+  return names[emoji] ?? emoji.toLowerCase().replace(/[^a-z0-9_+-]/gu, '');
 }
 
 /** Waits `ms`, or less if `signal` aborts first. */
@@ -149,17 +161,49 @@ export class SlackChannel implements Channel {
     return await this.#o.api.download(url, input.signal);
   }
 
+  /**
+   * Answers as the owner (DESIGN-SLACK.md 5.3). In a channel the answer goes
+   * into the thread of the message it answers (the thread that message is
+   * already in, or a new one under it); in a private chat it stays on the main
+   * timeline unless the message sits in a thread. The people the kernel chose
+   * are @ed first; the reply mark comes last.
+   */
   async reply(input: Parameters<Channel['reply']>[0]): Promise<{ messageId: string }> {
-    // Answering on Slack comes with step 3; until then nothing is sent (and nothing is uncertain).
-    throw new DeliveryRejectedError(`Slack 回复尚未开启（${input.conversationId}）`);
+    const target = input.replyToMessageId === undefined ? null : messageIdOf(input.replyToMessageId);
+    const known = input.replyToMessageId === undefined ? null : this.#o.threadOf?.(input.replyToMessageId) ?? null;
+    const privateChat = input.conversationId.startsWith('D');
+    const threadTs = known ?? (target !== null && (!privateChat || input.inThread === true) ? target.ts : undefined);
+    const mentions = (input.mentions ?? []).filter((id) => /^[UW][A-Z0-9]+$/u.test(id)).map((id) => `<@${id}>`);
+    const text = `${[...mentions, toMrkdwn(input.text)].join(' ')}\n\n${this.#o.replyMark ?? '_— 代发_'}`;
+    try {
+      const data = await this.#o.api.call('chat.postMessage', {
+        channel: input.conversationId,
+        text,
+        ...(threadTs === undefined ? {} : { thread_ts: threadTs }),
+        unfurl_links: false,
+        unfurl_media: false,
+      }, input.signal);
+      if (typeof data.ts !== 'string') throw new Error('slack chat.postMessage: no ts');
+      return { messageId: `${typeof data.channel === 'string' ? data.channel : input.conversationId}/${data.ts}` };
+    } catch (error) {
+      // Slack saying no means nothing went out; a server error or a lost connection leaves it uncertain (R6).
+      if (error instanceof SlackApiError && !error.code.startsWith('http_5')) throw new DeliveryRejectedError(error.message);
+      throw error;
+    }
   }
 
-  async addReaction(): Promise<{ reactionId: string }> {
-    throw new Error('Slack 表情尚未开启');
+  async addReaction(input: { messageId: string; emoji: string; signal: AbortSignal }): Promise<{ reactionId: string }> {
+    const target = messageIdOf(input.messageId);
+    if (target === null) throw new Error('not a Slack message');
+    const name = slackEmoji(input.emoji);
+    await this.#o.api.call('reactions.add', { channel: target.channel, timestamp: target.ts, name }, input.signal);
+    return { reactionId: name };
   }
 
-  async removeReaction(): Promise<void> {
-    throw new Error('Slack 表情尚未开启');
+  async removeReaction(input: { messageId: string; reactionId: string; signal: AbortSignal }): Promise<void> {
+    const target = messageIdOf(input.messageId);
+    if (target === null) throw new Error('not a Slack message');
+    await this.#o.api.call('reactions.remove', { channel: target.channel, timestamp: target.ts, name: input.reactionId }, input.signal);
   }
 
   async replyToOwner(): Promise<{ messageId: string }> {

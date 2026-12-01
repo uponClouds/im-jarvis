@@ -101,6 +101,7 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'lark.profile', group: '飞书', label: 'lark-cli 的 profile', type: str, fallback: null, optional: true, applies: restart, sensitive: '决定 Jarvis 用哪套飞书登录身份' },
   { path: 'lark.cli_path', group: '飞书', label: 'lark-cli 程序', type: str, fallback: 'lark-cli', optional: true, applies: restart, sensitive: programWarning },
   { path: 'slack.enabled', group: 'Slack', label: '开启 Slack（令牌 SLACK_USER_TOKEN、SLACK_APP_TOKEN 从钥匙串读取）', type: bool, fallback: false, optional: true, applies: restart, sensitive: '开启后 Jarvis 会读取你所在的、已列入监听的 Slack 会话' },
+  { path: 'slack.reply_mark', group: 'Slack', label: '代发标识（附在每条 Slack 回复末尾，不能为空）', type: str, fallback: "_— Gentle's Agent 代发_", optional: true, applies: restart },
   { path: 'owner.slack_user_id', group: 'Slack', label: '你的 Slack 成员 ID（U 开头）', type: str, fallback: null, optional: true, applies: restart, sensitive: '决定谁是主人：Slack 里这个 ID 发的消息会被当作你本人' },
 
   { path: 'workers.default', group: '委派', label: '默认助手（你没指定、也没有相关会话时，新开的委派交给它）', type: { kind: 'enum', options: ['codex', 'claude'] }, fallback: 'codex', optional: true, applies: restart },

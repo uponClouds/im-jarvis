@@ -312,6 +312,8 @@ export function createSlackChannel(
     now: Date.now,
     warn,
     info: (event, data) => log.info(event, data),
+    replyMark: config.slack.replyMark,
+    threadOf: (messageId) => store.getMessage(messageId)?.threadId ?? null,
   });
 }
 
