@@ -227,17 +227,21 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
 
 /** The Lark channel settings that follow config reloads. */
 export function larkChannelSettings(config: JarvisConfig): LarkChannelSettings {
+  // Lark reads, searches and names only its own conversations; the others belong to their platform's channel.
+  const lark = [...config.conversations.listed].filter(([, entry]) => (entry.platform ?? 'lark') === 'lark');
+  const isLark = new Set(lark.map(([conversationId]) => conversationId));
+  const unnamed = config.conversations.unnamed().filter((conversationId) => isLark.has(conversationId));
   return {
-    conversations: [...config.conversations.listed.keys()],
+    conversations: lark.map(([conversationId]) => conversationId),
     replyMark: config.reply.mark,
     ...(config.conversations.allP2p === null
       ? {}
       : { allP2p: { onDiscovered: (conversationId: string, name: string) => config.conversations.discover(conversationId, name) } }),
-    ...(config.conversations.unnamed().length === 0
+    ...(unnamed.length === 0
       ? {}
-      : { unnamed: { conversationIds: config.conversations.unnamed(), onNamed: (conversationId: string, name: string) => config.conversations.name(conversationId, name) } }),
+      : { unnamed: { conversationIds: unnamed, onNamed: (conversationId: string, name: string) => config.conversations.name(conversationId, name) } }),
     // Topic replies that @ the owner are found by search; groups only, private chats have no topics to miss.
-    atMeSearch: { conversationIds: [...config.conversations.listed].filter(([, entry]) => entry.kind === 'group').map(([conversationId]) => conversationId) },
+    atMeSearch: { conversationIds: lark.filter(([, entry]) => entry.kind === 'group').map(([conversationId]) => conversationId) },
   };
 }
 

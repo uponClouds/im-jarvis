@@ -11,7 +11,7 @@ import { parseConfig } from './config.ts';
 import { createLogger } from './log.ts';
 import { main } from './main.ts';
 import { resolvePaths } from './paths.ts';
-import { brainGrant, createEngine, createSlackChannel, engineConfig, findExecutable, httpStatus, routedChannel } from './runtime.ts';
+import { brainGrant, createEngine, createSlackChannel, engineConfig, findExecutable, httpStatus, larkChannelSettings, routedChannel } from './runtime.ts';
 
 const config = parseConfig(`
 owner: { open_id: ou_test_owner, name: 主人 }
@@ -199,6 +199,21 @@ conversations:
     await both.reply({ conversationId: 'C0TEST1', text: '好', idempotencyKey: 'k3', signal: new AbortController().signal });
     expect(slack.replies.map((reply) => reply.conversationId)).toEqual(['C0TEST1']);
     store.close();
+  });
+
+  it('gives the Lark channel only Lark conversations to read, search and name', () => {
+    const both = parseConfig(`
+owner: { open_id: ou_test_owner, name: 主人 }
+conversations:
+  - { id: oc_test_group, kind: group, name: 飞书群 }
+  - { id: oc_test_unnamed, kind: group }
+  - { id: C0TEST1, kind: group, name: 频道, platform: slack }
+  - { id: C0TEST2, kind: group, platform: slack }
+`);
+    const settings = larkChannelSettings(both);
+    expect(settings.conversations).toEqual(['oc_test_group', 'oc_test_unnamed']);
+    expect(settings.atMeSearch?.conversationIds).toEqual(['oc_test_group', 'oc_test_unnamed']);
+    expect(settings.unnamed?.conversationIds).toEqual(['oc_test_unnamed']);
   });
 
   it('builds the Slack channel only with both tokens, never failing Lark for want of them', () => {
