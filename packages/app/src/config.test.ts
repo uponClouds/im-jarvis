@@ -20,8 +20,13 @@ conversations:
     expect(parseConfig(minimal).owner.slackUserId).toBeNull();
     expect(() => parseConfig(`${minimal}conversations:\n  - { id: C0TEST1, kind: group, platform: teams }\n`)).toThrow(/platform/u);
     expect(() => parseConfig(`${minimal}  slack_user_id: not-an-id\n`)).toThrow(/slack_user_id/u);
-    // The every-private-chat wildcard is Lark's for now.
-    expect(() => parseConfig(`${minimal}conversations:\n  - { id: '*', kind: p2p, platform: slack }\n`)).toThrow(/通配/u);
+    // A wildcard per platform: every Lark private chat, every Slack one, or both.
+    const slackDms = parseConfig(`${minimal}conversations:\n  - { id: '*', kind: p2p, platform: slack, exclude: [D0TESTFAM] }\n`);
+    expect(slackDms.conversations.allP2p).toBeNull();
+    expect(slackDms.conversations.slackAllP2p).toEqual({ exclude: ['D0TESTFAM'] });
+    const both = parseConfig(`${minimal}conversations:\n  - { id: '*', kind: p2p }\n  - { id: '*', kind: p2p, platform: slack }\n`);
+    expect([both.conversations.allP2p !== null, both.conversations.slackAllP2p !== null]).toEqual([true, true]);
+    expect(() => parseConfig(`${minimal}conversations:\n  - { id: '*', kind: p2p, platform: slack }\n  - { id: '*', kind: p2p, platform: slack }\n`)).toThrow(/通配/u);
   });
 
   it('keeps Slack off unless switched on, and then reads its two tokens from the Keychain too', () => {

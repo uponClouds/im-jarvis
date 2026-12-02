@@ -14,7 +14,8 @@ import { createPanelLoader } from './panel.ts';
 import { createPanelEditor } from './panelEdit.ts';
 import { startPanel } from './panelServer.ts';
 import { formatReplayReport, parseReplayDataset, runReplay } from './replay.ts';
-import { createBrain, createLarkChannel, createSlackChannel, larkChannelSettings, routedChannel, runJarvis } from './runtime.ts';
+import { SlackApi } from '@im-jarvis/channel-slack';
+import { createBrain, createLarkChannel, createSlackChannel, larkChannelSettings, postSlackSample, routedChannel, runJarvis } from './runtime.ts';
 import { fillFromKeychain, installService, restartService, serviceLabels, servicePlists, uninstallService } from './service.ts';
 
 const usage = `用法：jarvis <命令>
@@ -31,6 +32,7 @@ const usage = `用法：jarvis <命令>
   health           零 token 健康检查：ok / stalled / lost（退出码 0 / 1 / 2），状态变化时通知你
   service install  用 launchd 托管 Jarvis（开机自启、崩溃重启）并每 5 分钟跑一次 health
   service uninstall 移除 launchd 托管
+  slack-test       用你的 Slack 令牌，在你和自己的 Slack 私聊里发一条示例回复，看格式（只有你能看到）
   replay <数据集>  回放评测：该不该找你、大脑决策、路由的准确率（加 --gate-only 只测零 token 的唤醒判定）`;
 
 export async function main(argv: string[], output: Output): Promise<number> {
@@ -153,6 +155,30 @@ export async function main(argv: string[], output: Output): Promise<number> {
           };
         } catch { /* health still reports without a config */ }
         return await healthCommand(store, output, notify);
+      } finally {
+        store.close();
+      }
+    }
+    case 'slack-test': {
+      // You run this yourself: it uses your Slack tokens (from the Keychain) and only posts to your DM with yourself.
+      const config = loadConfig(paths);
+      const ownerSlackId = config.owner.slackUserId;
+      if (!config.slack.enabled || ownerSlackId === null) {
+        output.err('先在面板「Slack」里开启 Slack，并填上你的 Slack 成员 ID。');
+        return 1;
+      }
+      await fillFromKeychain(config.service.keychainEnv, process.env);
+      const store = openStore(paths);
+      try {
+        const slack = createSlackChannel(config, store, createLogger(), () => config);
+        const token = process.env.SLACK_USER_TOKEN;
+        if (slack === null || token === undefined) {
+          output.err('钥匙串里没有 SLACK_USER_TOKEN / SLACK_APP_TOKEN。');
+          return 1;
+        }
+        const dm = await postSlackSample(new SlackApi({ token }), slack, ownerSlackId, AbortSignal.timeout(30_000));
+        output.out(`已发到你和自己的 Slack 私聊（${dm}），只有你能看到。`);
+        return 0;
       } finally {
         store.close();
       }

@@ -318,7 +318,45 @@ export function createSlackChannel(
     info: (event, data) => log.info(event, data),
     replyMark: config.slack.replyMark,
     threadOf: (messageId) => store.getMessage(messageId)?.threadId ?? null,
+    // Every Slack DM, when the config has `{ id: '*', kind: p2p, platform: slack }` (read afresh, so a reload applies).
+    dms: {
+      enabled: () => current().conversations.slackAllP2p !== null,
+      discover: (conversationId, name) => current().conversations.discover(conversationId, name, 'slack'),
+    },
   });
+}
+
+/** What a Slack reply looks like, in Markdown as the brain writes it. */
+const slackSample = [
+  '这是一条**测试消息**，用来看 Jarvis 在 Slack 上回复的样子。',
+  '',
+  '## 格式示例',
+  '- 列表项：PR 已合入，*斜体*与~~删除线~~',
+  '- 链接：[Slack 文档](https://docs.slack.dev)',
+  '- 代码：`pnpm check`',
+].join('\n');
+
+/**
+ * `jarvis slack-test`: the sample reply, sent exactly as Jarvis sends replies,
+ * to the owner's own DM with themself (only they see it). Returns that DM.
+ */
+export async function postSlackSample(
+  api: { paginate(method: string, params: Record<string, string | number | boolean | undefined>, key: string, signal: AbortSignal): AsyncIterable<unknown> },
+  channel: { reply(input: { conversationId: string; text: string; idempotencyKey: string; signal: AbortSignal }): Promise<{ messageId: string }> },
+  ownerSlackId: string,
+  signal: AbortSignal,
+): Promise<string> {
+  let self: string | null = null;
+  for await (const item of api.paginate('users.conversations', { types: 'im', limit: 200 }, 'channels', signal)) {
+    const dm = item as { id?: unknown; user?: unknown };
+    if (dm.user === ownerSlackId && typeof dm.id === 'string') {
+      self = dm.id;
+      break;
+    }
+  }
+  if (self === null) throw new Error('没有找到你和自己的 Slack 私聊：在 Slack 里给自己发一条消息后再试');
+  await channel.reply({ conversationId: self, text: slackSample, idempotencyKey: randomUUID(), signal });
+  return self;
 }
 
 export function createLarkChannel(config: JarvisConfig, store: Store, log: Logger): LarkChannel {

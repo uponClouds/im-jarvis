@@ -29,6 +29,8 @@ export interface SlackChannelOptions {
   replyMark?: string;
   /** The thread (`thread_ts`) a stored message sits in, if any. */
   threadOf?: (messageId: string) => string | null;
+  /** Every Slack DM watched? (asked each time: the config can change) and registering one found active (false if excluded). */
+  dms?: { enabled(): boolean; discover(conversationId: string, name: string): boolean };
   sleep?: (ms: number) => Promise<void>;
 }
 
@@ -77,6 +79,11 @@ async function* merge<A, B>(a: AsyncIterable<A>, b: AsyncIterable<B>): AsyncIter
 const catchUpMs = 86_400_000;
 /** Threads whose replies a history read also fetches, at most. */
 const threadsPerRead = 20;
+/** DMs checked for recent messages on connecting, at most. */
+const maxDmProbes = 200;
+
+/** A one-to-one DM (Slack IDs start with D; events also say `channel_type: im`). */
+const isDm = (channel: string, type: unknown) => type === 'im' || channel.startsWith('D');
 
 const cursorKey = (conversationId: string) => `slack.cursor.${conversationId}`;
 const tsOf = (ms: number) => (ms / 1_000).toFixed(6);
@@ -105,6 +112,7 @@ export class SlackChannel implements Channel {
         if (item.kind === 'connected') {
           connected = true;
           caughtUp.clear();
+          await this.#findActiveDms(signal);
           this.#o.info?.('slack.connected', { watched: this.#o.watched().length });
         }
         if (!connected) continue;
@@ -115,7 +123,8 @@ export class SlackChannel implements Channel {
         continue;
       }
       const event = item.payload.event as Record<string, unknown> | undefined;
-      if (event?.type !== 'message' || typeof event.channel !== 'string' || !this.#o.watched().includes(event.channel)) continue;
+      if (event?.type !== 'message' || typeof event.channel !== 'string') continue;
+      if (!this.#o.watched().includes(event.channel) && !(isDm(event.channel, event.channel_type) && await this.#takeUpDm(event.channel, null, signal))) continue;
       await this.#learnNames(event, signal);
       const message = normalizeSlackMessage(event, event.channel, (id) => this.#names.get(id));
       if (message === null) continue;
@@ -216,6 +225,45 @@ export class SlackChannel implements Channel {
 
   async updateOwnerCard(): Promise<void> {
     throw new Error('Slack is not an owner surface');
+  }
+
+  /**
+   * With every DM watched: the DMs that had messages within the last day are
+   * taken up when connecting, so what came while Jarvis was away is read.
+   */
+  async #findActiveDms(signal: AbortSignal): Promise<void> {
+    if (this.#o.dms?.enabled() !== true) return;
+    const since = tsOf(this.#o.now() - catchUpMs);
+    let probed = 0;
+    try {
+      for await (const item of this.#o.api.paginate('users.conversations', { types: 'im', exclude_archived: true, limit: 200 }, 'channels', signal)) {
+        const dm = item as { id?: unknown; user?: unknown };
+        if (typeof dm.id !== 'string' || this.#o.watched().includes(dm.id)) continue;
+        if ((probed += 1) > maxDmProbes) break;
+        const recent = await this.#o.api.call('conversations.history', { channel: dm.id, oldest: since, limit: 1 }, signal);
+        if (Array.isArray(recent.messages) && recent.messages.length > 0) await this.#takeUpDm(dm.id, typeof dm.user === 'string' ? dm.user : null, signal);
+      }
+    } catch (error) {
+      this.#o.warn?.('slack.dm_scan_failed', { error: String(error) });
+    }
+  }
+
+  /** Registers a DM under the name of the person on the other side; false when DMs are not all watched (or it is excluded). */
+  async #takeUpDm(conversationId: string, user: string | null, signal: AbortSignal): Promise<boolean> {
+    const dms = this.#o.dms;
+    if (dms?.enabled() !== true) return false;
+    let other = user;
+    if (other === null) {
+      try {
+        const info = await this.#o.api.call('conversations.info', { channel: conversationId }, signal);
+        const found = (info.channel as { user?: unknown } | undefined)?.user;
+        other = typeof found === 'string' ? found : null;
+      } catch (error) {
+        this.#o.warn?.('slack.dm_lookup_failed', { error: String(error) });
+      }
+    }
+    if (other !== null) await this.#learnNames({ user: other }, signal);
+    return dms.discover(conversationId, (other === null ? undefined : this.#names.get(other)) ?? 'Slack 私聊');
   }
 
   /** What a conversation missed since reading stopped there (at most a day back). */

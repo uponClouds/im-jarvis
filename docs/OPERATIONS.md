@@ -488,6 +488,9 @@ Jarvis 也能读 Slack、以你的身份在 Slack 回复；审批、通知和你
    `security add-generic-password -s im-jarvis -a SLACK_APP_TOKEN -w`（`xapp-`，App-Level Token，权限 `connections:write`）。
 3. 面板「Slack」分组：打开「开启 Slack」，填你的 Slack 成员 ID（个人资料 → 复制成员 ID），按需改代发标识，重启生效。
 4. 在 Bot 私聊里说「监听 <频道名关键词>」，卡片上标着「Slack ·」的就是 Slack 频道；只能找到你已加入的频道。
+5. 要监听**全部 Slack 私聊**，在配置的 `conversations` 里加一条 `- { id: '*', kind: p2p, platform: slack }`
+   （可加 `exclude: [D…]` 排除某些私聊），保存即生效：有人在私聊里发消息就纳入；每次连上 Slack 时，也会把最近一天有消息的私聊纳入并补读。
+6. 想先看看回复的样子：在终端运行 `pnpm jarvis slack-test`，会用你的令牌在「你和自己的 Slack 私聊」里发一条示例回复，只有你能看到。
 
 - Slack 频道与飞书群用同一套「是不是找你」的判断：@ 你、提到你的名字、回复你的消息才处理，别人之间的讨论只作上下文。
 - 回复：频道里回到被回复消息的话题，私聊在主时间线；末尾带代发标识（`slack.reply_mark`，默认「_— Gentle's Agent 代发_」，不能为空）。

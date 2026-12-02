@@ -289,6 +289,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
   const conversations = new Map<string, WatchedConversation>();
   const unnamed = new Set<string>();
   let allP2p: AllP2pRule | null = null;
+  let slackAllP2p: AllP2pRule | null = null;
   const list = raw.conversations ?? [];
   if (!Array.isArray(list)) {
     r.errors.push('conversations 必须是列表');
@@ -302,20 +303,22 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       const platform = item.platform ?? 'lark';
       if (platform !== 'lark' && platform !== 'slack') r.errors.push(`${path}.platform 只能是 lark 或 slack`);
       if (item.id === '*') {
-        // Wildcard: every private chat, discovered as it becomes active.
-        if (platform !== 'lark') r.errors.push(`${path}：通配条目目前只支持飞书私聊，Slack 会话需要逐个列出`);
+        // Wildcard: every private chat on that platform, discovered as it becomes active.
+        const slack = platform === 'slack';
         if (item.kind !== 'p2p') r.errors.push(`${path}：通配条目只支持 kind: p2p，群聊需要逐个列出`);
-        if (allP2p !== null) r.errors.push(`${path}：只能有一条通配条目`);
+        if ((slack ? slackAllP2p : allP2p) !== null) r.errors.push(`${path}：每个平台只能有一条通配条目`);
         for (const key of ['name', 'test_bots']) if (item[key] !== undefined) r.errors.push(`${path}：通配条目不能设置 ${key}`);
         const exclude = item.exclude ?? [];
         if (!Array.isArray(exclude) || !exclude.every((value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/u.test(value))) {
           r.errors.push(`${path}.exclude 必须是会话 ID 列表`);
         }
         const mode = r.mode(item.mode, `${path}.mode`);
-        allP2p = {
+        const rule: AllP2pRule = {
           ...(mode === undefined ? {} : { mode }),
           exclude: Array.isArray(exclude) ? exclude.filter((value): value is string => typeof value === 'string') : [],
         };
+        if (slack) slackAllP2p = rule;
+        else allP2p = rule;
         return;
       }
       if (item.exclude !== undefined) r.errors.push(`${path}.exclude 只能用于通配条目`);
@@ -372,7 +375,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       pollIntervalMs: r.number(lark, 'poll_interval_seconds', 'lark.poll_interval_seconds', 30, 5, 600) * 1_000,
       reactions: r.boolean(lark, 'reactions', 'lark.reactions', false),
     },
-    conversations: new WatchedConversations(conversations, allP2p, unnamed),
+    conversations: new WatchedConversations(conversations, allP2p, unnamed, slackAllP2p),
     reply: {
       mark: r.string(reply, 'mark', 'reply.mark', 'Agent Reply'),
       approvalTtlMs: r.number(reply, 'approval_ttl_minutes', 'reply.approval_ttl_minutes', 60, 1, 24 * 60) * minute,

@@ -95,6 +95,55 @@ describe('SlackChannel', () => {
     expect(logged).toContain('slack.connected');
   });
 
+  it('with every DM watched, takes up a DM that was active in the last day on connecting, and a new one when it speaks', async () => {
+    const discovered: [string, string][] = [];
+    let watchedNow: string[] = [];
+    const { api, calls } = fakeApi({
+      'users.info': userInfo,
+      'users.conversations': () => ({ channels: [{ id: 'D0TESTBUSY', user: 'U0TESTA', is_im: true }, { id: 'D0TESTQUIET', user: 'U0TESTB', is_im: true }] }),
+      'conversations.info': (params) => ({ channel: { id: params.channel, is_im: true, user: 'U0TESTB' } }),
+      'conversations.history': (params) => ({ messages: params.channel === 'D0TESTBUSY' ? [{ type: 'message', user: 'U0TESTA', text: '昨天的私聊', ts: '1700000100.000100' }] : [] }),
+    });
+    const controller = new AbortController();
+    const channel = new SlackChannel({
+      api,
+      socket: {
+        async *signals() {
+          yield { kind: 'connected' };
+          // Someone not yet watched writes in a DM.
+          yield { kind: 'event', payload: { event: { type: 'message', channel: 'D0TESTQUIET', channel_type: 'im', user: 'U0TESTB', text: '在吗', ts: '1700000200.000200' } } };
+          controller.abort();
+        },
+      },
+      watched: () => watchedNow,
+      dms: { enabled: () => true, discover: (id, name) => { discovered.push([id, name]); watchedNow = [...watchedNow, id]; return true; } },
+      cursors: cursors().store,
+      now: () => 1_700_000_300_000,
+    });
+    const seen: string[] = [];
+    for await (const event of channel.events(controller.signal)) if (event.type === 'message') seen.push(`${event.message.conversationId}:${event.message.text}`);
+    expect(discovered).toEqual([['D0TESTBUSY', '同事甲'], ['D0TESTQUIET', '同事乙']]);
+    expect(seen).toEqual(['D0TESTBUSY:昨天的私聊', 'D0TESTQUIET:在吗']);
+    expect(calls.find((call) => call.method === 'users.conversations')?.params.types).toBe('im');
+  });
+
+  it('leaves DMs alone when they are not all watched (the config may say so later)', async () => {
+    const { api, calls } = fakeApi({ 'users.info': userInfo });
+    const controller = new AbortController();
+    const channel = new SlackChannel({
+      api,
+      socket: { async *signals() { yield { kind: 'connected' }; yield { kind: 'event', payload: { event: { type: 'message', channel: 'D0TESTQUIET', channel_type: 'im', user: 'U0TESTB', text: '在吗', ts: '1.0' } } }; controller.abort(); } },
+      watched: () => [],
+      dms: { enabled: () => false, discover: () => true },
+      cursors: cursors().store,
+      now: () => 0,
+    });
+    const seen: unknown[] = [];
+    for await (const event of channel.events(controller.signal)) seen.push(event);
+    expect(seen).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
   it('catches up from where it left off, never further back than a day', async () => {
     const { api, calls } = fakeApi({ 'users.info': userInfo, 'conversations.history': () => ({ messages: [] }) });
     const c = cursors();

@@ -12,7 +12,7 @@ export interface ConfigChanges {
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 function conversationsShape(config: JarvisConfig): unknown {
-  return { listed: [...config.conversations.listed], allP2p: config.conversations.allP2p, unnamed: config.conversations.unnamed() };
+  return { listed: [...config.conversations.listed], allP2p: config.conversations.allP2p, slackAllP2p: config.conversations.slackAllP2p, unnamed: config.conversations.unnamed() };
 }
 
 /**

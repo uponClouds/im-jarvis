@@ -1,4 +1,5 @@
 import type { WatchedConversation } from './engine.ts';
+import type { ChatPlatform } from './threads.ts';
 import type { ConversationKind, Mode } from './types.ts';
 
 /** What the engine needs to know about which conversations it may process. */
@@ -21,18 +22,26 @@ export interface AllP2pRule {
  */
 export class WatchedConversations implements ConversationDirectory {
   readonly listed: ReadonlyMap<string, WatchedConversation>;
+  /** Every Lark private chat. */
   readonly allP2p: AllP2pRule | null;
+  /** Every Slack private chat (DESIGN-SLACK.md). */
+  readonly slackAllP2p: AllP2pRule | null;
   readonly #excluded: ReadonlySet<string>;
-  readonly #discovered = new Map<string, string>();
+  readonly #discovered = new Map<string, { name: string; platform: ChatPlatform }>();
   /** Listed entries without a configured name, mapped to the real name once the channel finds it. */
   readonly #unnamed = new Map<string, string | null>();
 
   /** `unnamed`: listed entries whose `name` is only a placeholder until `name()` supplies the real one. */
-  constructor(listed: ReadonlyMap<string, WatchedConversation>, allP2p: AllP2pRule | null = null, unnamed: ReadonlySet<string> = new Set()) {
+  constructor(listed: ReadonlyMap<string, WatchedConversation>, allP2p: AllP2pRule | null = null, unnamed: ReadonlySet<string> = new Set(), slackAllP2p: AllP2pRule | null = null) {
     this.listed = listed;
     this.allP2p = allP2p;
-    this.#excluded = new Set(allP2p?.exclude ?? []);
+    this.slackAllP2p = slackAllP2p;
+    this.#excluded = new Set([...(allP2p?.exclude ?? []), ...(slackAllP2p?.exclude ?? [])]);
     for (const conversationId of unnamed) if (listed.has(conversationId)) this.#unnamed.set(conversationId, null);
+  }
+
+  #rule(platform: ChatPlatform): AllP2pRule | null {
+    return platform === 'slack' ? this.slackAllP2p : this.allP2p;
   }
 
   get(conversationId: string): WatchedConversation | undefined {
@@ -41,20 +50,21 @@ export class WatchedConversations implements ConversationDirectory {
       const real = this.#unnamed.get(conversationId);
       return typeof real === 'string' ? { ...listed, name: real } : listed;
     }
-    if (this.allP2p === null || this.#excluded.has(conversationId)) return undefined;
-    const name = this.#discovered.get(conversationId);
-    if (name === undefined) return undefined;
-    return { kind: 'p2p', name, ...(this.allP2p.mode === undefined ? {} : { mode: this.allP2p.mode }) };
+    const found = this.#discovered.get(conversationId);
+    if (found === undefined || this.#excluded.has(conversationId)) return undefined;
+    const rule = this.#rule(found.platform);
+    if (rule === null) return undefined;
+    return { kind: 'p2p', name: found.name, ...(found.platform === 'lark' ? {} : { platform: found.platform }), ...(rule.mode === undefined ? {} : { mode: rule.mode }) };
   }
 
   has(conversationId: string): boolean {
     return this.get(conversationId) !== undefined;
   }
 
-  /** Adds a private chat found by the channel; false if the wildcard is off or the chat is excluded. */
-  discover(conversationId: string, name: string): boolean {
-    if (this.allP2p === null || this.#excluded.has(conversationId) || this.listed.has(conversationId)) return false;
-    this.#discovered.set(conversationId, name.trim().length === 0 ? '私聊' : name.trim());
+  /** Adds a private chat found by the channel; false if that platform's wildcard is off or the chat is excluded. */
+  discover(conversationId: string, name: string, platform: ChatPlatform = 'lark'): boolean {
+    if (this.#rule(platform) === null || this.#excluded.has(conversationId) || this.listed.has(conversationId)) return false;
+    this.#discovered.set(conversationId, { name: name.trim().length === 0 ? '私聊' : name.trim(), platform });
     return true;
   }
 
@@ -84,8 +94,8 @@ export class WatchedConversations implements ConversationDirectory {
    * names already looked up for entries that are still unnamed here.
    */
   inherit(previous: WatchedConversations): void {
-    for (const [conversationId, name] of previous.#discovered) {
-      if (this.allP2p !== null && !this.#excluded.has(conversationId) && !this.listed.has(conversationId)) this.#discovered.set(conversationId, name);
+    for (const [conversationId, found] of previous.#discovered) {
+      if (this.#rule(found.platform) !== null && !this.#excluded.has(conversationId) && !this.listed.has(conversationId)) this.#discovered.set(conversationId, found);
     }
     for (const [conversationId, name] of previous.#unnamed) {
       if (name !== null && this.#unnamed.get(conversationId) === null) this.#unnamed.set(conversationId, name);

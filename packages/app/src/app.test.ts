@@ -11,7 +11,7 @@ import { parseConfig } from './config.ts';
 import { createLogger } from './log.ts';
 import { main } from './main.ts';
 import { resolvePaths } from './paths.ts';
-import { brainGrant, createEngine, createSlackChannel, engineConfig, findExecutable, httpStatus, larkChannelSettings, routedChannel } from './runtime.ts';
+import { brainGrant, createEngine, createSlackChannel, engineConfig, findExecutable, httpStatus, larkChannelSettings, postSlackSample, routedChannel } from './runtime.ts';
 
 const config = parseConfig(`
 owner: { open_id: ou_test_owner, name: 主人 }
@@ -214,6 +214,21 @@ conversations:
     expect(settings.conversations).toEqual(['oc_test_group', 'oc_test_unnamed']);
     expect(settings.atMeSearch?.conversationIds).toEqual(['oc_test_group', 'oc_test_unnamed']);
     expect(settings.unnamed?.conversationIds).toEqual(['oc_test_unnamed']);
+  });
+
+  it('posts the Slack sample to the owner\'s DM with themself, through the normal reply path', async () => {
+    const replies: { conversationId: string; text: string }[] = [];
+    const api = {
+      async *paginate() {
+        yield { id: 'D0TESTOTHER', user: 'U0TESTA' };
+        yield { id: 'D0TESTSELF', user: 'U0TESTOWNER' };
+      },
+    };
+    const channel = { reply: async (input: { conversationId: string; text: string }) => { replies.push(input); return { messageId: 'D0TESTSELF/1.0' }; } };
+    expect(await postSlackSample(api, channel, 'U0TESTOWNER', new AbortController().signal)).toBe('D0TESTSELF');
+    expect(replies[0]?.conversationId).toBe('D0TESTSELF');
+    expect(replies[0]?.text).toContain('**');
+    await expect(postSlackSample(api, channel, 'U0TESTNOBODY', new AbortController().signal)).rejects.toThrow(/私聊/u);
   });
 
   it('builds the Slack channel only with both tokens, never failing Lark for want of them', () => {

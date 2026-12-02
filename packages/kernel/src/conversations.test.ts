@@ -22,6 +22,24 @@ describe('WatchedConversations', () => {
     expect(watched.get('oc_test_unnamed')?.name).toBe('私聊');
   });
 
+  it('keeps a wildcard per platform: a Slack private chat joins only under the Slack one, as Slack', () => {
+    const larkOnly = new WatchedConversations(listed, { mode: 'ask', exclude: [] });
+    expect(larkOnly.discover('D0TESTDM', '同事乙', 'slack')).toBe(false);
+    const both = new WatchedConversations(listed, { mode: 'ask', exclude: [] }, new Set(), { mode: 'auto', exclude: ['D0TESTFAM'] });
+    expect(both.discover('D0TESTDM', '同事乙', 'slack')).toBe(true);
+    expect(both.get('D0TESTDM')).toEqual({ kind: 'p2p', name: '同事乙', platform: 'slack', mode: 'auto' });
+    expect(both.discover('D0TESTFAM', '家人', 'slack')).toBe(false);
+    expect(both.discover('oc_test_other', '同事丙')).toBe(true);
+    expect(both.get('oc_test_other')).toEqual({ kind: 'p2p', name: '同事丙', mode: 'ask' });
+    const slackOnly = new WatchedConversations(listed, null, new Set(), { mode: 'ask', exclude: [] });
+    expect(slackOnly.discover('oc_test_other', '同事丙')).toBe(false);
+    // Carried over on a reload only while that platform's wildcard stays.
+    const reloaded = new WatchedConversations(listed, { mode: 'ask', exclude: [] });
+    reloaded.inherit(both);
+    expect(reloaded.has('D0TESTDM')).toBe(false);
+    expect(reloaded.has('oc_test_other')).toBe(true);
+  });
+
   it('lets a listed entry win over the wildcard', () => {
     const watched = new WatchedConversations(listed, { mode: 'ask', exclude: [] });
     expect(watched.discover('oc_test_dm', '别名')).toBe(false);
