@@ -2354,7 +2354,8 @@ export class Engine {
         const lastRequest = askMessages.at(-1) ?? [...requests].reverse().find(addressesOwner) ?? requests.at(-1);
         const inThread = lastRequest !== undefined && lastRequest.threadId !== null;
         const mentions = conversation.kind !== 'group' ? [] : [...new Map(answered
-          .filter((ask) => ask.askerId !== lastRequest?.senderId && ask.askerId !== config.owner.id && /^ou_[A-Za-z0-9_-]+$/u.test(ask.askerId))
+          // People only: Lark open IDs or Slack member IDs (never a bot, a chat or anything else).
+          .filter((ask) => ask.askerId !== lastRequest?.senderId && ask.askerId !== config.owner.id && /^(?:ou_[A-Za-z0-9_-]+|[UW][A-Z0-9]{2,20})$/u.test(ask.askerId))
           .map((ask) => [ask.askerId, { id: ask.askerId, name: ask.askerName }])).values()];
         const defer = decision.deferMinutes === undefined ? undefined : Math.min(7 * 24 * 60, Math.max(5, Math.round(decision.deferMinutes)));
         const payload: ReplyPayload = {

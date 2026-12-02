@@ -684,12 +684,12 @@ describe('Engine asks: replies name whom they answer', () => {
   type Scripted = BrainDecision | ((input: BrainInput) => BrainDecision);
   const askId = (input: BrainInput, summary: string) => input.ticket?.asks?.find((ask) => ask.summary === summary)?.id ?? 'missing';
   /** One matter with asks from 甲 (om_1) and 乙 (om_2, extended by om_3), and 丙 only talking (om_4). */
-  async function threeAsks(decisions: Scripted[]) {
+  async function threeAsks(decisions: Scripted[], people = { a: 'ou_test_a', b: 'ou_test_b', c: 'ou_test_c' }) {
     const t = setup(decisions, { groupDebounceMs: 5_000 });
     const ticket = 'kn';
-    t.store.createTicket({ id: ticket, title: '新基建推进', topicId: null, basis: { source: 'lark', thread: `lark:${group}#omt_test_1`, requesterId: 'ou_test_b', strength: 'explicit', requestedAt: 1 }, createdAt: 1 });
+    t.store.createTicket({ id: ticket, title: '新基建推进', topicId: null, basis: { source: 'lark', thread: `lark:${group}#omt_test_1`, requesterId: people.b, strength: 'explicit', requestedAt: 1 }, createdAt: 1 });
     t.store.subscribe(ticket, `lark:${group}#omt_test_1`, 1);
-    t.store.openAsk({ id: 'ask-b', ticketId: ticket, askerId: 'ou_test_b', askerName: '乙', summary: '需要谁配合', messageIds: ['om_2'] }, 1);
+    t.store.openAsk({ id: 'ask-b', ticketId: ticket, askerId: people.b, askerName: '乙', summary: '需要谁配合', messageIds: ['om_2'] }, 1);
     t.brain.routes = [{
       items: [{ refs: ['m1', 'm2', 'm3', 'm4'], target: { kind: 'join', ticketId: ticket }, asks: [{ ref: 'm1', summary: '老线能不能切' }, { ref: 'm3', summary: '艾特谁', extend: 'ask-b' }] }],
       reason: 'r',
@@ -697,10 +697,10 @@ describe('Engine asks: replies name whom they answer', () => {
     const say = async (id: string, senderId: string, senderName: string, text: string, createdAt: number) => {
       await t.engine.handle({ type: 'message', message: makeMessage({ id, ...topic, senderId, senderName, text, mentions: text.startsWith('@主人') ? [{ id: owner }] : [], createdAt }) });
     };
-    await say('om_1', 'ou_test_a', '甲', '@主人 老线能切吗', 10_000);
-    await say('om_2', 'ou_test_b', '乙', '@主人 需要谁配合', 10_001);
-    await say('om_3', 'ou_test_b', '乙', '@主人 艾特谁', 10_002);
-    await say('om_4', 'ou_test_c', '丙', '新基建有上下文', 10_003);
+    await say('om_1', people.a, '甲', '@主人 老线能切吗', 10_000);
+    await say('om_2', people.b, '乙', '@主人 需要谁配合', 10_001);
+    await say('om_3', people.b, '乙', '@主人 艾特谁', 10_002);
+    await say('om_4', people.c, '丙', '新基建有上下文', 10_003);
     t.advance(6_000);
     await t.engine.tick();
     await t.engine.idle({ workers: false });
@@ -719,6 +719,12 @@ describe('Engine asks: replies name whom they answer', () => {
     expect(t.store.openAsks(ticket)).toEqual([]);
     expect(t.store.asks(ticket).map((ask) => [ask.status, ask.answeredBy === null])).toEqual([['answered', false], ['answered', false]]);
     expect(t.store.auditLog().filter((entry) => entry.type === 'ask.closed')).toHaveLength(2);
+  });
+
+  it('@s the other askers on Slack too (member IDs, not only Lark open IDs)', async () => {
+    const { t } = await threeAsks([(input) => reply('甲那边下周再说；乙这边找后端', { resolves: [askId(input, '老线能不能切'), askId(input, '需要谁配合')] })], { a: 'U0TESTA', b: 'U0TESTB', c: 'U0TESTC' });
+    await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('回复审批')), 0);
+    expect(t.channel.replies[0]).toMatchObject({ replyToMessageId: 'om_3', mentions: ['U0TESTA'] });
   });
 
   it('keeps asks of other matters and unknown ones out, falling back to the latest message addressed to the owner', async () => {
