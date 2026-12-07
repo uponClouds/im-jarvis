@@ -2787,6 +2787,25 @@ describe('Engine delegation', () => {
       expect(t.channel.cards.at(-1)?.card.title).toMatch(/^你指定的 claude 用不了/u);
     });
 
+    it('shows the owner which session it continues, by title, on the owner\'s cards only', async () => {
+      const codex = new FakeWorker();
+      const titled = { find: (id: string) => (id === 'thread-1' ? { source: 'codex', cwd: '/work/app', title: '画布协作 PR 走查' } : null) };
+      const t = setup([delegate({ repo: null, session: 'thread-1' })], { fullEnvironment: true, autoLocal: true }, [codex], emptyHub, undefined, undefined, undefined, { workSessions: titled });
+      t.brain.judgements = [safe];
+      await t.receive('om_1');
+      const card = t.channel.cards.find((c) => c.card.title.startsWith('已委派'))?.card;
+      expect(card?.sections).toContainEqual({ label: '接着的会话', text: 'Codex · 画布协作 PR 走查' });
+      // Nothing about it goes to the colleague.
+      expect(t.channel.replies.map((reply) => reply.text).join('\n')).not.toContain('画布协作 PR 走查');
+      codex.finish({ report: 'r' });
+
+      // A session without a title shows its short ID instead.
+      const untitled = setup([delegate({ repo: null, session: 'thread-1' })], { fullEnvironment: true, autoLocal: true }, [new FakeWorker()], emptyHub, undefined, undefined, undefined, { workSessions: sessions });
+      untitled.brain.judgements = [safe];
+      await untitled.receive('om_1');
+      expect(untitled.channel.cards.find((c) => c.card.title.startsWith('已委派'))?.card.sections).toContainEqual({ label: '接着的会话', text: 'Codex · 无标题（thread-1）' });
+    });
+
     it('continues a Codex thread with Codex', async () => {
       const codex = new FakeWorker();
       const t = setup([delegate({ repo: null, session: 'thread-1' })], { fullEnvironment: true, autoLocal: true }, [codex], emptyHub, undefined, undefined, undefined, { workSessions: sessions });

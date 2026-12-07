@@ -209,7 +209,7 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
       workSessions: {
         find: (id: string) => {
           const session = workSessions(now() - config.workContext.days * 86_400_000).find((candidate) => candidate.id === id);
-          return session === undefined ? null : { source: session.source, cwd: session.cwd };
+          return session === undefined ? null : { source: session.source, cwd: session.cwd, title: session.title };
         },
       },
     } : {}),

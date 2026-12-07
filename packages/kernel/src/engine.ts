@@ -182,7 +182,8 @@ export interface EngineDeps {
   hub: CapabilityHub;
   workers?: readonly Worker[];
   /** The owner's own assistant sessions (from the owner's desktop apps), to check a session a delegation names. */
-  workSessions?: { find(id: string): { source: string; cwd: string | null } | null };
+  /** The owner's Codex / Claude sessions; `title` is shown to the owner when one is continued (never sent to anyone). */
+  workSessions?: { find(id: string): { source: string; cwd: string | null; title?: string | null } | null };
   /** Read-only GitHub source; used only when `config.githubPollMs` is set. */
   github?: GitHubWatch;
   /** HTTP checks for condition waits on allowlisted URLs. */
@@ -342,6 +343,12 @@ async function pause_(ms: number, signal: AbortSignal): Promise<void> {
     }
     signal.addEventListener('abort', done, { once: true });
   });
+}
+
+/** One of the owner's sessions as the owner knows it: the assistant and the session's title (its short ID when untitled). */
+function sessionLabel(session: { id: string; source: string; title?: string | null }): string {
+  const title = session.title?.replace(/\s+/gu, ' ').trim();
+  return `${workerTitle(session.source)} · ${title === undefined || title === '' ? `无标题（${session.id.slice(0, 8)}）` : [...title].slice(0, 80).join('')}`;
 }
 
 /** The owner-facing name of an assistant (config names are lower case). */
@@ -2428,7 +2435,7 @@ export class Engine {
     const fallbackName = config.defaultWorker ?? 'codex';
     let worker: Worker | undefined;
     // Continue one of the owner's own sessions with its assistant, when it checks out (and is the named one, if any).
-    let session: { id: string; cwd: string | null; source: string } | null = null;
+    let session: { id: string; cwd: string | null; source: string; title?: string | null } | null = null;
     if (decision.session !== undefined && decision.session.trim() !== '') {
       const found = this.#d.workSessions?.find(decision.session) ?? null;
       const owner = found === null ? undefined : workers.find((candidate) => candidate.name === found.source);
@@ -2445,7 +2452,7 @@ export class Engine {
       }
       if (found !== null && owner !== undefined && reason === null) {
         worker = owner;
-        session = { id: decision.session, cwd: found.cwd, source: found.source };
+        session = { id: decision.session, cwd: found.cwd, source: found.source, title: found.title ?? null };
       } else {
         store.audit('worker.session_skipped', task.id, { reason }, now);
       }
@@ -2490,6 +2497,8 @@ export class Engine {
       { label: `${label.requester} 的请求`, text: label.requestPreview },
       { label: '委派说明', text: decision.brief },
       ...(repo === null ? [] : [{ label: '代码', text: repo }]),
+      // Which of the owner's sessions it carries on: for the owner's eyes only (this card goes to the bot chat).
+      ...(session === null ? [] : [{ label: '接着的会话', text: sessionLabel(session) }]),
     ], 'neutral');
 
     const controller = new AbortController();
