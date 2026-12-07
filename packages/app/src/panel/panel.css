@@ -304,7 +304,12 @@ textarea {
 }
 .field:first-of-type { border-top: none; }
 .field-label { color: var(--ink); font-size: 13.5px; }
-.field-path { display: flex; gap: 10px; align-items: center; margin-top: 2px; }
+.field-hint { color: var(--sub); font-size: 12.5px; margin-top: 2px; line-height: 1.5; }
+.field-path { display: flex; gap: 10px; align-items: center; margin-top: 3px; }
+.field-path code.id { font-size: 11px; opacity: 0.7; }
+details.advanced { margin-top: 6px; border-top: 1px solid var(--hair); padding-top: 10px; }
+details.advanced > summary { margin-bottom: 0; }
+details.advanced[open] > summary { margin-bottom: 4px; }
 .field-control { display: flex; align-items: center; gap: 10px; justify-content: flex-end; }
 .field.dirty .field-label::after { content: " ·  已修改"; color: var(--warn); font-size: 12px; }
 .bar {

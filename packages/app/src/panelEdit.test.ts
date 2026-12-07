@@ -102,6 +102,34 @@ describe('applySettingEdits', () => {
     expect(order.filter((group, index) => index > 0 && group !== order[index - 1]).length + 1).toBe(new Set(order).size);
   });
 
+  it('reads well: you first, each platform\'s own settings together, short labels, ranges on numbers, rare ones folded away', () => {
+    const find = (path: string) => editableSettings.find((setting) => setting.path === path);
+    const groups = [...new Set(editableSettings.map((setting) => setting.group))];
+    expect(groups.slice(0, 5)).toEqual(['你', '回复', '群聊', '飞书', 'Slack']);
+    // A platform's own identity and reply mark sit with that platform.
+    expect(find('owner.open_id')?.group).toBe('飞书');
+    expect(find('reply.mark')?.group).toBe('飞书');
+    expect(find('owner.slack_user_id')?.group).toBe('Slack');
+    expect(find('service.keychain_env')?.group).toBe(find('log.dir')?.group);
+    // Labels name the setting; the explanation and the range go elsewhere.
+    for (const setting of editableSettings) {
+      expect([...setting.label].length, setting.path).toBeLessThanOrEqual(20);
+      expect(setting.label, setting.path).not.toMatch(/[（(].*[）)]/u);
+    }
+    // Every number has its range, so the input can refuse what the config would.
+    for (const setting of editableSettings.filter((candidate) => candidate.type.kind === 'number')) {
+      expect(setting.type, setting.path).toMatchObject({ min: expect.any(Number), max: expect.any(Number) });
+    }
+    expect(find('workers.codex.timeout_minutes')?.type).toEqual({ kind: 'number', min: 1, max: 120 });
+    // Program paths, login files, sandbox edges and record folders are folded away; everyday ones are not.
+    for (const path of ['lark.cli_path', 'workers.codex.binary', 'workers.codex.auth_file', 'workers.codex.egress_hosts', 'workers.claude.binary', 'github.gh_path', 'work_context.projects_dir', 'log.dir', 'service.keychain_env', 'owner.playbook_file']) {
+      expect(find(path)?.advanced, path).toBe(true);
+    }
+    for (const path of ['mode', 'workers.codex.enabled', 'workers.codex.full_environment', 'slack.enabled', 'github.repos']) {
+      expect(find(path)?.advanced, path).toBeUndefined();
+    }
+  });
+
   it('knows which settings need a restart and which are sensitive', () => {
     const find = (path: string) => editableSettings.find((setting) => setting.path === path);
     expect(find('mode')?.applies).toBe('live');
@@ -125,6 +153,8 @@ describe('applySettingEdits', () => {
     refused('owner.profile', `token: ${fakeKey}`);
     refused('mode', 'yolo');
     refused('report_all_decisions', 'yes');
+    // A number outside its range is refused by name, before the config is even tried.
+    expect(() => applySettingEdits(config, [{ path: 'workers.codex.timeout_minutes', value: 999 }])).toThrow(/每次运行超时.*1.*120/u);
     refused('reply.approval_ttl_minutes', '30');
     refused('reply.approval_ttl_minutes', 0);
     refused('reply.auto_confidence_threshold', 2);
