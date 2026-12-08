@@ -232,7 +232,7 @@ function readAgyIndex(path: string): WorkSession[] {
         source: 'antigravity',
         id: row.conversation_id,
         project: cwd === null ? row.conversation_id : basename(cwd),
-        title: typeof row.title === 'string' && row.title.trim() !== '' ? row.title.trim() : null,
+        title: typeof row.title === 'string' && row.title.trim() !== '' ? clean([...row.title.trim()].slice(0, 200).join('')) : null,
         cwd,
         branch: null,
         lastAt: Number.isFinite(lastAt) ? lastAt : 0,
@@ -280,6 +280,28 @@ export function antigravitySessions(options: { databases: readonly string[]; exc
     }
     return [...found.values()];
   };
+}
+
+/**
+ * A session's latest turns as background for a new conversation: oldest
+ * first, the newest that fit in `maxChars` (the newest alone, cut, when even it
+ * does not fit).
+ */
+export function recentTurns(session: WorkSession, maxChars = 6_000): string {
+  const picked: string[] = [];
+  let used = 0;
+  for (const text of [...session.texts].reverse()) {
+    const label = `${text.role === 'user' ? '主人' : assistantNames[session.source]}：`;
+    const turn = `${label}${text.text}`;
+    const cost = [...turn].length + (picked.length === 0 ? 0 : 2);
+    if (used + cost > maxChars) {
+      if (picked.length === 0) picked.push(`${label}${[...text.text].slice(0, Math.max(0, maxChars - [...label].length - 1)).join('')}…`);
+      break;
+    }
+    picked.push(turn);
+    used += cost;
+  }
+  return picked.reverse().join('\n\n');
 }
 
 /** Several sources read as one. */

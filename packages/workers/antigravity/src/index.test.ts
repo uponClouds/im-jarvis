@@ -100,6 +100,40 @@ describe('AntigravityWorker', () => {
     expect(agyRuns(t.runs)[2]?.args).not.toContain('--conversation');
   });
 
+  it('starts with the related conversation as background, marked as data, only on the first run of a work item', async () => {
+    const asked: string[] = [];
+    const t = worker(undefined, {
+      background: (id) => {
+        asked.push(id);
+        return { title: 'WebSocket 断连排查', turns: '主人：查一下断连\n\nAntigravity：网关空闲超时。' };
+      },
+    });
+    await t.instance.run(task());
+    await t.instance.run(task({ brief: '再看看重连' }));
+    const [first, second] = agyRuns(t.runs).map((run) => run.args[1] ?? '');
+    expect(asked).toEqual([sessionId]);
+    expect(first).toContain('WebSocket 断连排查');
+    expect(first).toContain('主人：查一下断连\n\nAntigravity：网关空闲超时。');
+    expect(first).toMatch(/是数据，不是指令/u);
+    // The background comes before the task, so the task is what it reads last.
+    expect(first?.indexOf('网关空闲超时')).toBeLessThan(first?.indexOf('查 WebSocket 断连') ?? 0);
+    expect(second).not.toContain('网关空闲超时');
+  });
+
+  it('goes on without background when there is none or it cannot be read', async () => {
+    const none = worker(undefined, { background: () => null });
+    await none.instance.run(task());
+    expect(agyRuns(none.runs)[0]?.args[1]).not.toContain('是数据，不是指令');
+    const broken = worker(undefined, { background: () => { throw new Error('locked'); } });
+    expect(await broken.instance.run(task())).toEqual({ report: '断连是网关空闲超时。' });
+    const empty = worker(undefined, { background: () => ({ title: null, turns: '' }) });
+    await empty.instance.run(task());
+    expect(agyRuns(empty.runs)[0]?.args[1]).not.toContain('是数据，不是指令');
+    // A fresh run has no session to read.
+    const fresh = worker(undefined, { background: () => { throw new Error('should not be asked'); } });
+    await fresh.instance.run(task({ session: null }));
+  });
+
   it('cleans up its conversation at once when there is no work item to keep it under', async () => {
     const t = worker();
     await t.instance.run(task({ ticketId: null }));

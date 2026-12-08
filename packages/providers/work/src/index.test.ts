@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { antigravitySessions, claudeSessions, codexSessions, combineSessions, searchSessions, workSearchCapability } from './index.ts';
+import { antigravitySessions, claudeSessions, codexSessions, combineSessions, recentTurns, searchSessions, workSearchCapability } from './index.ts';
 
 const day = 86_400_000;
 const now = Date.parse('2026-11-10T12:00:00Z');
@@ -210,6 +210,23 @@ describe('antigravity sessions', () => {
     expect(read(new Set())(now - 30 * day).map((session) => session.id)).toContain(jarvisId);
     expect(read()(now - 60 * day).map((session) => session.id)).toContain(oldId);
     expect(read()(now - 30 * day).map((session) => session.id)).not.toContain(oldId);
+  });
+
+  it('gives the latest turns of a conversation as background, oldest first, within a length', () => {
+    const desktop = read()(now - 30 * day).find((session) => session.id === desktopId);
+    if (desktop === undefined) throw new Error('missing');
+    expect(recentTurns(desktop)).toBe([
+      '主人：查一下 WebSocket 为什么断连',
+      'Antigravity：网关 60 秒空闲超时。',
+      '主人：[疑似凭据，已隐藏]',
+      'Antigravity：好的，已隐藏。',
+      '主人：加心跳吧',
+      'Antigravity：已加 30 秒心跳。',
+    ].join('\n\n'));
+    // Too long: the newest turns that fit, a long turn cut.
+    expect(recentTurns(desktop, 40)).toBe('主人：加心跳吧\n\nAntigravity：已加 30 秒心跳。');
+    expect(recentTurns({ ...desktop, texts: [{ role: 'user', at: 0, text: '长'.repeat(50) }] }, 20)).toBe(`主人：${'长'.repeat(16)}…`);
+    expect(recentTurns({ ...desktop, texts: [] })).toBe('');
   });
 
   it('gives nothing when agy is not installed or its index cannot be read', () => {
