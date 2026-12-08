@@ -240,8 +240,14 @@ export class SlackChannel implements Channel {
         const dm = item as { id?: unknown; user?: unknown };
         if (typeof dm.id !== 'string' || this.#o.watched().includes(dm.id)) continue;
         if ((probed += 1) > maxDmProbes) break;
-        const recent = await this.#o.api.call('conversations.history', { channel: dm.id, oldest: since, limit: 1 }, signal);
-        if (Array.isArray(recent.messages) && recent.messages.length > 0) await this.#takeUpDm(dm.id, typeof dm.user === 'string' ? dm.user : null, signal);
+        try {
+          const recent = await this.#o.api.call('conversations.history', { channel: dm.id, oldest: since, limit: 1 }, signal);
+          if (Array.isArray(recent.messages) && recent.messages.length > 0) await this.#takeUpDm(dm.id, typeof dm.user === 'string' ? dm.user : null, signal);
+        } catch (error) {
+          // Slack refusing one DM (say, with someone who left) must not keep the others from being read.
+          if (!(error instanceof SlackApiError)) throw error;
+          this.#o.warn?.('slack.dm_skipped', { channel: dm.id, error: error.code });
+        }
       }
     } catch (error) {
       this.#o.warn?.('slack.dm_scan_failed', { error: String(error) });

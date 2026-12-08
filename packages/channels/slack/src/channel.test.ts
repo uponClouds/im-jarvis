@@ -127,6 +127,33 @@ describe('SlackChannel', () => {
     expect(calls.find((call) => call.method === 'users.conversations')?.params.types).toBe('im');
   });
 
+  it('skips a DM Slack will not read (say, with someone who left) and still takes up the rest', async () => {
+    const warned: [string, Record<string, unknown>][] = [];
+    const discovered: string[] = [];
+    const { api } = fakeApi({
+      'users.info': userInfo,
+      'users.conversations': () => ({ channels: [{ id: 'D0TESTGONE', user: 'U0TESTX', is_im: true }, { id: 'D0TESTBUSY', user: 'U0TESTA', is_im: true }] }),
+      'conversations.history': (params) => {
+        if (params.channel === 'D0TESTGONE') throw new SlackApiError('conversations.history', 'channel_not_found');
+        return { messages: [{ type: 'message', user: 'U0TESTA', text: '昨天的私聊', ts: '1700000100.000100' }] };
+      },
+    });
+    const controller = new AbortController();
+    let watchedNow: string[] = [];
+    const channel = new SlackChannel({
+      api,
+      socket: { async *signals() { yield { kind: 'connected' }; controller.abort(); } },
+      watched: () => watchedNow,
+      dms: { enabled: () => true, discover: (id) => { discovered.push(id); watchedNow = [...watchedNow, id]; return true; } },
+      cursors: cursors().store,
+      now: () => 1_700_000_300_000,
+      warn: (event, data) => { warned.push([event, data]); },
+    });
+    for await (const event of channel.events(controller.signal)) void event;
+    expect(discovered).toEqual(['D0TESTBUSY']);
+    expect(warned).toEqual([['slack.dm_skipped', { channel: 'D0TESTGONE', error: 'channel_not_found' }]]);
+  });
+
   it('leaves DMs alone when they are not all watched (the config may say so later)', async () => {
     const { api, calls } = fakeApi({ 'users.info': userInfo });
     const controller = new AbortController();
