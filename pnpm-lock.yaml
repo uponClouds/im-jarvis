@@ -141,6 +141,12 @@ importers:
 
   packages/sandbox: {}
 
+  packages/workers/antigravity:
+    dependencies:
+      '@im-jarvis/kernel':
+        specifier: workspace:*
+        version: link:../../kernel
+
   packages/workers/claude:
     dependencies:
       '@im-jarvis/kernel':
