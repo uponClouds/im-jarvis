@@ -111,8 +111,8 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'brain.max_turns', group: '大脑', label: '每轮最多步数', hint: '大脑每轮最多调用工具的次数；最后一步只能答复', type: num(1, 20), fallback: 6, optional: true, applies: restart },
   { path: 'brain.timeout_seconds', group: '大脑', label: '每轮超时', hint: '单位秒', type: num(10, 900), fallback: 120, optional: true, applies: restart },
 
-  { path: 'workers.default', group: '委派', label: '默认助手', hint: '你没指定、也没有相关会话时，新开的委派交给它', type: { kind: 'enum', options: ['codex', 'claude'] }, fallback: 'codex', optional: true, applies: restart },
-  { path: 'workers.local_repos', group: '委派', label: '本地仓库', hint: '每行 owner/repo = 绝对路径；Codex 与 Claude 优先用它，不再克隆', type: { kind: 'map' }, fallback: {}, optional: true, applies: restart, sensitive: '助手会读写你本机的这些仓库（修复时在它的 worktree 里）', legacyPath: 'workers.codex.owner_trusted.local_repos' },
+  { path: 'workers.default', group: '委派', label: '默认助手', hint: '你没指定、也没有相关会话时，新开的委派交给它', type: { kind: 'enum', options: ['codex', 'claude', 'antigravity'] }, fallback: 'codex', optional: true, applies: restart },
+  { path: 'workers.local_repos', group: '委派', label: '本地仓库', hint: '每行 owner/repo = 绝对路径；各助手优先用它，不再克隆', type: { kind: 'map' }, fallback: {}, optional: true, applies: restart, sensitive: '助手会读写你本机的这些仓库（修复时在它的 worktree 里）', legacyPath: 'workers.codex.owner_trusted.local_repos' },
   { path: 'workers.update_check', group: '委派', label: '每周检查新版本', hint: '检查 Codex 与 Claude Code，有更新时发卡片，你点「更新」才更新', type: bool, fallback: true, optional: true, applies: restart },
 
   { path: 'workers.codex.enabled', group: 'Codex', label: '启用 Codex', hint: '排查、修复、执行；默认在隔离沙箱里运行', type: bool, fallback: false, optional: true, applies: restart, sensitive: '允许 Jarvis 委派 Codex 读代码、改代码和执行' },
@@ -138,7 +138,15 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'workers.claude.daily_limit', group: 'Claude', label: '每天最多委派次数', type: num(1, 500), fallback: 30, optional: true, applies: restart },
   { path: 'workers.claude.binary', group: 'Claude', label: 'claude 程序', advanced: true, type: str, fallback: 'claude', optional: true, applies: restart, sensitive: programWarning },
 
-  { path: 'work_context.enabled', group: '工作上下文', label: '让大脑查你的工作记录', hint: '你在 Codex 和 Claude Code 里的会话；接着你的会话干活也要它', type: bool, fallback: false, optional: true, applies: restart, sensitive: '大脑会读你 Codex 与 Claude Code 会话里你说的话和助手的答复（不含工具输出，像凭据的行会隐藏）；用到它的回复一律要你审批' },
+  { path: 'workers.antigravity.enabled', group: 'Antigravity', label: '启用 Antigravity', hint: '在你本机用 agy 干活：在你相关会话的目录里带上下文新开，或你指定时新开；不写进你的会话', type: bool, fallback: false, optional: true, applies: restart, sensitive: '修改 R5：Antigravity 没有沙箱，在你本机、用你的登录运行；同事的事默认要你批准，回复一律要你审批；用量计入你的额度' },
+  { path: 'workers.antigravity.auto_approve', group: 'Antigravity', label: '大脑判断能否用你的电脑', hint: '同事的委派由大脑判断能否用你的电脑；运行中的操作由 Antigravity 自己的审批决定', type: bool, fallback: false, optional: true, applies: restart, sensitive: '修改 R4：同事交给 Antigravity 的委派是否进你的电脑改由大脑判断，不再逐次问你；这类任务的回复一律要你审批' },
+  { path: 'workers.antigravity.model', group: 'Antigravity', label: '模型', hint: '空则用 agy 自己的设置', type: str, fallback: null, optional: true, applies: restart },
+  { path: 'workers.antigravity.reasoning_effort', group: 'Antigravity', label: '思考强度', hint: '空则用 agy 自己的设置', type: { kind: 'enum', options: ['low', 'medium', 'high', 'xhigh', 'max'] }, fallback: null, optional: true, applies: restart },
+  { path: 'workers.antigravity.timeout_minutes', group: 'Antigravity', label: '每次运行超时', hint: '单位分钟；修复、执行加倍', type: num(1, 120), fallback: 20, optional: true, applies: restart },
+  { path: 'workers.antigravity.daily_limit', group: 'Antigravity', label: '每天最多委派次数', type: num(1, 500), fallback: 30, optional: true, applies: restart },
+  { path: 'workers.antigravity.binary', group: 'Antigravity', label: 'agy 程序', advanced: true, type: str, fallback: 'agy', optional: true, applies: restart, sensitive: programWarning },
+
+  { path: 'work_context.enabled', group: '工作上下文', label: '让大脑查你的工作记录', hint: '你在 Codex、Claude Code 和 Antigravity 里的会话；接着你的会话干活也要它', type: bool, fallback: false, optional: true, applies: restart, sensitive: '大脑会读你 Codex、Claude Code 与 Antigravity 会话里你说的话和助手的答复（不含工具输出，像凭据的行会隐藏）；用到它的回复一律要你审批' },
   { path: 'work_context.days', group: '工作上下文', label: '只看最近几天', type: num(1, 30), fallback: 14, optional: true, applies: restart },
   { path: 'work_context.projects_dir', group: '工作上下文', label: 'Claude Code 记录目录', hint: '绝对路径；空为 ~/.claude/projects', advanced: true, type: str, fallback: null, optional: true, applies: restart },
   { path: 'work_context.codex_sessions_dir', group: '工作上下文', label: 'Codex 记录目录', hint: '绝对路径；空为 ~/.codex/sessions', advanced: true, type: str, fallback: null, optional: true, applies: restart },

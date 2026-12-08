@@ -1,6 +1,7 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai';
 import { PiBrain } from '@im-jarvis/brain';
 import { Store } from '@im-jarvis/kernel';
@@ -11,7 +12,7 @@ import { parseConfig } from './config.ts';
 import { createLogger } from './log.ts';
 import { main } from './main.ts';
 import { resolvePaths } from './paths.ts';
-import { brainGrant, createEngine, createSlackChannel, engineConfig, findExecutable, httpStatus, larkChannelSettings, postSlackSample, routedChannel } from './runtime.ts';
+import { antigravityBackground, antigravityIndexes, antigravitySessionSource, brainGrant, createAntigravityWorker, createEngine, createSlackChannel, engineConfig, findExecutable, httpStatus, larkChannelSettings, postSlackSample, routedChannel } from './runtime.ts';
 
 const config = parseConfig(`
 owner: { open_id: ou_test_owner, name: 主人 }
@@ -133,6 +134,46 @@ workers: { codex: { enabled: true } }
     expect(engineConfig(parseConfig('owner: { open_id: ou_test_owner, name: 主人 }\nworkers: { codex: { enabled: true, full_environment: true } }')).fullEnvironment).toBe(true);
     expect(engineConfig(parseConfig('owner: { open_id: ou_test_owner, name: 主人 }\ngithub: { repos: [example/app], watch_minutes: 5 }')).githubPollMs).toBe(5 * 60_000);
     expect(engineConfig(parseConfig('owner: { open_id: ou_test_owner, name: 主人, time_zone: Asia/Tokyo }')).timeZone).toBe('Asia/Tokyo');
+  });
+
+  it('sets up Antigravity like Claude only when enabled: its limit, its own judge switch, its time', () => {
+    const off = engineConfig(config);
+    expect(off.workerDailyLimits).not.toHaveProperty('antigravity');
+    expect(off.workerTimeoutsMs).not.toHaveProperty('antigravity');
+    const on = engineConfig(parseConfig('owner: { open_id: ou_test_owner, name: 主人 }\nworkers: { default: antigravity, antigravity: { enabled: true, daily_limit: 7, timeout_minutes: 30, auto_approve: true } }'));
+    expect(on).toMatchObject({ defaultWorker: 'antigravity', workerDailyLimits: { antigravity: 7 }, workerTimeoutsMs: { antigravity: 30 * 60_000 }, autoLocal: ['antigravity'] });
+    expect(() => createAntigravityWorker(parseConfig('owner: { open_id: ou_test_owner, name: 主人 }\nworkers: { antigravity: { enabled: true, binary: jarvis-no-such-agy } }'))).toThrow(/找不到 agy/u);
+    expect(createAntigravityWorker(parseConfig('owner: { open_id: ou_test_owner, name: 主人 }\nworkers: { antigravity: { enabled: true, binary: /bin/sh } }')).name).toBe('antigravity');
+  });
+
+  it('reads the owner\'s Antigravity conversations from both of agy\'s indexes, without Jarvis\'s own, and gives one as background', () => {
+    const home = mkdtempSync(join(tmpdir(), 'jarvis-home-'));
+    try {
+      const owners = '11111111-2222-4333-8444-555555555555';
+      const jarvis = 'cccccccc-0000-4000-8000-000000000001';
+      const desktop = join(home, '.gemini', 'antigravity', 'conversation_summaries.db');
+      const cli = join(home, '.gemini', 'antigravity-cli', 'conversation_summaries.db');
+      expect(antigravityIndexes(home)).toEqual([desktop, cli]);
+      for (const [path, id] of [[desktop, owners], [cli, jarvis]] as const) {
+        mkdirSync(dirname(path), { recursive: true });
+        const db = new DatabaseSync(path);
+        db.exec('CREATE TABLE conversation_summaries (conversation_id text, title text, workspace_uris text, last_modified_time text)');
+        db.exec('CREATE TABLE conversations_fts (conversation_id, chunk_index, user_step_byte_offsets, agent_step_byte_offsets, user_body, agent_body)');
+        db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)').run(id, '断连排查', '["file:///work/app"]', '2026-12-01 10:00:00+00:00');
+        db.prepare('INSERT INTO conversations_fts VALUES (?, 0, ?, ?, ?, ?)').run(id, '[[0,0]]', '[[1,0]]', '查断连', '网关超时');
+        db.close();
+      }
+      const workdirs = join(home, 'workdirs');
+      mkdirSync(join(workdirs, 'k1', 'antigravity'), { recursive: true });
+      writeFileSync(join(workdirs, 'k1', 'antigravity', 'state.json'), JSON.stringify({ session: 'fresh', conversation: jarvis }));
+      const sessions = antigravitySessionSource(workdirs, home);
+      expect(sessions(0).map((session) => session.id)).toEqual([owners]);
+      const background = antigravityBackground(sessions);
+      expect(background(owners)).toEqual({ title: '断连排查', turns: '主人：查断连\n\nAntigravity：网关超时' });
+      expect(background(jarvis)).toBeNull();
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it('finds executables on PATH', () => {

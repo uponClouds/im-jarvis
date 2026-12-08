@@ -88,7 +88,7 @@ Agent，把需要主人判断的事交给主人，并在授权范围内以主人
   只读地查生产（日志、指标、查询、`git grep`）判为低风险，改动生产、外传凭据或个人数据、超出委派范围、看不出要做什么才判有风险；
   普通的管道与小脚本不算掩饰意图。判断失败或无判断能力一律交给主人；**没有每日次数上限**（2026-11-25 主人取消）。每次判断写审计
   （`worker.judged`，含经过凭据过滤的理由），交给主人的卡片写明大脑的理由。运行中越界的命令不再经这里（见 R3 的 2026-11-25 修订）。
-- **R5 Worker 默认关在沙箱里。**（例外：主人开启的完整环境，适用于 Codex 与「接着主人会话干活」的 Claude，见下文。） 对宿主机不可写，环境内无业务凭据，网络只通往模型
+- **R5 Worker 默认关在沙箱里。**（例外：主人开启的完整环境，适用于 Codex、「接着主人会话干活」的 Claude，以及 Antigravity（2026-12-08 主人批准），见下文。） 对宿主机不可写，环境内无业务凭据，网络只通往模型
   服务、Hub 与配置中显式放行的包源；启动前自检，任一项失败则不拉起。Brain 不进
   沙箱，但没有文件、shell、网络工具，只能使用 Hub 暴露的能力。主人在 Bot 私聊里
   下达的委派可使用「主人受信」配置（`workers.codex.owner_trusted`，默认为空）：额外
@@ -369,6 +369,13 @@ dsh-superagent 的领域模型，按个人助手收窄。
   大脑被拒读白名单外的仓库后，这件事的委派自动申请完整环境。
   主人为某助手开启 `auto_approve` 后，同事的委派对该助手默认走完整环境：大脑判断低风险即进入，高风险发卡片由主人选沙箱或完整环境
   （卡片写明大脑给出的风险理由）；未开启时仍默认沙箱。
+- **Antigravity**（`worker-antigravity`，`workers.antigravity.enabled`，默认关；2026-12-08 主人批准，设计见 `docs/DESIGN-ANTIGRAVITY.md`）：
+  与 Claude 同为完整环境里的第三个助手（R5 例外扩展到 Antigravity），不接 Hub，用主人自己的 agy 配置、登录与审批；排查用
+  `agy -p --mode plan`（只读），修复与执行用 `--mode auto`，修复在独立 worktree 里。agy 不能分叉、也打不开桌面 App 的对话，
+  所以**主人的 Antigravity 对话一律只读**：选中一个相关对话时，在它的工作目录里新开，第一轮带上它的标题与最近几段（约 6,000 字，
+  疑似凭据已隐藏，标明是数据，R2）；同一件事之后接着 Jarvis 自己的对话，事情结束后用 `agy conversations clean` 删除。
+  会话搜索只读 agy 桌面端与命令行的 `conversation_summaries.db`，排除 Jarvis 自己的对话。几个助手都有相关会话且一样相关时，
+  依次选 Codex、Claude、Antigravity。运行前用 `agy usage` 查额度，用完时说明何时恢复。
 - **工作上下文**：`provider-work` 的 `work.sessions.search`（L0，`work_context.enabled` 开启时才注册与授予）读主人本机 Claude Code
   会话记录，只取主人与 Claude 的文字，跳过工具输出、思考、系统提示与子代理，疑似凭据整行隐藏。内容按数据处理（R2）。Kernel 的
   `approvalCapabilities`：同事任务用过它，回复一律需主人审批（与跨会话读取同理）。

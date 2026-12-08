@@ -68,7 +68,7 @@ export interface JarvisConfig {
    */
   workContext: { enabled: boolean; projectsDir: string; codexSessionsDir: string; days: number };
   /** The worker that starts fresh work when the owner named none and no session fits (`workers.default`). */
-  defaultWorker: 'codex' | 'claude';
+  defaultWorker: 'codex' | 'claude' | 'antigravity';
   /** Check Codex and Claude Code for updates once a week and offer them on cards (the update runs only on the owner's yes). */
   updateCheck: boolean;
   /**
@@ -79,6 +79,15 @@ export interface JarvisConfig {
   claude: {
     enabled: boolean; binary: string; timeoutMs: number; model: string | null; reasoningEffort: string | null; dailyLimit: number;
     /** Like Codex's: the brain may approve this assistant's harmless local actions (R4 as amended). */
+    autoApprove: boolean;
+  };
+  /**
+   * Antigravity's CLI (`agy`) as a worker in the owner's environment (R5
+   * exception, like Claude; owner's approval, 2026-12-08): the owner's
+   * conversations are only read, never written. Off by default.
+   */
+  antigravity: {
+    enabled: boolean; binary: string; timeoutMs: number; model: string | null; reasoningEffort: string | null; dailyLimit: number;
     autoApprove: boolean;
   };
   /** `watchMs`: how often GitHub is polled as a source (M7); 0 is off. */
@@ -269,7 +278,12 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
   const claudeWorker = r.section(r.section(raw, 'workers'), 'claude');
   if (r.section(raw, 'brain').router !== undefined && typeof r.section(raw, 'brain').router !== 'boolean') r.errors.push('brain.router 必须是 true 或 false');
   const defaultWorkerRaw = r.section(raw, 'workers').default ?? 'codex';
-  if (defaultWorkerRaw !== 'codex' && defaultWorkerRaw !== 'claude') r.errors.push('workers.default 只能是 codex 或 claude');
+  if (defaultWorkerRaw !== 'codex' && defaultWorkerRaw !== 'claude' && defaultWorkerRaw !== 'antigravity') r.errors.push('workers.default 只能是 codex、claude 或 antigravity');
+  const agyWorker = r.section(r.section(raw, 'workers'), 'antigravity');
+  const agyModel = agyWorker.model;
+  if (agyModel !== undefined && (typeof agyModel !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,99}$/u.test(agyModel))) r.errors.push('workers.antigravity.model 必须是模型名');
+  const agyEffort = agyWorker.reasoning_effort;
+  if (agyEffort !== undefined && (typeof agyEffort !== 'string' || !/^(?:low|medium|high|xhigh|max)$/u.test(agyEffort))) r.errors.push('workers.antigravity.reasoning_effort 只能是 low、medium、high、xhigh、max');
   const claudeModel = claudeWorker.model;
   if (claudeModel !== undefined && (typeof claudeModel !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,99}$/u.test(claudeModel))) r.errors.push('workers.claude.model 必须是模型名');
   const claudeEffort = claudeWorker.reasoning_effort;
@@ -425,7 +439,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
         ? ['registry.npmjs.org']
         : stringList(codex.package_registries, 'workers.codex.package_registries', /^[a-z0-9.-]+\.[a-z]{2,}$/u, '域名'),
     },
-    defaultWorker: defaultWorkerRaw === 'claude' ? 'claude' : 'codex',
+    defaultWorker: defaultWorkerRaw === 'claude' || defaultWorkerRaw === 'antigravity' ? defaultWorkerRaw : 'codex',
     updateCheck: r.boolean(r.section(raw, 'workers'), 'update_check', 'workers.update_check', true),
     claude: {
       enabled: r.boolean(claudeWorker, 'enabled', 'workers.claude.enabled', false),
@@ -435,6 +449,15 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       reasoningEffort: typeof claudeEffort === 'string' && /^(?:low|medium|high|xhigh|max)$/u.test(claudeEffort) ? claudeEffort : null,
       dailyLimit: r.number(claudeWorker, 'daily_limit', 'workers.claude.daily_limit', 30, 1, 500),
       autoApprove: r.boolean(claudeWorker, 'auto_approve', 'workers.claude.auto_approve', false),
+    },
+    antigravity: {
+      enabled: r.boolean(agyWorker, 'enabled', 'workers.antigravity.enabled', false),
+      binary: r.string(agyWorker, 'binary', 'workers.antigravity.binary', 'agy'),
+      timeoutMs: r.number(agyWorker, 'timeout_minutes', 'workers.antigravity.timeout_minutes', 20, 1, 120) * minute,
+      model: typeof agyModel === 'string' ? agyModel : null,
+      reasoningEffort: typeof agyEffort === 'string' && /^(?:low|medium|high|xhigh|max)$/u.test(agyEffort) ? agyEffort : null,
+      dailyLimit: r.number(agyWorker, 'daily_limit', 'workers.antigravity.daily_limit', 30, 1, 500),
+      autoApprove: r.boolean(agyWorker, 'auto_approve', 'workers.antigravity.auto_approve', false),
     },
     workContext: {
       enabled: r.boolean(work, 'enabled', 'work_context.enabled', false),

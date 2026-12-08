@@ -56,6 +56,9 @@ importers:
       '@im-jarvis/sandbox':
         specifier: workspace:*
         version: link:../sandbox
+      '@im-jarvis/worker-antigravity':
+        specifier: workspace:*
+        version: link:../workers/antigravity
       '@im-jarvis/worker-claude':
         specifier: workspace:*
         version: link:../workers/claude

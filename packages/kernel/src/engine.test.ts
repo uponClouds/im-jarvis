@@ -2806,6 +2806,19 @@ describe('Engine delegation', () => {
       expect(untitled.channel.cards.find((c) => c.card.title.startsWith('已委派'))?.card.sections).toContainEqual({ label: '接着的会话', text: 'Codex · 无标题（thread-1）' });
     });
 
+    it('hands an Antigravity conversation to Antigravity in the full environment, saying it starts anew with that context', async () => {
+      const agy = new FakeWorker('antigravity');
+      const found = { find: (id: string) => (id === sessionId ? { source: 'antigravity', cwd: '/work/app', title: 'WebSocket 断连排查' } : null) };
+      const t = setup([delegate({ repo: null, session: sessionId })], { autoLocal: ['antigravity'] }, [new FakeWorker(), agy], emptyHub, undefined, undefined, undefined, { workSessions: found });
+      t.brain.judgements = [safe];
+      await t.receive('om_1');
+      expect(agy.tasks[0]).toMatchObject({ environment: 'full', session: { id: sessionId, cwd: '/work/app' } });
+      const card = t.channel.cards.find((c) => c.card.title.startsWith('已委派'))?.card;
+      expect(card?.sections).toContainEqual({ label: '接着的会话', text: 'Antigravity · WebSocket 断连排查（带上下文新开）' });
+      expect(JSON.stringify(card)).not.toContain('antigravity');
+      agy.finish({ report: 'r' });
+    });
+
     it('continues a Codex thread with Codex', async () => {
       const codex = new FakeWorker();
       const t = setup([delegate({ repo: null, session: 'thread-1' })], { fullEnvironment: true, autoLocal: true }, [codex], emptyHub, undefined, undefined, undefined, { workSessions: sessions });

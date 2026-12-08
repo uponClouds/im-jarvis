@@ -22,8 +22,9 @@ import {
   RepoAllowlist,
   snapshotRepo,
 } from '@im-jarvis/provider-github';
-import { claudeSessions, codexSessions, combineSessions, workSearchCapability } from '@im-jarvis/provider-work';
+import { antigravitySessions, claudeSessions, codexSessions, combineSessions, recentTurns, workSearchCapability } from '@im-jarvis/provider-work';
 import type { WorkSession } from '@im-jarvis/provider-work';
+import { AntigravityWorker, jarvisConversations } from '@im-jarvis/worker-antigravity';
 import { ClaudeWorker } from '@im-jarvis/worker-claude';
 import { imConversationImageCapability, imConversationReadCapability, imConversationsCapability, imGrantedReadCapability, imHistoryCapability } from '@im-jarvis/provider-im';
 import { codexEgressHosts, probeWorkerPath } from '@im-jarvis/sandbox';
@@ -90,17 +91,25 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     concurrency: 2,
     loopBreaker: { maxReplies: 4, windowMs: 10 * 60_000, pauseMs: 30 * 60_000 },
     defaultWorker: config.defaultWorker,
-    workerDailyLimits: { ...(config.codex.dailyLimit === null ? {} : { codex: config.codex.dailyLimit }), ...(config.claude.enabled ? { claude: config.claude.dailyLimit } : {}) },
+    workerDailyLimits: {
+      ...(config.codex.dailyLimit === null ? {} : { codex: config.codex.dailyLimit }),
+      ...(config.claude.enabled ? { claude: config.claude.dailyLimit } : {}),
+      ...(config.antigravity.enabled ? { antigravity: config.antigravity.dailyLimit } : {}),
+    },
     repos: config.github.repos,
     ...(config.github.watchMs > 0 ? { githubPollMs: config.github.watchMs } : {}),
     ...(config.codex.enabled && config.codex.fullEnvironment ? { fullEnvironment: true } : {}),
     // Per assistant: the brain approves harmless local actions only where the owner switched it on.
-    autoLocal: [...(config.codex.enabled && config.codex.autoApprove ? ['codex'] : []), ...(config.claude.enabled && config.claude.autoApprove ? ['claude'] : [])],
+    autoLocal: [
+      ...(config.codex.enabled && config.codex.autoApprove ? ['codex'] : []),
+      ...(config.claude.enabled && config.claude.autoApprove ? ['claude'] : []),
+      ...(config.antigravity.enabled && config.antigravity.autoApprove ? ['antigravity'] : []),
+    ],
     probeIntervalMs: config.probes.intervalMs,
     probeUrls: config.probes.httpUrls,
     maxDelegations: 2,
     workerTimeoutMs: config.codex.timeoutMs,
-    workerTimeoutsMs: { claude: config.claude.timeoutMs },
+    workerTimeoutsMs: { claude: config.claude.timeoutMs, ...(config.antigravity.enabled ? { antigravity: config.antigravity.timeoutMs } : {}) },
     ...(config.updateCheck && updatableTools(config).length > 0 ? { toolUpdateCheck: true } : {}),
   };
 }
@@ -122,6 +131,8 @@ export interface Components {
   playbook?: () => string | null;
   /** Notes Jarvis learned, kept next to the playbook. */
   learnedPlaybook?: LearnedPlaybook;
+  /** Where workers keep per-work-item state (Antigravity's own conversations are left out of the owner's search). */
+  workdirRoot?: string;
 }
 
 /** Wires the kernel to its plugins. The only place that knows every package. */
@@ -136,8 +147,13 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
     })),
   ];
   const current = () => components.currentConfig?.() ?? config;
-  // The owner's Claude Code and Codex sessions, for the brain's search and the kernel's check of a delegation's session.
-  const workSessions: (sinceMs: number) => WorkSession[] = combineSessions(claudeSessions(config.workContext.projectsDir), codexSessions(config.workContext.codexSessionsDir));
+  // The owner's Claude Code and Codex sessions (and Antigravity's, when it works for Jarvis),
+  // for the brain's search and the kernel's check of a delegation's session.
+  const workSessions: (sinceMs: number) => WorkSession[] = combineSessions(
+    claudeSessions(config.workContext.projectsDir),
+    codexSessions(config.workContext.codexSessionsDir),
+    ...(config.antigravity.enabled ? [antigravitySessionSource(components.workdirRoot)] : []),
+  );
   const directory = () => current().conversations.entries().map(([id, conversation]) => ({ id, name: conversation.name, kind: conversation.kind }));
   // Weekly update offers (granted to the kernel's check only; the update itself is L2).
   if (config.updateCheck && updatableTools(config).length > 0) capabilities.push(...toolCapabilities(updatableTools(config), toolDeps()).map((capability) => eraseCapability(capability)));
@@ -372,6 +388,47 @@ export function createLarkChannel(config: JarvisConfig, store: Store, log: Logge
   });
 }
 
+/** Where agy keeps its conversation indexes: the desktop app's and the CLI's. */
+export function antigravityIndexes(home = process.env.HOME ?? homedir()): string[] {
+  return [join(home, '.gemini', 'antigravity', 'conversation_summaries.db'), join(home, '.gemini', 'antigravity-cli', 'conversation_summaries.db')];
+}
+
+/** The owner's Antigravity conversations (read-only), without those Jarvis keeps for its own work. */
+export function antigravitySessionSource(workdirRoot?: string, home?: string): (sinceMs: number) => WorkSession[] {
+  return antigravitySessions({
+    databases: antigravityIndexes(home),
+    exclude: () => (workdirRoot === undefined ? new Set<string>() : jarvisConversations(workdirRoot)),
+  });
+}
+
+/** A conversation's title and latest turns, to start Antigravity's work with (agy cannot open the owner's conversation). */
+export function antigravityBackground(sessions: (sinceMs: number) => WorkSession[]): (id: string) => { title: string | null; turns: string } | null {
+  return (id) => {
+    const session = sessions(0).find((candidate) => candidate.id === id);
+    return session === undefined ? null : { title: session.title, turns: recentTurns(session) };
+  };
+}
+
+/** agy with the owner's own setup and login (the CLI's own, never read here); the owner's conversations are only read. */
+export function createAntigravityWorker(config: JarvisConfig, workdirRoot?: string): AntigravityWorker {
+  const binary = findExecutable(config.antigravity.binary, { ...process.env, PATH: `${process.env.PATH ?? ''}:${join(process.env.HOME ?? homedir(), '.local', 'bin')}` });
+  if (binary === null) throw new Error(`找不到 agy（${config.antigravity.binary}）`);
+  return new AntigravityWorker({
+    binary,
+    timeoutMs: config.antigravity.timeoutMs,
+    ...(config.antigravity.model === null ? {} : { model: config.antigravity.model }),
+    ...(config.antigravity.reasoningEffort === null ? {} : { effort: config.antigravity.reasoningEffort }),
+    ...(workdirRoot === undefined ? {} : { workdirRoot }),
+    background: antigravityBackground(antigravitySessionSource(workdirRoot)),
+    localRepos: config.codex.ownerTrusted.localRepos,
+    ...(config.github.repos.length === 0 ? {} : {
+      snapshot: async (repo: string, dir: string, signal: AbortSignal) => {
+        await snapshotRepo({ gh: new GhCli({ path: config.github.ghPath }), repos: new RepoAllowlist(config.github.repos), repo, dir, signal });
+      },
+    }),
+  });
+}
+
 /** Claude Code with the owner's own setup (settings, MCP servers, plugins, login: the CLI's own, never read here). */
 export function createClaudeWorker(config: JarvisConfig, workdirRoot?: string): ClaudeWorker {
   const binary = findExecutable(config.claude.binary, { ...process.env, PATH: `${process.env.PATH ?? ''}:${join(process.env.HOME ?? homedir(), '.local', 'bin')}` });
@@ -484,6 +541,7 @@ export async function runJarvis(input: {
   const workers: Worker[] = [];
   if (input.config.codex.enabled) workers.push(createCodexWorker(input.config, log, store, input.workdirRoot));
   if (input.config.claude.enabled) workers.push(createClaudeWorker(input.config, input.workdirRoot));
+  if (input.config.antigravity.enabled) workers.push(createAntigravityWorker(input.config, input.workdirRoot));
   // Topic seeds from config: added once, never overwriting a topic the owner already confirmed.
   for (const seed of input.config.topics) {
     if (store.topicByName(seed.name) === null) store.upsertTopic({ id: randomUUID(), ...seed }, Date.now());
@@ -496,6 +554,7 @@ export async function runJarvis(input: {
     brain: input.brain,
     log,
     workers,
+    ...(input.workdirRoot === undefined ? {} : { workdirRoot: input.workdirRoot }),
     currentConfig: () => current,
     ...(input.configFile === undefined ? {} : { configEditor: fileConfigEditor(input.configFile) }),
     ...(playbookFile === null ? {} : {

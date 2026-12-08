@@ -406,7 +406,7 @@ pnpm jarvis replay docs/replay/sample.yaml               # 再加上大脑决策
 - 可以直接编辑 `playbook.learned.md`：保留 `[n…]` 编号，新加的行以「- 」开头、不用写编号；别删 `jarvis-next` 那行注释（编号不重用靠它）。
 - 规则（定时 / GitHub 触发）不能改手册。
 
-## 让 Jarvis 了解你在 Claude Code / Codex 里的工作（可选，默认关）
+## 让 Jarvis 了解你在 Claude Code / Codex / Antigravity 里的工作（可选，默认关）
 
 飞书上的问题常常和你在 Claude Code 或 Codex 桌面端里正在做的事有关。
 
@@ -434,6 +434,17 @@ pnpm jarvis replay docs/replay/sample.yaml               # 再加上大脑决策
   沙箱相关的设置（域名、包源、Fake IP、owner_trusted）对 Claude 不适用：它不在沙箱里跑，登录也用 CLI 自己的。
   Codex 也新增了每日次数 `workers.codex.daily_limit`（默认不限）。
 - 大脑查白名单外的仓库被拒后，这件事的委派会自动申请完整环境，不再在沙箱里白跑。
+
+**3. Antigravity（agy）**：面板「配置 → Antigravity」打开「启用 Antigravity」，重启后生效（先在终端运行一次 `agy` 登录好）。
+
+- 大脑会同时查你在 Antigravity 桌面端和 agy 命令行里的对话（只读两处的 `conversation_summaries.db`）。
+- 找到相关的 Antigravity 对话 → 交给 Antigravity，在那个对话的工作目录里**带上下文新开**：第一轮附上它的标题和最近几段。
+  你的原对话不会被写入（agy 不能分叉，也打不开桌面端的对话）。委派卡片上写「接着的会话：Antigravity · 标题（带上下文新开）」。
+- 你也可以直接说「用 Antigravity 查」；或把「默认助手」设为 antigravity。
+- 排查用只读的 plan 模式，修复和执行用 auto 模式，修复在独立的 git worktree 里改，不会 push。
+- 同一件事之后接着 Jarvis 自己开的 agy 对话做；事情结束后这个对话会被删掉，不会长期留在你的 agy 对话列表里。
+- 每次运行前查一次额度（`agy usage`），用完了会告诉你哪项额度、什么时候恢复。
+- 设置项和 Claude 一样：模型、思考强度、超时、每日次数、「大脑判断能否用你的电脑」。版本不在每周检查里（查不到最新版本号）。
 
 ## 看其他会话里的图片
 

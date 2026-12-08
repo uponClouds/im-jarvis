@@ -128,6 +128,12 @@ describe('applySettingEdits', () => {
     for (const path of ['mode', 'workers.codex.enabled', 'workers.codex.full_environment', 'slack.enabled', 'github.repos']) {
       expect(find(path)?.advanced, path).toBeUndefined();
     }
+    // Antigravity sits right after Claude, set up the same way; it can be the default worker.
+    expect(groups.indexOf('Antigravity')).toBe(groups.indexOf('Claude') + 1);
+    expect(find('workers.default')?.type).toEqual({ kind: 'enum', options: ['codex', 'claude', 'antigravity'] });
+    expect(find('workers.antigravity.enabled')?.sensitive).toMatch(/R5/u);
+    expect(find('workers.antigravity.binary')).toMatchObject({ advanced: true, fallback: 'agy' });
+    expect(find('workers.antigravity.reasoning_effort')?.type).toEqual({ kind: 'enum', options: ['low', 'medium', 'high', 'xhigh', 'max'] });
   });
 
   it('knows which settings need a restart and which are sensitive', () => {

@@ -348,12 +348,14 @@ async function pause_(ms: number, signal: AbortSignal): Promise<void> {
 /** One of the owner's sessions as the owner knows it: the assistant and the session's title (its short ID when untitled). */
 function sessionLabel(session: { id: string; source: string; title?: string | null }): string {
   const title = session.title?.replace(/\s+/gu, ' ').trim();
-  return `${workerTitle(session.source)} · ${title === undefined || title === '' ? `无标题（${session.id.slice(0, 8)}）` : [...title].slice(0, 80).join('')}`;
+  // agy cannot open or fork the owner's conversation: it starts a new one with that conversation's context.
+  const anew = session.source === 'antigravity' ? '（带上下文新开）' : '';
+  return `${workerTitle(session.source)} · ${title === undefined || title === '' ? `无标题（${session.id.slice(0, 8)}）` : [...title].slice(0, 80).join('')}${anew}`;
 }
 
 /** The owner-facing name of an assistant (config names are lower case). */
 function workerTitle(name: string): string {
-  return ({ codex: 'Codex', claude: 'Claude' } as Record<string, string>)[name] ?? name;
+  return ({ codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' } as Record<string, string>)[name] ?? name;
 }
 
 /** New messages bound for one matter; `asks` from the router, or null to record one ask per person. */

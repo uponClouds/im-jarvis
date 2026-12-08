@@ -165,6 +165,14 @@ conversations:
     expect(() => parseConfig(`${minimal}\nworkers: { claude: { model: 'a b' } }\n`)).toThrow(/workers.claude.model/u);
   });
 
+  it('keeps the Antigravity worker off unless enabled', () => {
+    expect(parseConfig(minimal).antigravity).toEqual({ enabled: false, binary: 'agy', timeoutMs: 20 * 60_000, model: null, reasoningEffort: null, dailyLimit: 30, autoApprove: false });
+    expect(parseConfig(`${minimal}\nworkers: { antigravity: { enabled: true, model: gemini-4-hydrogen-high, reasoning_effort: high, timeout_minutes: 30, daily_limit: 5, auto_approve: true } }\n`).antigravity)
+      .toEqual({ enabled: true, binary: 'agy', timeoutMs: 30 * 60_000, model: 'gemini-4-hydrogen-high', reasoningEffort: 'high', dailyLimit: 5, autoApprove: true });
+    expect(() => parseConfig(`${minimal}\nworkers: { antigravity: { reasoning_effort: extreme } }\n`)).toThrow(/workers.antigravity.reasoning_effort/u);
+    expect(() => parseConfig(`${minimal}\nworkers: { antigravity: { model: '--yolo' } }\n`)).toThrow(/workers.antigravity.model/u);
+  });
+
   it('keeps Codex out of the full environment unless asked', () => {
     expect(parseConfig(minimal).codex.fullEnvironment).toBe(false);
     expect(parseConfig(`${minimal}\nworkers: { codex: { enabled: true, full_environment: true } }\n`).codex.fullEnvironment).toBe(true);
@@ -196,6 +204,7 @@ conversations:
   it('starts fresh work with Codex unless another default worker is named', () => {
     expect(parseConfig(minimal).defaultWorker).toBe('codex');
     expect(parseConfig(`${minimal}\nworkers: { default: claude }\n`).defaultWorker).toBe('claude');
+    expect(parseConfig(`${minimal}\nworkers: { default: antigravity }\n`).defaultWorker).toBe('antigravity');
     expect(() => parseConfig(`${minimal}\nworkers: { default: gemini }\n`)).toThrow(/workers.default/u);
   });
 

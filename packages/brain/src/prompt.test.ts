@@ -1,6 +1,6 @@
 import type { BrainInput } from '@im-jarvis/kernel';
 import { describe, expect, it } from 'vitest';
-import { routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
+import { ownerSystemPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
 
 const input: BrainInput = {
   taskId: 't1',
@@ -44,6 +44,14 @@ describe('prompt', () => {
     expect(lines.find((line) => line.startsWith('[m2]'))).toContain('@主人 @同事乙：');
     expect(lines.find((line) => line.startsWith('[m3]'))).toContain('（成员）：大家好');
     expect(lines.find((line) => line.startsWith('[m4]'))).toContain('（成员）〔仅供理解〕：我也遇到了');
+  });
+
+  it('picks among equally related sessions Codex, then Claude, then Antigravity, in both prompts', () => {
+    for (const text of [systemPrompt({ name: '主人', aliases: [] }, ''), ownerSystemPrompt({ name: '主人', aliases: [] }, '')]) {
+      expect(text).toContain('一样相关时依次选 codex、claude、antigravity');
+      expect(text).not.toContain('选 codex。');
+    }
+    expect(systemPrompt({ name: '主人', aliases: [] }, '')).toContain('codex、claude 或 antigravity');
   });
 
   it('tells the brain that a message @ing only others is not addressed to the owner', () => {
