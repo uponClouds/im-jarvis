@@ -1,8 +1,9 @@
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { claudeSessions, codexSessions, combineSessions, searchSessions, workSearchCapability } from './index.ts';
+import { antigravitySessions, claudeSessions, codexSessions, combineSessions, searchSessions, workSearchCapability } from './index.ts';
 
 const day = 86_400_000;
 const now = Date.parse('2026-11-10T12:00:00Z');
@@ -125,5 +126,105 @@ describe('codex sessions', () => {
     } finally {
       rmSync(claudeDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('antigravity sessions', () => {
+  const desktopId = 'aaaaaaaa-0000-4000-8000-000000000001';
+  const cliId = 'bbbbbbbb-0000-4000-8000-000000000002';
+  const jarvisId = 'cccccccc-0000-4000-8000-000000000003';
+  const oldId = 'dddddddd-0000-4000-8000-000000000004';
+  let dir: string;
+
+  interface Convo { id: string; title?: string; workspaces?: string[]; modified: string; chunks: { users: string[]; agents: string[]; firstStep: number }[] }
+  /** agy's index: one summary row per conversation and its text in chunks, each turn found by step and byte offset. */
+  function agyDb(path: string, convos: Convo[]): void {
+    const db = new DatabaseSync(path);
+    db.exec('CREATE TABLE conversation_summaries (conversation_id text, title text, workspace_uris text, last_modified_time datetime, step_count integer)');
+    db.exec('CREATE TABLE conversations_fts (conversation_id, chunk_index, chunk_first_step, user_step_byte_offsets, agent_step_byte_offsets, last_step_created_at, title, user_body, agent_body)');
+    const summary = db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, 0)');
+    const chunk = db.prepare('INSERT INTO conversations_fts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    for (const convo of convos) {
+      summary.run(convo.id, convo.title ?? '', JSON.stringify((convo.workspaces ?? []).map((path) => `file://${path}`)), convo.modified);
+      chunk.run(convo.id, -1, 0, '', '', 1796647094953653000n, convo.title ?? '', '', '');
+      convo.chunks.forEach((c, index) => {
+        const offsets = (texts: string[], step: (i: number) => number) => {
+          let at = 0;
+          return JSON.stringify(texts.map((text, i) => {
+            const entry = [step(i), at];
+            at += Buffer.byteLength(text);
+            return entry;
+          }));
+        };
+        // Offsets come as text or as bytes, depending on how agy wrote them.
+        chunk.run(convo.id, index, c.firstStep, offsets(c.users, (i) => c.firstStep + 2 * i), Buffer.from(offsets(c.agents, (i) => c.firstStep + 2 * i + 1)), 0, '', c.users.join(''), c.agents.join(''));
+      });
+    }
+    db.close();
+  }
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'jarvis-agy-'));
+    mkdirSync(join(dir, 'desktop'));
+    mkdirSync(join(dir, 'cli'));
+    agyDb(join(dir, 'desktop', 'conversation_summaries.db'), [
+      { id: desktopId, title: 'WebSocket 断连排查', workspaces: ['/work/voice-service', '/work/other'], modified: '2026-11-09 10:05:00.123456+00:00', chunks: [
+        { firstStep: 0, users: ['查一下 WebSocket 为什么断连', `token 是 ${fakeKey}`], agents: ['网关 60 秒空闲超时。', '好的，已隐藏。'] },
+        { firstStep: 4, users: ['加心跳吧'], agents: ['已加 30 秒心跳。'] },
+      ] },
+      { id: oldId, title: '很久以前的 WebSocket', modified: '2026-10-01 09:00:00+00:00', chunks: [{ firstStep: 0, users: ['旧的'], agents: [] }] },
+    ]);
+    agyDb(join(dir, 'cli', 'conversation_summaries.db'), [
+      // The CLI's index also lists the desktop conversation (with less in it): read once.
+      { id: desktopId, modified: '2026-11-08 10:00:00+00:00', chunks: [] },
+      { id: cliId, workspaces: ['/work/billing'], modified: '2026-11-10 09:00:00+00:00', chunks: [{ firstStep: 0, users: ['账单导出少了一列'], agents: ['少的是税额。'] }] },
+      { id: jarvisId, workspaces: ['/work/voice-service'], modified: '2026-11-10 10:00:00+00:00', chunks: [{ firstStep: 0, users: ['这是 Jarvis 代主人发来的委派：WebSocket'], agents: ['结论'] }] },
+    ]);
+  });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+
+  const read = (exclude: ReadonlySet<string> = new Set([jarvisId])) => antigravitySessions({
+    databases: [join(dir, 'desktop', 'conversation_summaries.db'), join(dir, 'cli', 'conversation_summaries.db'), join(dir, 'missing', 'conversation_summaries.db')],
+    exclude: () => exclude,
+  });
+
+  it('reads the owner\'s conversations from both agy indexes, turn by turn in order, hiding credentials', () => {
+    const sessions = read()(now - 30 * day);
+    expect(sessions.map((session) => session.id).sort()).toEqual([desktopId, cliId].sort());
+    const desktop = sessions.find((session) => session.id === desktopId);
+    expect(desktop).toMatchObject({ source: 'antigravity', title: 'WebSocket 断连排查', cwd: '/work/voice-service', project: 'voice-service', branch: null, lastAt: Date.parse('2026-11-09T10:05:00.123Z') });
+    expect(desktop?.texts.map((text) => [text.role, text.text])).toEqual([
+      ['user', '查一下 WebSocket 为什么断连'],
+      ['assistant', '网关 60 秒空闲超时。'],
+      ['user', '[疑似凭据，已隐藏]'],
+      ['assistant', '好的，已隐藏。'],
+      ['user', '加心跳吧'],
+      ['assistant', '已加 30 秒心跳。'],
+    ]);
+    // No title of its own: the owner's first ask.
+    expect(sessions.find((session) => session.id === cliId)).toMatchObject({ title: '账单导出少了一列', cwd: '/work/billing' });
+  });
+
+  it('leaves out Jarvis\'s own conversations, and those not touched since the time asked', () => {
+    expect(read()(now - 30 * day).map((session) => session.id)).not.toContain(jarvisId);
+    expect(read(new Set())(now - 30 * day).map((session) => session.id)).toContain(jarvisId);
+    expect(read()(now - 60 * day).map((session) => session.id)).toContain(oldId);
+    expect(read()(now - 30 * day).map((session) => session.id)).not.toContain(oldId);
+  });
+
+  it('gives nothing when agy is not installed or its index cannot be read', () => {
+    writeFileSync(join(dir, 'garbled.db'), 'not a database');
+    expect(antigravitySessions({ databases: [join(dir, 'none.db'), join(dir, 'garbled.db')], exclude: () => new Set() })(0)).toEqual([]);
+  });
+
+  it('is searched with the others, and can be asked for alone', async () => {
+    const capability = workSearchCapability({ sessions: read(), now: () => now });
+    const context = { taskId: 't', conversationId: 'c', caller: 'brain' as const, signal: new AbortController().signal };
+    const found = await capability.execute({ query: 'WebSocket', days: 14, limit: 5, assistant: 'antigravity' }, context) as { assistant: string; id: string; matches: { who: string }[] }[];
+    expect(found.map((session) => [session.assistant, session.id])).toEqual([['antigravity', desktopId]]);
+    expect(found[0]?.matches.map((match) => match.who)).toContain('主人');
+    const answered = await capability.execute({ query: '心跳', days: 14, limit: 5 }, context) as { matches: { who: string }[] }[];
+    expect(answered[0]?.matches.map((match) => match.who)).toEqual(['主人', 'Antigravity']);
+    expect(capability.description).toContain('Antigravity');
   });
 });

@@ -1,5 +1,7 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import { looksLikeCredential } from '@im-jarvis/kernel';
 import type { Capability } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
@@ -21,7 +23,7 @@ export interface WorkText {
 
 export interface WorkSession {
   /** Which assistant the session belongs to, so a delegation can continue it there. */
-  source: 'claude' | 'codex';
+  source: 'claude' | 'codex' | 'antigravity';
   id: string;
   project: string;
   title: string | null;
@@ -187,6 +189,99 @@ export function codexSessions(sessionsDir: string): (sinceMs: number) => WorkSes
   };
 }
 
+/** `2026-11-09 10:05:00.123456+00:00` (agy's times) as milliseconds, or NaN. */
+function agyTime(value: unknown): number {
+  if (typeof value !== 'string') return Number.NaN;
+  const match = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})?$/u.exec(value.trim());
+  if (match === null) return Number.NaN;
+  return Date.parse(`${match[1]}T${match[2]}.${(match[3] ?? '0').padEnd(3, '0').slice(0, 3)}${match[4] ?? 'Z'}`);
+}
+
+/** A chunk's turns: `[[step, byteOffset], …]` (text or bytes) cutting its body into one text per step. */
+function agyTurns(body: unknown, offsets: unknown): { step: number; text: string }[] {
+  if (typeof body !== 'string' || body === '') return [];
+  let marks: unknown;
+  try {
+    marks = JSON.parse(offsets instanceof Uint8Array ? Buffer.from(offsets).toString('utf8') : String(offsets));
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(marks)) return [];
+  const points = marks.flatMap((mark) => (Array.isArray(mark) && typeof mark[0] === 'number' && typeof mark[1] === 'number' ? [{ step: mark[0], at: mark[1] }] : []));
+  const bytes = Buffer.from(body, 'utf8');
+  return points.map((point, index) => ({ step: point.step, text: bytes.subarray(point.at, points[index + 1]?.at ?? bytes.length).toString('utf8').trim() }));
+}
+
+/** One agy index (`conversation_summaries.db`), read-only; nothing when it is missing or unreadable. */
+function readAgyIndex(path: string): WorkSession[] {
+  if (!existsSync(path)) return [];
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(path, { readOnly: true });
+    const sessions = new Map<string, WorkSession & { turns: { step: number; role: WorkText['role']; text: string }[] }>();
+    for (const row of db.prepare('SELECT conversation_id, title, workspace_uris, last_modified_time FROM conversation_summaries').all()) {
+      if (typeof row.conversation_id !== 'string') continue;
+      let cwd: string | null = null;
+      try {
+        const uris: unknown = JSON.parse(String(row.workspace_uris));
+        const first = Array.isArray(uris) ? uris.find((uri): uri is string => typeof uri === 'string' && uri.startsWith('file://')) : undefined;
+        if (first !== undefined) cwd = fileURLToPath(first);
+      } catch { /* no folder */ }
+      const lastAt = agyTime(row.last_modified_time);
+      sessions.set(row.conversation_id, {
+        source: 'antigravity',
+        id: row.conversation_id,
+        project: cwd === null ? row.conversation_id : basename(cwd),
+        title: typeof row.title === 'string' && row.title.trim() !== '' ? row.title.trim() : null,
+        cwd,
+        branch: null,
+        lastAt: Number.isFinite(lastAt) ? lastAt : 0,
+        texts: [],
+        turns: [],
+      });
+    }
+    for (const row of db.prepare('SELECT conversation_id, user_body, agent_body, user_step_byte_offsets, agent_step_byte_offsets FROM conversations_fts WHERE chunk_index >= 0').all()) {
+      const session = typeof row.conversation_id === 'string' ? sessions.get(row.conversation_id) : undefined;
+      if (session === undefined) continue;
+      for (const turn of agyTurns(row.user_body, row.user_step_byte_offsets)) session.turns.push({ ...turn, role: 'user' });
+      for (const turn of agyTurns(row.agent_body, row.agent_step_byte_offsets)) session.turns.push({ ...turn, role: 'assistant' });
+    }
+    return [...sessions.values()].map(({ turns, ...session }) => {
+      const texts = turns.filter((turn) => turn.text !== '').sort((a, b) => a.step - b.step)
+        .map((turn) => ({ role: turn.role, at: session.lastAt, text: clean([...turn.text].slice(0, maxTextChars).join('')) }))
+        .slice(-maxTextsPerSession);
+      const firstAsk = texts.find((text) => text.role === 'user')?.text.split('\n')[0];
+      return { ...session, title: session.title ?? (firstAsk === undefined ? null : [...firstAsk].slice(0, 60).join('')), texts };
+    });
+  } catch {
+    return [];
+  } finally {
+    try {
+      db?.close();
+    } catch { /* already closed */ }
+  }
+}
+
+/**
+ * The owner's Antigravity conversations, from the indexes of agy's desktop app
+ * and CLI (read-only; a conversation listed in both is read once, from where
+ * it has more), leaving out the ones Jarvis itself keeps for its work.
+ */
+export function antigravitySessions(options: { databases: readonly string[]; exclude: () => ReadonlySet<string> }): (sinceMs: number) => WorkSession[] {
+  return (sinceMs) => {
+    const excluded = options.exclude();
+    const found = new Map<string, WorkSession>();
+    for (const path of options.databases) {
+      for (const session of readAgyIndex(path)) {
+        if (excluded.has(session.id) || session.texts.length === 0 || session.lastAt < sinceMs) continue;
+        const known = found.get(session.id);
+        if (known === undefined || session.texts.length > known.texts.length) found.set(session.id, session);
+      }
+    }
+    return [...found.values()];
+  };
+}
+
 /** Several sources read as one. */
 export function combineSessions(...sources: ((sinceMs: number) => WorkSession[])[]): (sinceMs: number) => WorkSession[] {
   return (sinceMs) => sources.flatMap((source) => source(sinceMs));
@@ -245,14 +340,16 @@ export const workSearchParameters = Type.Object({
   query: Type.String({ maxLength: 200, description: '关键词，空格分隔（任一命中即可）；留空则列出主人最近在做的事' }),
   days: Type.Integer({ minimum: 1, maximum: 30, default: 14, description: '只看最近几天活动过的会话' }),
   limit: Type.Integer({ minimum: 1, maximum: 5, default: 3, description: '最多返回几个会话' }),
-  assistant: Type.Optional(Type.Union([Type.Literal('codex'), Type.Literal('claude')], { description: '只查某一个助手的会话（主人指定了用哪个助手时）；不填两边都查' })),
+  assistant: Type.Optional(Type.Union([Type.Literal('codex'), Type.Literal('claude'), Type.Literal('antigravity')], { description: '只查某一个助手的会话（主人指定了用哪个助手时）；不填都查' })),
 }, { additionalProperties: false });
+
+const assistantNames: Record<WorkSession['source'], string> = { codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' };
 
 /** `work.sessions.search`: what the owner has been doing in Claude Code, read-only (L0). */
 export function workSearchCapability(options: { sessions: (sinceMs: number) => WorkSession[]; now: () => number; maxDays?: number }): Capability<typeof workSearchParameters> {
   return {
     name: 'work.sessions.search',
-    description: '查主人最近在 Claude Code 与 Codex 桌面端里做的工作（主人的提问与助手的答复，不含工具输出），按关键词找相关会话与片段；结果里的 assistant 与 id 可用于 delegate 接着那个会话干活。只读。',
+    description: '查主人最近在 Claude Code、Codex 与 Antigravity 里做的工作（主人的提问与助手的答复，不含工具输出），按关键词找相关会话与片段；结果里的 assistant 与 id 可用于 delegate 接着那个会话干活。只读。',
     parameters: workSearchParameters,
     risk: () => 0,
     targets: (args) => [`work:${args.query.trim() === '' ? '(最近)' : args.query.trim()}`],
@@ -267,7 +364,7 @@ export function workSearchCapability(options: { sessions: (sinceMs: number) => W
         project: session.cwd === null ? session.id : basename(session.cwd),
         branch: session.branch,
         lastActive: new Date(session.lastAt).toISOString(),
-        matches: session.matches.map((match) => ({ who: match.role === 'user' ? '主人' : session.source === 'codex' ? 'Codex' : 'Claude', at: new Date(match.at).toISOString(), text: match.text })),
+        matches: session.matches.map((match) => ({ who: match.role === 'user' ? '主人' : assistantNames[session.source], at: new Date(match.at).toISOString(), text: match.text })),
       }));
     },
   };

@@ -85,6 +85,9 @@
 - 库不存在或打不开时，返回空，不报错（主人没装或没用过 Antigravity）。
 - `work_sessions_search` 的 `assistant` 增加 `antigravity`；结果里说话人显示为「Antigravity」。
 - 库正被桌面 App 写入：用 `node:sqlite` 只读打开（`readOnly: true`），不加锁、不写；读失败时这一次跳过。
+- 正文的切分：每段的 `user_step_byte_offsets` / `agent_step_byte_offsets` 是 `[[步骤, 字节偏移], …]`（文本或字节），
+  按它把 `user_body` / `agent_body` 切成逐条发言，再按步骤排序。命令行的库里也会列出桌面端的对话（内容较少），
+  同一 ID 只取内容多的那份。各条发言没有自己的时间，用对话的 `last_modified_time`。
 
 ### 4.4 大脑与 Kernel
 
@@ -138,7 +141,7 @@ workers:
   - `state.json` 的续接；
   - 错误与超时；
   - 清理只删 Jarvis 记下的对话。
-- [ ] **第 2 步：会话读取与搜索**。`antigravitySessions()`，用测试里现建的合成 SQLite 库验证：
+- [x] **第 2 步：会话读取与搜索**。`antigravitySessions()`，用测试里现建的合成 SQLite 库验证：
   - 读取、打码、排除 Jarvis 的对话；
   - 库缺失时返回空；
   - `assistant: 'antigravity'`。
