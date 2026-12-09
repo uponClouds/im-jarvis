@@ -757,6 +757,120 @@ describe('Engine asks: replies name whom they answer', () => {
   });
 });
 
+describe('Engine: asks the owner already spoke after (待核对)', () => {
+  const colleague = { conversationId: group, senderId: 'ou_test_a', senderName: '甲', mentions: [{ id: owner }] };
+  const firstAsk = (input: BrainInput) => input.ticket?.asks?.[0]?.id ?? 'missing';
+  const ownerSays = async (t: ReturnType<typeof setup>, id: string, text: string, createdAt?: number) => {
+    await t.receive(id, { conversationId: group, senderId: owner, senderName: '主人', text, ...(createdAt === undefined ? {} : { createdAt }) });
+  };
+
+  it('voids a pending draft once the owner speaks, shows the brain the owner\'s words, and closes the ask as answered by the owner', async () => {
+    const t = setup([reply('能切'), (input) => ({ kind: 'ignore', summary: '主人已答', asks: [{ id: firstAsk(input), status: 'owner_answered', why: '主人已答' }] })]);
+    await t.receive('om_q', { ...colleague, text: '@主人 老线能切吗' });
+    expect(t.store.pendingApprovals()).toHaveLength(1);
+    t.advance(1_000);
+    await ownerSays(t, 'om_owner', '能切，下周切');
+    expect(t.store.pendingApprovals()).toEqual([]);
+    expect(t.brain.inputs).toHaveLength(2);
+    expect(t.brain.inputs[1]?.ticket?.asks?.[0]?.ownerSaid?.map((said) => said.text)).toEqual(['能切，下周切']);
+    const asks = t.store.asks(t.store.openTickets()[0]?.id ?? '');
+    expect(asks.map((ask) => ask.status)).toEqual(['owner_answered']);
+    const types = t.store.auditLog().map((entry) => entry.type);
+    expect(types).toContain('ask.to_check');
+    expect(t.store.auditLog().find((entry) => entry.type === 'ask.closed')?.data).toMatchObject({ status: 'owner_answered' });
+    expect(t.channel.replies).toEqual([]);
+  });
+
+  it('does not count Jarvis\'s own reply, sent as the owner, as the owner speaking', async () => {
+    const t = setup([reply('好的')]);
+    await t.receive('om_q', { ...colleague, text: '@主人 老线能切吗' });
+    await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('回复审批')), 0);
+    expect(t.channel.replies).toHaveLength(1);
+    t.advance(1_000);
+    await ownerSays(t, 'om_reply_1', '好的');
+    const asks = t.store.asks(t.store.openTickets()[0]?.id ?? '');
+    expect(asks.map((ask) => [ask.status, ask.ownerSaid])).toEqual([['open', []]]);
+    expect(t.store.auditLog().map((entry) => entry.type)).not.toContain('ask.to_check');
+    expect(t.brain.inputs).toHaveLength(1);
+  });
+
+  it('keeps a draft written after what the owner said (a catch-up of older messages), still noting the ask', async () => {
+    const t = setup([reply('能切')]);
+    await t.receive('om_q', { ...colleague, text: '@主人 老线能切吗', createdAt: 9_500 });
+    t.advance(1_000);
+    await ownerSays(t, 'om_owner', '我看看', 9_800);
+    expect(t.store.pendingApprovals()).toHaveLength(1);
+    expect(t.brain.inputs).toHaveLength(1);
+    expect(t.store.asks(t.store.openTickets()[0]?.id ?? '').map((ask) => ask.ownerSaid)).toEqual([['om_owner']]);
+  });
+
+  it('marks a reply still sent after the owner spoke on its card and never sends it unapproved', async () => {
+    const t = setup([
+      ignoreDecision(),
+      (input) => reply('下周二切', { resolves: [firstAsk(input)], stillNeeded: '主人没说哪天', confidence: 0.99 }),
+    ], { mode: 'auto' });
+    await t.receive('om_q', { ...colleague, text: '@主人 老线能切吗' });
+    t.advance(1_000);
+    await ownerSays(t, 'om_owner', '能切');
+    t.advance(60_000);
+    await t.receive('om_q2', { ...colleague, text: '@主人 哪天切' });
+    expect(t.channel.replies).toEqual([]);
+    const card = t.channel.cards.find((c) => c.card.title.startsWith('回复审批'))?.card;
+    expect(card?.sections.find((section) => section.label === '主人已说过话')?.text).toContain('主人没说哪天');
+  });
+
+  it('closes asks still to check a day after the owner spoke', async () => {
+    const t = setup([ignoreDecision()]);
+    await t.receive('om_q', { ...colleague, text: '@主人 老线能切吗' });
+    t.advance(1_000);
+    await ownerSays(t, 'om_owner', '能切');
+    t.advance(24 * 3_600_000 - 1);
+    await t.engine.tick();
+    const ticketId = t.store.openTickets()[0]?.id ?? '';
+    expect(t.store.asks(ticketId).map((ask) => ask.status)).toEqual(['open']);
+    t.advance(2);
+    await t.engine.tick();
+    expect(t.store.asks(ticketId).map((ask) => ask.status)).toEqual(['owner_answered']);
+    expect(t.store.auditLog().find((entry) => entry.type === 'ask.closed')?.data).toMatchObject({ status: 'owner_answered', via: 'timeout' });
+  });
+
+  it('once after the upgrade, marks asks the owner had already spoken after, closing those a day old', async () => {
+    const t = setup([]);
+    const day = 24 * 3_600_000;
+    t.advance(3 * day);
+    t.store.createTicket({ id: 'k1', title: '老事', topicId: null, basis: { source: 'lark', thread: `lark:${group}`, requesterId: 'ou_test_a', strength: 'explicit', requestedAt: 1 }, createdAt: 1 });
+    const put = (id: string, senderId: string, createdAt: number) => t.store.upsertMessage(makeMessage({ id, conversationId: group, senderId, createdAt }), createdAt, false);
+    put('om_old', 'ou_test_a', 1_000);
+    put('om_owner_old', owner, 2_000);
+    const recent = 2.5 * day;
+    put('om_new', 'ou_test_b', recent);
+    put('om_owner_new', owner, recent + 1_000);
+    put('om_open', 'ou_test_c', recent + 2_000);
+    put('om_sent', owner, recent + 3_000);
+    t.store.createTask('t_sent', group, 1, 'k1');
+    t.store.insertOutbox({ id: 'ob1', taskId: 't_sent', approvalId: null, conversationId: group, idempotencyKey: 'k', createdAt: 1 });
+    t.store.finishOutbox('ob1', 'sent', 'om_sent', 2);
+    t.store.openAsk({ id: 'a_old', ticketId: 'k1', askerId: 'ou_test_a', askerName: null, summary: 'x', messageIds: ['om_old'] }, 1_000);
+    t.store.openAsk({ id: 'a_new', ticketId: 'k1', askerId: 'ou_test_b', askerName: null, summary: 'y', messageIds: ['om_new'] }, 2 * day);
+    t.store.openAsk({ id: 'a_open', ticketId: 'k1', askerId: 'ou_test_c', askerName: null, summary: 'z', messageIds: ['om_open'] }, 2 * day);
+    await t.engine.tick();
+    expect(['a_old', 'a_new', 'a_open'].map((id) => [t.store.getAsk(id)?.status, t.store.getAsk(id)?.ownerSaid])).toEqual([
+      ['owner_answered', ['om_owner_old', 'om_owner_new']],
+      ['open', ['om_owner_new']],
+      ['open', []],
+    ]);
+    t.store.upsertMessage(makeMessage({ id: 'om_owner_later', conversationId: group, senderId: owner, createdAt: 3 * day }), 3 * day, false);
+    await t.engine.tick();
+    expect(t.store.getAsk('a_open')?.ownerSaid).toEqual([]);
+  });
+
+  it('does not close as answered by the owner an ask the owner never spoke after', async () => {
+    const t = setup([(input) => ({ kind: 'ignore', summary: 's', asks: [{ id: firstAsk(input), status: 'owner_answered', why: 'x' }] })]);
+    await t.receive('om_q', { ...colleague, text: '@主人 老线能切吗' });
+    expect(t.store.asks(t.store.openTickets()[0]?.id ?? '').map((ask) => ask.status)).toEqual(['open']);
+  });
+});
+
 describe('Engine topic proposals', () => {
   const day = 86_400_000;
   const unfiled = (t: ReturnType<typeof setup>, id: string, thread: string, title: string, at: number) => {

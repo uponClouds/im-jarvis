@@ -90,6 +90,10 @@ const decisionTools = {
       maxItems: 20,
       description: '这条回复回应了 <asks> 里的哪些诉求（填编号）。有人在等回应时必填；Jarvis 据此决定引用哪条消息、@ 谁',
     })),
+    still_needed: Type.Optional(Type.String({
+      maxLength: 300,
+      description: 'resolves 里有标了〔待核对〕的诉求（主人之后已经说过话）时必填：主人的话还缺什么、为什么仍要发这条回复；会显示在审批卡片上',
+    })),
     ticket_title: ticketTitle,
     ticket_note: ticketNote,
     ticket_done: ticketDone,
@@ -135,8 +139,8 @@ const decisionTools = {
 
 const closeAskTool = Type.Object({
   ask_id: Type.String({ minLength: 1, maxLength: 80, description: '<asks> 里的诉求编号' }),
-  status: Type.Union([Type.Literal('superseded'), Type.Literal('handed_off'), Type.Literal('withdrawn')], {
-    description: 'superseded：被后来的话推翻或已不成立；handed_off：别人已经回答了；withdrawn：对方说不用了',
+  status: Type.Union([Type.Literal('superseded'), Type.Literal('handed_off'), Type.Literal('withdrawn'), Type.Literal('owner_answered')], {
+    description: 'superseded：被后来的话推翻或已不成立；handed_off：别人已经回答了；withdrawn：对方说不用了；owner_answered：主人自己说的话已经回答了（只用于标了〔待核对〕的诉求）',
   }),
   why: Type.String({ minLength: 1, maxLength: 200, description: '一句话理由' }),
 }, { additionalProperties: false });
@@ -439,6 +443,15 @@ export class PiBrain implements Brain {
       decision = closures.length === 0 ? next : { ...next, asks: [...closures] };
       return { ...text('已记录'), terminate: true };
     };
+    // Asks the owner already spoke after (待核对) are settled one way or the other: closed, or answered with a reason.
+    const toCheck = (ask: (typeof asks)[number]) => (ask.ownerSaid ?? []).length > 0;
+    const unsettled = (resolves: readonly string[]) => asks.filter((ask) => toCheck(ask)
+      && !closures.some((closure) => closure.id === ask.id) && !resolves.includes(ask.id));
+    const settleFirst = (left: typeof asks) => ({
+      ...text(`主人之后已经在会话里说过话，这些诉求要先核对：${left.map((ask) => `[${ask.id}] ${ask.from}：${ask.summary}`).join('；')}。`
+        + '主人的话已经回答了的，用 close_ask 标记 owner_answered；确实还要补充的，用 reply 回应它并在 still_needed 写明原因。'),
+      terminate: false,
+    });
     const closeAsk: AgentTool[] = asks.length === 0 ? [] : [{
       name: 'close_ask',
       label: 'close_ask',
@@ -447,7 +460,9 @@ export class PiBrain implements Brain {
       executionMode: 'sequential',
       execute: async (_id, params) => {
         const args = params as Static<typeof closeAskTool>;
-        if (!asks.some((ask) => ask.id === args.ask_id)) return text(`没有编号为 ${args.ask_id} 的诉求；只能标记 <asks> 里列出的。`);
+        const target = asks.find((ask) => ask.id === args.ask_id);
+        if (target === undefined) return text(`没有编号为 ${args.ask_id} 的诉求；只能标记 <asks> 里列出的。`);
+        if (args.status === 'owner_answered' && !toCheck(target)) return text(`[${args.ask_id}] 之后主人没有说过话，不能标记 owner_answered。`);
         if (!closures.some((closure) => closure.id === args.ask_id)) closures.push({ id: args.ask_id, status: args.status, why: args.why });
         return text('已记录');
       },
@@ -460,6 +475,12 @@ export class PiBrain implements Brain {
         if (open.length > 0 && resolves.length === 0) {
           // Someone waits on the owner: the reply has to say whom it answers, or the kernel cannot tell where it goes.
           return { ...text(`还有人在等主人回应：${open.map((ask) => `[${ask.id}] ${ask.from}：${ask.summary}`).join('；')}。请在 reply 的 resolves 里写明这条回复回应了哪些（填编号）；不需要回应的先用 close_ask 标记。`), terminate: false };
+        }
+        const left = unsettled(resolves);
+        if (left.length > 0) return settleFirst(left);
+        const stillNeeded = args.still_needed?.trim() ?? '';
+        if (stillNeeded === '' && asks.some((ask) => toCheck(ask) && resolves.includes(ask.id))) {
+          return { ...text('resolves 里有标了〔待核对〕的诉求：主人之后已经说过话。确实还要发，请在 still_needed 写明主人的话还缺什么；主人已经答了的，改用 close_ask 标记 owner_answered。'), terminate: false };
         }
         return decide({
         kind: 'reply',
@@ -478,6 +499,7 @@ export class PiBrain implements Brain {
           },
         }),
         ...(resolves.length === 0 ? {} : { resolves }),
+        ...(stillNeeded === '' ? {} : { stillNeeded }),
         ...ticketUpdate(args),
         ...playbookField(args.playbook),
       });
@@ -489,8 +511,16 @@ export class PiBrain implements Brain {
         summary: args.summary,
       })),
       this.#decisionTool('request_read', async (args) => decide({ kind: 'request_read', conversation: args.conversation, reason: args.reason, summary: args.summary })),
-      this.#decisionTool('notify_owner', async (args) => decide({ kind: 'notify_owner', notice: args.notice, summary: args.summary, ...ticketUpdate(args), ...playbookField(args.playbook) })),
-      this.#decisionTool('ignore', async (args) => decide({ kind: 'ignore', summary: args.summary, ...ticketUpdate(args), ...playbookField(args.playbook) })),
+      this.#decisionTool('notify_owner', async (args) => {
+        const left = unsettled([]);
+        if (left.length > 0) return settleFirst(left);
+        return decide({ kind: 'notify_owner', notice: args.notice, summary: args.summary, ...ticketUpdate(args), ...playbookField(args.playbook) });
+      }),
+      this.#decisionTool('ignore', async (args) => {
+        const left = unsettled([]);
+        if (left.length > 0) return settleFirst(left);
+        return decide({ kind: 'ignore', summary: args.summary, ...ticketUpdate(args), ...playbookField(args.playbook) });
+      }),
       ...(input.canDelegate
         ? [this.#decisionTool('delegate', async (args) => decide({
           kind: 'delegate',

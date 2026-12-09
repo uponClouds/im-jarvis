@@ -58,6 +58,11 @@ describe('decideReply', () => {
     expect(decideReply({ ...auto, level: 1, ownerClarified: true })).toBe('require_approval');
   });
 
+  it('always asks for replies to asks the owner already spoke after (待核对)', () => {
+    expect(decideReply({ ...auto, level: 1, ownerSpokeAfter: true })).toBe('require_approval');
+    expect(decideReply({ ...auto, level: 3, ownerSpokeAfter: true })).toBe('deny');
+  });
+
   it('denies L3 in every mode', () => {
     expect(decideReply({ ...auto, level: 3 })).toBe('deny');
     expect(decideReply({ ...auto, mode: 'ask', level: 3 })).toBe('deny');

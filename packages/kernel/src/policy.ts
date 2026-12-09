@@ -68,9 +68,11 @@ export function decideReply(input: {
   ownerActive: boolean;
   /** The draft was rewritten after the owner answered a private question. */
   ownerClarified?: boolean;
+  /** The reply answers asks the owner already spoke after (待核对): the owner judges whether it is still needed. */
+  ownerSpokeAfter?: boolean;
 }): ReplyDecision {
   if (input.level >= 3) return 'deny';
-  if (input.mode === 'ask' || input.ownerClarified === true) return 'require_approval';
+  if (input.mode === 'ask' || input.ownerClarified === true || input.ownerSpokeAfter === true) return 'require_approval';
   const confident = Number.isFinite(input.confidence) && input.confidence >= input.threshold;
   return input.level <= 1 && confident && !input.ownerActive ? 'send' : 'require_approval';
 }

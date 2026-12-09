@@ -189,6 +189,46 @@ describe('Store asks (who waits on the owner for what)', () => {
     expect(store.asks('k1').map((ask) => ask.id)).toEqual(['a1', 'a2', 'a3']);
   });
 
+  it('notes when the owner spoke after an open ask in its conversation (待核对), and closes it as answered by the owner', () => {
+    const store = Store.open(':memory:');
+    ticket(store, 'k1');
+    const say = (id: string, conversationId: string, createdAt: number) => store.upsertMessage({
+      id, conversationId, senderId: 'ou_test_a', senderName: '甲', senderIsBot: false, text: 'x', mentions: [],
+      parentId: null, rootId: null, threadId: null, createdAt, recalled: false,
+    }, createdAt, true);
+    say('om_1', 'oc_test_group', 100);
+    say('om_2', 'oc_test_group', 300);
+    say('om_3', 'oc_test_other', 100);
+    store.openAsk({ id: 'a1', ticketId: 'k1', askerId: 'ou_test_a', askerName: '甲', summary: '早问的', messageIds: ['om_1'] }, 100);
+    store.openAsk({ id: 'a2', ticketId: 'k1', askerId: 'ou_test_b', askerName: '乙', summary: '后问的', messageIds: ['om_2'] }, 300);
+    store.openAsk({ id: 'a3', ticketId: 'k1', askerId: 'ou_test_c', askerName: '丙', summary: '别的会话', messageIds: ['om_3'] }, 100);
+    store.openAsk({ id: 'a4', ticketId: 'k1', askerId: 'ou_test_d', askerName: null, summary: '没有消息', messageIds: [] }, 100);
+    expect(store.noteOwnerSaid('oc_test_group', 'om_owner_1', 200, 210).map((ask) => ask.id)).toEqual(['a1']);
+    expect(store.noteOwnerSaid('oc_test_group', 'om_owner_1', 200, 211)).toEqual([]);
+    expect(store.noteOwnerSaid('oc_test_group', 'om_owner_2', 400, 410).map((ask) => ask.id)).toEqual(['a1', 'a2']);
+    expect(store.getAsk('a1')).toMatchObject({ status: 'open', ownerSaid: ['om_owner_1', 'om_owner_2'], ownerSaidAt: 200 });
+    expect(store.getAsk('a2')).toMatchObject({ ownerSaid: ['om_owner_2'], ownerSaidAt: 400 });
+    expect(store.getAsk('a3')).toMatchObject({ ownerSaid: [], ownerSaidAt: null });
+    expect(store.getAsk('a4')?.ownerSaid).toEqual([]);
+    expect(store.asksToCheckBefore(205).map((ask) => ask.id)).toEqual(['a1']);
+    expect(store.closeAsk('a1', 'owner_answered', 500)).toBe(true);
+    expect(store.getAsk('a1')?.status).toBe('owner_answered');
+    expect(store.asksToCheckBefore(1_000).map((ask) => ask.id)).toEqual(['a2']);
+  });
+
+  it('tells Jarvis\'s own sends apart from what the owner wrote', () => {
+    const store = Store.open(':memory:');
+    store.createTask('t1', 'oc_test_group', 1);
+    expect(store.isOwnSend('oc_test_group', 'om_x', 10)).toBe(false);
+    store.insertOutbox({ id: 'ob1', taskId: 't1', approvalId: null, conversationId: 'oc_test_group', idempotencyKey: 'k1', createdAt: 1 });
+    expect(store.isOwnSend('oc_test_group', 'om_x', 10)).toBe(true);
+    expect(store.isOwnSend('oc_test_group', 'om_x', 1 + 5 * 60_000 + 1)).toBe(false);
+    expect(store.isOwnSend('oc_test_other', 'om_x', 10)).toBe(false);
+    store.finishOutbox('ob1', 'sent', 'om_sent', 2);
+    expect(store.isOwnSend('oc_test_group', 'om_sent', 10)).toBe(true);
+    expect(store.isOwnSend('oc_test_group', 'om_x', 10)).toBe(false);
+  });
+
   it('keeps events for a ticket until a round of it takes them', () => {
     const store = Store.open(':memory:');
     ticket(store, 'k1');
@@ -219,7 +259,7 @@ describe('Store asks (who waits on the owner for what)', () => {
       const raw = new DatabaseSync(path);
       const version = (raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
       raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events;');
-      raw.exec(`PRAGMA user_version = ${version - 2}`);
+      raw.exec(`PRAGMA user_version = ${version - 3}`);
       raw.close();
       const upgraded = Store.open(path);
       expect(upgraded.openAsks('k1')).toMatchObject([{ askerId: 'ou_test_a', summary: '事情 k1', messageIds: [] }]);
@@ -244,7 +284,7 @@ describe('Store asks (who waits on the owner for what)', () => {
       const raw = new DatabaseSync(path);
       const version = (raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
       raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events;');
-      raw.exec(`PRAGMA user_version = ${version - 2}`);
+      raw.exec(`PRAGMA user_version = ${version - 3}`);
       raw.close();
       const upgraded = Store.open(path);
       expect(['k1', 'k2', 'k3', 'k4'].map((id) => upgraded.asks(id).map((ask) => ask.status))).toEqual([['answered'], ['withdrawn'], ['open'], ['answered']]);

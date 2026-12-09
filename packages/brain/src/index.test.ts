@@ -826,6 +826,76 @@ describe('PiBrain answers asks by name', () => {
     expect(decision.asks).toEqual([{ id: 'ask-2', status: 'superseded', why: '乙决定走新基建' }]);
   });
 
+  describe('asks the owner already spoke after (待核对)', () => {
+    const toCheck = (): BrainInput => {
+      const base = withAsks();
+      const ticket = base.ticket;
+      if (ticket === undefined) throw new Error('no ticket');
+      return {
+        ...base,
+        ticket: {
+          ...ticket,
+          asks: [
+            { id: 'ask-1', from: '同事乙', summary: '需要谁配合', since: 0, refs: ['m1'], ownerSaid: [{ at: 60_000, text: '找后端配合就行', ref: 'm2' }] },
+            { id: 'ask-2', from: '同事甲', summary: '老线能不能切', since: 0, refs: [] },
+          ],
+        },
+      };
+    };
+
+    it('shows the owner\'s words under the ask and lets it be closed as answered by the owner, only when the owner spoke', async () => {
+      const { faux, brain } = harness();
+      let prompt = '';
+      faux.setResponses([
+        (context) => {
+          prompt = JSON.stringify(context);
+          return fauxAssistantMessage([
+            fauxToolCall('close_ask', { ask_id: 'ask-1', status: 'owner_answered', why: '主人已答' }),
+            fauxToolCall('close_ask', { ask_id: 'ask-2', status: 'owner_answered', why: '主人没说过' }),
+          ], { stopReason: 'toolUse' });
+        },
+        () => fauxAssistantMessage([fauxToolCall('reply', { draft: '老线下周切', confidence: 0.9, risk: 0, summary: 's', resolves: ['ask-2'] })], { stopReason: 'toolUse' }),
+      ]);
+      const decision = await brain.run(toCheck());
+      expect(prompt).toContain('〔待核对〕');
+      expect(prompt).toContain('找后端配合就行');
+      expect(decision.asks).toEqual([{ id: 'ask-1', status: 'owner_answered', why: '主人已答' }]);
+    });
+
+    it('refuses a reply that answers an ask the owner spoke after unless it says why it is still needed', async () => {
+      const { faux, brain } = harness();
+      let refusal = '';
+      faux.setResponses([
+        () => fauxAssistantMessage([fauxToolCall('reply', { draft: '找后端', confidence: 0.9, risk: 0, summary: 's', resolves: ['ask-1', 'ask-2'] })], { stopReason: 'toolUse' }),
+        (context) => {
+          refusal = JSON.stringify(context.messages.at(-1));
+          return fauxAssistantMessage([fauxToolCall('reply', { draft: '找后端，具体是 A', confidence: 0.9, risk: 0, summary: 's', resolves: ['ask-1', 'ask-2'], still_needed: '主人没说找谁' })], { stopReason: 'toolUse' });
+        },
+      ]);
+      const decision = await brain.run(toCheck());
+      expect(refusal).toContain('still_needed');
+      expect(decision).toMatchObject({ kind: 'reply', resolves: ['ask-1', 'ask-2'], stillNeeded: '主人没说找谁' });
+    });
+
+    it('refuses to ignore or only notify while an ask the owner spoke after is not settled', async () => {
+      const { faux, brain } = harness();
+      let refusal = '';
+      faux.setResponses([
+        () => fauxAssistantMessage([fauxToolCall('ignore', { summary: 's' })], { stopReason: 'toolUse' }),
+        (context) => {
+          refusal = JSON.stringify(context.messages.at(-1));
+          return fauxAssistantMessage([
+            fauxToolCall('close_ask', { ask_id: 'ask-1', status: 'owner_answered', why: '主人已答' }),
+            fauxToolCall('ignore', { summary: 's' }),
+          ], { stopReason: 'toolUse' });
+        },
+      ]);
+      const decision = await brain.run(toCheck());
+      expect(refusal).toContain('close_ask');
+      expect(decision).toMatchObject({ kind: 'ignore', asks: [{ id: 'ask-1', status: 'owner_answered' }] });
+    });
+  });
+
   it('lets a reply name no ask when nobody waits', async () => {
     const { faux, brain } = harness();
     faux.setResponses([() => fauxAssistantMessage([fauxToolCall('reply', { draft: '好', confidence: 0.9, risk: 0, summary: 's' })], { stopReason: 'toolUse' })]);

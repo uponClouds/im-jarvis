@@ -382,7 +382,8 @@ export type BrainDecision = (
   /** `deferMinutes`: the reply only promises a later answer; the ticket owes one until then. */
   /** `then`: what to get done once the reply is out (the reply says it will be done); started as a delegation. */
   /** `resolves`: the asks (shown in `ticket.asks`) this reply answers; the kernel picks the message it quotes and whom it @s from them. */
-  | { kind: 'reply'; draft: string; confidence: number; riskHint: RiskLevel; summary: string; deferMinutes?: number; then?: FollowAction; resolves?: string[] }
+  /** `stillNeeded`: why it still goes out though the owner already spoke after an ask it answers (shown on the card). */
+  | { kind: 'reply'; draft: string; confidence: number; riskHint: RiskLevel; summary: string; deferMinutes?: number; then?: FollowAction; resolves?: string[]; stillNeeded?: string }
   /** `options`: 2–4 one-tap answers; the owner may still type their own. */
   | { kind: 'ask_owner'; question: string; options?: string[]; summary: string }
   | { kind: 'notify_owner'; notice: string; summary: string }
@@ -397,13 +398,14 @@ export type BrainDecision = (
   ticket?: TicketUpdate;
   /** Suggested changes to the learned playbook; from a colleague round they are only proposals for the owner's card. */
   playbook?: PlaybookEdit[];
-  /** Asks that no longer need an answer (overturned, answered by someone else, withdrawn); only this ticket's open ones count. */
+  /** Asks that no longer need an answer (overturned, answered by someone else or by the owner, withdrawn); only this ticket's open ones count. */
   asks?: AskClosure[];
 };
 
 export interface AskClosure {
   id: string;
-  status: 'superseded' | 'handed_off' | 'withdrawn';
+  /** `owner_answered`: what the owner said after it answered it; only for asks the owner spoke after. */
+  status: 'superseded' | 'handed_off' | 'withdrawn' | 'owner_answered';
   why: string;
 }
 
@@ -419,8 +421,11 @@ export interface TicketContext {
   owes?: string;
   /** Where the ticket stood before this round, as the kernel observed it (not what earlier rounds claimed). */
   status: string;
-  /** Who still waits on the owner in this matter and for what; `refs` are their messages in this round's context. Untrusted. */
-  asks?: { id: string; from: string; summary: string; since: number; refs: string[] }[];
+  /**
+   * Who still waits on the owner in this matter and for what; `refs` are their messages in this round's context. Untrusted.
+   * `ownerSaid`: what the owner said in the conversation after the ask (待核对): the brain closes it or says why a reply is still needed.
+   */
+  asks?: { id: string; from: string; summary: string; since: number; refs: string[]; ownerSaid?: { at: number; text: string; ref?: string }[] }[];
 }
 
 /** A task the owner gave Jarvis in their private chat with the bot (R2, third kind). */

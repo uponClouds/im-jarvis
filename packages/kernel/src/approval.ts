@@ -94,6 +94,7 @@ export function buildReplyApprovalCard(
       { label: `${label.requester} 的请求`, text: label.requestPreview },
       { label: 'Jarvis 的理解', text: payload.summary },
       ...(payload.answers === undefined || payload.answers.length === 0 ? [] : [{ label: '回应', text: payload.answers.map((answer) => `${answer.from}：${answer.summary}`).join('\n') }]),
+      ...(payload.stillNeeded === undefined ? [] : [{ label: '主人已说过话', text: `你之后已在会话里说过话，Jarvis 仍建议发送：${payload.stillNeeded}` }]),
       { label: '拟回复', text: payload.draft },
       ...(payload.mentions === undefined || payload.mentions.length === 0 ? [] : [{ label: '同时 @', text: payload.mentions.map((mention) => mention.name ?? '对方').join('、') }]),
       ...(payload.then === undefined ? [] : [{ label: '发出后接着去办', text: payload.then.brief }]),

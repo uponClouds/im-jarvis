@@ -45,6 +45,8 @@ export interface ReplyPayload {
   answers?: { from: string; summary: string }[];
   /** Other askers the reply @s; bound by the hash. */
   mentions?: { id: string; name: string | null }[];
+  /** It answers asks the owner already spoke after: why the brain still suggests sending it (card only). */
+  stillNeeded?: string;
   level: number;
   reasons: string[];
   summary: string;
@@ -357,13 +359,20 @@ const migrations: readonly string[] = [
     AND (SELECT t.outcome FROM tasks t WHERE t.ticket_id = asks.ticket_id ORDER BY t.created_at DESC, t.id DESC LIMIT 1)
       IN ('replied', 'notified', 'ignored', 'router_ignored', 'owner_ignored', 'owner_rejected', 'cancelled_by_pause');
   `,
+  `
+  -- What the owner said in the conversation after an open ask (待核对), as message IDs.
+  ALTER TABLE asks ADD COLUMN owner_said TEXT;
+  ALTER TABLE asks ADD COLUMN owner_said_at INTEGER;
+  `,
 ];
 
 /**
  * Someone waiting on the owner for something, under a matter (ticket). Opened
- * by the router or the kernel; `answered` only once a reply naming it was sent.
+ * by the router or the kernel; `answered` only once a reply naming it was sent;
+ * `owner_answered` when the brain finds the owner's own words answered it (or a
+ * day passed after the owner spoke).
  */
-export type AskStatus = 'open' | 'answered' | 'superseded' | 'withdrawn' | 'handed_off';
+export type AskStatus = 'open' | 'answered' | 'superseded' | 'withdrawn' | 'handed_off' | 'owner_answered';
 
 export interface AskRecord {
   id: string;
@@ -377,6 +386,10 @@ export interface AskRecord {
   messageIds: string[];
   /** The outbox entry of the reply that answered it. */
   answeredBy: string | null;
+  /** The owner's messages in its conversation after it, while open (待核对 when not empty). */
+  ownerSaid: string[];
+  /** When the owner first spoke after it (message time). */
+  ownerSaidAt: number | null;
   createdAt: number;
   updatedAt: number;
   closedAt: number | null;
@@ -392,6 +405,8 @@ function toAsk(row: Row): AskRecord {
     status: str(row, 'status') as AskStatus,
     messageIds: JSON.parse(str(row, 'message_ids')) as string[],
     answeredBy: strOrNull(row, 'answered_by'),
+    ownerSaid: JSON.parse(strOrNull(row, 'owner_said') ?? '[]') as string[],
+    ownerSaidAt: numOrNull(row, 'owner_said_at'),
     createdAt: num(row, 'created_at'),
     updatedAt: num(row, 'updated_at'),
     closedAt: numOrNull(row, 'closed_at'),
@@ -1011,6 +1026,51 @@ export class Store {
     return this.#run("UPDATE asks SET status = ?, answered_by = ?, closed_at = ?, updated_at = ? WHERE id = ? AND status = 'open'", status, answeredBy, now, now, id) > 0;
   }
 
+  /**
+   * The owner spoke in a conversation at `at` (message time): every open ask
+   * there with a message from before then is to check (待核对), whatever matter
+   * it belongs to. Returns the asks this newly marks.
+   */
+  noteOwnerSaid(conversationId: string, messageId: string, at: number, now: number): AskRecord[] {
+    const marked: AskRecord[] = [];
+    for (const row of this.#all("SELECT * FROM asks WHERE status = 'open' ORDER BY created_at ASC, id ASC")) {
+      const ask = toAsk(row);
+      if (ask.ownerSaid.includes(messageId)) continue;
+      const earlier = ask.messageIds.some((id) => {
+        const message = this.getMessage(id);
+        return message !== null && message.conversationId === conversationId && message.createdAt < at;
+      });
+      if (!earlier) continue;
+      this.#run(
+        'UPDATE asks SET owner_said = ?, owner_said_at = ?, updated_at = ? WHERE id = ?',
+        JSON.stringify([...ask.ownerSaid, messageId]), ask.ownerSaidAt === null ? at : Math.min(ask.ownerSaidAt, at), now, ask.id,
+      );
+      marked.push({ ...ask, ownerSaid: [...ask.ownerSaid, messageId] });
+    }
+    return marked;
+  }
+
+  /** All open asks, of every matter. */
+  allOpenAsks(): AskRecord[] {
+    return this.#all("SELECT * FROM asks WHERE status = 'open' ORDER BY created_at ASC, id ASC").map(toAsk);
+  }
+
+  /** The owner's first or last message in a conversation after `after`, leaving out Jarvis's own sends. */
+  ownerMessageAfter(conversationId: string, ownerId: string, after: number, which: 'first' | 'last'): Message | null {
+    const row = this.#get(
+      `SELECT * FROM messages WHERE conversation_id = ? AND sender_id = ? AND sender_is_bot = 0 AND recalled = 0 AND created_at > ?
+         AND id NOT IN (SELECT message_id FROM outbox WHERE message_id IS NOT NULL)
+       ORDER BY created_at ${which === 'first' ? 'ASC' : 'DESC'}, id ${which === 'first' ? 'ASC' : 'DESC'} LIMIT 1`,
+      conversationId, ownerId, after,
+    );
+    return row === undefined ? null : toMessage(row);
+  }
+
+  /** Open asks the owner first spoke after at or before `cutoff`. */
+  asksToCheckBefore(cutoff: number): AskRecord[] {
+    return this.#all("SELECT * FROM asks WHERE status = 'open' AND owner_said_at IS NOT NULL AND owner_said_at <= ? ORDER BY created_at ASC, id ASC", cutoff).map(toAsk);
+  }
+
   asks(ticketId: string): AskRecord[] {
     return this.#all('SELECT * FROM asks WHERE ticket_id = ? ORDER BY created_at ASC, id ASC', ticketId).map(toAsk);
   }
@@ -1467,6 +1527,19 @@ export class Store {
       record.createdAt,
       record.createdAt,
     );
+  }
+
+  /**
+   * Whether a message from the owner's account may be Jarvis's own send: one
+   * of its sent messages, or anything while a send to that conversation is in
+   * flight (its echo can arrive before the send returns its message ID). A
+   * send left in flight by a crash stops counting after five minutes.
+   */
+  isOwnSend(conversationId: string, messageId: string, now: number): boolean {
+    return this.#get(
+      "SELECT 1 AS hit FROM outbox WHERE message_id = ? OR (conversation_id = ? AND status = 'sending' AND created_at >= ?) LIMIT 1",
+      messageId, conversationId, now - 5 * 60_000,
+    ) !== undefined;
   }
 
   finishOutbox(id: string, status: Exclude<OutboxStatus, 'sending'>, messageId: string | null, now: number): void {

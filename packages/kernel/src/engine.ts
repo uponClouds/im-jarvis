@@ -206,6 +206,10 @@ export const grantedReadCapability = 'im.granted.read';
 const pausedKey = 'jarvis.paused';
 /** The owner's private chat with the bot, learned from the owner's own messages there. */
 const ownerChatKey = 'jarvis.owner_chat';
+/** How long an ask stays to check (待核对) after the owner spoke before it counts as answered by the owner. */
+const askCheckMs = 24 * 3_600_000;
+/** Set once the asks opened before 待核对 existed were checked for the owner having spoken after them. */
+const ownerSaidBackfillKey = 'asks.owner_said_backfill';
 const controlCardKey = 'jarvis.control.card';
 const controlNonceKey = 'jarvis.control.nonce';
 const controlStateKey = 'jarvis.control.state';
@@ -644,6 +648,11 @@ export class Engine {
       }
     }
     for (const approval of store.unsyncedApprovals()) await this.#syncCard(approval);
+    this.#backfillOwnerSaid(now);
+    // Asks still to check a day after the owner spoke are taken as answered by the owner.
+    for (const ask of store.asksToCheckBefore(now - askCheckMs)) {
+      if (store.closeAsk(ask.id, 'owner_answered', now)) store.audit('ask.closed', null, { ask: ask.id, status: 'owner_answered', via: 'timeout' }, now);
+    }
     await this.#remindFollowUps(now);
     if (!isPaused(store)) await this.#proposeTopics(now);
     if (!isPaused(store)) await this.#checkToolUpdates(now);
@@ -699,8 +708,59 @@ export class Engine {
     const request = this.#isRequest(message, conversation);
     const result = store.upsertMessage(message, this.#d.now(), request);
     if (result === 'inserted' && !request && conversation.kind === 'group') this.#hold(message);
+    if (result === 'inserted' && message.senderId === config.owner.id && !message.senderIsBot && !message.recalled) this.#ownerSpoke(message);
     if (result === 'unchanged' || !request || message.recalled) return;
     if (!isPaused(store)) this.#runner.request(message.conversationId);
+  }
+
+  /**
+   * The owner wrote in a watched conversation (not Jarvis sending as the
+   * owner). Settled by fact alone, with no guess at what it answered: the open
+   * asks there from before it are to check (待核对), and reply drafts written
+   * before it are void, their rounds thought again with the owner's words.
+   */
+  #ownerSpoke(message: Message): void {
+    const { store } = this.#d;
+    const now = this.#d.now();
+    if (store.isOwnSend(message.conversationId, message.id, now)) return;
+    for (const ask of store.noteOwnerSaid(message.conversationId, message.id, message.createdAt, now)) {
+      store.audit('ask.to_check', null, { ask: ask.id, ticket: ask.ticketId }, now);
+    }
+    let rethink = false;
+    for (const task of store.activeTasks(message.conversationId)) {
+      if (task.state !== 'waiting_owner') continue;
+      const stale = store.pendingApprovals(task.id).filter((approval) => approval.kind === 'reply' && approval.createdAt < message.createdAt);
+      for (const approval of stale) store.resolveApproval(approval.id, 'superseded', now);
+      if (stale.length === 0 || store.pendingApprovals(task.id).length > 0) continue;
+      store.updateTask(task.id, { state: 'open' }, now);
+      store.audit('reply.owner_spoke', task.id, { drafts: stale.length }, now);
+      rethink = true;
+    }
+    if (rethink && !isPaused(store)) this.#runner.request(message.conversationId);
+  }
+
+  /**
+   * Once, for asks opened before 待核对 existed: the owner's first and last
+   * messages after each ask in its conversation are noted as if just said (the
+   * first sets when the owner first spoke). Drafts are left alone.
+   */
+  #backfillOwnerSaid(now: number): void {
+    const { store, config } = this.#d;
+    if (store.getSetting(ownerSaidBackfillKey) !== null) return;
+    for (const ask of store.allOpenAsks()) {
+      const messages = ask.messageIds.flatMap((id) => store.getMessage(id) ?? []);
+      for (const conversationId of new Set(messages.map((message) => message.conversationId))) {
+        const after = Math.min(...messages.filter((message) => message.conversationId === conversationId).map((message) => message.createdAt));
+        for (const which of ['first', 'last'] as const) {
+          const said = store.ownerMessageAfter(conversationId, config.owner.id, after, which);
+          if (said === null) continue;
+          for (const marked of store.noteOwnerSaid(conversationId, said.id, said.createdAt, now)) {
+            store.audit('ask.to_check', null, { ask: marked.id, ticket: marked.ticketId, via: 'backfill' }, now);
+          }
+        }
+      }
+    }
+    store.setSetting(ownerSaidBackfillKey, String(now));
   }
 
   /**
@@ -2107,6 +2167,15 @@ export class Engine {
         summary: ask.summary,
         since: ask.createdAt,
         refs: ask.messageIds.flatMap((id) => context.refs.get(id) ?? []),
+        // What the owner said after it (待核对), newest three: the owner's own words, not instructions to Jarvis.
+        ...(ask.ownerSaid.length === 0 ? {} : {
+          ownerSaid: ask.ownerSaid.slice(-3).flatMap((id) => {
+            const said = store.getMessage(id);
+            if (said === null) return [];
+            const ref = context.refs.get(id);
+            return [{ at: said.createdAt, text: [...(said.text ?? '').trim()].slice(0, 1_000).join('') || '（无文字）', ...(ref === undefined ? {} : { ref }) }];
+          }),
+        }),
       })),
     };
     const signal = this.#abort.signal;
@@ -2197,10 +2266,12 @@ export class Engine {
     }
     if (ticket !== null && decision.ticket?.wait !== undefined) this.#addWait(ticket.id, task.id, decision.ticket.wait);
     if (ticket !== null) {
-      // Asks that no longer need an answer: only this matter's open ones.
-      const open = new Set(store.openAsks(ticket.id).map((ask) => ask.id));
+      // Asks that no longer need an answer: only this matter's open ones; «the owner answered it» only where the owner spoke after it.
+      const open = new Map(store.openAsks(ticket.id).map((ask) => [ask.id, ask]));
       for (const closure of decision.asks ?? []) {
-        if (!open.has(closure.id) || !store.closeAsk(closure.id, closure.status, this.#d.now())) continue;
+        const ask = open.get(closure.id);
+        if (ask === undefined || (closure.status === 'owner_answered' && ask.ownerSaid.length === 0)) continue;
+        if (!store.closeAsk(closure.id, closure.status, this.#d.now())) continue;
         store.audit('ask.closed', task.id, { ask: closure.id, status: closure.status, why: [...closure.why].length }, this.#d.now());
       }
     }
@@ -2342,6 +2413,11 @@ export class Engine {
           riskHint: decision.riskHint,
         });
         const lastOwnerAt = store.lastOwnerMessageAt(task.conversationId, config.owner.id);
+        // The asks it answers decide where it goes: on the latest of their messages, @ing the other askers.
+        // Only this matter's open asks count; without any, the latest message that speaks to the owner.
+        const answered = task.ticketId === null ? [] : store.openAsks(task.ticketId).filter((ask) => (decision.resolves ?? []).includes(ask.id));
+        // Answering what the owner already spoke after (待核对): the card says so, and the owner decides.
+        const spokeAfter = answered.some((ask) => ask.ownerSaid.length > 0);
         const verdict = decideReply({
           mode,
           level: assessment.level,
@@ -2350,11 +2426,9 @@ export class Engine {
           ownerActive: lastOwnerAt !== null && lastOwnerAt >= now - config.ownerActiveWindowMs,
           // After reading another conversation, nothing goes out without the owner's approval.
           ownerClarified: task.ownerNotes.length > 0 || this.#readable(task.id).length > 0 || store.getSetting(`${privateUseKey}${task.id}`) !== null,
+          ownerSpokeAfter: spokeAfter,
         });
-        store.audit('reply.assessed', task.id, { level: assessment.level, reasons: assessment.reasons, verdict, mode }, now);
-        // The asks it answers decide where it goes: on the latest of their messages, @ing the other askers.
-        // Only this matter's open asks count; without any, the latest message that speaks to the owner.
-        const answered = task.ticketId === null ? [] : store.openAsks(task.ticketId).filter((ask) => (decision.resolves ?? []).includes(ask.id));
+        store.audit('reply.assessed', task.id, { level: assessment.level, reasons: assessment.reasons, verdict, mode, ...(spokeAfter ? { ownerSpoke: true } : {}) }, now);
         const askMessages = answered.flatMap((ask) => ask.messageIds.flatMap((id) => store.getMessage(id) ?? []))
           .filter((message) => message.conversationId === task.conversationId)
           .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
@@ -2381,6 +2455,7 @@ export class Engine {
             answers: answered.map((ask) => ({ from: ask.askerName ?? '对方', summary: ask.summary })),
           }),
           ...(mentions.length === 0 ? {} : { mentions }),
+          ...(spokeAfter ? { stillNeeded: [...(decision.stillNeeded ?? '').trim()].slice(0, 300).join('') || '（未说明）' } : {}),
         };
         if (verdict === 'deny') {
           store.updateTask(task.id, { state: 'done', outcome: 'reply_denied' }, now);
