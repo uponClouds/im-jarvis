@@ -90,6 +90,7 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'reply.ack_reaction', group: '回复', label: '接下请求时加表情', hint: '以你的身份给同事的消息加个表情，表示已收到', type: bool, fallback: false, optional: true, applies: live },
   { path: 'reply.ack_emoji', group: '回复', label: '加的表情', hint: '飞书的表情名（emoji_type），Slack 会自动换成对应的', type: str, fallback: 'Get', optional: true, applies: live },
 
+  { path: 'handoff.default_hours', group: '回复', label: '托管默认时长', hint: '单位小时：你让别的 Agent 盯某个会话、没说多久时，Jarvis 这么久不处理它', type: num(1, 168), fallback: 6, optional: true, applies: live },
   { path: 'groups.follow_up_minutes', group: '群聊', label: '补充消息的时间窗', hint: '单位分钟：有人找你后，他这段时间内的补充也交给大脑判断', type: num(1, 120), fallback: 15, optional: true, applies: live },
   { path: 'groups.debounce_seconds', group: '群聊', label: '群消息的等待时间', hint: '单位秒：群里安静这么久再处理，连发的几条一起看', type: num(0, 600), fallback: 30, optional: true, applies: live },
   { path: 'digest.interval_minutes', group: '群聊', label: '话题汇总间隔', hint: '单位分钟：没找你但涉及你话题的群消息，攒起来定时汇总；0 为关闭', type: num(0, 1440), fallback: 120, optional: true, applies: live },

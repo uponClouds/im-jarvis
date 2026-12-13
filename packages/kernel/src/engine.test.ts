@@ -922,6 +922,88 @@ describe('Engine topic proposals', () => {
   });
 });
 
+describe('Engine hand-off (托管): another agent minds a conversation', () => {
+  const atOwner = { mentions: [{ id: owner, name: '主人' }] };
+  const hour = 3_600_000;
+
+  it('keeps messages as history, wakes no brain, and tells the owner only of an @ to them', async () => {
+    const t = setup([reply('a')]);
+    t.store.setHandoff(group, 10_000 + hour);
+    t.store.setHandoff(dm, 10_000 + hour);
+    await t.receive('om_1', { conversationId: group, senderName: '甲', text: '@主人 看下这个', ...atOwner });
+    await t.receive('om_2', { conversationId: group, text: '主人 你也看下' });
+    await t.receive('om_3', { text: '私聊问一下' });
+    expect(t.brain.inputs).toEqual([]);
+    expect(t.store.getMessage('om_1')?.text).toContain('看下这个');
+    expect(t.store.unassignedRequests(group, owner)).toEqual([]);
+    expect(t.store.unassignedRequests(dm, owner)).toEqual([]);
+    const notices = t.channel.cards.filter((c) => c.card.title.startsWith('有人 @ 你'));
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.card.title).toContain('测试群');
+    expect(JSON.stringify(notices[0]?.card.sections)).toContain('甲');
+  });
+
+  it('takes the conversation back when the window ends, without replaying what came during it', async () => {
+    const t = setup([reply('a')]);
+    t.store.setHandoff(group, 10_000 + 60_000);
+    await t.receive('om_1', { conversationId: group, text: '@主人 看下', ...atOwner });
+    t.advance(61_000);
+    await t.engine.tick();
+    await t.engine.idle({ workers: false });
+    expect(t.store.handoffUntil(group)).toBeNull();
+    expect(t.channel.cards.some((c) => c.card.title.startsWith('已接回'))).toBe(true);
+    expect(t.brain.inputs).toEqual([]);
+    await t.receive('om_2', { conversationId: group, text: '@主人 再看下', ...atOwner });
+    expect(t.brain.inputs.at(-1)?.requests.map((m) => m.text)).toEqual(['@主人 再看下']);
+  });
+
+  it('the owner hands a conversation off from the bot chat: 6 hours by default, drafts there withdrawn', async () => {
+    const c = setup([reply('稍等')]);
+    await c.receive('om_1', { conversationId: group, text: '@主人 看下', ...atOwner });
+    const draft = c.store.pendingApprovals().find((approval) => approval.kind === 'reply');
+    expect(draft).toBeDefined();
+    const o = ownerSetup([{ kind: 'handoff_conversation', conversation: '测试群', summary: 's' }], { store: c.store });
+    await o.send('om_o1', { text: '测试群我让 codex 盯着，你先别管' });
+    expect(c.store.handoffUntil(group)).toBe(10_000 + 6 * hour);
+    expect(o.channel.ownerReplies.at(-1)?.text).toContain('托管');
+    expect(c.store.getApproval(draft?.id ?? '')?.status).toBe('superseded');
+    expect(c.store.auditLog().map((a) => a.type)).toContain('conversation.handed_off');
+  });
+
+  it('takes the hours the owner gave, else the configured default, and refuses more than a week', async () => {
+    const o = ownerSetup([
+      { kind: 'handoff_conversation', conversation: '测试群', hours: 2, summary: 's' },
+      { kind: 'handoff_conversation', conversation: '与同事甲', summary: 's' },
+      { kind: 'handoff_conversation', conversation: '测试群', hours: 200, summary: 's' },
+      { kind: 'handoff_conversation', conversation: '不存在的群', summary: 's' },
+    ], { config: { handoffDefaultMs: 3 * hour } });
+    await o.send('om_o1', { text: '测试群托管两小时' });
+    expect(o.store.handoffUntil(group)).toBe(10_000 + 2 * hour);
+    await o.send('om_o2', { text: '跟同事甲的私聊也托管' });
+    expect(o.store.handoffUntil(dm)).toBe(10_000 + 3 * hour);
+    await o.send('om_o3', { text: '测试群托管 200 小时' });
+    expect(o.channel.ownerReplies.at(-1)?.text).toContain('没有托管');
+    expect(o.store.handoffUntil(group)).toBe(10_000 + 2 * hour);
+    await o.send('om_o4', { text: '不存在的群托管' });
+    expect(o.channel.ownerReplies.at(-1)?.text).toContain('没有托管');
+  });
+
+  it('takes a conversation back early on the owner\'s word, and shows the brain which are handed off', async () => {
+    const o = ownerSetup([
+      { kind: 'resume_conversation', conversation: '测试群', summary: 's' },
+      { kind: 'resume_conversation', conversation: '测试群', summary: 's' },
+    ]);
+    o.store.setHandoff(group, 10_000 + hour);
+    await o.send('om_o1', { text: '测试群你接回来吧' });
+    expect(o.brain.inputs[0]?.conversations.find((c) => c.name === '测试群')?.handedOffUntil).toEqual(expect.any(String));
+    expect(o.brain.inputs[0]?.conversations.find((c) => c.name === '与同事甲的私聊')?.handedOffUntil).toBeUndefined();
+    expect(o.store.handoffUntil(group)).toBeNull();
+    expect(o.channel.ownerReplies.at(-1)?.text).toContain('已接回');
+    await o.send('om_o2', { text: '测试群你接回来吧' });
+    expect(o.channel.ownerReplies.at(-1)?.text).toContain('没有在托管');
+  });
+});
+
 describe('Engine group addressing', () => {
   const inGroup = (overrides: Partial<Message> = {}) => ({ conversationId: group, ...overrides });
 

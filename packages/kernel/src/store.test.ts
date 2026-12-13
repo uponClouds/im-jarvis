@@ -17,6 +17,18 @@ describe('Store', () => {
     expect(store.acquireLease('b', 161, 100)).toBe(true);
   });
 
+  it('keeps hand-off windows per conversation until cleared', () => {
+    const store = Store.open(':memory:');
+    expect(store.handoffUntil('oc_test_group')).toBeNull();
+    store.setHandoff('oc_test_group', 5_000);
+    store.setHandoff('oc_test_dm', 9_000);
+    expect(store.handoffUntil('oc_test_group')).toBe(5_000);
+    expect(store.handoffs()).toEqual([{ conversationId: 'oc_test_dm', until: 9_000 }, { conversationId: 'oc_test_group', until: 5_000 }]);
+    store.clearHandoff('oc_test_group');
+    expect(store.handoffUntil('oc_test_group')).toBeNull();
+    expect(store.handoffs()).toEqual([{ conversationId: 'oc_test_dm', until: 9_000 }]);
+  });
+
   it('tracks unassigned requests excluding owner, bots and recalled messages', () => {
     const store = Store.open(':memory:');
     store.upsertMessage(makeMessage({ id: 'm1' }), 0);

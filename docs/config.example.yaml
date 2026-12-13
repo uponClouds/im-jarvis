@@ -70,6 +70,10 @@ groups:
   follow_up_minutes: 15            # 有人找过你后，他在同一话题里这么久内的补充（未 @ 别人）也算找你
   debounce_seconds: 30             # 群里最后一条找你的消息过去这么久才开始处理，连发的几条一起看
 
+# 托管：在 Bot 私聊里说「XX 群我让别的 Agent 盯着，你先别管」，Jarvis 这段时间只存消息、不处理，有人 @ 你时提醒，到时自动接回。
+handoff:
+  default_hours: 6                 # 你没说托管多久时的时长（1–168）
+
 # 委派 Codex 只读排查（M2b）。启用前先运行 `pnpm jarvis selftest`。
 workers:
   # default: codex                # 你没指定、也没有相关会话时，新开的委派交给谁（codex 或 claude）

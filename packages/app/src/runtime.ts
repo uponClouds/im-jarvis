@@ -79,6 +79,7 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     retentionMs: config.retentionMs,
     ...(config.reply.ackEmoji === null ? {} : { ackEmoji: config.reply.ackEmoji }),
     groupFollowUpMs: config.groups.followUpMs,
+    handoffDefaultMs: config.handoff.defaultMs,
     digestIntervalMs: config.digest.intervalMs,
     groupDebounceMs: config.groups.debounceMs,
     ...(config.owner.timeZone === null ? {} : { timeZone: config.owner.timeZone }),

@@ -118,6 +118,9 @@ export interface AuditRecord {
   data: unknown;
 }
 
+/** Settings key prefix for hand-off windows, by conversation ID. */
+const handoffPrefix = 'handoff.until.';
+
 const migrations: readonly string[] = [
   `
   CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -792,6 +795,24 @@ export class Store {
   settingsWithPrefix(prefix: string): { key: string; value: string }[] {
     return this.#all('SELECT key, value FROM settings WHERE substr(key, 1, length(?)) = ? ORDER BY key', prefix, prefix)
       .map((row) => ({ key: str(row, 'key'), value: str(row, 'value') }));
+  }
+
+  /** Until when another agent minds this conversation (托管); null: Jarvis does. */
+  handoffUntil(conversationId: string): number | null {
+    const value = this.getSetting(`${handoffPrefix}${conversationId}`);
+    return value === null ? null : Number(value);
+  }
+
+  setHandoff(conversationId: string, until: number): void {
+    this.setSetting(`${handoffPrefix}${conversationId}`, String(until));
+  }
+
+  clearHandoff(conversationId: string): void {
+    this.#run('DELETE FROM settings WHERE key = ?', `${handoffPrefix}${conversationId}`);
+  }
+
+  handoffs(): { conversationId: string; until: number }[] {
+    return this.settingsWithPrefix(handoffPrefix).map((row) => ({ conversationId: row.key.slice(handoffPrefix.length), until: Number(row.value) }));
   }
 
   setSetting(key: string, value: string): void {

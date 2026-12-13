@@ -22,6 +22,8 @@ export interface JarvisConfig {
   retentionMs: number;
   /** Group handling: follow-ups after someone addresses the owner, and the quiet period before handling. */
   groups: { followUpMs: number; debounceMs: number };
+  /** Hand-off (托管): how long another agent minds a conversation when the owner names no duration. */
+  handoff: { defaultMs: number };
   /** Topic seeds, loaded into the state store at start when a topic of that name is missing. */
   topics: { name: string; conversations: string[]; repos: string[]; keywords: string[] }[];
   /** Unaddressed group messages that touch a topic, reported together; 0 means off. */
@@ -268,6 +270,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
     }
   }
   const digest = r.section(raw, 'digest');
+  const handoff = r.section(raw, 'handoff');
   const probes = r.section(raw, 'probes');
   const service = r.section(raw, 'service');
   const work = r.section(raw, 'work_context');
@@ -422,6 +425,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       followUpMs: r.number(groups, 'follow_up_minutes', 'groups.follow_up_minutes', 15, 1, 120) * minute,
       debounceMs: r.number(groups, 'debounce_seconds', 'groups.debounce_seconds', 30, 0, 600) * 1_000,
     },
+    handoff: { defaultMs: r.number(handoff, 'default_hours', 'handoff.default_hours', 6, 1, 168) * 3_600_000 },
     codex: {
       enabled: r.boolean(codex, 'enabled', 'workers.codex.enabled', false),
       binary: r.string(codex, 'binary', 'workers.codex.binary', 'codex'),

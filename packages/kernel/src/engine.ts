@@ -99,6 +99,8 @@ export interface EngineConfig {
    * until they are quiet this long (default 15 min) or @ someone else.
    */
   groupFollowUpMs?: number;
+  /** How long a hand-off (托管) lasts when the owner names no duration (default 6 h). */
+  handoffDefaultMs?: number;
   /** A group conversation is handled once its newest request is this old (default 0: at once). */
   groupDebounceMs?: number;
   /** How often held topic messages are reported as one digest; 0 or absent: no inbox at all. */
@@ -208,6 +210,8 @@ const pausedKey = 'jarvis.paused';
 const ownerChatKey = 'jarvis.owner_chat';
 /** How long an ask stays to check (待核对) after the owner spoke before it counts as answered by the owner. */
 const askCheckMs = 24 * 3_600_000;
+/** Longest hand-off (托管) the owner can ask for: a week. */
+const maxHandoffHours = 168;
 /** Set once the asks opened before 待核对 existed were checked for the owner having spoken after them. */
 const ownerSaidBackfillKey = 'asks.owner_said_backfill';
 const controlCardKey = 'jarvis.control.card';
@@ -648,6 +652,7 @@ export class Engine {
       }
     }
     for (const approval of store.unsyncedApprovals()) await this.#syncCard(approval);
+    await this.#endHandoffs(now);
     this.#backfillOwnerSaid(now);
     // Asks still to check a day after the owner spoke are taken as answered by the owner.
     for (const ask of store.asksToCheckBefore(now - askCheckMs)) {
@@ -705,6 +710,19 @@ export class Engine {
     const { store, config } = this.#d;
     const conversation = config.conversations.get(message.conversationId);
     if (conversation === undefined) return;
+    if (this.#handedOff(message.conversationId)) {
+      // Another agent minds it (托管): history only, no brain; an @ to the owner is passed on as is.
+      const result = store.upsertMessage(message, this.#d.now(), false);
+      if (result !== 'inserted') return;
+      if (message.senderId === config.owner.id && !message.senderIsBot && !message.recalled) this.#ownerSpoke(message);
+      if (message.senderId !== config.owner.id && !message.recalled && message.mentions.some((mention) => mention.id === config.owner.id)) {
+        void this.#notify(`有人 @ 你 · ${conversation.name}（托管中）`, [
+          { label: message.senderName ?? '有人', text: [...(message.text ?? '（无文字）')].slice(0, 200).join('') },
+          { text: 'Jarvis 不处理托管中的会话，请你或接手的 Agent 回复。' },
+        ]);
+      }
+      return;
+    }
     const request = this.#isRequest(message, conversation);
     const result = store.upsertMessage(message, this.#d.now(), request);
     if (result === 'inserted' && !request && conversation.kind === 'group') this.#hold(message);
@@ -835,6 +853,38 @@ export class Engine {
     return last !== null && message.createdAt - last <= followUpMs ? 'unsure' : 'no';
   }
 
+  /** True while another agent minds this conversation (托管). */
+  #handedOff(conversationId: string): boolean {
+    return (this.#d.store.handoffUntil(conversationId) ?? 0) > this.#d.now();
+  }
+
+  /** Starts a hand-off: drafts written here are void and waiting requests become history. */
+  #handOff(conversationId: string, until: number, now: number): void {
+    const { store, config } = this.#d;
+    store.setHandoff(conversationId, until);
+    let drafts = 0;
+    for (const task of store.activeTasks(conversationId)) {
+      for (const approval of store.pendingApprovals(task.id)) {
+        if (approval.kind === 'reply' && store.resolveApproval(approval.id, 'superseded', now)) drafts += 1;
+      }
+    }
+    store.demoteRequests(store.unassignedRequests(conversationId, config.owner.id).map((message) => message.id));
+    store.audit('conversation.handed_off', null, { conversationId, until, drafts }, now);
+  }
+
+  /** Hand-offs whose window ended: Jarvis minds those conversations again, and says so. */
+  async #endHandoffs(now: number): Promise<void> {
+    const { store, config } = this.#d;
+    for (const handoff of store.handoffs()) {
+      if (handoff.until > now) continue;
+      store.clearHandoff(handoff.conversationId);
+      store.audit('conversation.resumed', null, { conversationId: handoff.conversationId, via: 'timeout' }, now);
+      const name = config.conversations.get(handoff.conversationId)?.name;
+      if (name === undefined) continue;
+      await this.#notify(`已接回 · ${name}`, [{ text: '托管时间到了，Jarvis 重新处理这个会话里找你的新消息；托管期间的消息只作为上下文，不逐条补处理。' }], 'neutral');
+    }
+  }
+
   /** True while replies to bots in this conversation are suspended; trips the breaker if needed. */
   async #loopBroken(conversationId: string, now: number): Promise<boolean> {
     const { store, config } = this.#d;
@@ -859,6 +909,11 @@ export class Engine {
       return;
     }
     if (isPaused(store) || !config.conversations.has(conversationId)) return;
+    if (this.#handedOff(conversationId)) {
+      // Rounds already open here wait for the conversation to come back; nothing new is taken.
+      store.demoteRequests(store.unassignedRequests(conversationId, config.owner.id).map((message) => message.id));
+      return;
+    }
     const now = this.#d.now();
     let fresh = store.unassignedRequests(conversationId, config.owner.id);
     const debounceMs = config.groupDebounceMs ?? 0;
@@ -1231,7 +1286,10 @@ export class Engine {
         owner: { name: config.owner.name, aliases: config.owner.aliases },
         history: context.history,
         requests: context.requests,
-        conversations: [...config.conversations.entries()].map(([, conversation]) => ({ name: conversation.name, kind: conversation.kind })),
+        conversations: [...config.conversations.entries()].map(([id, conversation]) => {
+          const until = this.#handedOff(id) ? store.handoffUntil(id) : null;
+          return { name: conversation.name, kind: conversation.kind, ...(until === null ? {} : { handedOffUntil: formatLocalTime(until, this.#timeZone) }) };
+        }),
         workerReports: runs.flatMap(workerReportOf),
         workers: (this.#d.workers ?? []).map((worker) => ({ name: worker.name, description: worker.description })),
         repos: [...config.repos],
@@ -1535,6 +1593,32 @@ export class Engine {
           return;
         }
         await this.#answerOwner(task, requests, `已发确认卡片：停止监听「${target.name}」。`, 'unwatch_proposed');
+        return;
+      }
+      case 'handoff_conversation':
+      case 'resume_conversation': {
+        // Only less work for Jarvis, never more: applied on the owner's word, no card.
+        const entries = [...config.conversations.entries()].map(([id, conversation]) => ({ id, name: conversation.name, kind: conversation.kind }));
+        const found = findConversation(entries, decision.conversation);
+        const now = this.#d.now();
+        if (decision.kind === 'resume_conversation') {
+          if (!found.ok || !this.#handedOff(found.entry.id)) {
+            await this.#answerOwner(task, requests, found.ok ? `「${found.entry.name}」没有在托管，Jarvis 一直在处理。` : `没有接回：${found.reason}。`, 'resume_unknown');
+            return;
+          }
+          store.clearHandoff(found.entry.id);
+          store.audit('conversation.resumed', task.id, { conversationId: found.entry.id, via: 'owner' }, now);
+          await this.#answerOwner(task, requests, `已接回「${found.entry.name}」：之后找你的新消息由 Jarvis 处理，托管期间的消息只作为上下文。`, 'conversation_resumed');
+          return;
+        }
+        const hours = decision.hours ?? (config.handoffDefaultMs ?? 6 * 3_600_000) / 3_600_000;
+        if (!found.ok || !(hours > 0 && hours <= maxHandoffHours)) {
+          await this.#answerOwner(task, requests, `没有托管：${found.ok ? `时长要在 0 到 ${maxHandoffHours} 小时之间` : found.reason}。`, 'handoff_refused');
+          return;
+        }
+        const until = now + Math.round(hours * 3_600_000);
+        this.#handOff(found.entry.id, until, now);
+        await this.#answerOwner(task, requests, `已托管「${found.entry.name}」到 ${formatLocalTime(until, this.#timeZone)}：这段时间 Jarvis 只存消息、不处理，有人 @ 你会提醒你；等它待处理的回复草稿已作废。要提前接回就说「${found.entry.name} 你接回来吧」。`, 'conversation_handed_off');
         return;
       }
       case 'edit_playbook': {

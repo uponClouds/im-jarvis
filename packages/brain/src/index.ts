@@ -215,6 +215,15 @@ const ownerDecisionTools = {
     conversation: Type.String({ minLength: 1, maxLength: 100, description: '要停止监听的会话名称（<conversations> 里的）' }),
     summary,
   }, { additionalProperties: false }),
+  handoff_conversation: Type.Object({
+    conversation: Type.String({ minLength: 1, maxLength: 100, description: '要托管的会话名称（<conversations> 里的）' }),
+    hours: Type.Optional(Type.Number({ exclusiveMinimum: 0, maximum: 168, description: '托管多少小时；主人没说时省略，用默认时长' })),
+    summary,
+  }, { additionalProperties: false }),
+  resume_conversation: Type.Object({
+    conversation: Type.String({ minLength: 1, maxLength: 100, description: '要接回的会话名称（<conversations> 里标着托管的）' }),
+    summary,
+  }, { additionalProperties: false }),
   edit_playbook: Type.Object({
     edits: Type.Array(playbookEdit, { minItems: 1, maxItems: 20, description: '新增（只写 text）、修改（id + text）或删除（id + remove）' }),
     summary,
@@ -243,6 +252,8 @@ const ownerDecisionDescriptions: Record<keyof typeof ownerDecisionTools, string>
   delete_rule: '删除一条规则。',
   watch_group: '主人要 Jarvis 开始读取某个群时，按群名搜索；系统发卡片让主人选定后才写入配置。',
   unwatch_conversation: '主人要 Jarvis 不再读取某个监听会话时用；系统发卡片请主人确认后才从配置里移除。',
+  handoff_conversation: '主人让别的 Agent 盯某个会话、要 Jarvis 先别管时用（托管）：期间只存消息不处理，有人 @ 主人时提醒，到时自动接回。',
+  resume_conversation: '主人要 Jarvis 提前接回一个托管中的会话时用。',
   edit_playbook: '新增、修改或删除学习手册（<learned_playbook>）里的条目：「去哪查什么」。',
   ignore: '主人的消息不需要答复（例如只是道谢）。',
 };
@@ -609,6 +620,8 @@ export class PiBrain implements Brain {
       tool('delete_rule', (args) => decide({ kind: 'delete_rule', ruleId: args.rule_id, summary: args.summary })),
       tool('watch_group', (args) => decide({ kind: 'watch_group', query: args.query, summary: args.summary })),
       tool('unwatch_conversation', (args) => decide({ kind: 'unwatch_conversation', conversation: args.conversation, summary: args.summary })),
+      tool('handoff_conversation', (args) => decide({ kind: 'handoff_conversation', conversation: args.conversation, ...(args.hours === undefined ? {} : { hours: args.hours }), summary: args.summary })),
+      tool('resume_conversation', (args) => decide({ kind: 'resume_conversation', conversation: args.conversation, summary: args.summary })),
       tool('edit_playbook', (args) => decide({ kind: 'edit_playbook', edits: playbookEdits(args.edits), summary: args.summary })),
       tool('ignore', (args) => decide({ kind: 'ignore', summary: args.summary })),
     ].filter((candidate) => input.rule === undefined || ruleTools.has(candidate.name));

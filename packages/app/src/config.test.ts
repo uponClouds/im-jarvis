@@ -77,6 +77,12 @@ conversations:
     expect(() => parseConfig(`${minimal}\nconversations:\n  - { id: oc_test_group, kind: group, name: '' }\n`)).toThrow(/name/);
   });
 
+  it('reads the default hand-off length, 6 hours unless set, at most a week', () => {
+    expect(parseConfig(minimal).handoff).toEqual({ defaultMs: 6 * 3_600_000 });
+    expect(parseConfig(`${minimal}\nhandoff: { default_hours: 2 }\n`).handoff).toEqual({ defaultMs: 2 * 3_600_000 });
+    expect(() => parseConfig(`${minimal}\nhandoff: { default_hours: 500 }\n`)).toThrow(/handoff.default_hours/);
+  });
+
   it('reads group follow-up and debounce settings, with defaults', () => {
     expect(parseConfig(minimal).groups).toEqual({ followUpMs: 15 * 60_000, debounceMs: 30_000 });
     expect(parseConfig(`${minimal}\ngroups: { follow_up_minutes: 5, debounce_seconds: 0 }\n`).groups).toEqual({ followUpMs: 5 * 60_000, debounceMs: 0 });

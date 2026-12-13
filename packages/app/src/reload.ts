@@ -34,6 +34,7 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
     ['reply.ack_reaction', running.reply.ackEmoji, next.reply.ackEmoji],
     ['retention_days', running.retentionMs, next.retentionMs],
     ['groups', running.groups, next.groups],
+    ['handoff', running.handoff, next.handoff],
     ['digest', running.digest, next.digest],
   ];
   const restart: [string, unknown, unknown][] = [
