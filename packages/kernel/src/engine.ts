@@ -1599,26 +1599,41 @@ export class Engine {
       case 'resume_conversation': {
         // Only less work for Jarvis, never more: applied on the owner's word, no card.
         const entries = [...config.conversations.entries()].map(([id, conversation]) => ({ id, name: conversation.name, kind: conversation.kind }));
-        const found = findConversation(entries, decision.conversation);
         const now = this.#d.now();
+        // Every conversation named in one message is handled in one go; the ones not found are named back.
+        const targets = new Map<string, string>();
+        const problems: string[] = [];
+        for (const query of decision.conversations) {
+          const found = findConversation(entries, query);
+          if (found.ok) targets.set(found.entry.id, found.entry.name);
+          else problems.push(found.reason);
+        }
+        const quoted = (names: Iterable<string>) => [...names].map((name) => `「${name}」`).join('');
         if (decision.kind === 'resume_conversation') {
-          if (!found.ok || !this.#handedOff(found.entry.id)) {
-            await this.#answerOwner(task, requests, found.ok ? `「${found.entry.name}」没有在托管，Jarvis 一直在处理。` : `没有接回：${found.reason}。`, 'resume_unknown');
-            return;
+          const back = new Map<string, string>();
+          for (const [id, name] of targets) {
+            if (this.#handedOff(id)) back.set(id, name);
+            else problems.push(`「${name}」没有在托管，Jarvis 一直在处理`);
           }
-          store.clearHandoff(found.entry.id);
-          store.audit('conversation.resumed', task.id, { conversationId: found.entry.id, via: 'owner' }, now);
-          await this.#answerOwner(task, requests, `已接回「${found.entry.name}」：之后找你的新消息由 Jarvis 处理，托管期间的消息只作为上下文。`, 'conversation_resumed');
+          for (const id of back.keys()) {
+            store.clearHandoff(id);
+            store.audit('conversation.resumed', task.id, { conversationId: id, via: 'owner' }, now);
+          }
+          const rest = problems.length === 0 ? '' : `\n没有接回：${problems.join('；')}。`;
+          await this.#answerOwner(task, requests, back.size === 0
+            ? `没有接回：${problems.join('；')}。`
+            : `已接回${quoted(back.values())}：之后找你的新消息由 Jarvis 处理，托管期间的消息只作为上下文。${rest}`, back.size === 0 ? 'resume_unknown' : 'conversation_resumed');
           return;
         }
         const hours = decision.hours ?? (config.handoffDefaultMs ?? 6 * 3_600_000) / 3_600_000;
-        if (!found.ok || !(hours > 0 && hours <= maxHandoffHours)) {
-          await this.#answerOwner(task, requests, `没有托管：${found.ok ? `时长要在 0 到 ${maxHandoffHours} 小时之间` : found.reason}。`, 'handoff_refused');
+        if (!(hours > 0 && hours <= maxHandoffHours) || targets.size === 0) {
+          await this.#answerOwner(task, requests, `没有托管：${targets.size === 0 ? problems.join('；') : `时长要在 0 到 ${maxHandoffHours} 小时之间`}。`, 'handoff_refused');
           return;
         }
         const until = now + Math.round(hours * 3_600_000);
-        this.#handOff(found.entry.id, until, now);
-        await this.#answerOwner(task, requests, `已托管「${found.entry.name}」到 ${formatLocalTime(until, this.#timeZone)}：这段时间 Jarvis 只存消息、不处理，有人 @ 你会提醒你；等它待处理的回复草稿已作废。要提前接回就说「${found.entry.name} 你接回来吧」。`, 'conversation_handed_off');
+        for (const id of targets.keys()) this.#handOff(id, until, now);
+        const rest = problems.length === 0 ? '' : `\n没有托管：${problems.join('；')}。`;
+        await this.#answerOwner(task, requests, `已托管${quoted(targets.values())}到 ${formatLocalTime(until, this.#timeZone)}：这段时间 Jarvis 只存消息、不处理，有人 @ 你会提醒你；那里待处理的回复草稿已作废。要提前接回就说「${[...targets.values()].join('、')} 你接回来吧」。${rest}`, 'conversation_handed_off');
         return;
       }
       case 'edit_playbook': {

@@ -266,17 +266,17 @@ describe('PiBrain owner mode', () => {
     faux.setResponses([
       (context) => {
         request = JSON.stringify(context);
-        return fauxAssistantMessage([fauxToolCall('handoff_conversation', { conversation: '测试群', hours: 3, summary: 's' })], { stopReason: 'toolUse' });
+        return fauxAssistantMessage([fauxToolCall('handoff_conversation', { conversations: ['测试群', '与同事甲的私聊'], hours: 3, summary: 's' })], { stopReason: 'toolUse' });
       },
-      fauxAssistantMessage([fauxToolCall('handoff_conversation', { conversation: '测试群', summary: 's' })], { stopReason: 'toolUse' }),
-      fauxAssistantMessage([fauxToolCall('resume_conversation', { conversation: '测试群', summary: 's' })], { stopReason: 'toolUse' }),
+      fauxAssistantMessage([fauxToolCall('handoff_conversation', { conversations: ['测试群'], summary: 's' })], { stopReason: 'toolUse' }),
+      fauxAssistantMessage([fauxToolCall('resume_conversation', { conversations: ['测试群'], summary: 's' })], { stopReason: 'toolUse' }),
     ]);
     const input = { ...ownerInput(), conversations: [{ name: '测试群', kind: 'group' as const, handedOffUntil: '12月12日 周六 18:00' }] };
-    await expect(brain.runOwnerTask(input)).resolves.toEqual({ kind: 'handoff_conversation', conversation: '测试群', hours: 3, summary: 's' });
+    await expect(brain.runOwnerTask(input)).resolves.toEqual({ kind: 'handoff_conversation', conversations: ['测试群', '与同事甲的私聊'], hours: 3, summary: 's' });
     expect(request).toContain('托管至 12月12日 周六 18:00');
     expect(request).toContain('handoff_conversation');
-    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'handoff_conversation', conversation: '测试群', summary: 's' });
-    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'resume_conversation', conversation: '测试群', summary: 's' });
+    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'handoff_conversation', conversations: ['测试群'], summary: 's' });
+    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'resume_conversation', conversations: ['测试群'], summary: 's' });
   });
 
   it('records and cancels follow-ups, seeing the current time and the open ones', async () => {

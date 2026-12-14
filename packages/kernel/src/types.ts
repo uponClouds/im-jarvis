@@ -497,10 +497,10 @@ export type OwnerDecision =
   | { kind: 'watch_group'; query: string; summary: string }
   /** Stop watching a listed conversation, after the owner confirms on a card. */
   | { kind: 'unwatch_conversation'; conversation: string; summary: string }
-  /** Another agent minds a watched conversation for a while (托管): kept as history, no brain; absent hours: the configured default. */
-  | { kind: 'handoff_conversation'; conversation: string; hours?: number; summary: string }
-  /** Jarvis takes a handed-off conversation back before its window ends. */
-  | { kind: 'resume_conversation'; conversation: string; summary: string }
+  /** Another agent minds watched conversations for a while (托管): kept as history, no brain; absent hours: the configured default. */
+  | { kind: 'handoff_conversation'; conversations: string[]; hours?: number; summary: string }
+  /** Jarvis takes handed-off conversations back before their window ends. */
+  | { kind: 'resume_conversation'; conversations: string[]; summary: string }
   /** Learned playbook edits: applied at once when the round is the owner's own words, else proposed on a card. */
   | { kind: 'edit_playbook'; edits: PlaybookEdit[]; summary: string }
   | { kind: 'ignore'; summary: string };

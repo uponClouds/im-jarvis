@@ -962,7 +962,7 @@ describe('Engine hand-off (托管): another agent minds a conversation', () => {
     await c.receive('om_1', { conversationId: group, text: '@主人 看下', ...atOwner });
     const draft = c.store.pendingApprovals().find((approval) => approval.kind === 'reply');
     expect(draft).toBeDefined();
-    const o = ownerSetup([{ kind: 'handoff_conversation', conversation: '测试群', summary: 's' }], { store: c.store });
+    const o = ownerSetup([{ kind: 'handoff_conversation', conversations: ['测试群'], summary: 's' }], { store: c.store });
     await o.send('om_o1', { text: '测试群我让 codex 盯着，你先别管' });
     expect(c.store.handoffUntil(group)).toBe(10_000 + 6 * hour);
     expect(o.channel.ownerReplies.at(-1)?.text).toContain('托管');
@@ -972,10 +972,10 @@ describe('Engine hand-off (托管): another agent minds a conversation', () => {
 
   it('takes the hours the owner gave, else the configured default, and refuses more than a week', async () => {
     const o = ownerSetup([
-      { kind: 'handoff_conversation', conversation: '测试群', hours: 2, summary: 's' },
-      { kind: 'handoff_conversation', conversation: '与同事甲', summary: 's' },
-      { kind: 'handoff_conversation', conversation: '测试群', hours: 200, summary: 's' },
-      { kind: 'handoff_conversation', conversation: '不存在的群', summary: 's' },
+      { kind: 'handoff_conversation', conversations: ['测试群'], hours: 2, summary: 's' },
+      { kind: 'handoff_conversation', conversations: ['与同事甲'], summary: 's' },
+      { kind: 'handoff_conversation', conversations: ['测试群'], hours: 200, summary: 's' },
+      { kind: 'handoff_conversation', conversations: ['不存在的群'], summary: 's' },
     ], { config: { handoffDefaultMs: 3 * hour } });
     await o.send('om_o1', { text: '测试群托管两小时' });
     expect(o.store.handoffUntil(group)).toBe(10_000 + 2 * hour);
@@ -990,8 +990,8 @@ describe('Engine hand-off (托管): another agent minds a conversation', () => {
 
   it('takes a conversation back early on the owner\'s word, and shows the brain which are handed off', async () => {
     const o = ownerSetup([
-      { kind: 'resume_conversation', conversation: '测试群', summary: 's' },
-      { kind: 'resume_conversation', conversation: '测试群', summary: 's' },
+      { kind: 'resume_conversation', conversations: ['测试群'], summary: 's' },
+      { kind: 'resume_conversation', conversations: ['测试群'], summary: 's' },
     ]);
     o.store.setHandoff(group, 10_000 + hour);
     await o.send('om_o1', { text: '测试群你接回来吧' });
@@ -1001,6 +1001,22 @@ describe('Engine hand-off (托管): another agent minds a conversation', () => {
     expect(o.channel.ownerReplies.at(-1)?.text).toContain('已接回');
     await o.send('om_o2', { text: '测试群你接回来吧' });
     expect(o.channel.ownerReplies.at(-1)?.text).toContain('没有在托管');
+  });
+
+  it('hands off and takes back several conversations named in one message, saying which it could not find', async () => {
+    const o = ownerSetup([
+      { kind: 'handoff_conversation', conversations: ['测试群', '与同事甲', '不存在的群'], hours: 24, summary: 's' },
+      { kind: 'resume_conversation', conversations: ['测试群', '与同事甲'], summary: 's' },
+    ]);
+    await o.send('om_o1', { text: '测试群和同事甲的你先别管了，24 小时' });
+    expect(o.store.handoffUntil(group)).toBe(10_000 + 24 * hour);
+    expect(o.store.handoffUntil(dm)).toBe(10_000 + 24 * hour);
+    const answer = o.channel.ownerReplies.at(-1)?.text ?? '';
+    expect(answer).toContain('测试群');
+    expect(answer).toContain('与同事甲的私聊');
+    expect(answer).toContain('不存在的群');
+    await o.send('om_o2', { text: '都接回来吧' });
+    expect(o.store.handoffs()).toEqual([]);
   });
 });
 
