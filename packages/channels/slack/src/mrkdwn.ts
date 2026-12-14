@@ -15,14 +15,35 @@ function prose(text: string): string {
 }
 
 /**
+ * Markdown list items as Slack bullets: Slack shows a "- " from the API as a
+ * plain dash. Nested items (indented) become an indented hollow bullet;
+ * numbered lists already read fine and stay. `lineStart` says whether the
+ * text begins a line (it does not right after a fenced block).
+ */
+function bullets(text: string, lineStart: boolean): string {
+  return text.replace(/(^|\n)([ \t]*)[-*+][ \t]+(?=\S)/gu, (whole, before: string, indent: string, offset: number) => {
+    if (offset === 0 && before === '' && !lineStart) return whole;
+    return `${before}${indent.length === 0 ? '• ' : '    ◦ '}`;
+  });
+}
+
+/** Inline Markdown outside fenced blocks: code spans stay as written. */
+function inline(text: string): string {
+  return text
+    .split(/(`[^`\n]+`)/u)
+    .map((part, index) => (index % 2 === 1 ? part : prose(part)))
+    .join('');
+}
+
+/**
  * The brain writes Markdown; Slack reads its own "mrkdwn". Bold, italics,
- * strikethrough, headings (as bold lines) and links are converted; code
- * spans and fenced blocks pass through untouched; `& < >` are escaped
- * everywhere else.
+ * strikethrough, headings (as bold lines), list items (as bullets) and links
+ * are converted; code spans and fenced blocks pass through untouched;
+ * `& < >` are escaped everywhere else.
  */
 export function toMrkdwn(markdown: string): string {
   return markdown
-    .split(/(```[\s\S]*?```|`[^`\n]+`)/u)
-    .map((part, index) => (index % 2 === 1 ? part : prose(part)))
+    .split(/(```[\s\S]*?```)/u)
+    .map((part, index) => (index % 2 === 1 ? part : inline(bullets(part, index === 0))))
     .join('');
 }
