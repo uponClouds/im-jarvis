@@ -555,6 +555,20 @@ describe('PiBrain', () => {
     expect(logs[0]).toContain('决定：ignore（已有 PR 在修）');
   });
 
+  it('records the working log of a round that ends without a decision, rejected decision calls included', async () => {
+    const { faux, brain } = harness();
+    const wrong = () => fauxAssistantMessage([fauxToolCall('reply', { draft: '有埋点', confidence: 2, risk: 0, summary: 's' })], { stopReason: 'toolUse' });
+    faux.setResponses([wrong, wrong, wrong, wrong, wrong, wrong, wrong, wrong]);
+    const logs: string[] = [];
+    await expect(brain.run({ ...input(), record: (entry) => logs.push(entry) })).rejects.toThrow(/no decision/u);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toContain('reply({"draft":"有埋点"');
+    expect(logs[0]).toContain('  → ');
+    expect(logs[0]).toContain('confidence');
+    expect(logs[0]).toContain('没有做出决策：');
+    expect(logs[0]?.length).toBeLessThan(3_000);
+  });
+
   it('gives the last turn only decision tools and says it is the last, so reading cannot use up the budget', async () => {
     const { faux, brain } = harness();
     const session: CapabilitySession = {

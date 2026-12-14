@@ -284,6 +284,15 @@ const clipText = (value: string, max: number) => {
  * arguments), a short piece of each result, and the decision. Decision tools
  * and the prompts themselves are left out; the kernel keeps it for later rounds.
  */
+/** The model ended without deciding; carries what it did, for the working log. */
+class NoDecisionError extends Error {
+  readonly transcript: readonly unknown[];
+  constructor(message: string, transcript: readonly unknown[]) {
+    super(message);
+    this.transcript = transcript;
+  }
+}
+
 function workingLog(messages: readonly unknown[], decisionNames: ReadonlySet<string>, decision: string): string {
   const lines: string[] = [];
   for (const message of messages) {
@@ -550,7 +559,18 @@ export class PiBrain implements Brain {
     ];
 
     const canSee = this.#canSeeImages;
-    const transcript = await this.#runAgent(input.taskId, systemPrompt(input.owner, this.#options.ownerProfile ?? ''), `${userPrompt(input)}${imagesNote(input.images, canSee)}`, tools, input.signal, () => decision !== null, new Set(Object.keys(decisionTools)), canSee ? input.images ?? [] : []);
+    let transcript: readonly unknown[];
+    try {
+      transcript = await this.#runAgent(input.taskId, systemPrompt(input.owner, this.#options.ownerProfile ?? ''), `${userPrompt(input)}${imagesNote(input.images, canSee)}`, tools, input.signal, () => decision !== null, new Set(Object.keys(decisionTools)), canSee ? input.images ?? [] : []);
+    } catch (error) {
+      // What the model tried, rejected decision calls included, so a failed round can be explained afterwards.
+      if (error instanceof NoDecisionError && input.record !== undefined) {
+        const log = [...workingLog(error.transcript, new Set(), `没有做出决策：${error.message.replace(/^brain made no decision: /u, '')}`)];
+        // The last calls say most about why it failed: keep the end.
+        input.record(log.length > 2_800 ? `…\n${log.slice(-2_800).join('')}` : log.join(''));
+      }
+      throw error;
+    }
     // Assigned inside tool callbacks, which flow analysis does not see.
     const made = decision as BrainDecision | null;
     if (made === null) throw new Error('brain made no decision');
@@ -695,7 +715,7 @@ export class PiBrain implements Brain {
     if (signal.aborted) throw new Error('brain run aborted');
     if (!decided()) {
       const reason = timeout.aborted ? 'timeout' : agent.state.errorMessage ?? `no decision after ${turns} turns`;
-      throw new Error(`brain made no decision: ${reason}`);
+      throw new NoDecisionError(`brain made no decision: ${reason}`, agent.state.messages);
     }
     return agent.state.messages;
   }

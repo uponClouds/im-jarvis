@@ -2684,6 +2684,19 @@ describe('Engine delegation', () => {
     expect(JSON.stringify(t.store.auditLog())).not.toContain('未判空');
   });
 
+  it('puts the worker\'s report on the failure card when the brain cannot decide after it', async () => {
+    const worker = new FakeWorker();
+    const t = setup([delegate(), new Error('brain made no decision: no decision after 6 turns')], {}, [worker]);
+    await t.receive('om_1', { text: '登录接口 500 了' });
+    worker.finish({ report: `src/login.ts:42 未判空。${'细节'.repeat(1_000)}` });
+    await t.engine.idle();
+    const card = t.channel.cards.find((c) => c.card.title.startsWith('Jarvis 处理失败'))?.card;
+    const section = card?.sections.find((s) => s.label === 'Codex 的报告');
+    expect(section?.text).toContain('src/login.ts:42 未判空');
+    expect([...section?.text ?? ''].length).toBeLessThanOrEqual(1_501);
+    expect(JSON.stringify(t.store.auditLog())).not.toContain('未判空');
+  });
+
   it('hands the worker the ticket so it can keep a workdir, and lets it drop those of tickets gone past retention', async () => {
     const worker = new FakeWorker();
     const t = setup([delegate()], {}, [worker]);

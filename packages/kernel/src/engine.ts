@@ -2342,8 +2342,14 @@ export class Engine {
       this.#d.log.error('brain.failed', { taskId: task.id, error: String(error) });
       store.updateTask(task.id, { state: 'failed', outcome: 'brain_failed' }, this.#d.now());
       store.audit('brain.failed', task.id, {}, this.#d.now());
+      // What a worker already found is not lost with the round: the owner can answer from it.
+      const reports = runs.filter((run) => run.status === 'succeeded' && run.report !== null).slice(-1).map((run) => {
+        const chars = [...(run.report ?? '').trim()];
+        return { label: `${workerTitle(run.worker)} 的报告`, text: chars.length > 1_500 ? `${chars.slice(0, 1_500).join('')}…` : chars.join('') };
+      });
       await this.#notify(`Jarvis 处理失败 · ${conversation.name}`, [
         { label: '请求', text: preview(requests) },
+        ...reports,
         { text: `${brainFailure(error).why}，这条消息需要你亲自处理。` },
       ], 'danger');
       return;
