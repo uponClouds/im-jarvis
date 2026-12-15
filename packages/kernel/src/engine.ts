@@ -15,6 +15,7 @@ import {
 } from './approval.ts';
 import type { ConversationLabel } from './approval.ts';
 import { hashOf } from './canonical.ts';
+import type { AttachmentArchive, AttachmentRejection } from './attachments.ts';
 import { addressees, buildContext } from './context.ts';
 import { findConversation } from './conversations.ts';
 import { buildFollowUpCard, formatLocalTime, localNow, parseDueAt, snoozeMs } from './followups.ts';
@@ -42,6 +43,7 @@ import {
 import type {
   Brain,
   BrainDecision,
+  BrainFile,
   CapabilityHub,
   CapabilityIntent,
   CardAction,
@@ -158,7 +160,20 @@ export interface EngineConfig {
   toolUpdateCheck?: boolean;
   /** Per-assistant limits (by worker name); others use `workerTimeoutMs`. */
   workerTimeoutsMs?: Readonly<Record<string, number>>;
+  /** Largest file a worker may deliver with a reply (default 50 MB; DESIGN-FILES.md). */
+  attachmentMaxBytes?: number;
 }
+
+/** Default largest delivered file (owner, 2026-12-14). */
+export const defaultAttachmentMaxBytes = 50 * 1024 * 1024;
+
+const rejectionWords: Readonly<Record<AttachmentRejection, string>> = {
+  type: '类型不允许',
+  size: '超过大小上限',
+  count: '超过每次 10 个的上限',
+  not_file: '不是普通文件',
+  name: '文件名无效',
+};
 
 export interface Logger {
   info(event: string, data?: Record<string, unknown>): void;
@@ -197,6 +212,8 @@ export interface EngineDeps {
   /** Notes Jarvis learned (a file next to the playbook); absent: no learning. */
   learnedPlaybook?: LearnedPlaybook;
   config: EngineConfig;
+  /** Where delivered files are taken in and kept; absent: workers cannot deliver files. */
+  attachments?: AttachmentArchive;
   now: () => number;
   newId: () => string;
   log: Logger;
@@ -680,6 +697,7 @@ export class Engine {
     await this.syncControlCard();
     await this.#syncBoard(now);
     store.purgeBefore(now - this.#d.config.retentionMs);
+    this.#purgeAttachments(now - this.#d.config.retentionMs);
     await this.#pruneWorkdirs();
     this.schedule();
   }
@@ -1291,6 +1309,7 @@ export class Engine {
           return { name: conversation.name, kind: conversation.kind, ...(until === null ? {} : { handedOffUntil: formatLocalTime(until, this.#timeZone) }) };
         }),
         workerReports: runs.flatMap(workerReportOf),
+        ...this.#filesOf(task.id),
         workers: (this.#d.workers ?? []).map((worker) => ({ name: worker.name, description: worker.description })),
         repos: [...config.repos],
         canDelegate: runs.length < config.maxDelegations && (this.#d.workers ?? []).length > 0,
@@ -2313,6 +2332,7 @@ export class Engine {
         requests: context.requests,
         ownerNotes: task.ownerNotes,
         workerReports: runs.flatMap(workerReportOf),
+        ...this.#filesOf(task.id),
         timeZone: this.#timeZone,
         workers: (this.#d.workers ?? []).map((worker) => ({ name: worker.name, description: worker.description })),
         repos: [...config.repos],
@@ -2739,11 +2759,15 @@ export class Engine {
         }
         store.audit('worker.environment', task.id, { worker: runner.name, environment, ...(byBrain ? { via: 'brain' } : {}) }, this.#d.now());
         // Its commands beyond its own sandbox are for the assistant's own automatic reviewer (owner's amendment, 2026-11-25).
+        // Finished files to hand over go in an empty directory of the kernel's own (DESIGN-FILES.md).
+        const deliverDir = this.#d.attachments?.prepare(runId);
         const result = await runner.run({
           taskId: task.id, ticketId: workKey, mode: decision.mode, brief: decision.brief, repo, ownerTrusted, environment, signal,
           ...(session === null ? {} : { session: { id: session.id, cwd: session.cwd } }),
+          ...(deliverDir === undefined ? {} : { deliverDir }),
         });
-        const report = [...result.report].slice(0, 8_000).join('');
+        const refused = this.#collectFiles(task.id, runId);
+        const report = [...result.report].slice(0, 8_000).join('') + refused;
         outcome = report;
         store.finishWorkerRun(runId, { status: 'succeeded', report }, this.#d.now());
         store.audit('worker.succeeded', task.id, { worker: worker.name, report, change: result.change === undefined ? 0 : result.change.files.length }, this.#d.now());
@@ -2777,6 +2801,12 @@ export class Engine {
         }
       } finally {
         this.#workerRuns.delete(runId);
+        // A failed run's half-made files are not kept.
+        try {
+          this.#d.attachments?.clear(runId);
+        } catch (error) {
+          this.#d.log.warn('attachment.clear_failed', { error: String(error) });
+        }
         if (acted && outcome !== '') {
           // Done in the owner's name: the owner sees what was done and on whose word.
           await this.#notify(`已代你执行 · ${conversation.name}`, [
@@ -3987,6 +4017,58 @@ export class Engine {
     store.updateTicket(ticket.id, {}, now);
     await this.#reportOnTicket(ticket.id, `GitHub 更新 · ${ticket.title}`, [{ text }, { text: url }]);
     if (finished && ticket.basis.source === 'github') this.#endTicket(ticket.id, 'github_finished');
+  }
+
+  /**
+   * Takes a finished run's delivered files into the archive and records them
+   * for the task; returns a line for the report naming the files refused.
+   * Names stay out of the audit (they may carry message content).
+   */
+  #collectFiles(taskId: string, runId: string): string {
+    const { store } = this.#d;
+    const archive = this.#d.attachments;
+    if (archive === undefined) return '';
+    let collected: ReturnType<AttachmentArchive['collect']>;
+    try {
+      collected = archive.collect(runId, this.#d.config.attachmentMaxBytes ?? defaultAttachmentMaxBytes);
+    } catch (error) {
+      store.audit('attachment.failed', taskId, { error: String(error) }, this.#d.now());
+      return '\n\n（交付目录里的文件没能收下，Jarvis 出错了。）';
+    }
+    const now = this.#d.now();
+    if (collected.accepted.length > 0) {
+      store.insertAttachments(taskId, runId, collected.accepted, now, this.#d.newId);
+      store.audit('attachment.collected', taskId, {
+        files: collected.accepted.map((file) => ({ kind: file.kind, size: file.size, sha256: file.sha256, verdict: file.verdict })),
+      }, now);
+    }
+    if (collected.rejected.length === 0) return '';
+    store.audit('attachment.rejected', taskId, { reasons: collected.rejected.map((file) => file.reason) }, now);
+    return `\n\n（交付目录里没收下的文件：${collected.rejected.map((file) => `${file.name}：${rejectionWords[file.reason]}`).join('；')}）`;
+  }
+
+  /** Delivered files go after the retention period; an archived file once no kept record uses it. */
+  #purgeAttachments(cutoff: number): void {
+    const { store } = this.#d;
+    const archive = this.#d.attachments;
+    for (const file of store.attachmentsBefore(cutoff)) {
+      store.purgeAttachment(file.id, this.#d.now());
+      if (archive !== undefined && !store.attachmentInUse(file.sha256)) {
+        try {
+          archive.remove(file.sha256);
+        } catch (error) {
+          this.#d.log.warn('attachment.remove_failed', { error: String(error) });
+        }
+      }
+    }
+  }
+
+  /** A task's delivered files, as the brain sees them. */
+  #filesOf(taskId: string): { files?: BrainFile[] } {
+    const files = this.#d.store.taskAttachments(taskId).map((file) => ({
+      label: file.label, name: file.name, kind: file.kind, size: file.size, verdict: file.verdict, summary: file.summary, preview: file.preview,
+    }));
+    return files.length === 0 ? {} : { files };
   }
 
   /** Workers keep a workdir per ticket while it is open or ended within the retention period. */

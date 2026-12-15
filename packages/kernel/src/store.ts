@@ -367,7 +367,62 @@ const migrations: readonly string[] = [
   ALTER TABLE asks ADD COLUMN owner_said TEXT;
   ALTER TABLE asks ADD COLUMN owner_said_at INTEGER;
   `,
+  `
+  -- Files a worker delivered (DESIGN-FILES.md); the bytes live in the archive by sha256.
+  CREATE TABLE attachments (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks (id),
+    run_id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    preview TEXT,
+    summary TEXT,
+    created_at INTEGER NOT NULL,
+    purged_at INTEGER
+  );
+  CREATE INDEX attachments_task ON attachments (task_id);
+  CREATE INDEX attachments_sha ON attachments (sha256);
+  `,
 ];
+
+/** A file a worker delivered for a task; `label` (f1, f2…) is how the brain names it. */
+export interface AttachmentRecord {
+  id: string;
+  taskId: string;
+  runId: string;
+  label: string;
+  /** Untrusted (the worker named it); never logged. */
+  name: string;
+  kind: string;
+  size: number;
+  sha256: string;
+  verdict: 'clean' | 'secret' | 'unscanned';
+  /** Untrusted data; never logged. */
+  preview: string;
+  summary: string | null;
+  createdAt: number;
+}
+
+function toAttachment(row: Row): AttachmentRecord {
+  return {
+    id: str(row, 'id'),
+    taskId: str(row, 'task_id'),
+    runId: str(row, 'run_id'),
+    label: str(row, 'label'),
+    name: str(row, 'name'),
+    kind: str(row, 'kind'),
+    size: num(row, 'size'),
+    sha256: str(row, 'sha256'),
+    verdict: str(row, 'verdict') as AttachmentRecord['verdict'],
+    preview: strOrNull(row, 'preview') ?? '',
+    summary: strOrNull(row, 'summary'),
+    createdAt: num(row, 'created_at'),
+  };
+}
 
 /**
  * Someone waiting on the owner for something, under a matter (ticket). Opened
@@ -1636,6 +1691,51 @@ export class Store {
 
   runningWorkerRuns(): WorkerRunRecord[] {
     return this.#all("SELECT * FROM worker_runs WHERE status = 'running' ORDER BY created_at ASC").map(toWorkerRun);
+  }
+
+  // -- attachments -----------------------------------------------------------
+
+  /** Records a run's delivered files, numbered on from the task's earlier ones (f1, f2…). */
+  insertAttachments(
+    taskId: string,
+    runId: string,
+    files: readonly Omit<AttachmentRecord, 'id' | 'taskId' | 'runId' | 'label' | 'createdAt'>[],
+    now: number,
+    newId: () => string,
+  ): AttachmentRecord[] {
+    return this.transaction(() => {
+      let count = num(this.#get('SELECT COUNT(*) AS n FROM attachments WHERE task_id = ?', taskId) ?? { n: 0 }, 'n');
+      return files.map((file) => {
+        count += 1;
+        const record: AttachmentRecord = { ...file, id: newId(), taskId, runId, label: `f${count}`, createdAt: now };
+        this.#run(
+          `INSERT INTO attachments (id, task_id, run_id, label, name, kind, size, sha256, verdict, preview, summary, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          record.id, taskId, runId, record.label, record.name, record.kind, record.size, record.sha256, record.verdict,
+          record.preview, record.summary, now,
+        );
+        return record;
+      });
+    });
+  }
+
+  /** A task's attachments that are still kept, in order. */
+  taskAttachments(taskId: string): AttachmentRecord[] {
+    return this.#all('SELECT * FROM attachments WHERE task_id = ? AND purged_at IS NULL ORDER BY created_at ASC, rowid ASC', taskId).map(toAttachment);
+  }
+
+  /** Kept attachments recorded before `cutoff`. */
+  attachmentsBefore(cutoff: number): AttachmentRecord[] {
+    return this.#all('SELECT * FROM attachments WHERE created_at < ? AND purged_at IS NULL ORDER BY created_at ASC, rowid ASC', cutoff).map(toAttachment);
+  }
+
+  /** Forgets an attachment's name and preview; the archive file goes once no kept record uses it. */
+  purgeAttachment(id: string, now: number): void {
+    this.#run("UPDATE attachments SET name = '', preview = NULL, summary = NULL, purged_at = ? WHERE id = ?", now, id);
+  }
+
+  attachmentInUse(sha256: string): boolean {
+    return this.#get('SELECT 1 AS n FROM attachments WHERE sha256 = ? AND purged_at IS NULL LIMIT 1', sha256) !== undefined;
   }
 
   // -- audit -----------------------------------------------------------------

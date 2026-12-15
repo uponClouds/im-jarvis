@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { AttachmentArchive } from './attachments.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -3697,5 +3698,75 @@ describe('isTransientModelError', () => {
     for (const text of ['brain made no decision', 'router made no decision', 'brain made no decision: timeout', 'invalid tool arguments']) {
       expect(isTransientModelError(new Error(text))).toBe(false);
     }
+  });
+});
+
+describe('Engine attachments (DESIGN-FILES.md)', () => {
+  const withArchive = async (run: (archive: AttachmentArchive) => Promise<void>) => {
+    const root = mkdtempSync(join(tmpdir(), 'jarvis-engine-files-'));
+    try {
+      await run(new AttachmentArchive(root));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+
+  it('gives the worker an empty delivery directory and shows the brain what it delivered, numbered', () => withArchive(async (archive) => {
+    const worker = new FakeWorker();
+    const t = setup([delegate(), reply('表已做好')], {}, [worker], emptyHub, undefined, undefined, undefined, { attachments: archive });
+    await t.receive('om_1', { text: '帮我统计一下埋点' });
+    const dir = worker.tasks[0]?.deliverDir ?? '';
+    expect(dir.startsWith(tmpdir())).toBe(true);
+    expect(readdirSync(dir)).toEqual([]);
+    writeFileSync(join(dir, '埋点统计.csv'), '事件,次数\nopen,12\n');
+    writeFileSync(join(dir, 'tool.exe'), 'x');
+    worker.finish({ report: '统计好了' });
+    await t.engine.idle();
+    expect(t.brain.inputs[1]?.files).toEqual([{
+      label: 'f1', name: '埋点统计.csv', kind: 'csv', size: 22, verdict: 'clean', summary: null, preview: '事件,次数\nopen,12\n',
+    }]);
+    expect(t.brain.inputs[1]?.workerReports[0]?.report).toContain('tool.exe：类型不允许');
+    expect(existsSync(dir)).toBe(false);
+    const audit = JSON.stringify(t.store.auditLog());
+    expect(audit).toContain('attachment.collected');
+    expect(audit).not.toContain('埋点统计');
+    expect(audit).not.toContain('tool.exe');
+  }));
+
+  it('clears the delivery directory of a failed run and keeps nothing from it', () => withArchive(async (archive) => {
+    const worker = new FakeWorker();
+    const t = setup([delegate(), reply('我这边暂时查不了')], {}, [worker], emptyHub, undefined, undefined, undefined, { attachments: archive });
+    await t.receive('om_1');
+    const dir = worker.tasks[0]?.deliverDir ?? '';
+    expect(dir.startsWith(tmpdir())).toBe(true);
+    writeFileSync(join(dir, 'half.csv'), 'a');
+    worker.finish(new Error('boom'));
+    await t.engine.idle();
+    expect(existsSync(dir)).toBe(false);
+    expect(t.store.taskAttachments('id1')).toEqual([]);
+  }));
+
+  it('drops archived files past the retention period', () => withArchive(async (archive) => {
+    const worker = new FakeWorker();
+    const t = setup([delegate(), reply('表已做好')], {}, [worker], emptyHub, undefined, undefined, undefined, { attachments: archive });
+    await t.receive('om_1');
+    const dir = worker.tasks[0]?.deliverDir ?? '';
+    expect(dir.startsWith(tmpdir())).toBe(true);
+    writeFileSync(join(dir, 'a.csv'), 'a,b');
+    worker.finish({ report: '好了' });
+    await t.engine.idle();
+    const [file] = t.store.taskAttachments('id1');
+    expect(file === undefined ? null : archive.read(file.sha256)?.toString()).toBe('a,b');
+    t.advance(7 * 86_400_000 + 1);
+    await t.engine.tick();
+    expect(t.store.taskAttachments('id1')).toEqual([]);
+    expect(file === undefined ? 'missing' : archive.read(file.sha256)).toBeNull();
+  }));
+
+  it('works as before without an archive: no delivery directory', async () => {
+    const worker = new FakeWorker();
+    const t = setup([delegate()], {}, [worker]);
+    await t.receive('om_1');
+    expect(worker.tasks[0]?.deliverDir).toBeUndefined();
   });
 });

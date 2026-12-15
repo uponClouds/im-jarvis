@@ -18,3 +18,4 @@ export * from './channels.ts';
 export * from './waits.ts';
 export * from './rules.ts';
 export * from './playbook.ts';
+export * from './attachments.ts';

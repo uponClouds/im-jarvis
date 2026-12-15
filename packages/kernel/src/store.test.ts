@@ -270,8 +270,8 @@ describe('Store asks (who waits on the owner for what)', () => {
       store.close();
       const raw = new DatabaseSync(path);
       const version = (raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-      raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events;');
-      raw.exec(`PRAGMA user_version = ${version - 3}`);
+      raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events; DROP TABLE attachments;');
+      raw.exec(`PRAGMA user_version = ${version - 4}`);
       raw.close();
       const upgraded = Store.open(path);
       expect(upgraded.openAsks('k1')).toMatchObject([{ askerId: 'ou_test_a', summary: '事情 k1', messageIds: [] }]);
@@ -295,8 +295,8 @@ describe('Store asks (who waits on the owner for what)', () => {
       store.close();
       const raw = new DatabaseSync(path);
       const version = (raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-      raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events;');
-      raw.exec(`PRAGMA user_version = ${version - 3}`);
+      raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events; DROP TABLE attachments;');
+      raw.exec(`PRAGMA user_version = ${version - 4}`);
       raw.close();
       const upgraded = Store.open(path);
       expect(['k1', 'k2', 'k3', 'k4'].map((id) => upgraded.asks(id).map((ask) => ask.status))).toEqual([['answered'], ['withdrawn'], ['open'], ['answered']]);
@@ -386,5 +386,30 @@ describe('Store for the read-only panel', () => {
     store.insertWorkerRun({ id: 'w2', taskId: 't1', worker: 'codex', repo: 'example/repo', brief: 'b', createdAt: 2 });
     store.insertWorkerRun({ id: 'w3', taskId: 't1', worker: 'codex', repo: null, brief: 'b', createdAt: 3 });
     expect(store.recentWorkerRuns(2).map((run) => run.id)).toEqual(['w3', 'w2']);
+  });
+
+  it('numbers a task’s attachments f1, f2… across runs and purges them past retention', () => {
+    const store = Store.open(':memory:');
+    store.createTask('t1', 'oc_test_dm', 0);
+    store.createTask('t2', 'oc_test_dm', 0);
+    const file = (name: string, sha256: string) => ({ name, kind: 'csv', size: 3, sha256, verdict: 'clean' as const, preview: 'a,b', summary: null });
+    let next = 0;
+    const newId = () => `a${(next += 1)}`;
+    const first = store.insertAttachments('t1', 'w1', [file('a.csv', 'a'.repeat(64)), file('b.csv', 'b'.repeat(64))], 10, newId);
+    const second = store.insertAttachments('t1', 'w2', [file('c.csv', 'a'.repeat(64))], 20, newId);
+    store.insertAttachments('t2', 'w3', [file('d.csv', 'd'.repeat(64))], 30, newId);
+    expect([...first, ...second].map((record) => record.label)).toEqual(['f1', 'f2', 'f3']);
+    expect(store.taskAttachments('t1').map((record) => [record.label, record.name, record.runId])).toEqual([
+      ['f1', 'a.csv', 'w1'], ['f2', 'b.csv', 'w1'], ['f3', 'c.csv', 'w2'],
+    ]);
+    expect(store.taskAttachments('t2').map((record) => record.label)).toEqual(['f1']);
+    expect(store.attachmentsBefore(15).map((record) => record.label)).toEqual(['f1', 'f2']);
+    store.purgeAttachment('a1', 40);
+    expect(store.taskAttachments('t1').map((record) => record.label)).toEqual(['f2', 'f3']);
+    // Content-addressed: the file stays while another live record uses it.
+    expect(store.attachmentInUse('a'.repeat(64))).toBe(true);
+    store.purgeAttachment('a3', 40);
+    expect(store.attachmentInUse('a'.repeat(64))).toBe(false);
+    expect(store.attachmentsBefore(100).map((record) => record.name)).toEqual(['b.csv', 'd.csv']);
   });
 });

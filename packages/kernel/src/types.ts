@@ -276,7 +276,24 @@ export interface WorkerTask {
    * Resolved and checked by the kernel; only honoured in the full environment.
    */
   session?: { id: string; cwd: string | null } | null;
+  /**
+   * An empty directory for finished files to hand over with the reply
+   * (DESIGN-FILES.md); the worker keeps it writable in every mode. Absent: no
+   * files can be delivered.
+   */
+  deliverDir?: string;
   signal: AbortSignal;
+}
+
+/** A file a worker delivered, as the brain sees it (untrusted data); `label` is what a decision names it by. */
+export interface BrainFile {
+  label: string;
+  name: string;
+  kind: string;
+  size: number;
+  verdict: 'clean' | 'secret' | 'unscanned';
+  summary: string | null;
+  preview: string;
 }
 
 export interface Worker {
@@ -334,6 +351,8 @@ export interface BrainInput {
   ownerNotes: { question: string; answer: string }[];
   /** Reports from workers this task delegated to (untrusted data). */
   workerReports: { worker: string; brief: string; report: string }[];
+  /** Files those workers delivered for this task, by label; a reply may carry them (DESIGN-FILES.md). Untrusted. */
+  files?: BrainFile[];
   /** IANA time zone for showing times (the owner's); UTC when absent. */
   timeZone?: string;
   /** Workers the brain may delegate to, and repositories they may read. */
@@ -441,6 +460,8 @@ export interface OwnerTaskInput {
   conversations: { name: string; kind: ConversationKind; handedOffUntil?: string }[];
   /** Reports from workers this task delegated to (untrusted data). */
   workerReports: { worker: string; brief: string; report: string }[];
+  /** Files those workers delivered for this task, by label; a reply may carry them (DESIGN-FILES.md). Untrusted. */
+  files?: BrainFile[];
   workers: { name: string; description: string }[];
   repos: string[];
   canDelegate: boolean;
