@@ -100,14 +100,19 @@ describe('ClaudeWorker', () => {
     expect(none.runs[0]?.args).not.toContain('--model');
   });
 
-  it('fixes in a worktree with a copy of the transcript next to it, removed afterwards', async () => {
+  it('fixes in a worktree under claude-work with a copy of the transcript next to it, removed afterwards', async () => {
     const t = worker();
     await t.instance.run(task({ mode: 'fix' }));
     const run = t.runs[0];
-    expect(run?.cwd).toBe(join(root, 'workdirs', 'k1', 'worktree'));
+    expect(run?.cwd).toBe(join(root, 'workdirs', 'k1', 'claude-work', 'worktree'));
     expect(run?.transcriptThere).toBe(true);
     expect(existsSync(join(projects, projectFolder(run?.cwd ?? '')))).toBe(false);
     expect(readdirSync(join(projects, projectFolder(ownerCwd)))).toEqual([`${sessionId}.jsonl`]);
+    // Pruning removes Claude's worktree without touching Codex's directory.
+    mkdirSync(join(root, 'workdirs', 'k1', 'codex', 'worktree'), { recursive: true });
+    await t.instance.prune(() => false);
+    expect(existsSync(join(root, 'workdirs', 'k1', 'claude-work'))).toBe(false);
+    expect(existsSync(join(root, 'workdirs', 'k1', 'codex', 'worktree'))).toBe(true);
   });
 
   it('keeps its fork per work item outside the owner\'s Claude history, and carries on in it next time', async () => {
@@ -211,7 +216,7 @@ describe('ClaudeWorker', () => {
     expect(await t.instance.check({ mode: 'fix', session: { id: sessionId, cwd: ownerCwd }, repo: 'example/other' })).toMatch(/不是 git 仓库/u);
     await t.instance.run(task({ mode: 'fix', repo: 'example/app', ticketId: 'k9' }));
     expect(worktrees).toEqual([local]);
-    expect(t.runs[0]?.cwd).toBe(join(root, 'workdirs', 'k9', 'worktree'));
+    expect(t.runs[0]?.cwd).toBe(join(root, 'workdirs', 'k9', 'claude-work', 'worktree'));
     expect(t.runs[0]?.args).toEqual(expect.arrayContaining(['--resume', sessionId]));
     expect(t.runs[0]?.transcriptThere).toBe(true);
     // Fixing runs builds and gates too: twice the limit of a look.

@@ -150,7 +150,7 @@ describe('CodexWorker', () => {
     };
   }
 
-  function worker(overrides: { observations?: (r: ProbeRequest) => ProbeObservations; reply?: string | (() => string); edit?: (cwd: string) => void; toolsFail?: boolean; turnError?: JsonObject; denied?: EgressDecision[]; ownerTrusted?: CodexWorkerOptions['ownerTrusted']; workdirRoot?: string; fullEnvironment?: CodexWorkerOptions['fullEnvironment']; approval?: JsonObject; model?: string; reasoningEffort?: string; local?: { model?: string; reasoningEffort?: string } } = {}) {
+  function worker(overrides: { observations?: (r: ProbeRequest) => ProbeObservations; reply?: string | (() => string); edit?: (cwd: string) => void; toolsFail?: boolean; turnError?: JsonObject; denied?: EgressDecision[]; ownerTrusted?: CodexWorkerOptions['ownerTrusted']; workdirRoot?: string; fullEnvironment?: CodexWorkerOptions['fullEnvironment']; approval?: JsonObject; model?: string; reasoningEffort?: string; local?: { model?: string; reasoningEffort?: string }; timeoutMs?: number; connect?: CodexWorkerOptions['connect'] } = {}) {
     const worktrees: [string, string][] = [];
     const servers: FakeAppServer[] = [];
     const profiles: string[] = [];
@@ -178,7 +178,7 @@ describe('CodexWorker', () => {
       ownerHome: '/Users/example',
       probeScript: fakeBinary,
       snapshot,
-      timeoutMs: 2_000,
+      timeoutMs: overrides.timeoutMs ?? 2_000,
       createProxy: (hosts, _fakeIp, onDecision) => {
         proxyHosts.push([...hosts]);
         return {
@@ -206,7 +206,7 @@ describe('CodexWorker', () => {
         await writeFile(args[2] ?? '', JSON.stringify((overrides.observations ?? goodObservations)(request)));
         return { exitCode: 0, timedOut: false };
       },
-      connect: (launch) => {
+      connect: overrides.connect ?? ((launch) => {
         launches.push(launch);
         overrides.edit?.(launch.cwd);
         const reply = typeof overrides.reply === 'function' ? overrides.reply() : overrides.reply;
@@ -214,7 +214,7 @@ describe('CodexWorker', () => {
         if (overrides.approval !== undefined) server.approval = overrides.approval;
         servers.push(server);
         return server;
-      },
+      }),
       warn: (event, data) => warnings.push([event, data]),
       ...(overrides.workdirRoot === undefined ? {} : { workdirRoot: overrides.workdirRoot }),
       ...(overrides.fullEnvironment === undefined ? {} : { fullEnvironment: overrides.fullEnvironment }),
@@ -391,8 +391,8 @@ describe('CodexWorker', () => {
     expect(t.servers[1]?.sent.find((m) => m.method === 'thread/resume')?.params).toMatchObject({ threadId: 'th' });
     expect(second.change?.baseSha).toBe('abcdef1234567890');
     expect(second.change?.files.map((f) => f.path).sort()).toEqual(['src/extra.ts', 'src/login.ts']);
-    expect(existsSync(join(root, 'k1', 'repo', 'src', 'extra.ts'))).toBe(true);
-    expect(existsSync(join(root, 'k1', 'codex-home', 'auth.json'))).toBe(false);
+    expect(existsSync(join(root, 'k1', 'codex', 'repo', 'src', 'extra.ts'))).toBe(true);
+    expect(existsSync(join(root, 'k1', 'codex', 'codex-home', 'auth.json'))).toBe(false);
   });
 
   it('starts over for another repo, keeps nothing without a ticket, and prunes workdirs of tickets no longer live', async () => {
@@ -441,7 +441,7 @@ describe('CodexWorker', () => {
       try {
         const t = worker({ fullEnvironment, workdirRoot: kept });
         await t.instance.run({ taskId: 't1', ticketId: 'k9', ownerTrusted: true, environment: 'full', mode: 'act', brief: '打 v1.2.3 的 release', repo: 'example/app', signal: new AbortController().signal });
-        expect(t.launches[0]?.cwd).toMatch(/k9\/worktree$/u);
+        expect(t.launches[0]?.cwd).toMatch(/k9\/codex\/worktree$/u);
         expect(t.servers[0]?.sent.find((message) => message.method === 'thread/start')?.params).toMatchObject({ sandbox: 'workspace-write', approvalPolicy: 'on-request' });
         expect(JSON.stringify(t.servers[0]?.sent.find((message) => message.method === 'turn/start'))).toContain('执行');
       } finally {
@@ -497,11 +497,62 @@ describe('CodexWorker', () => {
       const run = async () => await t.instance.run({ taskId: 't', ticketId: 'k1', ownerTrusted: true, environment: 'full', mode: 'fix', brief: '修复', repo: 'example/app', signal: new AbortController().signal });
       expect(await run()).toEqual({ report: '已修复并提交' });
       await run();
-      expect(t.worktrees).toEqual([['/Volumes/code/app', join(root, 'k1', 'worktree')]]);
-      expect(t.launches[0]?.cwd).toBe(join(root, 'k1', 'worktree'));
+      expect(t.worktrees).toEqual([['/Volumes/code/app', join(root, 'k1', 'codex', 'worktree')]]);
+      expect(t.launches[0]?.cwd).toBe(join(root, 'k1', 'codex', 'worktree'));
       expect(t.launches[0]?.args).toContain('sandbox_workspace_write.writable_roots=["/Volumes/code/app/.git"]');
       expect(t.servers[0]?.sent.find((m) => m.method === 'thread/start')?.params).toMatchObject({ sandbox: 'workspace-write' });
       expect(t.servers[1]?.sent.find((m) => m.method === 'thread/resume')?.params).toMatchObject({ threadId: 'th', approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' });
+
+      // Pruning removes Codex's directory without touching sibling Claude / Antigravity folders.
+      mkdirSync(join(root, 'k1', 'claude'), { recursive: true });
+      mkdirSync(join(root, 'k1', 'claude-work', 'worktree'), { recursive: true });
+      mkdirSync(join(root, 'k1', 'antigravity'), { recursive: true });
+      mkdirSync(join(root, 'k1', 'antigravity-work'), { recursive: true });
+      await t.instance.prune(() => false);
+      expect(existsSync(join(root, 'k1', 'codex'))).toBe(false);
+      expect(existsSync(join(root, 'k1', 'claude'))).toBe(true);
+      expect(existsSync(join(root, 'k1', 'claude-work', 'worktree'))).toBe(true);
+      expect(existsSync(join(root, 'k1', 'antigravity'))).toBe(true);
+      expect(existsSync(join(root, 'k1', 'antigravity-work'))).toBe(true);
+    });
+
+    it('migrates legacy top-level ticket directories into <ticketId>/codex so in-flight tickets resume cleanly', async () => {
+      const root = join(dir, 'legacy-workdirs');
+      const legacy = join(root, 'k-old');
+      mkdirSync(join(legacy, 'worktree'), { recursive: true });
+      writeFileSync(join(legacy, 'full.json'), JSON.stringify({ repo: 'example/app', threadId: 'th-legacy' }));
+      const t = worker({ fullEnvironment, workdirRoot: root, reply: JSON.stringify({ summary: '续上了' }) });
+      await expect(t.instance.run({ taskId: 't', ticketId: 'k-old', ownerTrusted: true, environment: 'full', mode: 'fix', brief: '继续修', repo: 'example/app', signal: new AbortController().signal })).resolves.toEqual({ report: '续上了' });
+      expect(t.servers[0]?.sent.find((m) => m.method === 'thread/resume')?.params).toMatchObject({ threadId: 'th-legacy' });
+      expect(existsSync(join(legacy, 'codex', 'full.json'))).toBe(true);
+      expect(existsSync(join(legacy, 'full.json'))).toBe(false);
+    });
+
+    it('doubles the turn timeout for fix and act modes compared to investigate', async () => {
+      const slowServer = (delayMs: number) => (): AppServerConnection => {
+        let onMessage: (message: unknown) => void = () => {};
+        return {
+          send(message: JsonObject) {
+            const respond = (result: unknown) => queueMicrotask(() => onMessage({ id: message.id, result }));
+            if (message.method === 'initialize') respond({});
+            if (message.method === 'thread/start') respond({ thread: { id: 'th' } });
+            if (message.method === 'turn/start') {
+              respond({ turn: { id: 'tu' } });
+              setTimeout(() => onMessage({
+                method: 'turn/completed',
+                params: { threadId: 'th', turn: { id: 'tu', status: 'completed', items: [{ id: 'm', type: 'agentMessage', text: JSON.stringify({ summary: '完成' }) }] } },
+              }), delayMs);
+            }
+          },
+          onMessage(listener) { onMessage = listener; },
+          onClose() {},
+          async close() {},
+        };
+      };
+      const make = () => worker({ fullEnvironment, timeoutMs: 60, connect: slowServer(90) }).instance;
+      // 90ms exceeds 1x timeout (60ms) in investigate, but completes within 2x timeout (120ms) in act.
+      await expect(make().run({ taskId: 't-inv', ownerTrusted: true, environment: 'full', mode: 'investigate', brief: '查', repo: 'example/app', signal: new AbortController().signal })).rejects.toThrow(/timed out/u);
+      await expect(make().run({ taskId: 't-act', ownerTrusted: true, environment: 'full', mode: 'act', brief: '办', repo: 'example/app', signal: new AbortController().signal })).resolves.toEqual({ report: '完成' });
     });
 
     it('in the full environment, makes the delivery directory writable and says how to hand over files', async () => {

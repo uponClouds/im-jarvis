@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { deliverNote } from '@im-jarvis/kernel';
@@ -300,7 +300,25 @@ export class CodexWorker implements Worker {
     }
     for (const entry of entries) {
       if (!ticketDirPattern.test(entry) || this.#ticketLocks.has(entry) || isLive(entry)) continue;
-      await rm(join(root, entry), { recursive: true, force: true });
+      // Remove only Codex's own subdir (plus legacy top-level Codex artifacts), never Claude / Antigravity folders.
+      const dir = join(root, entry);
+      for (const name of ['codex', 'worktree', 'repo', 'codex-home', 'state.json', 'full.json', 'scratch']) {
+        await rm(join(dir, name), { recursive: true, force: true });
+      }
+      await rmdir(dir).catch(() => undefined);
+    }
+  }
+
+  async #migrateLegacyTicketDir(legacyDir: string, codexDir: string): Promise<void> {
+    if (existsSync(codexDir)) return;
+    if (!existsSync(join(legacyDir, 'state.json')) && !existsSync(join(legacyDir, 'full.json'))) return;
+    await mkdir(codexDir, { recursive: true, mode: 0o700 });
+    for (const name of ['state.json', 'full.json', 'codex-home', 'repo', 'worktree', 'scratch']) {
+      const from = join(legacyDir, name);
+      if (!existsSync(from)) continue;
+      await rename(from, join(codexDir, name)).catch((error) => {
+        this.#o.warn?.('codex.legacy_migrate_failed', { name, error: String(error) });
+      });
     }
   }
 
@@ -310,7 +328,12 @@ export class CodexWorker implements Worker {
     const root = this.#o.workdirRoot;
     if (root === undefined || ticketId === null || !ticketDirPattern.test(ticketId)) return await this.#run(task, null);
     const previous = this.#ticketLocks.get(ticketId) ?? Promise.resolve();
-    const current = previous.catch(() => undefined).then(async () => await this.#run(task, join(root, ticketId)));
+    const current = previous.catch(() => undefined).then(async () => {
+      const legacyDir = join(root, ticketId);
+      const codexDir = join(legacyDir, 'codex');
+      await this.#migrateLegacyTicketDir(legacyDir, codexDir);
+      return await this.#run(task, codexDir);
+    });
     this.#ticketLocks.set(ticketId, current);
     try {
       return await current;
@@ -487,11 +510,12 @@ export class CodexWorker implements Worker {
       try {
         const brief = buildFullEnvironmentPrompt({ brief: task.brief, repo: task.repo, cwd, mode: task.mode })
           + (task.deliverDir === undefined ? '' : `\n\n${deliverNote(task.deliverDir)}`);
+        const timeoutMs = task.mode === 'investigate' ? o.timeoutMs : o.timeoutMs * 2;
         const output = await this.#turn(launch, brief, task.signal, sandboxMode, thread, {
           strict: false,
           approvalPolicy: 'on-request',
           approvalsReviewer: 'auto_review',
-        });
+        }, timeoutMs);
         const summary = typeof output.summary === 'string' ? [...output.summary].slice(0, 6_000).join('') : '';
         if (summary.trim().length === 0) throw new Error('Codex report is missing a summary');
         return { report: summary };
@@ -604,8 +628,9 @@ export class CodexWorker implements Worker {
     const prompt = fixing && snapshot !== null
       ? buildFixPrompt({ brief: task.brief, snapshot, registries })
       : buildCodexPrompt({ brief: task.brief, snapshot, fullHistory });
+    const timeoutMs = fixing ? o.timeoutMs * 2 : o.timeoutMs;
     const output = await o.login.lend(prepared.codexHome, async () =>
-      await this.#turn(launch, prompt, task.signal, fixing ? 'workspace-write' : 'read-only', thread));
+      await this.#turn(launch, prompt, task.signal, fixing ? 'workspace-write' : 'read-only', thread, {}, timeoutMs));
     const summary = typeof output.summary === 'string' ? [...output.summary].slice(0, 6_000).join('') : '';
     if (summary.trim().length === 0) throw new Error('Codex report is missing a summary');
     const proposal = fixing ? parseFixProposal(output.change) : null;
@@ -633,9 +658,10 @@ export class CodexWorker implements Worker {
     sandboxMode: 'read-only' | 'workspace-write',
     thread: { id: string | null; forkFrom?: string } = { id: null },
     extra: Partial<AppServerContract> = {},
+    timeoutMs: number = this.#o.timeoutMs,
   ): Promise<Record<string, unknown>> {
     const connect = this.#o.connect ?? ((l) => createNodeAppServerConnection({ command: l.command, args: l.args, cwd: l.cwd, environment: l.env }));
-    const timeout = this.#o.timeoutMs;
+    const timeout = timeoutMs;
     const client = new AppServerProtocolClient(connect(launch), { sandbox: sandboxMode, ...extra });
     let threadId: string | null = null;
     let turnId: string | null = null;

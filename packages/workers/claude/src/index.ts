@@ -239,7 +239,8 @@ export class ClaudeWorker implements Worker {
     } else if (task.mode === 'fix') {
       const ownerCwd = this.#located(session);
       const transcript = join(o.projectsDir, projectFolder(ownerCwd), `${session.id}.jsonl`);
-      const base = join(o.workdirRoot ?? join(o.projectsDir, '..', 'jarvis-worktrees'), task.ticketId ?? task.taskId);
+      const workItem = task.ticketId != null && /^[A-Za-z0-9_-]{1,64}$/u.test(task.ticketId) ? task.ticketId : task.taskId;
+      const base = join(o.workdirRoot ?? join(o.projectsDir, '..', 'jarvis-worktrees'), workItem, 'claude-work');
       cwd = join(base, 'worktree');
       if (!existsSync(cwd)) {
         await mkdir(base, { recursive: true, mode: 0o700 });

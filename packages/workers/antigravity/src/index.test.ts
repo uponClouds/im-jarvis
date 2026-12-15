@@ -268,4 +268,19 @@ describe('AntigravityWorker', () => {
     expect([...jarvisConversations(join(root, 'workdirs'))].sort()).toEqual([convo(1), convo(2)]);
     expect(jarvisConversations(join(root, 'missing')).size).toBe(0);
   });
+
+  it('creates missing workdirRoot before running agy usage in check()', async () => {
+    const missingRoot = join(root, 'fresh-workdirs');
+    expect(existsSync(missingRoot)).toBe(false);
+    const t = worker(undefined, {
+      workdirRoot: missingRoot,
+      exec: async (_file, args, options) => {
+        expect(args).toEqual(['usage', '--json']);
+        expect(existsSync(options.cwd)).toBe(true);
+        return { stdout: JSON.stringify({ command: { data: { groups: [] } } }), failed: false };
+      },
+    });
+    await expect(t.instance.check({ mode: 'investigate', session: null })).resolves.toBeNull();
+    expect(existsSync(missingRoot)).toBe(true);
+  });
 });

@@ -213,7 +213,9 @@ export class AntigravityWorker implements Worker {
     } catch (error) {
       return error instanceof Error ? error.message : String(error);
     }
-    const result = await (this.#o.exec ?? nodeExec)(this.#o.binary, ['usage', '--json'], { cwd: this.#o.workdirRoot ?? process.cwd(), env: this.#env(), signal: AbortSignal.timeout(30_000), timeoutMs: 30_000 });
+    const checkCwd = this.#o.workdirRoot ?? process.cwd();
+    if (this.#o.workdirRoot !== undefined) mkdirSync(this.#o.workdirRoot, { recursive: true, mode: 0o700 });
+    const result = await (this.#o.exec ?? nodeExec)(this.#o.binary, ['usage', '--json'], { cwd: checkCwd, env: this.#env(), signal: AbortSignal.timeout(30_000), timeoutMs: 30_000 });
     if (result.failed && result.stdout.trim() === '') return '无法运行 Antigravity（agy）';
     const command = parseOutput(result.stdout)?.command;
     const data = isRecord(command) ? command.data : undefined;
