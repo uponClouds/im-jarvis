@@ -113,6 +113,7 @@ describe('SlackChannel', () => {
       socket: {
         async *signals() {
           yield { kind: 'connected' };
+          await new Promise((resolve) => setTimeout(resolve, 15));
           // Someone not yet watched writes in a DM.
           yield { kind: 'event', payload: { event: { type: 'message', channel: 'D0TESTQUIET', channel_type: 'im', user: 'U0TESTB', text: '在吗', ts: '1700000200.000200' } } };
           controller.abort();
@@ -145,7 +146,7 @@ describe('SlackChannel', () => {
     let watchedNow: string[] = [];
     const channel = new SlackChannel({
       api,
-      socket: { async *signals() { yield { kind: 'connected' }; controller.abort(); } },
+      socket: { async *signals() { yield { kind: 'connected' }; await new Promise((resolve) => setTimeout(resolve, 15)); controller.abort(); } },
       watched: () => watchedNow,
       dms: { enabled: () => true, discover: (id) => { discovered.push(id); watchedNow = [...watchedNow, id]; return true; } },
       cursors: cursors().store,
@@ -155,6 +156,49 @@ describe('SlackChannel', () => {
     for await (const event of channel.events(controller.signal)) void event;
     expect(discovered).toEqual(['D0TESTBUSY']);
     expect(warned).toEqual([['slack.dm_skipped', { channel: 'D0TESTGONE', error: 'channel_not_found' }]]);
+  });
+
+  it('runs DM discovery in the background so slow DM probes never block live channel events', async () => {
+    let finishDmScan = () => {};
+    const dmScanBlocked = new Promise<void>((resolve) => { finishDmScan = resolve; });
+    const api: SlackCalls = {
+      call: async (method) => {
+        if (method === 'users.info') return { user: { profile: { display_name: '同事甲' } } };
+        return { messages: [] };
+      },
+      async *paginate(method) {
+        if (method === 'users.conversations') {
+          await dmScanBlocked;
+          yield { id: 'D0TESTSLOW', user: 'U0TESTA', is_im: true };
+        }
+      },
+      download: async () => ({ mimeType: 'image/png', data: '' }),
+      upload: async () => {},
+    };
+    const controller = new AbortController();
+    const channel = new SlackChannel({
+      api,
+      socket: {
+        async *signals() {
+          yield { kind: 'connected' };
+          yield { kind: 'event', payload: { event: { type: 'message', channel: 'C0TEST1', user: 'U0TESTA', text: '实时消息', ts: '1700000500.000100' } } };
+        },
+      },
+      watched: () => ['C0TEST1'],
+      dms: { enabled: () => true, discover: () => true },
+      cursors: cursors().store,
+      now: () => 1_700_000_600_000,
+    });
+    const iter = channel.events(controller.signal)[Symbol.asyncIterator]();
+    const first = await Promise.race([
+      iter.next(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('live event blocked by DM scan')), 200)),
+    ]);
+    expect(first.done).toBe(false);
+    expect(first.value).toMatchObject({ type: 'message', message: { conversationId: 'C0TEST1', text: '实时消息' } });
+    finishDmScan();
+    controller.abort();
+    await iter.return?.();
   });
 
   it('leaves DMs alone when they are not all watched (the config may say so later)', async () => {

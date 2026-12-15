@@ -56,16 +56,15 @@ async function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-/** Two streams as one, in arrival order, until both end. */
-async function* merge<A, B>(a: AsyncIterable<A>, b: AsyncIterable<B>): AsyncIterable<A | B> {
-  const sources: AsyncIterator<A | B>[] = [a[Symbol.asyncIterator](), b[Symbol.asyncIterator]()];
-  const pending = new Map<number, Promise<{ index: number; result: IteratorResult<A | B> }>>();
+/** Multiple streams as one, in arrival order, until all end. */
+async function* merge<T>(...iterables: AsyncIterable<T>[]): AsyncIterable<T> {
+  const sources: AsyncIterator<T>[] = iterables.map((iterable) => iterable[Symbol.asyncIterator]());
+  const pending = new Map<number, Promise<{ index: number; result: IteratorResult<T> }>>();
   const pull = (index: number) => {
     const source = sources[index];
     if (source !== undefined) pending.set(index, source.next().then((result) => ({ index, result })));
   };
-  pull(0);
-  pull(1);
+  for (let index = 0; index < sources.length; index += 1) pull(index);
   while (pending.size > 0) {
     const { index, result } = await Promise.race(pending.values());
     if (result.done === true) {
@@ -102,6 +101,7 @@ export class SlackChannel implements Channel {
   readonly #names = new Map<string, string>();
   /** The thread each recent reply went into, so files sent after it land there too. */
   readonly #sentThreads = new Map<string, string>();
+  #dmScanInFlight = false;
 
   constructor(options: SlackChannelOptions) {
     this.#o = options;
@@ -111,12 +111,41 @@ export class SlackChannel implements Channel {
     // Conversations read up to now since the last (re)connection; one watched later is caught up on the next tick.
     const caughtUp = new Set<string>();
     let connected = false;
-    for await (const item of merge(this.#o.socket.signals(signal), this.#ticks(signal))) {
+    let wakeResolve: (() => void) | null = null;
+    let wakePending = false;
+    const wake = () => {
+      if (wakeResolve !== null) {
+        const resolve = wakeResolve;
+        wakeResolve = null;
+        resolve();
+      } else {
+        wakePending = true;
+      }
+    };
+    async function* wakes(): AsyncIterable<{ kind: 'tick' }> {
+      while (!signal.aborted) {
+        if (!wakePending) {
+          await new Promise<void>((resolve) => {
+            const done = () => {
+              signal.removeEventListener('abort', done);
+              if (wakeResolve === done) wakeResolve = null;
+              resolve();
+            };
+            wakeResolve = done;
+            signal.addEventListener('abort', done, { once: true });
+          });
+        }
+        if (signal.aborted) return;
+        wakePending = false;
+        yield { kind: 'tick' };
+      }
+    }
+    for await (const item of merge<SocketSignal | { kind: 'tick' }>(this.#o.socket.signals(signal), this.#ticks(signal), wakes())) {
       if (item.kind === 'connected' || item.kind === 'tick') {
         if (item.kind === 'connected') {
           connected = true;
           caughtUp.clear();
-          await this.#findActiveDms(signal);
+          this.#startDmScan(signal, wake);
           this.#o.info?.('slack.connected', { watched: this.#o.watched().length });
         }
         if (!connected) continue;
@@ -262,22 +291,34 @@ export class SlackChannel implements Channel {
     throw new Error('Slack is not an owner surface');
   }
 
+  /** Launches DM discovery in the background (non-overlapping) on every (re)connect so live events never stall. */
+  #startDmScan(signal: AbortSignal, onDiscovered: () => void): void {
+    if (this.#o.dms?.enabled() !== true || this.#dmScanInFlight) return;
+    this.#dmScanInFlight = true;
+    void this.#findActiveDms(signal, onDiscovered).finally(() => {
+      this.#dmScanInFlight = false;
+    });
+  }
+
   /**
    * With every DM watched: the DMs that had messages within the last day are
    * taken up when connecting, so what came while Jarvis was away is read.
    */
-  async #findActiveDms(signal: AbortSignal): Promise<void> {
+  async #findActiveDms(signal: AbortSignal, onDiscovered: () => void): Promise<void> {
     if (this.#o.dms?.enabled() !== true) return;
     const since = tsOf(this.#o.now() - catchUpMs);
     let probed = 0;
     try {
       for await (const item of this.#o.api.paginate('users.conversations', { types: 'im', exclude_archived: true, limit: 200 }, 'channels', signal)) {
+        if (signal.aborted) return;
         const dm = item as { id?: unknown; user?: unknown };
         if (typeof dm.id !== 'string' || this.#o.watched().includes(dm.id)) continue;
         if ((probed += 1) > maxDmProbes) break;
         try {
           const recent = await this.#o.api.call('conversations.history', { channel: dm.id, oldest: since, limit: 1 }, signal);
-          if (Array.isArray(recent.messages) && recent.messages.length > 0) await this.#takeUpDm(dm.id, typeof dm.user === 'string' ? dm.user : null, signal);
+          if (Array.isArray(recent.messages) && recent.messages.length > 0 && await this.#takeUpDm(dm.id, typeof dm.user === 'string' ? dm.user : null, signal)) {
+            onDiscovered();
+          }
         } catch (error) {
           // Slack refusing one DM (say, with someone who left) must not keep the others from being read.
           if (!(error instanceof SlackApiError)) throw error;
@@ -285,7 +326,7 @@ export class SlackChannel implements Channel {
         }
       }
     } catch (error) {
-      this.#o.warn?.('slack.dm_scan_failed', { error: String(error) });
+      if (!signal.aborted) this.#o.warn?.('slack.dm_scan_failed', { error: String(error) });
     }
   }
 
