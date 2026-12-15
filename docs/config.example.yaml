@@ -55,6 +55,10 @@ reply:
   ack_reaction: false              # 设为 true：同事的请求被接下时，以你的身份加一个「Get」表情，回复后移除
   # ack_emoji: Get                 # 表情类型（飞书 emoji_type）
 
+# 助手交付的文件（Excel 等）随回复发出；单个文件超过这个大小（MB）就不收。飞书单个文件最多 30 MB。
+attachments:
+  max_mb: 50
+
 retention_days: 7
 
 # 本地日志：每天一个文件 jarvis-YYYY-MM-DD.log（JSON 行，已去掉消息正文和令牌），终端照常输出。

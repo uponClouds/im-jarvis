@@ -83,6 +83,13 @@ conversations:
     expect(() => parseConfig(`${minimal}\nhandoff: { default_hours: 500 }\n`)).toThrow(/handoff.default_hours/);
   });
 
+  it('reads the largest file a worker may deliver: 50 MB unless set, 1 to 1024', () => {
+    expect(parseConfig(minimal).attachments).toEqual({ maxBytes: 50 * 1024 * 1024 });
+    expect(parseConfig(`${minimal}\nattachments: { max_mb: 20 }\n`).attachments).toEqual({ maxBytes: 20 * 1024 * 1024 });
+    expect(() => parseConfig(`${minimal}\nattachments: { max_mb: 2000 }\n`)).toThrow(/attachments.max_mb/);
+    expect(() => parseConfig(`${minimal}\nattachments: { max_mb: 0 }\n`)).toThrow(/attachments.max_mb/);
+  });
+
   it('reads group follow-up and debounce settings, with defaults', () => {
     expect(parseConfig(minimal).groups).toEqual({ followUpMs: 15 * 60_000, debounceMs: 30_000 });
     expect(parseConfig(`${minimal}\ngroups: { follow_up_minutes: 5, debounce_seconds: 0 }\n`).groups).toEqual({ followUpMs: 5 * 60_000, debounceMs: 0 });

@@ -30,8 +30,9 @@
   - `SLACK_USER_TOKEN`（`xoxp-`）：安装应用时主人授权得到；读主人能看到的会话、以主人身份发消息、加表情、读用户资料与文件。
   - `SLACK_APP_TOKEN`（`xapp-`）：App-Level Token，权限 `connections:write`，用于 Socket Mode。
   - 不需要 bot token（控制面在飞书）。不开启令牌轮换（`token_rotation_enabled: false`），用户令牌不会过期，被撤销时报错并通知主人。
-- **应用权限**（清单中的用户权限，12 项）：`channels:history` `groups:history` `im:history` `mpim:history`
-  `channels:read` `groups:read` `im:read` `mpim:read` `users:read` `chat:write` `reactions:write` `files:read`；
+- **应用权限**（清单中的用户权限，13 项）：`channels:history` `groups:history` `im:history` `mpim:history`
+  `channels:read` `groups:read` `im:read` `mpim:read` `users:read` `chat:write` `reactions:write` `files:read`
+  `files:write`（回复带文件时上传，见 [DESIGN-FILES.md](DESIGN-FILES.md)）；
   用户事件 `message.channels` `message.groups` `message.im` `message.mpim`；开启 Socket Mode。
 
 ## 4. 现状：哪些地方默认只有飞书

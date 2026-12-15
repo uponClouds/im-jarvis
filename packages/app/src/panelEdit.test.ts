@@ -43,6 +43,14 @@ describe('applySettingEdits', () => {
     expect(parsed.brain.model).toBe('test-model');
   });
 
+  it('edits the delivered-file size limit in the reply group, live, within 1 to 1024 MB', () => {
+    expect(parseConfig(applySettingEdits(config, [{ path: 'attachments.max_mb', value: 20 }])).attachments.maxBytes).toBe(20 * 1024 * 1024);
+    expect(() => applySettingEdits(config, [{ path: 'attachments.max_mb', value: 5000 }])).toThrow();
+    const item = editableSettings.find((setting) => setting.path === 'attachments.max_mb');
+    expect(item).toMatchObject({ group: '回复', label: '附件大小上限', fallback: 50 });
+    expect(item?.hint).toContain('30 MB');
+  });
+
   it('sets or clears one conversation\'s mode', () => {
     const next = applySettingEdits(config, [
       { path: 'conversations.oc_test_dm.mode', value: 'auto' },

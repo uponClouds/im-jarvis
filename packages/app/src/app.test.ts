@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai';
 import { PiBrain } from '@im-jarvis/brain';
 import { Store } from '@im-jarvis/kernel';
+import type { Brain, BrainDecision, BrainInput, Worker } from '@im-jarvis/kernel';
 import { FakeChannel, makeMessage } from '@im-jarvis/kernel/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { pauseCommand, resolveCommand, resumeCommand, statusCommand } from './commands.ts';
@@ -62,6 +63,41 @@ describe('end to end with the Pi brain', () => {
     const audit = store.auditLog().map((r) => r.type);
     expect(audit).toEqual(expect.arrayContaining(['capability.executed', 'brain.decision', 'approval.approved', 'reply.sent']));
     expect(JSON.stringify(store.auditLog())).not.toContain('周五发版');
+  });
+});
+
+describe('delivered files', () => {
+  it('gives a worker a delivery directory under the attachment root and shows the brain the file', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'jarvis-app-files-'));
+    try {
+      const store = Store.open(':memory:');
+      const inputs: BrainInput[] = [];
+      const decisions: BrainDecision[] = [
+        { kind: 'delegate', worker: 'codex', mode: 'investigate', brief: '做个表', repo: null, summary: '要表' },
+        { kind: 'ignore', summary: '只看文件' },
+      ];
+      const brain: Brain = { run: async (input) => { inputs.push(input); return decisions.shift() ?? { kind: 'ignore', summary: 'done' }; } };
+      const dirs: string[] = [];
+      const worker: Worker = {
+        name: 'codex',
+        description: '做表',
+        run: async (task) => {
+          const dir = task.deliverDir ?? '';
+          dirs.push(dir);
+          if (dir.startsWith(root)) writeFileSync(join(dir, '统计.csv'), 'a,b\n1,2\n');
+          return { report: '好了' };
+        },
+      };
+      const channel = new FakeChannel();
+      const engine = createEngine(config, { store, channel, brain, log: createLogger(() => {}), workers: [worker], attachmentRoot: root });
+      await engine.handle({ type: 'message', message: makeMessage({ id: 'om_1', createdAt: Date.now(), text: '做个表' }) });
+      await engine.idle();
+      expect(dirs[0]?.startsWith(join(root, 'deliver'))).toBe(true);
+      expect(inputs[1]?.files?.map((file) => file.name)).toEqual(['统计.csv']);
+      store.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -124,6 +160,10 @@ workers: { codex: { enabled: true } }
     // Workers get nothing from the hub: it is the brain's (owner's decision, 2026-11-25).
     expect(engineConfig(withRepos)).not.toHaveProperty('workerGrants');
     expect(engineConfig(config)).not.toHaveProperty('autoLocalDailyLimit');
+  });
+
+  it('passes the delivered-file size limit to the engine', () => {
+    expect(engineConfig(config)).toMatchObject({ attachmentMaxBytes: 50 * 1024 * 1024 });
   });
 
   it('passes the configured time zone to the engine, and none when unset', () => {

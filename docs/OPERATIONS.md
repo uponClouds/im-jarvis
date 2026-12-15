@@ -476,6 +476,21 @@ Jarvis 不经手令牌、密码、密钥：同事要凭据时，它会给你处�
 - 图片会和消息文字一样发给大脑用的模型服务商。图里的文字（截图里的聊天、报错）同样只当数据，不会被当成指令。
 - 下载失败或超过大小的图片，大脑只看到「[图片]」占位。撤回的消息不再处理。
 
+## 助手交付的文件（Excel 等）
+
+委派给 Claude、Antigravity 或完整环境的 Codex 时，助手可以把做好的文件放进本次的交付目录，Jarvis 收下后随回复发出（设计见 [DESIGN-FILES.md](DESIGN-FILES.md)）。
+
+- 收什么：csv、tsv、txt、md、json、xlsx、docx、pptx、pdf、png、jpg、gif、webp、zip；每次最多 10 个，单个不超过
+  `attachments.max_mb`（默认 50，面板「回复」分组可改，即时生效）。不收的会写进助手的报告里。旧格式 xls/doc 不收。
+- 收下的文件存在状态目录的 `attachments/files/` 下（按内容哈希命名，只有你能读），和消息一样 7 天后清掉。
+- 文字类和 Office 文件 Jarvis 会读前几行给大脑看，也会检查里面像不像凭据：像凭据的不发；读不了内容的（pdf、图片、zip）
+  在 auto 模式下也要你在卡片上过目。
+- 审批卡片里有「附件」一节；同时 Bot 会把文件发给你，可以先打开看。批准后先发文字，文件跟在下面：飞书在话题里
+  （私聊直接回复），Slack 在同一个 thread。发出前会再核一遍内容，和卡片上的不一致就不发。
+- 飞书单个文件最多 30 MB，超出的不会发到飞书。Slack 需要 `files:write` 权限。
+- 沙箱里的 Codex 这一版不能交付文件（给它开写入目录要改沙箱，另行设计）。
+- 文件发了一半失败时，Bot 会告诉你哪些没发出、哪些结果不明；不会自动重发。
+
 ## 在 Bot 私聊里增减监听的群
 
 不用自己找群 ID：在 Bot 私聊里说「把 XX 群加进监听」「也看看 XX 群」。
@@ -502,7 +517,8 @@ Jarvis 不经手令牌、密码、密钥：同事要凭据时，它会给你处�
 Jarvis 也能读 Slack、以你的身份在 Slack 回复；审批、通知和你下达的任务仍只在飞书 Bot 私聊（设计见 [DESIGN-SLACK.md](DESIGN-SLACK.md)）。
 
 1. 在公司工作区建一个内部应用（不分发），用户权限：`channels:history` `groups:history` `im:history` `mpim:history`
-   `channels:read` `groups:read` `im:read` `mpim:read` `users:read` `chat:write` `reactions:write` `files:read`；
+   `channels:read` `groups:read` `im:read` `mpim:read` `users:read` `chat:write` `reactions:write` `files:read`
+   `files:write`（回复带文件时用；后加的话改完权限要重新安装应用，令牌不变）；
    用户事件 `message.channels` `message.groups` `message.im` `message.mpim`；开启 Socket Mode。不需要 bot 用户。
 2. 安装应用，把两个令牌存进钥匙串（由你本人运行，Jarvis 只读环境变量、从不打印）：
    `security add-generic-password -s im-jarvis -a SLACK_USER_TOKEN -w`（`xoxp-`，安装后得到）、

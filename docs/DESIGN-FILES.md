@@ -156,5 +156,5 @@
 - [x] 4. 大脑：`<files>` 段、`attachments` 参数（`reply`、`respond_to_owner`、`propose_message`），编号校验。
 - [x] 5. 定级与审批：附件上调等级、`replyHash` 绑定、卡片展示、发送前 sha256 校验。
 - [x] 6. 渠道：飞书 `--file`（临时目录 + 相对路径、30 MB 限制）；Slack 三步上传；`Channel` 接口加发文件；幂等与失败处理。
-- [ ] 7. 配置与面板：`attachments.max_mb`；文档（`ARCHITECTURE.md`、`OPERATIONS.md`、`config.example.yaml`、`DESIGN-SLACK.md` 权限清单）。
+- [x] 7. 配置与面板：`attachments.max_mb`；文档（`ARCHITECTURE.md`、`OPERATIONS.md`、`config.example.yaml`、`DESIGN-SLACK.md` 权限清单）。
 - [ ] 8. 主人试用：加好 Slack 权限后，让助手各在飞书、Slack 里交一份 Excel，确认话题内收到、卡片内容正确。

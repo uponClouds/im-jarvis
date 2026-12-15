@@ -54,6 +54,8 @@ conversations:
       restart: ['owner.profile', 'lark', 'github', 'log', 'topics', 'probes'],
     });
     expect(configChanges(before, parseConfig(base))).toEqual({ live: [], restart: [] });
+    // The file size limit applies at once.
+    expect(configChanges(before, parseConfig(`${base}\nattachments: { max_mb: 10 }\n`))).toEqual({ live: ['attachments'], restart: [] });
   });
 });
 

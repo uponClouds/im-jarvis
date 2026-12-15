@@ -180,7 +180,7 @@ Agent，把需要主人判断的事交给主人，并在授权范围内以主人
 
 - 入站：消息、编辑、撤回、卡片回调，归一化为 `ChannelEvent`
   （发送者、会话、@ 列表、引用、线程、时间、附件元数据）。
-- 出站：`send`、`reply`、`sendCard`、`updateCard`。
+- 出站：`send`、`reply`、`sendCard`、`updateCard`；`sendFile`（回复下面跟文件）、`sendOwnerFile`（Bot 发给主人预览）。
 - 查询：`history`、`user`、`chat`。
 
 **Lark（首个实现）**：以主人 user 身份轮询读取（可靠路径，窗口重叠、按 ID 去重后再
@@ -291,6 +291,9 @@ Agent，把需要主人判断的事交给主人，并在授权范围内以主人
   只复制文件、不读取其内容。由于沙箱内可读到该令牌，出口代理只放行 OpenAI 模型域名，
   Worker 无法把它带到其他地方；令牌异常时主人可在 ChatGPT 侧登出该设备。
 - Worker 的结果交回 Brain，由 Brain 组织成回复提议；Worker 不直接对 IM 发言。
+- 交付文件（[DESIGN-FILES.md](DESIGN-FILES.md)）：每次委派有一个交付目录，Worker 只往里放文件；Kernel 收下
+  （白名单类型、大小与个数上限）、存档并扫描，Brain 只能按编号把文件附到回复上。附件只会抬高回复的风险等级，
+  内容哈希绑定到审批，发送前再核一遍；发送仍经 Channel，Worker 不碰 IM。沙箱里的 Codex 暂不开交付目录。
 
 ### 5.6 Sandbox
 

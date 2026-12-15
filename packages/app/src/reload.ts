@@ -35,6 +35,7 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
     ['retention_days', running.retentionMs, next.retentionMs],
     ['groups', running.groups, next.groups],
     ['handoff', running.handoff, next.handoff],
+    ['attachments', running.attachments, next.attachments],
     ['digest', running.digest, next.digest],
   ];
   const restart: [string, unknown, unknown][] = [

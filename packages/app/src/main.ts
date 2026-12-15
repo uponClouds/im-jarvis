@@ -68,6 +68,7 @@ export async function main(argv: string[], output: Output): Promise<number> {
           brain: createBrain(config),
           signal: controller.signal,
           workdirRoot: join(paths.stateDir, 'workdirs'),
+          attachmentRoot: join(paths.stateDir, 'attachments'),
           configFile: paths.configFile,
           reload: {
             text,

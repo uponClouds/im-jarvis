@@ -8,7 +8,7 @@ import { LarkChannel, LarkCli } from '@im-jarvis/channel-lark';
 import type { LarkChannelSettings } from '@im-jarvis/channel-lark';
 import { SlackApi, SlackChannel, SocketMode } from '@im-jarvis/channel-slack';
 import { Hub } from '@im-jarvis/hub';
-import { eraseCapability, Engine, jarvisStatusCapability, RoutedChannel, toolCapabilities } from '@im-jarvis/kernel';
+import { AttachmentArchive, eraseCapability, Engine,jarvisStatusCapability, RoutedChannel, toolCapabilities } from '@im-jarvis/kernel';
 import type { Brain, Capability, Channel, ConfigEditor, EngineConfig, LearnedPlaybook, Logger, ProposedChange, Store, ToolDeps, UpdatableTool, Worker } from '@im-jarvis/kernel';
 import {
   GhCli,
@@ -80,6 +80,7 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     ...(config.reply.ackEmoji === null ? {} : { ackEmoji: config.reply.ackEmoji }),
     groupFollowUpMs: config.groups.followUpMs,
     handoffDefaultMs: config.handoff.defaultMs,
+    attachmentMaxBytes: config.attachments.maxBytes,
     digestIntervalMs: config.digest.intervalMs,
     groupDebounceMs: config.groups.debounceMs,
     ...(config.owner.timeZone === null ? {} : { timeZone: config.owner.timeZone }),
@@ -134,6 +135,8 @@ export interface Components {
   learnedPlaybook?: LearnedPlaybook;
   /** Where workers keep per-work-item state (Antigravity's own conversations are left out of the owner's search). */
   workdirRoot?: string;
+  /** Where files workers deliver are taken in and archived (DESIGN-FILES.md); no delivery directory when absent. */
+  attachmentRoot?: string;
 }
 
 /** Wires the kernel to its plugins. The only place that knows every package. */
@@ -231,6 +234,7 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
       },
     } : {}),
     ...(github === undefined ? {} : { github }),
+    ...(components.attachmentRoot === undefined ? {} : { attachments: new AttachmentArchive(components.attachmentRoot) }),
     ...(components.configEditor === undefined ? {} : { configEditor: components.configEditor }),
     ...(components.playbook === undefined ? {} : { playbook: components.playbook }),
     ...(components.learnedPlaybook === undefined ? {} : { learnedPlaybook: components.learnedPlaybook }),
@@ -529,6 +533,8 @@ export async function runJarvis(input: {
   leaseTtlMs?: number;
   /** Where the Codex worker keeps each ticket's workdir; none kept when absent. */
   workdirRoot?: string;
+  /** Where delivered files are taken in and archived; workers get no delivery directory when absent. */
+  attachmentRoot?: string;
   /** The config file, so the owner can add or remove watched groups from the bot chat (card-confirmed). */
   configFile?: string;
   /** Watches the config file: `text` is what `config` was parsed from, `read` re-reads it each tick. */
@@ -556,6 +562,7 @@ export async function runJarvis(input: {
     log,
     workers,
     ...(input.workdirRoot === undefined ? {} : { workdirRoot: input.workdirRoot }),
+    ...(input.attachmentRoot === undefined ? {} : { attachmentRoot: input.attachmentRoot }),
     currentConfig: () => current,
     ...(input.configFile === undefined ? {} : { configEditor: fileConfigEditor(input.configFile) }),
     ...(playbookFile === null ? {} : {
