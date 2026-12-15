@@ -68,6 +68,16 @@ export class SlackApi {
     return { mimeType, data: Buffer.from(await response.arrayBuffer()).toString('base64') };
   }
 
+  /**
+   * The second step of a file upload: the bytes to the signed URL Slack gave
+   * (no token needed), only on Slack's own file host.
+   */
+  async upload(url: string, data: Buffer, signal: AbortSignal): Promise<void> {
+    if (new URL(url).hostname !== 'files.slack.com') throw new SlackApiError('upload', 'unexpected_host');
+    const response = await (this.#o.fetch ?? globalThis.fetch)(url, { method: 'POST', body: data, signal });
+    if (!response.ok) throw new SlackApiError('upload', `http_${response.status}`);
+  }
+
   /** Every item of a cursor-paged list (`key` names the array in each page). */
   async *paginate(method: string, params: Params, key: string, signal: AbortSignal): AsyncIterable<unknown> {
     let cursor: string | undefined;

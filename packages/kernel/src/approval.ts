@@ -1,5 +1,5 @@
 import { hashOf } from './canonical.ts';
-import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, ReadPayload, ReplyPayload } from './store.ts';
+import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, ReadPayload, ReplyAttachment, ReplyPayload } from './store.ts';
 import type { CardAction, FollowAction, OwnerCard, RiskLevel } from './types.ts';
 
 export type CardVerb = 'approve' | 'reject' | 'answer' | 'cancel';
@@ -22,9 +22,10 @@ export function replyHash(input: {
   then?: FollowAction;
   askIds?: readonly string[];
   mentions?: readonly string[];
+  attachments?: readonly { id: string; name: string; size: number; sha256: string }[];
 }): string {
-  const { inThread, then, askIds, mentions, ...rest } = input;
-  // In-thread replies, follow-up work, the asks answered and the people @ed bind too; older payloads hash as before.
+  const { inThread, then, askIds, mentions, attachments, ...rest } = input;
+  // In-thread replies, follow-up work, the asks answered, the people @ed and the files bind too; older payloads hash as before.
   return hashOf({
     kind: 'reply',
     ...rest,
@@ -32,6 +33,9 @@ export function replyHash(input: {
     ...(then === undefined ? {} : { then }),
     ...(askIds === undefined || askIds.length === 0 ? {} : { askIds: [...askIds] }),
     ...(mentions === undefined || mentions.length === 0 ? {} : { mentions: [...mentions] }),
+    ...(attachments === undefined || attachments.length === 0 ? {} : {
+      attachments: attachments.map((file) => ({ id: file.id, name: file.name, size: file.size, sha256: file.sha256 })),
+    }),
   });
 }
 
@@ -67,7 +71,29 @@ const reasonLabel: Record<string, string> = {
   commitment: '涉及付款、合同或人事承诺',
   public_unmentioned: '群聊中未被 @ 的公开回复',
   brain_hint: '大脑自评风险较高',
+  unscanned_file: '附件读不了内容，需你过目',
+  secret_file: '附件疑似含凭据',
+  missing_file: '大脑提到的附件已不在',
+  lark_file_limit: '有附件超过飞书单个文件 30 MB 的上限，不会发出',
 };
+
+const verdictLabel: Record<ReplyAttachment['verdict'], string> = { clean: '已检查', secret: '疑似含凭据', unscanned: '读不了内容' };
+
+function sizeLabel(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+/** The files a reply carries, for its card: what each is and what Jarvis could read of it (clipped). */
+function attachmentsText(files: readonly ReplyAttachment[]): string {
+  return files.map((file) => {
+    const head = `${file.name}（${file.kind}，${sizeLabel(file.size)}，sha256 ${file.sha256.slice(0, 8)}，${verdictLabel[file.verdict]}）`;
+    const chars = [...file.preview];
+    const preview = chars.length > 400 ? `${chars.slice(0, 400).join('')}…` : file.preview;
+    return preview === '' ? head : `${head}\n${preview}`;
+  }).join('\n\n');
+}
 
 export function describeReasons(reasons: readonly string[]): string {
   return reasons.map((reason) => reasonLabel[reason] ?? reason).join('；');
@@ -96,6 +122,10 @@ export function buildReplyApprovalCard(
       ...(payload.answers === undefined || payload.answers.length === 0 ? [] : [{ label: '回应', text: payload.answers.map((answer) => `${answer.from}：${answer.summary}`).join('\n') }]),
       ...(payload.stillNeeded === undefined ? [] : [{ label: '主人已说过话', text: `你之后已在会话里说过话，Jarvis 仍建议发送：${payload.stillNeeded}` }]),
       { label: '拟回复', text: payload.draft },
+      ...(payload.attachments === undefined || payload.attachments.length === 0 ? [] : [{
+        label: '附件',
+        text: `${attachmentsText(payload.attachments)}\n\n（文件已经由 Bot 发到这里，可以先打开看）`,
+      }]),
       ...(payload.mentions === undefined || payload.mentions.length === 0 ? [] : [{ label: '同时 @', text: payload.mentions.map((mention) => mention.name ?? '对方').join('、') }]),
       ...(payload.then === undefined ? [] : [{ label: '发出后接着去办', text: payload.then.brief }]),
       {

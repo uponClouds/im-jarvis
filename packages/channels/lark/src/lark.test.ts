@@ -1,4 +1,4 @@
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DeliveryRejectedError, OwnerCardExpiredError } from '@im-jarvis/kernel';
 import type { OwnerCard } from '@im-jarvis/kernel';
@@ -390,6 +390,38 @@ describe('LarkChannel', () => {
     expect(t.calls[0]).toEqual(['api', 'POST', '/open-apis/im/v1/messages/om_1/reactions', '--as', 'user', '--data', JSON.stringify({ reaction_type: { emoji_type: 'Get' } }), '--format', 'json']);
     await t.instance.removeReaction({ messageId: 'om_1', reactionId: 'rx1', signal });
     expect(t.calls[1]).toEqual(['api', 'DELETE', '/open-apis/im/v1/messages/om_1/reactions/rx1', '--as', 'user', '--format', 'json']);
+  });
+
+  it('sends a file under a message as the owner, from a private temporary directory by a relative path', async () => {
+    const seen: { cwd: string | undefined; file: string | null }[] = [];
+    const t = channel((args, cwd) => {
+      const name = args[args.indexOf('--file') + 1] ?? '';
+      seen.push({ cwd, file: cwd === undefined ? null : readFileSync(join(cwd, name), 'utf8') });
+      return ok({ message_id: 'om_f' });
+    });
+    await expect(t.instance.sendFile({ conversationId: 'oc_test_dm', afterMessageId: 'om_r', inThread: true, name: 'file_埋点.csv', data: Buffer.from('a,b'), idempotencyKey: 'k-f1', signal }))
+      .resolves.toEqual({ messageId: 'om_f' });
+    expect(t.calls[0]).toEqual(['im', '+messages-reply', '--as', 'user', '--message-id', 'om_r', '--reply-in-thread', '--file', './file_埋点.csv', '--idempotency-key', 'k-f1', '--format', 'json']);
+    expect(seen[0]?.file).toBe('a,b');
+    // The temporary directory is gone afterwards.
+    expect(existsSync(seen[0]?.cwd ?? '/')).toBe(false);
+    await t.instance.sendFile({ conversationId: 'oc_test_dm', afterMessageId: 'om_r', inThread: false, name: 'a.csv', data: Buffer.from('a'), idempotencyKey: 'k-f2', signal });
+    expect(t.calls[1]).not.toContain('--reply-in-thread');
+  });
+
+  it('refuses a file over Lark\'s 30 MB limit without calling Lark, and a platform refusal is a definite no', async () => {
+    const t = channel(() => ({ stdout: JSON.stringify({ ok: false, error: { type: 'api_error', code: 234006, message: 'file too large' } }), failed: true }));
+    await expect(t.instance.sendFile({ conversationId: 'oc_test_dm', afterMessageId: 'om_r', inThread: false, name: 'big.zip', data: Buffer.alloc(30 * 1024 * 1024 + 1), idempotencyKey: 'k', signal }))
+      .rejects.toBeInstanceOf(DeliveryRejectedError);
+    expect(t.calls).toEqual([]);
+    await expect(t.instance.sendFile({ conversationId: 'oc_test_dm', afterMessageId: 'om_r', inThread: false, name: 'a.csv', data: Buffer.from('a'), idempotencyKey: 'k', signal }))
+      .rejects.toBeInstanceOf(DeliveryRejectedError);
+  });
+
+  it('sends the owner a file as the bot in their private chat', async () => {
+    const t = channel(() => ok({ message_id: 'om_of' }));
+    await t.instance.sendOwnerFile({ name: 'a.csv', data: Buffer.from('a'), idempotencyKey: 'k-o1', signal });
+    expect(t.calls[0]).toEqual(['im', '+messages-send', '--as', 'bot', '--user-id', owner, '--file', './a.csv', '--idempotency-key', 'k-o1', '--format', 'json']);
   });
 
   it('adds --reply-in-thread for thread replies', async () => {

@@ -99,6 +99,25 @@ export interface Channel {
     idempotencyKey: string;
     signal: AbortSignal;
   }): Promise<{ messageId: string }>;
+  /**
+   * Send a file as the owner under a message just sent in that conversation
+   * (`afterMessageId`): in its topic on Lark, in its thread on Slack
+   * (DESIGN-FILES.md). Throws `DeliveryRejectedError` when it definitely did
+   * not go out (e.g. over the platform's size limit). Optional: without it no
+   * files go out.
+   */
+  sendFile?(input: {
+    conversationId: string;
+    afterMessageId: string;
+    /** In a topic under that message (groups, or a reply that was in one); else a plain reply to it (Lark private chats). */
+    inThread: boolean;
+    name: string;
+    data: Buffer;
+    idempotencyKey: string;
+    signal: AbortSignal;
+  }): Promise<{ messageId: string }>;
+  /** Send a file to the owner as the bot in their private chat (a preview before approving, or an answer). Optional. */
+  sendOwnerFile?(input: { name: string; data: Buffer; idempotencyKey: string; signal: AbortSignal }): Promise<{ messageId: string }>;
   /** Add an emoji reaction to a message as the owner; returns its ID for removal. */
   addReaction(input: { messageId: string; emoji: string; signal: AbortSignal }): Promise<{ reactionId: string }>;
   removeReaction(input: { messageId: string; reactionId: string; signal: AbortSignal }): Promise<void>;

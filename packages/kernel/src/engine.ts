@@ -32,10 +32,10 @@ import { describeOwnerDecision, describeTrigger, isUpgrade, localClock, minutesO
 import type { RuleMode, RuleTrigger } from './rules.ts';
 import type { HttpProbe, WaitSpec } from './waits.ts';
 import type { ConversationDirectory } from './conversations.ts';
-import { assessReply, decideReply, looksLikeCredential, sanitizeDraft } from './policy.ts';
+import { assessReply, decideReply, looksLikeCredential, maxRisk, sanitizeDraft } from './policy.ts';
 import { KeyedRunner } from './queue.ts';
 import { redact } from './redact.ts';
-import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, FollowUpRecord, ReadPayload, ReplyPayload, Store, TaskRecord, TicketRecord } from './store.ts';
+import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, FollowUpRecord, ReadPayload, ReplyAttachment, ReplyPayload, Store, TaskRecord, TicketRecord } from './store.ts';
 import {
   DeliveryRejectedError,
   OwnerCardExpiredError,
@@ -62,6 +62,7 @@ import type {
   CapabilitySession,
   LocalActionVerdict,
   BrainImage,
+  RiskLevel,
 } from './types.ts';
 
 export interface WatchedConversation {
@@ -166,6 +167,8 @@ export interface EngineConfig {
 
 /** Default largest delivered file (owner, 2026-12-14). */
 export const defaultAttachmentMaxBytes = 50 * 1024 * 1024;
+/** Lark IM takes files up to 30 MB (platform limit). */
+const larkFileLimitBytes = 30 * 1024 * 1024;
 
 const rejectionWords: Readonly<Record<AttachmentRejection, string>> = {
   type: '类型不允许',
@@ -1379,6 +1382,8 @@ export class Engine {
         return;
       case 'respond':
         await this.#answerOwner(task, requests, decision.text, 'owner_answered');
+        // Files for the owner go to the owner alone: no approval needed (DESIGN-FILES.md 4.6).
+        await this.#sendOwnerFiles(this.#attachmentsOf(task.id, decision.attachments).files.filter((file) => file.verdict !== 'secret'), `of-${task.id}`);
         return;
       case 'renew_login': {
         const text = this.#d.channel.userLogin === undefined
@@ -2170,6 +2175,48 @@ export class Engine {
   }
 
   /** Answers in the owner's chat with the bot, as a reply to their latest message. */
+  /**
+   * The task's delivered files a decision names, and what they do to a reply's
+   * level (R4: only up). Unreadable ones need the owner; ones that look like
+   * they carry a credential are not sent at all; a missing one is the owner's
+   * to look at.
+   */
+  #attachmentsOf(taskId: string, labels: readonly string[] | undefined, platform: ChatPlatform = 'lark'): { files: ReplyAttachment[]; level: RiskLevel; reasons: string[] } {
+    const wanted = [...new Set(labels ?? [])];
+    if (wanted.length === 0) return { files: [], level: 0, reasons: [] };
+    const kept = this.#d.store.taskAttachments(taskId);
+    const files = wanted.flatMap((label) => kept.filter((file) => file.label === label).map((file) => ({
+      id: file.id, name: file.name, kind: file.kind, size: file.size, sha256: file.sha256, verdict: file.verdict, preview: file.preview,
+    })));
+    const reasons: string[] = [];
+    let level: RiskLevel = 0;
+    const raise = (to: RiskLevel, reason: string) => {
+      if (!reasons.includes(reason)) reasons.push(reason);
+      level = maxRisk(level, to);
+    };
+    if (files.length < wanted.length) raise(2, 'missing_file');
+    if (files.some((file) => file.verdict === 'unscanned')) raise(2, 'unscanned_file');
+    if (files.some((file) => file.verdict === 'secret')) raise(3, 'secret_file');
+    if (platform === 'lark' && files.some((file) => file.size > larkFileLimitBytes)) raise(level, 'lark_file_limit');
+    return { files, level, reasons };
+  }
+
+  /** Files to the owner as the bot (an answer, or a look before approving); a failure here only gets logged. */
+  async #sendOwnerFiles(files: readonly ReplyAttachment[], key: string): Promise<void> {
+    const { channel } = this.#d;
+    const archive = this.#d.attachments;
+    if (files.length === 0 || archive === undefined || channel.sendOwnerFile === undefined) return;
+    for (const [index, file] of files.entries()) {
+      const data = archive.read(file.sha256);
+      if (data === null) continue;
+      try {
+        await channel.sendOwnerFile({ name: file.name, data, idempotencyKey: `${key}-f${index + 1}`, signal: this.#abort.signal });
+      } catch (error) {
+        this.#d.log.warn('attachment.owner_send_failed', { error: String(error) });
+      }
+    }
+  }
+
   async #answerOwner(task: TaskRecord, requests: readonly Message[], text: string, outcome: string): Promise<void> {
     const { store } = this.#d;
     const last = requests.at(-1);
@@ -2215,7 +2262,9 @@ export class Engine {
       return;
     }
     // The owner asked for it, so an unmentioned group is fine; the text itself is still assessed.
-    const assessment = assessReply({ text: draft, conversationKind: target.kind, mentionsOwner: true, riskHint: 1 });
+    const ofText = assessReply({ text: draft, conversationKind: target.kind, mentionsOwner: true, riskHint: 1 });
+    const attached = this.#attachmentsOf(task.id, decision.attachments, config.conversations.get(target.id)?.platform ?? 'lark');
+    const assessment = { level: maxRisk(ofText.level, attached.level), reasons: [...ofText.reasons, ...attached.reasons] };
     store.audit('reply.assessed', task.id, { level: assessment.level, reasons: assessment.reasons, verdict: assessment.level >= 3 ? 'deny' : 'require_approval', mode: 'owner' }, this.#d.now());
     if (assessment.level >= 3) {
       await this.#answerOwner(task, requests, `这条消息不会发送：${describeReasons(assessment.reasons)}。触及禁止项的内容也不能审批放行。`, 'reply_denied');
@@ -2229,8 +2278,9 @@ export class Engine {
       reasons: assessment.reasons,
       summary: decision.summary,
       conversationId: target.id,
+      ...(attached.files.length === 0 ? {} : { attachments: attached.files }),
     };
-    const hash = replyHash({ taskId: task.id, conversationId: target.id, draft, replyToMessageId: null, inThread: false });
+    const hash = this.#replyHashOf(task, payload);
     await this.#requestApproval(task, 'reply', hash, payload, this.#labelFor(task, requests, target.id), false);
     store.updateTask(task.id, { state: 'done', outcome: 'owner_proposed' }, this.#d.now());
   }
@@ -2531,12 +2581,15 @@ export class Engine {
           ], 'warning');
           return;
         }
-        const assessment = assessReply({
+        const ofText = assessReply({
           text: draft,
           conversationKind: conversation.kind,
           mentionsOwner: requests.some((message) => message.mentions.some((m) => m.id === config.owner.id)),
           riskHint: decision.riskHint,
         });
+        // Files only raise the level (R4): unreadable ones need the owner, credential-like ones never go out.
+        const attached = this.#attachmentsOf(task.id, decision.attachments, conversation.platform ?? 'lark');
+        const assessment = { level: maxRisk(ofText.level, attached.level), reasons: [...ofText.reasons, ...attached.reasons] };
         const lastOwnerAt = store.lastOwnerMessageAt(task.conversationId, config.owner.id);
         // The asks it answers decide where it goes: on the latest of their messages, @ing the other askers.
         // Only this matter's open asks count; without any, the latest message that speaks to the owner.
@@ -2581,6 +2634,7 @@ export class Engine {
           }),
           ...(mentions.length === 0 ? {} : { mentions }),
           ...(spokeAfter ? { stillNeeded: [...(decision.stillNeeded ?? '').trim()].slice(0, 300).join('') || '（未说明）' } : {}),
+          ...(attached.files.length === 0 ? {} : { attachments: attached.files }),
         };
         if (verdict === 'deny') {
           store.updateTask(task.id, { state: 'done', outcome: 'reply_denied' }, now);
@@ -3199,6 +3253,8 @@ export class Engine {
     try {
       const sent = await this.#d.channel.sendOwnerCard({ card, idempotencyKey: approval.id, signal: this.#abort.signal });
       store.setApprovalCard(approval.id, sent.messageId);
+      // The files themselves go to the owner too, to open before deciding (owner, 2026-12-14).
+      if (kind === 'reply') await this.#sendOwnerFiles((payload as ReplyPayload).attachments ?? [], approval.id);
     } catch (error) {
       // Without a card the owner cannot act: close the approval and say so plainly.
       this.#d.log.error('approval.card_failed', { taskId: task.id, error: String(error) });
@@ -3454,6 +3510,22 @@ export class Engine {
       }
     }
     const target = this.#replyTarget(task, payload);
+    // The files go out exactly as approved: each re-read and checked against its hash first (R4), or nothing goes out.
+    const files: { file: ReplyAttachment; data: Buffer }[] = [];
+    for (const file of payload.attachments ?? []) {
+      const data = this.#d.attachments?.read(file.sha256) ?? null;
+      if (data === null || file.verdict === 'secret' || this.#d.channel.sendFile === undefined) {
+        const now = this.#d.now();
+        store.updateTask(task.id, { state: 'failed', outcome: 'attachment_changed' }, now);
+        store.audit('reply.attachment_mismatch', task.id, { sha256: file.sha256 }, now);
+        await this.#notify(`附件已变化，回复没有发出 · ${this.#label(target)}`, [
+          { label: '附件', text: file.name },
+          { text: data === null ? '存档里的文件已不在或内容变了，和审批时的不一致。Jarvis 没有发出这条回复，请亲自处理。' : '这个附件不能发出，Jarvis 没有发出这条回复，请亲自处理。' },
+        ], 'danger');
+        return '附件已变化，没有发送';
+      }
+      files.push({ file, data });
+    }
     const outboxId = this.#d.newId();
     store.insertOutbox({
       id: outboxId,
@@ -3475,6 +3547,9 @@ export class Engine {
       });
       const now = this.#d.now();
       store.finishOutbox(outboxId, 'sent', sent.messageId, now);
+      // In the topic: a group's, or the one the reply went into; a private chat gets plain replies under the text.
+      const inTopic = payload.inThread === true || config.conversations.get(target)?.kind === 'group';
+      const filesSent = await this.#sendReplyFiles(task, target, sent.messageId, inTopic, outboxId, files);
       // The asks it answered are answered now that it is out; a promise of a later answer answers nothing yet.
       if (payload.deferMinutes === undefined) {
         for (const askId of payload.askIds ?? []) {
@@ -3495,7 +3570,7 @@ export class Engine {
         store.setSetting(`ticket.close_after.${task.ticketId}`, '');
         this.#endTicket(task.ticketId, 'done');
       }
-      store.audit('reply.sent', task.id, { approved: approval !== null, length: [...payload.draft].length }, now);
+      store.audit('reply.sent', task.id, { approved: approval !== null, length: [...payload.draft].length, ...(files.length === 0 ? {} : { files: filesSent }) }, now);
       // The reply said it would be done: hand it on now, so the promise is kept.
       const watched = config.conversations.get(task.conversationId);
       if (payload.then !== undefined && watched !== undefined) {
@@ -3520,6 +3595,40 @@ export class Engine {
       ], 'danger');
       return rejected ? '发送失败' : '结果不明，请到会话确认';
     }
+  }
+
+  /**
+   * After the text is out: each file under it, in its topic or thread, with its
+   * own idempotency key. A refused file did not go out; one whose fate is
+   * unknown is not sent again (R6). The owner hears about either. Returns how
+   * many went out.
+   */
+  async #sendReplyFiles(task: TaskRecord, target: string, afterMessageId: string, inThread: boolean, outboxId: string, files: readonly { file: ReplyAttachment; data: Buffer }[]): Promise<number> {
+    const { store, channel } = this.#d;
+    const sendFile = channel.sendFile?.bind(channel);
+    if (files.length === 0 || sendFile === undefined) return 0;
+    const refused: string[] = [];
+    const unknown: string[] = [];
+    let sent = 0;
+    for (const [index, { file, data }] of files.entries()) {
+      try {
+        await sendFile({ conversationId: target, afterMessageId, inThread, name: file.name, data, idempotencyKey: `${outboxId}-f${index + 1}`, signal: this.#abort.signal });
+        sent += 1;
+      } catch (error) {
+        const rejected = error instanceof DeliveryRejectedError;
+        (rejected ? refused : unknown).push(file.name);
+        this.#d.log.error('reply.file_delivery', redact({ taskId: task.id, rejected, error: String(error) }) as Record<string, unknown>);
+      }
+    }
+    if (refused.length + unknown.length > 0) {
+      store.audit('reply.files_failed', task.id, { refused: refused.length, unknown: unknown.length }, this.#d.now());
+      await this.#notify(`附件没有全部发出 · ${this.#label(target)}`, [
+        { text: '回复正文已发出。' },
+        ...(refused.length === 0 ? [] : [{ label: '没有发出', text: `${refused.join('、')}\n平台拒收（例如超过飞书单个文件 30 MB 的上限），请亲自补发。` }]),
+        ...(unknown.length === 0 ? [] : [{ label: '结果不明', text: `${unknown.join('、')}\n无法确认是否已送达，请到会话中确认，Jarvis 不会自动重发。` }]),
+      ], 'danger');
+    }
+    return sent;
   }
 
   // -- cards & notices -------------------------------------------------------
@@ -3558,6 +3667,7 @@ export class Engine {
       ...(payload.then === undefined ? {} : { then: payload.then }),
       ...(payload.askIds === undefined ? {} : { askIds: payload.askIds }),
       ...(payload.mentions === undefined ? {} : { mentions: payload.mentions.map((mention) => mention.id) }),
+      ...(payload.attachments === undefined ? {} : { attachments: payload.attachments }),
     });
   }
 

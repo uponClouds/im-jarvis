@@ -1,4 +1,5 @@
 import type { ChatPlatform } from './threads.ts';
+import { DeliveryRejectedError } from './types.ts';
 import type { Channel, ChannelEvent, Message, OwnerCard } from './types.ts';
 
 export interface RoutedChannelOptions {
@@ -60,6 +61,17 @@ export class RoutedChannel implements Channel {
 
   async reply(input: Parameters<Channel['reply']>[0]): Promise<{ messageId: string }> {
     return await this.#at(this.#o.platformOf(input.conversationId)).reply(input);
+  }
+
+  async sendFile(input: Parameters<NonNullable<Channel['sendFile']>>[0]): Promise<{ messageId: string }> {
+    const channel = this.#at(this.#o.platformOf(input.conversationId));
+    if (channel.sendFile === undefined) throw new DeliveryRejectedError('this platform cannot send files');
+    return await channel.sendFile(input);
+  }
+
+  async sendOwnerFile(input: Parameters<NonNullable<Channel['sendOwnerFile']>>[0]): Promise<{ messageId: string }> {
+    if (this.#o.lark.sendOwnerFile === undefined) throw new DeliveryRejectedError('Lark cannot send files');
+    return await this.#o.lark.sendOwnerFile(input);
   }
 
   async addReaction(input: Parameters<Channel['addReaction']>[0]): Promise<{ reactionId: string }> {

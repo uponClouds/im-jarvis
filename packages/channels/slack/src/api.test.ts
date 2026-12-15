@@ -64,6 +64,15 @@ describe('SlackApi', () => {
     expect(f.calls).toHaveLength(1);
   });
 
+  it('uploads file bytes only to Slack\'s own file host, without the token', async () => {
+    const f = fakeFetch([new Response('OK - 3', { status: 200 }), new Response('', { status: 500 })]);
+    const api = new SlackApi({ token, fetch: f.fetch, sleep: async () => {} });
+    await api.upload('https://files.slack.com/upload/v1/abc', Buffer.from('a,b'), signal);
+    expect(f.calls[0]).toEqual({ url: 'https://files.slack.com/upload/v1/abc', body: 'a,b', auth: '' });
+    await expect(api.upload('https://evil.example.test/upload', Buffer.from('a'), signal)).rejects.toThrow(/unexpected_host/u);
+    await expect(api.upload('https://files.slack.com/upload/v1/abc', Buffer.from('a'), signal)).rejects.toThrow(/http_500/u);
+  });
+
   it('pages through a list by cursor', async () => {
     const f = fakeFetch([
       json({ ok: true, channels: [{ id: 'C0TEST1' }], response_metadata: { next_cursor: 'c2' } }),

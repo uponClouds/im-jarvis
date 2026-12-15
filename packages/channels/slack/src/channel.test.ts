@@ -25,6 +25,9 @@ function fakeApi(pages: Record<string, (params: Record<string, unknown>) => Page
       if (Array.isArray(items)) yield* items;
     },
     download: async () => ({ mimeType: 'image/png', data: 'aGk=' }),
+    upload: async (url, data) => {
+      calls.push({ method: 'upload', params: { url, data: data.toString() } });
+    },
   };
   return { api, calls };
 }
@@ -251,6 +254,32 @@ describe('SlackChannel replies', () => {
     expect(error).not.toBeInstanceOf(DeliveryRejectedError);
     const lost = posting(() => { throw new TypeError('fetch failed'); });
     await expect(lost.channel.reply({ conversationId: 'C0TEST1', text: 'x', idempotencyKey: 'k', signal })).rejects.not.toBeInstanceOf(DeliveryRejectedError);
+  });
+
+  it('uploads a file into the thread the reply went into, or a new one under it', async () => {
+    const { api, calls } = fakeApi({
+      'chat.postMessage': (params) => ({ channel: params.channel, ts: '1700000300.000400' }),
+      'files.getUploadURLExternal': () => ({ upload_url: 'https://files.slack.com/upload/v1/abc', file_id: 'F0TEST1' }),
+      'files.completeUploadExternal': () => ({ files: [{ id: 'F0TEST1' }] }),
+    });
+    const channel = new SlackChannel({ api, socket: { async *signals() {} }, watched: () => watched, cursors: cursors().store, now: () => 0, replyMark: mark });
+    const sent = await channel.reply({ conversationId: 'C0TEST1', text: '表在附件里', replyToMessageId: 'C0TEST1/1700000200.000000', idempotencyKey: 'k1', signal });
+    await channel.sendFile({ conversationId: 'C0TEST1', afterMessageId: sent.messageId, inThread: true, name: '埋点.csv', data: Buffer.from('a,b'), idempotencyKey: 'k1-f1', signal });
+    expect(calls.slice(1)).toEqual([
+      { method: 'files.getUploadURLExternal', params: { filename: '埋点.csv', length: 3 } },
+      { method: 'upload', params: { url: 'https://files.slack.com/upload/v1/abc', data: 'a,b' } },
+      { method: 'files.completeUploadExternal', params: { files: JSON.stringify([{ id: 'F0TEST1', title: '埋点.csv' }]), channel_id: 'C0TEST1', thread_ts: '1700000200.000000' } },
+    ]);
+    // A private-chat reply on the main timeline: the file starts a thread under it.
+    await channel.sendFile({ conversationId: 'D0TESTDM', afterMessageId: 'D0TESTDM/1700000400.000100', inThread: false, name: 'a.csv', data: Buffer.from('a'), idempotencyKey: 'k2-f1', signal });
+    expect(calls.at(-1)?.params.thread_ts).toBe('1700000400.000100');
+  });
+
+  it('calls a refused upload not delivered', async () => {
+    const { api } = fakeApi({ 'files.getUploadURLExternal': () => { throw new SlackApiError('files.getUploadURLExternal', 'missing_scope'); } });
+    const channel = new SlackChannel({ api, socket: { async *signals() {} }, watched: () => watched, cursors: cursors().store, now: () => 0 });
+    await expect(channel.sendFile({ conversationId: 'C0TEST1', afterMessageId: 'C0TEST1/1700000300.000400', inThread: true, name: 'a.csv', data: Buffer.from('a'), idempotencyKey: 'k', signal }))
+      .rejects.toBeInstanceOf(DeliveryRejectedError);
   });
 
   it('adds and removes reactions under Slack\'s names', async () => {

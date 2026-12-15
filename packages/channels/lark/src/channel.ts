@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DeliveryRejectedError, OwnerCardExpiredError } from '@im-jarvis/kernel';
@@ -166,6 +166,8 @@ function messageIdOf(data: Record<string, unknown>): string {
 
 /** Images larger than this stay a [图片] placeholder. */
 const maxImageBytes = 5 * 1024 * 1024;
+/** Lark IM takes files up to 30 MB. */
+const larkFileLimitBytes = 30 * 1024 * 1024;
 
 /** The image type from its first bytes; null for anything that is not PNG, JPEG, GIF or WebP. */
 function imageMimeType(bytes: Buffer): string | null {
@@ -825,6 +827,43 @@ export class LarkChannel implements Channel {
       if (error instanceof LarkApiError) throw new DeliveryRejectedError(error.message);
       throw error;
     }
+  }
+
+  /**
+   * Runs a `--file` send: lark-cli takes only paths relative to its working
+   * directory, so the file is written into a private temporary directory and
+   * named `./<name>` (a bare `file_…` would read as a file key). Over Lark's
+   * 30 MB limit nothing is sent.
+   */
+  async #withFile(name: string, data: Buffer, send: (relative: string, cwd: string) => Promise<Record<string, unknown>>): Promise<{ messageId: string }> {
+    if (data.length > larkFileLimitBytes) throw new DeliveryRejectedError('over Lark\'s 30 MB file limit');
+    const dir = await mkdtemp(join(tmpdir(), 'jarvis-lark-file-'));
+    try {
+      await writeFile(join(dir, name), data, { mode: 0o600 });
+      return { messageId: messageIdOf(await send(`./${name}`, dir)) };
+    } catch (error) {
+      if (error instanceof LarkApiError) throw new DeliveryRejectedError(error.message);
+      throw error;
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  async sendFile(input: Parameters<NonNullable<Channel['sendFile']>>[0]): Promise<{ messageId: string }> {
+    return await this.#withFile(input.name, input.data, async (file, cwd) => await this.#o.cli.call(
+      ['im', '+messages-reply', '--as', 'user', '--message-id', input.afterMessageId, ...(input.inThread ? ['--reply-in-thread'] : []),
+        '--file', file, '--idempotency-key', input.idempotencyKey, '--format', 'json'],
+      input.signal,
+      { cwd },
+    ));
+  }
+
+  async sendOwnerFile(input: Parameters<NonNullable<Channel['sendOwnerFile']>>[0]): Promise<{ messageId: string }> {
+    return await this.#withFile(input.name, input.data, async (file, cwd) => await this.#o.cli.call(
+      ['im', '+messages-send', '--as', 'bot', '--user-id', this.#o.ownerId, '--file', file, '--idempotency-key', input.idempotencyKey, '--format', 'json'],
+      input.signal,
+      { cwd },
+    ));
   }
 
   /**

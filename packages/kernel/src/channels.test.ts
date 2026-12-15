@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { RoutedChannel } from './channels.ts';
 import { FakeChannel, makeMessage } from './testing.ts';
+import { DeliveryRejectedError } from './types.ts';
 import type { ChannelEvent, OwnerCard } from './types.ts';
 
 const owner = 'ou_test_owner';
@@ -47,6 +48,18 @@ describe('RoutedChannel', () => {
     const history = await routed.history({ conversationId: 'C0TEST1', sinceMs: 0, signal });
     // The owner's Slack ID becomes the one ID the kernel knows the owner by.
     expect(history[0]).toMatchObject({ senderId: owner, mentions: [{ id: owner }] });
+  });
+
+  it('sends files to the conversation\'s platform and the owner\'s files to Lark; refuses where a platform cannot', async () => {
+    const { lark, slack, routed } = setup();
+    const data = Buffer.from('a,b');
+    await routed.sendFile?.({ conversationId: 'C0TEST1', afterMessageId: 'C0TEST1/1', inThread: true, name: 'a.csv', data, idempotencyKey: 'f1', signal });
+    await routed.sendOwnerFile?.({ name: 'a.csv', data, idempotencyKey: 'f2', signal });
+    expect(slack.files.map((f) => f.conversationId)).toEqual(['C0TEST1']);
+    expect(lark.ownerFiles.map((f) => f.name)).toEqual(['a.csv']);
+    (slack as { sendFile?: unknown }).sendFile = undefined;
+    await expect(routed.sendFile?.({ conversationId: 'C0TEST1', afterMessageId: 'C0TEST1/1', inThread: true, name: 'a.csv', data, idempotencyKey: 'f3', signal }))
+      .rejects.toBeInstanceOf(DeliveryRejectedError);
   });
 
   it('keeps everything owner-facing on Lark: cards, owner replies, login', async () => {

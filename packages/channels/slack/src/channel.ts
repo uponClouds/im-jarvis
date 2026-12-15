@@ -11,6 +11,8 @@ export interface SlackCalls {
   paginate(method: string, params: Record<string, string | number | boolean | undefined>, key: string, signal: AbortSignal): AsyncIterable<unknown>;
   /** A file Slack serves only with the token (`url_private`), base64. */
   download(url: string, signal: AbortSignal): Promise<{ mimeType: string; data: string }>;
+  /** File bytes to the upload URL `files.getUploadURLExternal` gave. */
+  upload(url: string, data: Buffer, signal: AbortSignal): Promise<void>;
 }
 
 export interface SlackChannelOptions {
@@ -98,6 +100,8 @@ const tsOf = (ms: number) => (ms / 1_000).toFixed(6);
 export class SlackChannel implements Channel {
   readonly #o: SlackChannelOptions;
   readonly #names = new Map<string, string>();
+  /** The thread each recent reply went into, so files sent after it land there too. */
+  readonly #sentThreads = new Map<string, string>();
 
   constructor(options: SlackChannelOptions) {
     this.#o = options;
@@ -193,9 +197,40 @@ export class SlackChannel implements Channel {
         unfurl_media: false,
       }, input.signal);
       if (typeof data.ts !== 'string') throw new Error('slack chat.postMessage: no ts');
-      return { messageId: `${typeof data.channel === 'string' ? data.channel : input.conversationId}/${data.ts}` };
+      const messageId = `${typeof data.channel === 'string' ? data.channel : input.conversationId}/${data.ts}`;
+      if (threadTs !== undefined) {
+        this.#sentThreads.set(messageId, threadTs);
+        if (this.#sentThreads.size > 200) this.#sentThreads.delete(this.#sentThreads.keys().next().value ?? '');
+      }
+      return { messageId };
     } catch (error) {
       // Slack saying no means nothing went out; a server error or a lost connection leaves it uncertain (R6).
+      if (error instanceof SlackApiError && !error.code.startsWith('http_5')) throw new DeliveryRejectedError(error.message);
+      throw error;
+    }
+  }
+
+  /**
+   * A file in the thread of the reply just sent (or a new thread under it, so
+   * it is always "under" the reply), in Slack's three steps (needs the user
+   * scope `files:write`, DESIGN-FILES.md 4.6).
+   */
+  async sendFile(input: Parameters<NonNullable<Channel['sendFile']>>[0]): Promise<{ messageId: string }> {
+    const after = messageIdOf(input.afterMessageId);
+    if (after === null) throw new DeliveryRejectedError('not a Slack message');
+    const threadTs = this.#sentThreads.get(input.afterMessageId) ?? this.#o.threadOf?.(input.afterMessageId) ?? after.ts;
+    try {
+      const slot = await this.#o.api.call('files.getUploadURLExternal', { filename: input.name, length: input.data.length }, input.signal);
+      if (typeof slot.upload_url !== 'string' || typeof slot.file_id !== 'string') throw new DeliveryRejectedError('slack gave no upload URL');
+      await this.#o.api.upload(slot.upload_url, input.data, input.signal);
+      await this.#o.api.call('files.completeUploadExternal', {
+        files: JSON.stringify([{ id: slot.file_id, title: input.name }]),
+        channel_id: input.conversationId,
+        thread_ts: threadTs,
+      }, input.signal);
+      return { messageId: `${input.conversationId}/file/${slot.file_id}` };
+    } catch (error) {
+      // As with replies: Slack saying no means it did not go out; a server error or a lost connection is uncertain (R6).
       if (error instanceof SlackApiError && !error.code.startsWith('http_5')) throw new DeliveryRejectedError(error.message);
       throw error;
     }

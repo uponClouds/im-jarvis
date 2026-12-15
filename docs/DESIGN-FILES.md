@@ -104,8 +104,9 @@
 先发文字回复，再在**同一话题**里发文件，每个文件一条消息：
 
 - **飞书**：`lark-cli im +messages-reply --as user --message-id <被回复的消息> --reply-in-thread --file <文件名>`；
-  没有被回复的消息时用 `+messages-send --chat-id`。lark-cli 只认相对路径，所以每次发送把文件复制到一个临时目录，
-  以它为当前目录调用（参数数组，不经 shell）。超过 30 MB 的文件不发，卡片和通知里写明「飞书单个文件上限 30 MB」。
+  回复的是刚发出的那条文字。群里和在话题里的回复用 `--reply-in-thread`，私聊里是普通回复（不开话题）。
+  lark-cli 只认相对路径，所以每次发送把文件写进一个私有临时目录，以它为当前目录、用 `./<文件名>` 调用
+  （避免 `file_` 开头的名字被当成文件 key；参数数组，不经 shell）。超过 30 MB 的文件不发，卡片和通知里写明「飞书单个文件上限 30 MB」。
 - **Slack**：按 §3 的三步上传，`thread_ts` 取文字回复所在的 thread（私聊里没有 thread 时就发在文字回复下面开一个）。
 - **发给主人自己**（Bot 私聊）：`--as bot` 发到主人与 Bot 的私聊，不需要审批。Slack 没有 Bot，只走飞书。
 - **幂等与失败（R6）**：每个文件一个幂等键（回复的键加文件序号）。平台明确拒绝的，算没发出去，通知主人；
@@ -153,7 +154,7 @@
   agy plan 模式能否写，留到第 8 步试用时看。
 - [x] 3. 扫描与预览：文本类；zip 小解包器与 xlsx / docx / pptx 文本提取；凭据扫描接入。
 - [x] 4. 大脑：`<files>` 段、`attachments` 参数（`reply`、`respond_to_owner`、`propose_message`），编号校验。
-- [ ] 5. 定级与审批：附件上调等级、`replyHash` 绑定、卡片展示、发送前 sha256 校验。
-- [ ] 6. 渠道：飞书 `--file`（临时目录 + 相对路径、30 MB 限制）；Slack 三步上传；`Channel` 接口加发文件；幂等与失败处理。
+- [x] 5. 定级与审批：附件上调等级、`replyHash` 绑定、卡片展示、发送前 sha256 校验。
+- [x] 6. 渠道：飞书 `--file`（临时目录 + 相对路径、30 MB 限制）；Slack 三步上传；`Channel` 接口加发文件；幂等与失败处理。
 - [ ] 7. 配置与面板：`attachments.max_mb`；文档（`ARCHITECTURE.md`、`OPERATIONS.md`、`config.example.yaml`、`DESIGN-SLACK.md` 权限清单）。
 - [ ] 8. 主人试用：加好 Slack 权限后，让助手各在飞书、Slack 里交一份 Excel，确认话题内收到、卡片内容正确。

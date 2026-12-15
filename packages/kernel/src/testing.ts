@@ -66,6 +66,25 @@ export class FakeChannel implements Channel {
     return { messageId: `om_reply_${this.replies.length}` };
   }
 
+  readonly files: { conversationId: string; afterMessageId: string; inThread: boolean; name: string; data: string; idempotencyKey: string }[] = [];
+  readonly ownerFiles: { name: string; data: string; idempotencyKey: string }[] = [];
+  /** Set to make `sendFile` fail for files of this name. */
+  fileErrors = new Map<string, Error>();
+
+  async sendFile(input: { conversationId: string; afterMessageId: string; inThread: boolean; name: string; data: Buffer; idempotencyKey: string }) {
+    checkKey(input.idempotencyKey);
+    const error = this.fileErrors.get(input.name);
+    if (error !== undefined) throw error;
+    this.files.push({ conversationId: input.conversationId, afterMessageId: input.afterMessageId, inThread: input.inThread, name: input.name, data: input.data.toString(), idempotencyKey: input.idempotencyKey });
+    return { messageId: `om_file_${this.files.length}` };
+  }
+
+  async sendOwnerFile(input: { name: string; data: Buffer; idempotencyKey: string }) {
+    checkKey(input.idempotencyKey);
+    this.ownerFiles.push({ name: input.name, data: input.data.toString(), idempotencyKey: input.idempotencyKey });
+    return { messageId: `om_owner_file_${this.ownerFiles.length}` };
+  }
+
   async addReaction(input: { messageId: string; emoji: string }) {
     this.reactions.push({ op: 'add', messageId: input.messageId, emoji: input.emoji });
     return { reactionId: `r_${this.reactions.length}` };

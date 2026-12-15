@@ -47,9 +47,23 @@ export interface ReplyPayload {
   mentions?: { id: string; name: string | null }[];
   /** It answers asks the owner already spoke after: why the brain still suggests sending it (card only). */
   stillNeeded?: string;
+  /** Files sent after the text, in its topic or thread (DESIGN-FILES.md); bound by the hash (all but the preview). */
+  attachments?: ReplyAttachment[];
   level: number;
   reasons: string[];
   summary: string;
+}
+
+/** A delivered file as a reply carries it. */
+export interface ReplyAttachment {
+  id: string;
+  name: string;
+  kind: string;
+  size: number;
+  sha256: string;
+  verdict: 'clean' | 'secret' | 'unscanned';
+  /** For the card only. */
+  preview: string;
 }
 
 export interface ClarifyPayload {

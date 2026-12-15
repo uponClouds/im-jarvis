@@ -3763,6 +3763,115 @@ describe('Engine attachments (DESIGN-FILES.md)', () => {
     expect(file === undefined ? 'missing' : archive.read(file.sha256)).toBeNull();
   }));
 
+  /** A colleague asks, the worker delivers `files`, the brain replies with `reply`. */
+  const delivered = async (archive: AttachmentArchive, files: Record<string, string>, decision: BrainDecision, config: Partial<EngineConfig> = {}) => {
+    const worker = new FakeWorker();
+    const t = setup([delegate(), decision], config, [worker], emptyHub, undefined, undefined, undefined, { attachments: archive });
+    await t.receive('om_1', { text: '帮我统计一下埋点' });
+    const dir = worker.tasks[0]?.deliverDir ?? '';
+    expect(dir.startsWith(tmpdir())).toBe(true);
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
+    worker.finish({ report: '统计好了' });
+    await t.engine.idle();
+    return t;
+  };
+
+  it('puts the files on the reply card, previews them to the owner, and sends them under the reply once approved', () => withArchive(async (archive) => {
+    const t = await delivered(archive, { '埋点统计.csv': '事件,次数\nopen,12\n' }, reply('表在附件里', { attachments: ['f1'] }));
+    const card = t.channel.cards.find((c) => c.card.title.startsWith('回复审批'));
+    const section = card?.card.sections.find((s) => s.label === '附件');
+    expect(section?.text).toContain('埋点统计.csv');
+    expect(section?.text).toContain('open,12');
+    // The owner can open it before deciding.
+    expect(t.channel.ownerFiles).toEqual([{ name: '埋点统计.csv', data: '事件,次数\nopen,12\n', idempotencyKey: expect.any(String) as unknown }]);
+    expect(t.channel.files).toEqual([]);
+    await t.click(t.channel.cards.indexOf(card ?? t.channel.cards[0]!), 0);
+    expect(t.channel.replies.map((r) => r.text)).toEqual(['表在附件里']);
+    expect(t.channel.files).toEqual([{ conversationId: dm, afterMessageId: 'om_reply_1', inThread: false, name: '埋点统计.csv', data: '事件,次数\nopen,12\n', idempotencyKey: expect.any(String) as unknown }]);
+    const sent = t.store.auditLog().find((entry) => entry.type === 'reply.sent');
+    expect(sent?.data).toMatchObject({ files: 1 });
+    expect(JSON.stringify(t.store.auditLog())).not.toContain('埋点统计');
+  }));
+
+  it('sends a clean file on its own in auto mode, but puts an unreadable one to the owner', () => withArchive(async (archive) => {
+    const clean = await delivered(archive, { 'a.csv': 'a,b' }, reply('表在附件里', { attachments: ['f1'], resolves: [] }), { mode: 'auto' });
+    expect(clean.channel.replies.map((r) => r.text)).toEqual(['表在附件里']);
+    expect(clean.channel.files.map((f) => f.name)).toEqual(['a.csv']);
+    const opaque = await delivered(archive, { 'shot.png': 'png' }, reply('截图在附件里', { attachments: ['f1'] }), { mode: 'auto' });
+    expect(opaque.channel.replies).toEqual([]);
+    const card = opaque.channel.cards.find((c) => c.card.title.startsWith('回复审批'))?.card;
+    expect(card?.sections.find((s) => s.label === '风险')?.text).toContain('读不了内容');
+  }));
+
+  it('blocks a reply carrying a file that looks like it holds a credential', () => withArchive(async (archive) => {
+    const t = await delivered(archive, { 'env.txt': `token: ${fakeSecrets.githubToken}` }, reply('配置在附件里', { attachments: ['f1'] }));
+    expect(t.channel.replies).toEqual([]);
+    expect(t.channel.ownerFiles).toEqual([]);
+    expect(t.channel.cards.some((c) => c.card.title.startsWith('已拦截回复'))).toBe(true);
+  }));
+
+  it('sends nothing when an archived file changed after approval', () => withArchive(async (archive) => {
+    const t = await delivered(archive, { 'a.csv': 'a,b' }, reply('表在附件里', { attachments: ['f1'] }));
+    const [file] = t.store.taskAttachments('id1');
+    writeFileSync(archive.pathOf(file?.sha256 ?? ''), 'changed');
+    await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('回复审批')), 0);
+    expect(t.channel.replies).toEqual([]);
+    expect(t.channel.files).toEqual([]);
+    expect(t.channel.cards.at(-1)?.card.title).toContain('附件');
+  }));
+
+  it('binds the files to the approval: a changed file list is refused', () => withArchive(async (archive) => {
+    const dir = mkdtempSync(join(tmpdir(), 'jarvis-files-db-'));
+    try {
+      const worker = new FakeWorker();
+      const t = setup([delegate(), reply('表在附件里', { attachments: ['f1'] })], {}, [worker], emptyHub, Store.open(join(dir, 'jarvis.db')), undefined, undefined, { attachments: archive });
+      await t.receive('om_1');
+      writeFileSync(join(worker.tasks[0]?.deliverDir ?? '', 'a.csv'), 'a,b');
+      worker.finish({ report: '好了' });
+      await t.engine.idle();
+      const raw = new DatabaseSync(join(dir, 'jarvis.db'));
+      const row = raw.prepare("SELECT id, payload FROM approvals WHERE kind = 'reply'").get() as { id: string; payload: string };
+      raw.prepare('UPDATE approvals SET payload = ? WHERE id = ?').run(JSON.stringify({ ...JSON.parse(row.payload) as object, attachments: [] }), row.id);
+      raw.close();
+      await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('回复审批')), 0);
+      expect(t.channel.replies).toEqual([]);
+      expect(t.store.auditLog().some((entry) => entry.type === 'card.rejected')).toBe(true);
+      t.store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }));
+
+  it('tells the owner which file did not go out, and does not resend one whose fate is unknown', () => withArchive(async (archive) => {
+    const t = await delivered(archive, { 'a.csv': 'a', 'b.csv': 'b' }, reply('两张表', { attachments: ['f1', 'f2'] }));
+    t.channel.fileErrors.set('a.csv', new DeliveryRejectedError('too large'));
+    t.channel.fileErrors.set('b.csv', new Error('socket hang up'));
+    await t.click(t.channel.cards.findIndex((c) => c.card.title.startsWith('回复审批')), 0);
+    expect(t.channel.replies.map((r) => r.text)).toEqual(['两张表']);
+    const notice = t.channel.cards.at(-1)?.card;
+    const text = JSON.stringify(notice);
+    expect(text).toContain('a.csv');
+    expect(text).toContain('没有发出');
+    expect(text).toContain('b.csv');
+    expect(text).toContain('不会自动重发');
+  }));
+
+  it('sends the owner the files with an answer in the bot chat', () => withArchive(async (archive) => {
+    const worker = new FakeWorker();
+    const o = ownerSetup([
+      { kind: 'delegate', worker: 'codex', mode: 'investigate', brief: '导出埋点表', repo: null, summary: 's' },
+      { kind: 'respond', text: '表做好了', summary: 's', attachments: ['f1'] },
+    ], { workers: [worker], extra: { attachments: archive } });
+    await o.send('om_o1', { text: '帮我导出埋点表' });
+    const dir = worker.tasks[0]?.deliverDir ?? '';
+    expect(dir.startsWith(tmpdir())).toBe(true);
+    writeFileSync(join(dir, '埋点.csv'), 'a,b');
+    worker.finish({ report: '好了' });
+    await o.engine.idle();
+    expect(o.channel.ownerReplies.map((r) => r.text)).toEqual(['表做好了']);
+    expect(o.channel.ownerFiles.map((f) => f.name)).toEqual(['埋点.csv']);
+  }));
+
   it('works as before without an archive: no delivery directory', async () => {
     const worker = new FakeWorker();
     const t = setup([delegate()], {}, [worker]);
