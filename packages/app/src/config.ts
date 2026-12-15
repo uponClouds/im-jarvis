@@ -20,8 +20,8 @@ export interface JarvisConfig {
   /** `ackEmoji`: a «got it» reaction on colleagues' requests until answered; null means off. */
   reply: { mark: string; approvalTtlMs: number; autoConfidenceThreshold: number; ownerActiveWindowMs: number; ackEmoji: string | null };
   retentionMs: number;
-  /** Group handling: follow-ups after someone addresses the owner, and the quiet period before handling. */
-  groups: { followUpMs: number; debounceMs: number };
+  /** Group handling: follow-ups after someone addresses the owner, and quiet periods (general + direct @owner). */
+  groups: { followUpMs: number; debounceMs: number; directDebounceMs: number };
   /** Hand-off (托管): how long another agent minds a conversation when the owner names no duration. */
   handoff: { defaultMs: number };
   /** Files a worker delivers with a reply (DESIGN-FILES.md): the largest one taken. */
@@ -73,6 +73,8 @@ export interface JarvisConfig {
   workContext: { enabled: boolean; projectsDir: string; codexSessionsDir: string; days: number };
   /** The worker that starts fresh work when the owner named none and no session fits (`workers.default`). */
   defaultWorker: 'codex' | 'claude' | 'antigravity';
+  /** Maximum delegations per task (`workers.max_delegations`, default 2). */
+  maxDelegations: number;
   /** Check Codex and Claude Code for updates once a week and offer them on cards (the update runs only on the owner's yes). */
   updateCheck: boolean;
   /**
@@ -427,6 +429,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
     groups: {
       followUpMs: r.number(groups, 'follow_up_minutes', 'groups.follow_up_minutes', 15, 1, 120) * minute,
       debounceMs: r.number(groups, 'debounce_seconds', 'groups.debounce_seconds', 30, 0, 600) * 1_000,
+      directDebounceMs: r.number(groups, 'direct_debounce_seconds', 'groups.direct_debounce_seconds', 5, 0, 600) * 1_000,
     },
     handoff: { defaultMs: r.number(handoff, 'default_hours', 'handoff.default_hours', 6, 1, 168) * 3_600_000 },
     attachments: { maxBytes: r.number(attachments, 'max_mb', 'attachments.max_mb', 50, 1, 1024) * 1024 * 1024 },
@@ -448,6 +451,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
         : stringList(codex.package_registries, 'workers.codex.package_registries', /^[a-z0-9.-]+\.[a-z]{2,}$/u, '域名'),
     },
     defaultWorker: defaultWorkerRaw === 'claude' || defaultWorkerRaw === 'antigravity' ? defaultWorkerRaw : 'codex',
+    maxDelegations: r.number(r.section(raw, 'workers'), 'max_delegations', 'workers.max_delegations', 2, 1, 10),
     updateCheck: r.boolean(r.section(raw, 'workers'), 'update_check', 'workers.update_check', true),
     claude: {
       enabled: r.boolean(claudeWorker, 'enabled', 'workers.claude.enabled', false),

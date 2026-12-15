@@ -155,6 +155,12 @@ describe('applySettingEdits', () => {
     expect(editableSettings.some((setting) => setting.path.startsWith('conversations'))).toBe(false);
   });
 
+  it('allows changing the mode of both Lark and Slack watched conversations', () => {
+    const withSlack = config.replace('brain:', '  - id: C0TESTSL\n    kind: group\n    platform: slack\n    name: release\nbrain:');
+    const next = applySettingEdits(withSlack, [{ path: 'conversations.C0TESTSL.mode', value: 'auto' }]);
+    expect(parseConfig(next).conversations.get('C0TESTSL')?.mode).toBe('auto');
+  });
+
   it('refuses unknown settings, wrong types, out-of-range values, invalid results and credentials', () => {
     const refused = (path: string, value: unknown) => expect(() => applySettingEdits(config, [{ path, value }])).toThrow(PanelEditError);
     refused('brain.unknown', 'other');

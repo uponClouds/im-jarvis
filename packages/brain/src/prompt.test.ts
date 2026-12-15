@@ -1,6 +1,6 @@
-import type { BrainInput } from '@im-jarvis/kernel';
+import type { BrainInput, OwnerTaskInput } from '@im-jarvis/kernel';
 import { describe, expect, it } from 'vitest';
-import { ownerSystemPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
+import { ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
 
 const input: BrainInput = {
   taskId: 't1',
@@ -93,5 +93,33 @@ describe('router prompt', () => {
     expect(text).toContain('[m3] 同事甲：大家好');
     expect(routerSystemPrompt()).toMatch(/对别人说的/u);
     expect(routerSystemPrompt()).toMatch(/not_for_owner/u);
+  });
+});
+
+describe('owner prompt', () => {
+  it('shows each watched conversation with its platform so Lark and Slack same-named groups are distinct', () => {
+    const prompt = ownerUserPrompt({
+      taskId: 't-owner',
+      owner: { name: '主人', aliases: [] },
+      history: [],
+      requests: [{ ref: 'm1', role: 'owner', senderName: '主人', text: '列出监控的群', at: 0, mentionsOwner: false }],
+      conversations: [
+        { name: 'release', kind: 'group', platform: 'lark' },
+        { name: 'release', kind: 'group', platform: 'slack', handedOffUntil: '12月12日 周六 18:00' },
+      ],
+      workerReports: [],
+      workers: [],
+      repos: [],
+      canDelegate: false,
+      now: '2026-12-14 10:00 周一',
+      followUps: [],
+      tickets: [{ id: 'tk1', title: '线上 500 排查', state: '受阻：草稿过期', where: ['Slack · release'], notes: '等日志' }],
+      topics: [],
+      rules: [],
+      contextIncomplete: false,
+    } as unknown as OwnerTaskInput);
+    expect(prompt).toContain('- [飞书] release（群聊）');
+    expect(prompt).toContain('- [Slack] release（群聊，托管至 12月12日 周六 18:00）');
+    expect(prompt).toContain('[tk1] 线上 500 排查（受阻：草稿过期；Slack · release）：等日志');
   });
 });

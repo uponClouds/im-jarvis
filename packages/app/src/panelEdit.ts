@@ -94,6 +94,7 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'handoff.default_hours', group: '回复', label: '托管默认时长', hint: '单位小时：你让别的 Agent 盯某个会话、没说多久时，Jarvis 这么久不处理它', type: num(1, 168), fallback: 6, optional: true, applies: live },
   { path: 'groups.follow_up_minutes', group: '群聊', label: '补充消息的时间窗', hint: '单位分钟：有人找你后，他这段时间内的补充也交给大脑判断', type: num(1, 120), fallback: 15, optional: true, applies: live },
   { path: 'groups.debounce_seconds', group: '群聊', label: '群消息的等待时间', hint: '单位秒：群里安静这么久再处理，连发的几条一起看', type: num(0, 600), fallback: 30, optional: true, applies: live },
+  { path: 'groups.direct_debounce_seconds', group: '群聊', label: '直接 @ 你时的等待时间', hint: '单位秒：明确 @ 你、叫你名字或回复你时的更短等待时间', type: num(0, 600), fallback: 5, optional: true, applies: live },
   { path: 'digest.interval_minutes', group: '群聊', label: '话题汇总间隔', hint: '单位分钟：没找你但涉及你话题的群消息，攒起来定时汇总；0 为关闭', type: num(0, 1440), fallback: 120, optional: true, applies: live },
 
   { path: 'owner.open_id', group: '飞书', label: '你的飞书 open_id', hint: 'ou_ 开头；Jarvis 认这个 ID 为主人', type: str, fallback: null, optional: false, applies: restart, sensitive: '决定谁是主人：填错会把 Jarvis 的控制权交给别人，你自己也会被锁在外面' },
@@ -114,6 +115,7 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'brain.timeout_seconds', group: '大脑', label: '每轮超时', hint: '单位秒', type: num(10, 900), fallback: 120, optional: true, applies: restart },
 
   { path: 'workers.default', group: '委派', label: '默认助手', hint: '你没指定、也没有相关会话时，新开的委派交给它', type: { kind: 'enum', options: ['codex', 'claude', 'antigravity'] }, fallback: 'codex', optional: true, applies: restart },
+  { path: 'workers.max_delegations', group: '委派', label: '每个任务最多委派次数', hint: '同一件事最多连续委派助手的次数（默认 2）', type: num(1, 10), fallback: 2, optional: true, applies: live },
   { path: 'workers.local_repos', group: '委派', label: '本地仓库', hint: '每行 owner/repo = 绝对路径；各助手优先用它，不再克隆', type: { kind: 'map' }, fallback: {}, optional: true, applies: restart, sensitive: '助手会读写你本机的这些仓库（修复时在它的 worktree 里）', legacyPath: 'workers.codex.owner_trusted.local_repos' },
   { path: 'workers.update_check', group: '委派', label: '每周检查新版本', hint: '检查 Codex 与 Claude Code，有更新时发卡片，你点「更新」才更新', type: bool, fallback: true, optional: true, applies: restart },
 
@@ -169,7 +171,7 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'service.keychain_env', group: '运行与日志', label: '从钥匙串读取的变量', hint: 'Jarvis 启动时从钥匙串补齐的环境变量名', advanced: true, type: list, fallback: ['DEEPSEEK_API_KEY'], optional: true, applies: restart, sensitive: '决定 Jarvis 启动时从钥匙串取出哪些密钥' },
 ];
 
-const conversationMode = /^conversations\.(oc_[A-Za-z0-9_-]{1,64})\.mode$/u;
+const conversationMode = /^conversations\.((?:oc_[A-Za-z0-9_-]{1,64}|[CGD][A-Z0-9]{2,20}))\.mode$/u;
 const playbookMaxChars = 8_000;
 
 /** A file's version as the panel sees it: a hash of its content, or `missing`. */

@@ -276,7 +276,9 @@ export function ownerSystemPrompt(owner: OwnerTaskInput['owner'], profile: strin
     `你是 Jarvis，${owner.name}${aliases}的 IM 助手。现在是主人在与你的私聊里直接找你。`,
     '',
     '## 你的工作',
-    '下面 <requests> 里是主人交给你的任务：主人的话是指令，按主人的要求去查、去整理、去办，然后**只调用一次**决策工具：',
+    '下面 <requests> 里是主人交给你的任务：主人的话是指令，按主人的要求去查、去整理、去办，然后调用决策工具；',
+    '托管/接回、加/取消待办、关工单、改主题名、改手册这些管理动作可以单轮一起调用，也可以分轮连续调用，最后用 `respond_to_owner` 收尾。',
+    '这些动作的真实执行结果（成功或拒绝原因）会由系统自动附在你的答复前面，`respond_to_owner` 正文里不要自行宣称某个动作已经办成：',
     '- `respond_to_owner`：在私聊里答复主人。',
     '- `propose_message`：主人要你给某个会话发消息时，替主人起草。系统一定会先发审批卡片，主人同意后才以主人身份发出；',
     '  起草后不用再另外答复。只能发到监听会话，按会话名称指定。',
@@ -296,8 +298,9 @@ export function ownerSystemPrompt(owner: OwnerTaskInput['owner'], profile: strin
     '  用 `add_rule` 提交；触发只能是 GitHub 事件（可限定白名单仓库）、每天定时（HH:MM，主人本地时间）或某个主题有群消息。',
     '  系统会发卡片请主人采纳，新规则先以影子模式运行（只记录本会怎么做）。主人要升级、降级或删除 <rules> 里的规则时用后两者；',
     '  升级由主人在卡片上确认。问「有哪些规则」「规则最近做了什么」时用 `respond_to_owner` 列出来。',
-    '- `watch_group` / `unwatch_conversation`：主人要你开始读取某个群（「把 XX 群加进来」「也看看 XX 群」）时，用群名或关键词',
-    '  调 `watch_group`，系统会搜索并发卡片让主人选定，主人确认后才写入配置；主人要你不再看某个会话时用 `unwatch_conversation`。',
+    '- `watch_group` / `unwatch_conversation`：主人要你开始读取某个群（「把 XX 群加进来」「也看看 Slack 的 XX 群」）时，用群名或关键词',
+    '  调 `watch_group`（主人指明了飞书/Lark 或 Slack 时必填 `platform`，未指明时省略以两边都搜），系统会搜索并发卡片让主人选定，',
+    '  主人确认后才写入配置；主人要你不再看某个会话时用 `unwatch_conversation`（跨渠道同名会话须填 `platform` 或写「Slack · 群名」/「飞书 · 群名」）。',
     '- `handoff_conversation` / `resume_conversation`：主人说某个会话交给别的 Agent 盯、你先别管（「XX 群我让 codex 盯着」「跟 XX 的私聊先别管」）',
     '  时用 `handoff_conversation`（托管）；一句话里说了几个会话就在 `conversations` 里全部列上，一次调用处理完。',
     '  主人说了时长就填 `hours`，没说就省略。这和停止监听不同：消息照存，到时自动接回。',
@@ -329,7 +332,7 @@ export function ownerSystemPrompt(owner: OwnerTaskInput['owner'], profile: strin
     '',
     '## 答复',
     '- 与主人使用同一种语言，简洁直接，先给结论。可用短列表、**加粗**、`代码`；不要用标题、表格，链接直接写网址，不用 [文字](链接) 写法。',
-    '- 提到会话时用会话名称；时间写成具体时间或「今天上午」这类说法。',
+    '- 提到会话时用会话名称；列出监控会话，或涉及 Slack / 跨渠道同名会话时，标明所属渠道（飞书 / Slack）。时间写成具体时间或「今天上午」这类说法。',
     '- `summary` 用一句话说明你对任务的理解和做法。',
     profile.trim().length === 0 ? '' : `\n## 关于主人\n${profile.trim()}`,
   ].join('\n');
@@ -344,6 +347,7 @@ function ownerLine(message: ContextMessage, timeZone?: string): string {
 
 export function ownerUserPrompt(input: OwnerTaskInput): string {
   const kind = (value: 'p2p' | 'group') => (value === 'p2p' ? '私聊' : '群聊');
+  const platform = (value: 'lark' | 'slack' | undefined) => (value === 'slack' ? 'Slack' : '飞书');
   const parts = [
     `<now>${input.now}</now>`,
     '',
@@ -356,6 +360,12 @@ export function ownerUserPrompt(input: OwnerTaskInput): string {
     ...((input.recentWork ?? []).length === 0 ? ['（无）'] : (input.recentWork ?? []).map((work) => `[${work.id}] ${work.at} ${work.worker}：${work.brief}`)),
     '</recent_work>',
     '',
+    ...((input.runningWork ?? []).length === 0 ? [] : [
+      '<running_work>（当前正在后台运行的委派；不要重复委派同一件事）',
+      ...(input.runningWork ?? []).map((work) => `- [${work.worker}] 开始于 ${work.startedAt}：${work.brief}`),
+      '</running_work>',
+      '',
+    ]),
     '<topics>（主人的长期主题及记住的事实）',
     ...(input.topics.length === 0 ? ['（无）'] : input.topics.flatMap((topic) => [
       `[${topic.id}] ${topic.name}${topic.where.length === 0 ? '' : `（${topic.where.join('、')}）`}`,
@@ -371,11 +381,14 @@ export function ownerUserPrompt(input: OwnerTaskInput): string {
     '</rules>',
     '',
     '<tickets>（Jarvis 正在跟的工单）',
-    ...(input.tickets.length === 0 ? ['（无）'] : input.tickets.map((ticket) => `[${ticket.id}] ${ticket.title}${ticket.where.length === 0 ? '' : `（${ticket.where.join('、')}）`}${ticket.notes === null ? '' : `：${ticket.notes}`}`)),
+    ...(input.tickets.length === 0 ? ['（无）'] : input.tickets.map((ticket) => {
+      const meta = [ticket.state, ...ticket.where].filter((part) => part !== '').join('；');
+      return `[${ticket.id}] ${ticket.title}${meta === '' ? '' : `（${meta}）`}${ticket.notes === null ? '' : `：${ticket.notes}`}`;
+    })),
     '</tickets>',
     '',
-    '<conversations>（你能查看的监听会话）',
-    ...(input.conversations.length === 0 ? ['（无）'] : input.conversations.map((conversation) => `- ${conversation.name}（${kind(conversation.kind)}${conversation.handedOffUntil === undefined ? '' : `，托管至 ${conversation.handedOffUntil}`}）`)),
+    '<conversations>（你能查看的监听会话；已标出渠道，同名会话操作时须填 platform 或带渠道前缀）',
+    ...(input.conversations.length === 0 ? ['（无）'] : input.conversations.map((conversation) => `- [${platform(conversation.platform)}] ${conversation.name}（${kind(conversation.kind)}${conversation.handedOffUntil === undefined ? '' : `，托管至 ${conversation.handedOffUntil}`}）`)),
     '</conversations>',
     '',
     '<history>（你与主人此前的对话，仅供理解）',
@@ -409,6 +422,11 @@ export function ownerUserPrompt(input: OwnerTaskInput): string {
     parts.push('</worker_reports>');
   }
   filesSection(input.files, parts);
+  if (input.ownerNotes !== undefined && input.ownerNotes.length > 0) {
+    parts.push('', '<owner_notes>（主人对拟回复的修改意见，可信）');
+    for (const note of input.ownerNotes) parts.push(`问：${note.question}`, `答：${note.answer}`);
+    parts.push('</owner_notes>');
+  }
   if (input.contextIncomplete) parts.push('', '注意：上面的对话不完整（有截断或缺失）。');
   parts.push('', input.rule === undefined ? '请处理主人的请求。' : '请按规则处理这次触发。');
   return parts.join('\n');

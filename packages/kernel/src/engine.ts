@@ -17,7 +17,7 @@ import type { ConversationLabel } from './approval.ts';
 import { hashOf } from './canonical.ts';
 import type { AttachmentArchive, AttachmentRejection } from './attachments.ts';
 import { addressees, buildContext } from './context.ts';
-import { findConversation } from './conversations.ts';
+import { findConversation, formatConversationName, parseConversationQuery, pickWatchCandidates, platformLabel } from './conversations.ts';
 import { buildFollowUpCard, formatLocalTime, localNow, parseDueAt, snoozeMs } from './followups.ts';
 import { describeTicketReport, ticketReport } from './tickets.ts';
 import { githubKey, matchRepo, noticeLabels, parseGithubKey, pullChangeKinds, pullChanges, pullLinks } from './github.ts';
@@ -31,7 +31,7 @@ import type { LearnedPlaybook, PlaybookEdit, PlaybookNote } from './playbook.ts'
 import { describeOwnerDecision, describeTrigger, isUpgrade, localClock, minutesOf, normalizeTrigger, ruleActions, ruleDailyLimit, ruleModeLabels } from './rules.ts';
 import type { RuleMode, RuleTrigger } from './rules.ts';
 import type { HttpProbe, WaitSpec } from './waits.ts';
-import type { ConversationDirectory } from './conversations.ts';
+import type { ConversationDirectory, NamedConversation } from './conversations.ts';
 import { assessReply, decideReply, looksLikeCredential, maxRisk, sanitizeDraft } from './policy.ts';
 import { KeyedRunner } from './queue.ts';
 import { redact } from './redact.ts';
@@ -52,12 +52,14 @@ import type {
   ConversationKind,
   Message,
   Mode,
+  OwnerAction,
   OwnerCard,
   OwnerDecision,
   ProposedChange,
   RouteDecision,
   TicketContext,
   Worker,
+  WorkerMode,
   LocalActionCheck,
   CapabilitySession,
   LocalActionVerdict,
@@ -106,6 +108,8 @@ export interface EngineConfig {
   handoffDefaultMs?: number;
   /** A group conversation is handled once its newest request is this old (default 0: at once). */
   groupDebounceMs?: number;
+  /** Shorter debounce when a group batch directly addresses the owner (@owner, name, reply); defaults to `groupDebounceMs`. */
+  groupDirectDebounceMs?: number;
   /** How often held topic messages are reported as one digest; 0 or absent: no inbox at all. */
   digestIntervalMs?: number;
   /** When set, a colleague's request gets this reaction (as the owner) until it is answered (off by default). */
@@ -193,7 +197,7 @@ export interface ConfigEditor {
 /** A watch card waiting for the owner, stored by its card message ID. */
 type WatchCardData =
   | { action: 'add'; nonce: string; candidates: { id: string; name: string; platform?: ChatPlatform }[]; card: OwnerCard }
-  | { action: 'remove'; nonce: string; target: { id: string; name: string }; card: OwnerCard };
+  | { action: 'remove'; nonce: string; target: { id: string; name: string; platform?: ChatPlatform }; card: OwnerCard };
 
 export interface EngineDeps {
   store: Store;
@@ -472,9 +476,26 @@ export class Engine {
   readonly #abort = new AbortController();
   /** A user-login renewal is waiting on the owner. */
   #loginPending = false;
-  readonly #workerRuns = new Map<string, { controller: AbortController; done: Promise<void> }>();
+  readonly #workerRuns = new Map<string, {
+    controller: AbortController;
+    done: Promise<void>;
+    taskId: string;
+    mode: WorkerMode;
+    workerName: string;
+    brief: string;
+    nonce: string;
+    startedAt: number;
+    cardMessageId: string | null;
+    card: OwnerCard;
+    cancelledByOwner: boolean;
+  }>();
   /** Worker approval cards waiting for the owner, by card message ID. */
   readonly #workerApprovals = new Map<string, { nonce: string; deadline: number; settle: (approved: boolean, via: 'owner' | 'timeout' | 'stopped') => void }>();
+  /** Exact wakeup timers for debounced group conversations. */
+  readonly #debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Serialized async card-action pipelines per card message ID so slow deliveries never block the event loop. */
+  readonly #cardChains = new Map<string, Promise<void>>();
+  readonly #cardTasks = new Set<Promise<void>>();
 
   constructor(deps: EngineDeps) {
     this.#d = deps;
@@ -509,17 +530,27 @@ export class Engine {
 
   stop(): void {
     this.#abort.abort();
+    for (const timer of this.#debounceTimers.values()) clearTimeout(timer);
+    this.#debounceTimers.clear();
   }
 
-  /** Waits until no conversation (and, unless told otherwise, no worker run) is in progress. */
+  /** Waits until no conversation, card action (and, unless told otherwise, no worker run) is in progress. */
   async idle(options: { workers?: boolean } = {}): Promise<void> {
     for (;;) {
       await this.#runner.idle();
-      if (options.workers === false) return;
+      const cards = [...this.#cardTasks];
+      if (cards.length > 0) {
+        await Promise.all(cards);
+        continue;
+      }
+      if (options.workers === false) {
+        if (this.#runner.busy) continue;
+        return;
+      }
       const pending = [...this.#workerRuns.values()].map((run) => run.done);
       // A worker that just finished may already have queued its re-think: check the runner again.
       if (pending.length === 0) {
-        if (this.#runner.busy) continue;
+        if (this.#runner.busy || this.#cardTasks.size > 0) continue;
         return;
       }
       await Promise.all(pending);
@@ -621,17 +652,26 @@ export class Engine {
   /** Ingests one channel event. */
   async handle(event: ChannelEvent): Promise<void> {
     if (event.type === 'card_action') {
-      await this.#handleCardAction(event.action);
+      this.#dispatchCardAction(event.action);
       return;
     }
     if (event.type === 'owner_message') {
-      // A quote-reply to a question card answers that question rather than starting an owner task.
+      // A quote-reply to a question or reply-approval card acts on that card rather than starting an owner task.
       const quoted = event.message.parentId === null ? null : this.#d.store.approvalByCard(event.message.parentId);
       const own = event.message.senderId === this.#d.config.owner.id && !event.message.senderIsBot;
-      if (own && quoted !== null && quoted.kind === 'clarify' && quoted.status === 'pending' && (event.message.text ?? '').trim().length > 0) {
-        this.#d.store.upsertMessage(event.message, this.#d.now(), false);
-        await this.#answerClarify(quoted, [...(event.message.text ?? '').trim()].slice(0, 1_000).join(''), 'quote', this.#d.now());
-        return;
+      const trimmed = (event.message.text ?? '').trim();
+      if (own && quoted !== null && quoted.status === 'pending' && trimmed.length > 0) {
+        const note = [...trimmed].slice(0, 1_000).join('');
+        if (quoted.kind === 'clarify') {
+          this.#d.store.upsertMessage(event.message, this.#d.now(), false);
+          await this.#answerClarify(quoted, note, 'quote', this.#d.now());
+          return;
+        }
+        if (quoted.kind === 'reply') {
+          this.#d.store.upsertMessage(event.message, this.#d.now(), false);
+          await this.#reviseReply(quoted, note, 'quote', this.#d.now());
+          return;
+        }
       }
       this.#ingestOwner(event.message);
       return;
@@ -935,13 +975,32 @@ export class Engine {
       store.demoteRequests(store.unassignedRequests(conversationId, config.owner.id).map((message) => message.id));
       return;
     }
+    const existingTimer = this.#debounceTimers.get(conversationId);
+    if (existingTimer !== undefined) {
+      clearTimeout(existingTimer);
+      this.#debounceTimers.delete(conversationId);
+    }
     const now = this.#d.now();
     let fresh = store.unassignedRequests(conversationId, config.owner.id);
-    const debounceMs = config.groupDebounceMs ?? 0;
+    const baseDebounceMs = config.groupDebounceMs ?? 0;
+    const directDebounceMs = config.groupDirectDebounceMs ?? baseDebounceMs;
+    const isDirect = fresh.some((message) => this.#groupAddressing(message) === 'yes');
+    const debounceMs = isDirect ? Math.min(baseDebounceMs, directDebounceMs) : baseDebounceMs;
     const newest = fresh.at(-1);
-    if (debounceMs > 0 && config.conversations.get(conversationId)?.kind === 'group' && newest !== undefined && now - newest.createdAt < debounceMs) {
-      // Let a burst of messages settle; the tick's schedule() comes back for it.
-      return;
+    if (debounceMs > 0 && config.conversations.get(conversationId)?.kind === 'group' && newest !== undefined) {
+      const remaining = Math.min(debounceMs, debounceMs - (now - newest.createdAt));
+      if (remaining > 0) {
+        // Wake right when the quiet window ends rather than waiting for the next periodic tick.
+        if (!this.#abort.signal.aborted) {
+          const timer = setTimeout(() => {
+            this.#debounceTimers.delete(conversationId);
+            if (!this.#abort.signal.aborted) this.#runner.request(conversationId);
+          }, remaining);
+          timer.unref?.();
+          this.#debounceTimers.set(conversationId, timer);
+        }
+        return;
+      }
     }
     const fromBots = fresh.filter((message) => message.senderIsBot);
     if (fromBots.length > 0 && await this.#loopBroken(conversationId, now)) {
@@ -1267,24 +1326,50 @@ export class Engine {
     if (isPaused(store) || brain.runOwnerTask === undefined) return;
     const now = this.#d.now();
     const fresh = store.unassignedOwnerRequests(chatId, config.owner.id);
-    let task = store.activeTask(chatId);
-    // A rule firing runs as a task of its own; the owner's new messages wait for the next one.
+    // Delegated owner tasks run in the background without blocking new owner questions.
+    const active = store.activeTasks(chatId);
+    const delegatedByCard = new Map<string, TaskRecord>();
+    const ready: TaskRecord[] = [];
+    for (const candidate of active) {
+      if (store.workerRuns(candidate.id).some((run) => run.status === 'running')) {
+        for (const run of this.#workerRuns.values()) {
+          if (run.taskId === candidate.id && run.cardMessageId !== null) delegatedByCard.set(run.cardMessageId, candidate);
+        }
+      } else {
+        ready.push(candidate);
+      }
+    }
+    // Quote-replying a running delegation's progress card attaches to that delegation; all other new messages proceed in parallel.
+    const remainingFresh: Message[] = [];
+    for (const message of fresh) {
+      const target = message.parentId === null ? undefined : delegatedByCard.get(message.parentId);
+      if (target !== undefined && store.ruleRunByTask(target.id) === null) {
+        store.assignMessages(target.id, [message.id]);
+      } else {
+        remainingFresh.push(message);
+      }
+    }
+    let task: TaskRecord | null = ready[0] ?? null;
     const ruleRun = task === null ? null : store.ruleRunByTask(task.id);
     const firing = ruleRun === null ? null : store.getRule(ruleRun.ruleId);
-    if (task !== null && store.workerRuns(task.id).some((run) => run.status === 'running')) {
-      // As with colleagues: new messages wait with the task and are seen with the worker's report.
-      if (ruleRun === null) store.assignMessages(task.id, fresh.map((message) => message.id));
-      return;
-    }
+    let followUpNeeded = false;
     if (task === null) {
-      if (fresh.length === 0) return;
+      if (remainingFresh.length === 0) return;
       task = store.createTask(this.#d.newId(), chatId, now);
-      store.audit('owner_task.created', task.id, { requests: fresh.length }, now);
+      store.audit('owner_task.created', task.id, { requests: remainingFresh.length }, now);
       // A quote-reply to Jarvis's answer carries on the work that answer came from.
-      const quoted = fresh.flatMap((message) => (message.parentId === null ? [] : [store.getSetting(`${ownerWorkAnswerKey}${message.parentId}`)])).find((chain) => chain !== null && chain !== '');
+      const quoted = remainingFresh.flatMap((message) => (message.parentId === null ? [] : [store.getSetting(`${ownerWorkAnswerKey}${message.parentId}`)])).find((chain) => chain !== null && chain !== '');
       if (quoted !== undefined && quoted !== null) store.setSetting(`${ownerWorkTaskKey}${task.id}`, quoted);
+      const first = remainingFresh[0];
+      if (first !== undefined) await this.#ack(task.id, first.id, true);
+      store.assignMessages(task.id, remainingFresh.map((message) => message.id));
+    } else if (ruleRun === null && store.workerRuns(task.id).length === 0 && task.ownerNotes.length === 0) {
+      store.assignMessages(task.id, remainingFresh.map((message) => message.id));
+      followUpNeeded = ready.length > 1;
+    } else {
+      // Existing ready task is a rule firing, a returning worker, or a reply revision: keep new messages separate.
+      followUpNeeded = remainingFresh.length > 0 || ready.length > 1;
     }
-    if (ruleRun === null) store.assignMessages(task.id, fresh.map((message) => message.id));
     store.updateTask(task.id, { state: 'working' }, now);
     const requests = store.taskMessages(task.id);
     const recent = store.recentMessages(chatId, now - config.historyWindowMs, 200);
@@ -1309,14 +1394,27 @@ export class Engine {
         requests: context.requests,
         conversations: [...config.conversations.entries()].map(([id, conversation]) => {
           const until = this.#handedOff(id) ? store.handoffUntil(id) : null;
-          return { name: conversation.name, kind: conversation.kind, ...(until === null ? {} : { handedOffUntil: formatLocalTime(until, this.#timeZone) }) };
+          return {
+            name: conversation.name,
+            kind: conversation.kind,
+            platform: conversation.platform ?? 'lark',
+            ...(until === null ? {} : { handedOffUntil: formatLocalTime(until, this.#timeZone) }),
+          };
         }),
         workerReports: runs.flatMap(workerReportOf),
+        ...(task.ownerNotes.length === 0 ? {} : { ownerNotes: task.ownerNotes }),
         ...this.#filesOf(task.id),
         workers: (this.#d.workers ?? []).map((worker) => ({ name: worker.name, description: worker.description })),
         repos: [...config.repos],
         canDelegate: runs.length < config.maxDelegations && (this.#d.workers ?? []).length > 0,
         recentWork: this.#ownerWork().slice(0, 5).map((work) => ({ id: work.id, brief: work.brief, worker: work.worker, at: formatLocalTime(work.at, this.#timeZone) })),
+        ...(this.#workerRuns.size === 0 ? {} : {
+          runningWork: [...this.#workerRuns.values()].map((run) => ({
+            worker: run.workerName,
+            brief: [...run.brief].slice(0, 200).join(''),
+            startedAt: formatLocalTime(run.startedAt, this.#timeZone),
+          })),
+        }),
         now: localNow(now, this.#timeZone),
         timeZone: this.#timeZone,
         followUps: store.openFollowUps().map((followUp) => ({ id: followUp.id, what: followUp.what ?? '', due: formatLocalTime(followUp.dueAt, this.#timeZone) })),
@@ -1330,7 +1428,7 @@ export class Engine {
         topics: store.topics().map((topic) => ({
           id: topic.id,
           name: topic.name,
-          where: topic.conversations.flatMap((chat) => config.conversations.get(chat)?.name ?? []),
+          where: topic.conversations.flatMap((chat) => (config.conversations.has(chat) ? [this.#label(chat)] : [])),
           facts: store.topicFacts(topic.id).map((fact) => fact.text),
         })),
         rules: store.rules().map((rule) => ({
@@ -1360,6 +1458,7 @@ export class Engine {
       this.#d.log.error('brain.failed', { taskId: task.id, error: String(error) });
       store.updateTask(task.id, { state: 'failed', outcome: 'brain_failed' }, this.#d.now());
       store.audit('brain.failed', task.id, {}, this.#d.now());
+      await this.#unack(task.id);
       const failure = brainFailure(error);
       await this.#notify('Jarvis 处理失败 · 你的请求', [
         { label: '请求', text: preview(requests) },
@@ -1371,6 +1470,148 @@ export class Engine {
     if (ruleRun !== null) await this.#ruleDecided(task, ruleRun.id, decision);
     else await this.#applyOwnerDecision(task, requests, decision);
     this.#startRuleRuns();
+    if (followUpNeeded && !isPaused(store)) this.#runner.request(chatId);
+  }
+
+  /** Executes one composable owner action sequentially in the kernel (R1) and returns its status line and outcome. */
+  async #executeOwnerAction(task: TaskRecord, requests: readonly Message[], action: OwnerAction): Promise<{ text: string; outcome: string }> {
+    const { store, config } = this.#d;
+    switch (action.kind) {
+      case 'add_follow_up': {
+        const what = action.what.trim();
+        const due = parseDueAt(action.dueAt, this.#d.now());
+        const reason = what.length === 0 || [...what].length > 500 ? '待办内容为空或太长' : due.ok ? null : due.reason;
+        if (reason !== null || !due.ok) {
+          return { text: `没有记下提醒：${reason ?? '时间不对'}。`, outcome: 'follow_up_refused' };
+        }
+        store.insertFollowUp({ id: this.#d.newId(), taskId: task.id, what, dueAt: due.dueAt, nonce: this.#d.newId(), createdAt: this.#d.now() });
+        store.audit('follow_up.created', task.id, { dueAt: due.dueAt }, this.#d.now());
+        // The confirmation states the stored time, not the brain's reading of it.
+        return { text: `已记下，${formatLocalTime(due.dueAt, this.#timeZone)} 提醒你：${what}`, outcome: 'follow_up_added' };
+      }
+      case 'cancel_follow_up': {
+        const followUp = store.getFollowUp(action.followUpId);
+        if (followUp === null || !store.resolveFollowUp(followUp.id, 'cancelled', this.#d.now())) {
+          return { text: '没有找到这条待办，可能已经完成或取消了。', outcome: 'follow_up_missing' };
+        }
+        store.audit('follow_up.cancelled', task.id, {}, this.#d.now());
+        if (followUp.cardMessageId !== null) await this.#closeFollowUpCard(followUp, '已在私聊里取消');
+        return { text: `已取消提醒：${followUp.what ?? ''}`, outcome: 'follow_up_cancelled' };
+      }
+      case 'close_ticket': {
+        const target = store.getTicket(action.ticketId);
+        if (target === null || target.state === 'stopped') {
+          return { text: '没有找到这张工单。', outcome: 'ticket_missing' };
+        }
+        const state = action.how === 'stop' ? 'stopped' : 'ended';
+        store.updateTicket(target.id, { state }, this.#d.now());
+        store.audit(state === 'stopped' ? 'ticket.stopped' : 'ticket.ended', task.id, { ticket: target.id, reason: 'owner' }, this.#d.now());
+        return {
+          text: state === 'stopped'
+            ? `已停止工单「${target.title}」，之后不再接收它的消息。`
+            : `已结束工单「${target.title}」。`,
+          outcome: 'ticket_closed',
+        };
+      }
+      case 'rename_topic': {
+        const topic = store.getTopic(action.topicId);
+        const name = action.name.trim();
+        const clash = store.topicByName(name);
+        if (topic === null || name.length === 0 || (clash !== null && clash.id !== topic.id)) {
+          return { text: '没有找到这个主题，或新名字已被别的主题用了。', outcome: 'topic_rename_failed' };
+        }
+        store.upsertTopic({ ...topic, name }, this.#d.now());
+        store.audit('topic.renamed', task.id, { topic: topic.id }, this.#d.now());
+        return { text: `已把主题「${topic.name}」改名为「${name}」。`, outcome: 'topic_renamed' };
+      }
+      case 'handoff_conversation':
+      case 'resume_conversation': {
+        // Only less work for Jarvis, never more: applied on the owner's word, no card.
+        const entries = this.#watchedEntries();
+        const now = this.#d.now();
+        // Every conversation named in one message is handled in one go; the ones not found are named back.
+        const targets = new Map<string, string>();
+        const problems: string[] = [];
+        for (const query of action.conversations) {
+          const found = findConversation(entries, query, action.platform);
+          if (found.ok) targets.set(found.entry.id, this.#label(found.entry.id));
+          else problems.push(found.reason);
+        }
+        const quoted = (names: Iterable<string>) => [...names].map((name) => `「${name}」`).join('');
+        if (action.kind === 'resume_conversation') {
+          const back = new Map<string, string>();
+          for (const [id, name] of targets) {
+            if (this.#handedOff(id)) back.set(id, name);
+            else problems.push(`「${name}」没有在托管，Jarvis 一直在处理`);
+          }
+          for (const id of back.keys()) {
+            store.clearHandoff(id);
+            store.audit('conversation.resumed', task.id, { conversationId: id, via: 'owner' }, now);
+          }
+          const rest = problems.length === 0 ? '' : `\n没有接回：${problems.join('；')}。`;
+          return {
+            text: back.size === 0
+              ? `没有接回：${problems.join('；')}。`
+              : `已接回${quoted(back.values())}：之后找你的新消息由 Jarvis 处理，托管期间的消息只作为上下文。${rest}`,
+            outcome: back.size === 0 ? 'resume_unknown' : 'conversation_resumed',
+          };
+        }
+        const hours = action.hours ?? (config.handoffDefaultMs ?? 6 * 3_600_000) / 3_600_000;
+        if (!(hours > 0 && hours <= maxHandoffHours) || targets.size === 0) {
+          return {
+            text: `没有托管：${targets.size === 0 ? problems.join('；') : `时长要在 0 到 ${maxHandoffHours} 小时之间`}。`,
+            outcome: 'handoff_refused',
+          };
+        }
+        const until = now + Math.round(hours * 3_600_000);
+        for (const id of targets.keys()) this.#handOff(id, until, now);
+        const rest = problems.length === 0 ? '' : `\n没有托管：${problems.join('；')}。`;
+        return {
+          text: `已托管${quoted(targets.values())}到 ${formatLocalTime(until, this.#timeZone)}：这段时间 Jarvis 只存消息、不处理，有人 @ 你会提醒你；那里待处理的回复草稿已作废。要提前接回就说「${[...targets.values()].join('、')} 你接回来吧」。${rest}`,
+          outcome: 'conversation_handed_off',
+        };
+      }
+      case 'edit_playbook': {
+        const learned = this.#d.learnedPlaybook;
+        if (learned === undefined) {
+          return { text: '没有更新手册：这里没有可写的学习手册（需要从配置文件启动）。你可以直接编辑 playbook.md。', outcome: 'playbook_unavailable' };
+        }
+        let notes: PlaybookNote[];
+        try {
+          notes = learned.notes();
+        } catch (error) {
+          this.#d.log.warn('playbook.learned_unreadable', { error: String(error instanceof Error ? error.message : error) });
+          return { text: '没有更新手册：读不了学习手册文件。', outcome: 'playbook_failed' };
+        }
+        const checked = checkPlaybookEdits(action.edits, notes);
+        const refused = checked.refused.length === 0 ? '' : `\n没有采用：${checked.refused.join('；')}`;
+        if (checked.edits.length === 0) {
+          return { text: `没有更新手册：${checked.refused.join('；') || '没有要改的内容'}。`, outcome: 'playbook_refused' };
+        }
+        // R2: only the owner's own words go in directly; a worker report or an image in the round is data.
+        const ownWords = store.workerRuns(task.id).length === 0 && requests.every((message) => (message.images ?? []).length === 0);
+        if (!ownWords) {
+          const queued = await this.#proposePlaybook(task.id, checked.edits, '你在私聊里交代的整理（含助手报告或图片）');
+          return {
+            text: queued > 0
+              ? `整理出 ${queued} 条手册条目，放在「手册提议」卡片上，请确认后采纳。${refused}`
+              : `没有新的手册条目要提议。${refused}`,
+            outcome: 'playbook_proposed',
+          };
+        }
+        try {
+          const after = await learned.apply(checked.edits);
+          store.audit('playbook.edited', task.id, { count: checked.edits.length, via: 'owner_chat' }, this.#d.now());
+          const before = new Set(notes.map((note) => note.id));
+          const lines = checked.edits.map((edit) => edit.id === null ? '' : describePlaybookEdit(edit, notes)).filter((line) => line !== '');
+          for (const note of after) if (!before.has(note.id)) lines.push(`新增 [${note.id}]：${note.text}`);
+          return { text: `已记入手册：\n${lines.join('\n')}\n（要撤销就说「删掉手册 n…」）${refused}`, outcome: 'playbook_edited' };
+        } catch (error) {
+          this.#d.log.error('playbook.write_failed', { error: String(error instanceof Error ? error.message : error) });
+          return { text: '没有更新手册：写入学习手册文件失败。', outcome: 'playbook_failed' };
+        }
+      }
+    }
   }
 
   async #applyOwnerDecision(task: TaskRecord, requests: readonly Message[], decision: OwnerDecision): Promise<void> {
@@ -1379,12 +1620,21 @@ export class Engine {
     switch (decision.kind) {
       case 'ignore':
         store.updateTask(task.id, { state: 'done', outcome: 'owner_ignored' }, this.#d.now());
+        await this.#unack(task.id);
         return;
-      case 'respond':
-        await this.#answerOwner(task, requests, decision.text, 'owner_answered');
+      case 'respond': {
+        const actionLines: string[] = [];
+        for (const action of decision.actions ?? []) {
+          const result = await this.#executeOwnerAction(task, requests, action);
+          actionLines.push(result.text);
+        }
+        const parts = [...actionLines, decision.text.trim()].filter((part) => part.length > 0);
+        const finalText = actionLines.length === 0 ? decision.text : (parts.join('\n') || '好的。');
+        await this.#answerOwner(task, requests, finalText, 'owner_answered');
         // Files for the owner go to the owner alone: no approval needed (DESIGN-FILES.md 4.6).
         await this.#sendOwnerFiles(this.#attachmentsOf(task.id, decision.attachments).files.filter((file) => file.verdict !== 'secret'), `of-${task.id}`);
         return;
+      }
       case 'renew_login': {
         const text = this.#d.channel.userLogin === undefined
           ? '这里不能重新授权飞书，请在终端运行 lark-cli auth login。'
@@ -1399,45 +1649,15 @@ export class Engine {
       case 'propose_message':
         await this.#proposeForOwner(task, requests, decision);
         return;
-      case 'add_follow_up': {
-        const what = decision.what.trim();
-        const due = parseDueAt(decision.dueAt, this.#d.now());
-        const reason = what.length === 0 || [...what].length > 500 ? '待办内容为空或太长' : due.ok ? null : due.reason;
-        if (reason !== null || !due.ok) {
-          await this.#answerOwner(task, requests, `没有记下提醒：${reason ?? '时间不对'}。`, 'follow_up_refused');
-          return;
-        }
-        store.insertFollowUp({ id: this.#d.newId(), taskId: task.id, what, dueAt: due.dueAt, nonce: this.#d.newId(), createdAt: this.#d.now() });
-        store.audit('follow_up.created', task.id, { dueAt: due.dueAt }, this.#d.now());
-        // The confirmation states the stored time, not the brain's reading of it.
-        await this.#answerOwner(task, requests, `已记下，${formatLocalTime(due.dueAt, this.#timeZone)} 提醒你：${what}`, 'follow_up_added');
-        return;
-      }
-      case 'close_ticket': {
-        const target = store.getTicket(decision.ticketId);
-        if (target === null || target.state === 'stopped') {
-          await this.#answerOwner(task, requests, '没有找到这张工单。', 'ticket_missing');
-          return;
-        }
-        const state = decision.how === 'stop' ? 'stopped' : 'ended';
-        store.updateTicket(target.id, { state }, this.#d.now());
-        store.audit(state === 'stopped' ? 'ticket.stopped' : 'ticket.ended', task.id, { ticket: target.id, reason: 'owner' }, this.#d.now());
-        await this.#answerOwner(task, requests, state === 'stopped'
-          ? `已停止工单「${target.title}」，之后不再接收它的消息。`
-          : `已结束工单「${target.title}」。`, 'ticket_closed');
-        return;
-      }
-      case 'rename_topic': {
-        const topic = store.getTopic(decision.topicId);
-        const name = decision.name.trim();
-        const clash = store.topicByName(name);
-        if (topic === null || name.length === 0 || (clash !== null && clash.id !== topic.id)) {
-          await this.#answerOwner(task, requests, '没有找到这个主题，或新名字已被别的主题用了。', 'topic_rename_failed');
-          return;
-        }
-        store.upsertTopic({ ...topic, name }, this.#d.now());
-        store.audit('topic.renamed', task.id, { topic: topic.id }, this.#d.now());
-        await this.#answerOwner(task, requests, `已把主题「${topic.name}」改名为「${name}」。`, 'topic_renamed');
+      case 'add_follow_up':
+      case 'cancel_follow_up':
+      case 'close_ticket':
+      case 'rename_topic':
+      case 'handoff_conversation':
+      case 'resume_conversation':
+      case 'edit_playbook': {
+        const result = await this.#executeOwnerAction(task, requests, decision);
+        await this.#answerOwner(task, requests, result.text, result.outcome);
         return;
       }
       case 'attach_thread': {
@@ -1446,39 +1666,28 @@ export class Engine {
           await this.#answerOwner(task, requests, '没有找到这张工单。', 'ticket_missing');
           return;
         }
-        const entries = [...config.conversations.entries()].map(([id, conversation]) => ({ id, name: conversation.name, kind: conversation.kind }));
-        const found = findConversation(entries, decision.conversation);
+        const found = findConversation(this.#watchedEntries(), decision.conversation, decision.platform);
         if (!found.ok) {
           await this.#answerOwner(task, requests, `没有挂上：${found.reason}。`, 'ticket_attach_failed');
           return;
         }
         let key = this.#threadKeyOf({ conversationId: found.entry.id, threadId: null, senderId: '' }, 'p2p');
-        let where = found.entry.name;
+        const entryLabel = this.#label(found.entry.id);
+        let where = entryLabel;
         if (found.entry.kind === 'group') {
           const wanted = decision.person?.trim().toLocaleLowerCase() ?? '';
           const person = store.sendersIn(found.entry.id).find((sender) => sender.name.toLocaleLowerCase() === wanted);
           if (person === undefined) {
-            await this.#answerOwner(task, requests, `没有挂上：群聊要指明是群里的谁（例如「${found.entry.name} 里的某人」）。`, 'ticket_attach_failed');
+            await this.#answerOwner(task, requests, `没有挂上：群聊要指明是群里的谁（例如「${entryLabel} 里的某人」）。`, 'ticket_attach_failed');
             return;
           }
           key = this.#threadKeyOf({ conversationId: found.entry.id, threadId: null, senderId: person.id }, 'group');
-          where = `${found.entry.name} 里的 ${person.name}`;
+          where = `${entryLabel} 里的 ${person.name}`;
         }
         store.subscribe(target.id, key, this.#d.now());
         if (target.state !== 'open') store.updateTicket(target.id, { state: 'open' }, this.#d.now());
         store.audit('ticket.attached', task.id, { ticket: target.id }, this.#d.now());
         await this.#answerOwner(task, requests, `已把「${where}」挂到工单「${target.title}」，之后那里的消息会归到这张工单。`, 'ticket_attached');
-        return;
-      }
-      case 'cancel_follow_up': {
-        const followUp = store.getFollowUp(decision.followUpId);
-        if (followUp === null || !store.resolveFollowUp(followUp.id, 'cancelled', this.#d.now())) {
-          await this.#answerOwner(task, requests, '没有找到这条待办，可能已经完成或取消了。', 'follow_up_missing');
-          return;
-        }
-        store.audit('follow_up.cancelled', task.id, {}, this.#d.now());
-        if (followUp.cardMessageId !== null) await this.#closeFollowUpCard(followUp, '已在私聊里取消');
-        await this.#answerOwner(task, requests, `已取消提醒：${followUp.what ?? ''}`, 'follow_up_cancelled');
         return;
       }
       case 'add_rule': {
@@ -1538,7 +1747,18 @@ export class Engine {
       }
       case 'watch_group': {
         const editor = this.#d.configEditor;
-        const query = [...decision.query.trim()].slice(0, 64).join('');
+        const parsed = parseConversationQuery(decision.query);
+        if (decision.platform !== undefined && parsed.platform !== undefined && decision.platform !== parsed.platform) {
+          await this.#answerOwner(
+            task,
+            requests,
+            `没有搜索：渠道冲突，「${decision.query.trim()}」指明的是 ${platformLabel(parsed.platform)}，但参数限定为${platformLabel(decision.platform)}。`,
+            'watch_refused',
+          );
+          return;
+        }
+        const platform = decision.platform ?? parsed.platform;
+        const query = [...(parsed.platform !== undefined ? parsed.name : decision.query.trim())].slice(0, 64).join('');
         if (editor === undefined || this.#d.channel.searchGroups === undefined) {
           await this.#answerOwner(task, requests, '这里没法直接改监听范围：请在配置文件的 conversations 里加上这个群的 ID（保存后自动生效）。', 'watch_unavailable');
           return;
@@ -1549,16 +1769,36 @@ export class Engine {
         }
         let found: { id: string; name: string; platform?: ChatPlatform }[];
         try {
-          found = await this.#d.channel.searchGroups({ query, signal: this.#abort.signal });
+          found = await this.#d.channel.searchGroups({ query, ...(platform === undefined ? {} : { platform }), signal: this.#abort.signal });
         } catch (error) {
           this.#d.log.warn('watch.search_failed', { error: String(error) });
-          await this.#answerOwner(task, requests, '搜索群聊失败，请稍后再试，或直接在配置文件里加上群 ID。', 'watch_search_failed');
+          const unavailable = platform !== undefined && error instanceof Error && error.message.includes('is not set up');
+          await this.#answerOwner(
+            task,
+            requests,
+            unavailable
+              ? `当前未启用 ${platformLabel(platform)}，无法搜索该渠道的群聊。`
+              : '搜索群聊失败，请稍后再试，或直接在配置文件里加上群 ID。',
+            'watch_search_failed',
+          );
           return;
         }
-        const candidates = found.filter((candidate) => !config.conversations.has(candidate.id)).slice(0, 4);
+        const candidates = pickWatchCandidates(
+          found.filter((candidate) => !config.conversations.has(candidate.id)),
+          query,
+          4,
+        );
         if (candidates.length === 0) {
           const already = found.find((candidate) => config.conversations.has(candidate.id));
-          await this.#answerOwner(task, requests, already === undefined ? `没有找到名字里有「${query}」、你能看到的群。` : `「${already.name}」已在监听。`, 'watch_none');
+          const scope = platform === undefined ? '' : `${platformLabel(platform)}里`;
+          await this.#answerOwner(
+            task,
+            requests,
+            already === undefined
+              ? `没有找到${scope}名字里有「${query}」、你能看到的群。`
+              : `「${formatConversationName(already.name, already.platform)}」已在监听。`,
+            'watch_none',
+          );
           return;
         }
         const nonce = this.#d.newId();
@@ -1566,12 +1806,12 @@ export class Engine {
           title: '开始监听群聊？',
           tone: 'warning',
           sections: [
-            { label: '找到的群', text: candidates.map((candidate, index) => `${index + 1}. ${candidate.platform === 'slack' ? 'Slack · ' : ''}${candidate.name}（${candidate.id}）`).join('\n') },
+            { label: '找到的群', text: candidates.map((candidate, index) => `${index + 1}. [${platformLabel(candidate.platform)}] ${candidate.name}（${candidate.id}）`).join('\n') },
             { text: '开始后，Jarvis 会读取这个群里找你的消息（@ 你、提到你、回复你等），按当前模式处理（ask 模式下回复都要你审批），并写入你的配置文件。' },
           ],
           buttons: [
             ...candidates.map((candidate, index) => ({
-              label: `监听「${[...candidate.name].slice(0, 12).join('')}」`,
+              label: `监听「${platformLabel(candidate.platform)}·${[...candidate.name].slice(0, 12).join('')}」`,
               style: index === 0 ? 'primary' as const : 'default' as const,
               value: { verb: 'approve', nonce, option: String(index) },
             })),
@@ -1592,19 +1832,19 @@ export class Engine {
           await this.#answerOwner(task, requests, '这里没法直接改监听范围：请在配置文件的 conversations 里删掉这个会话（保存后自动生效）。', 'watch_unavailable');
           return;
         }
-        const entries = [...config.conversations.entries()].map(([id, conversation]) => ({ id, name: conversation.name, kind: conversation.kind }));
-        const found = findConversation(entries, decision.conversation);
+        const found = findConversation(this.#watchedEntries(), decision.conversation, decision.platform);
         if (!found.ok) {
           await this.#answerOwner(task, requests, `没有停止：${found.reason}。`, 'unwatch_unknown');
           return;
         }
         const nonce = this.#d.newId();
-        const target = { id: found.entry.id, name: found.entry.name };
+        const target = { id: found.entry.id, name: found.entry.name, platform: found.entry.platform ?? 'lark' };
+        const targetLabel = formatConversationName(target.name, target.platform);
         const card: OwnerCard = {
           title: '停止监听？',
           tone: 'warning',
           sections: [
-            { label: '会话', text: `${target.name}（${target.id}）` },
+            { label: '会话', text: `${targetLabel}（${target.id}）` },
             { text: '停止后 Jarvis 不再读取这里的消息；已有的工单和记录不受影响。会从你的配置文件里移除。' },
           ],
           buttons: [
@@ -1616,90 +1856,7 @@ export class Engine {
           await this.#answerOwner(task, requests, '确认卡片没有发出去，请稍后再试。', 'watch_card_failed');
           return;
         }
-        await this.#answerOwner(task, requests, `已发确认卡片：停止监听「${target.name}」。`, 'unwatch_proposed');
-        return;
-      }
-      case 'handoff_conversation':
-      case 'resume_conversation': {
-        // Only less work for Jarvis, never more: applied on the owner's word, no card.
-        const entries = [...config.conversations.entries()].map(([id, conversation]) => ({ id, name: conversation.name, kind: conversation.kind }));
-        const now = this.#d.now();
-        // Every conversation named in one message is handled in one go; the ones not found are named back.
-        const targets = new Map<string, string>();
-        const problems: string[] = [];
-        for (const query of decision.conversations) {
-          const found = findConversation(entries, query);
-          if (found.ok) targets.set(found.entry.id, found.entry.name);
-          else problems.push(found.reason);
-        }
-        const quoted = (names: Iterable<string>) => [...names].map((name) => `「${name}」`).join('');
-        if (decision.kind === 'resume_conversation') {
-          const back = new Map<string, string>();
-          for (const [id, name] of targets) {
-            if (this.#handedOff(id)) back.set(id, name);
-            else problems.push(`「${name}」没有在托管，Jarvis 一直在处理`);
-          }
-          for (const id of back.keys()) {
-            store.clearHandoff(id);
-            store.audit('conversation.resumed', task.id, { conversationId: id, via: 'owner' }, now);
-          }
-          const rest = problems.length === 0 ? '' : `\n没有接回：${problems.join('；')}。`;
-          await this.#answerOwner(task, requests, back.size === 0
-            ? `没有接回：${problems.join('；')}。`
-            : `已接回${quoted(back.values())}：之后找你的新消息由 Jarvis 处理，托管期间的消息只作为上下文。${rest}`, back.size === 0 ? 'resume_unknown' : 'conversation_resumed');
-          return;
-        }
-        const hours = decision.hours ?? (config.handoffDefaultMs ?? 6 * 3_600_000) / 3_600_000;
-        if (!(hours > 0 && hours <= maxHandoffHours) || targets.size === 0) {
-          await this.#answerOwner(task, requests, `没有托管：${targets.size === 0 ? problems.join('；') : `时长要在 0 到 ${maxHandoffHours} 小时之间`}。`, 'handoff_refused');
-          return;
-        }
-        const until = now + Math.round(hours * 3_600_000);
-        for (const id of targets.keys()) this.#handOff(id, until, now);
-        const rest = problems.length === 0 ? '' : `\n没有托管：${problems.join('；')}。`;
-        await this.#answerOwner(task, requests, `已托管${quoted(targets.values())}到 ${formatLocalTime(until, this.#timeZone)}：这段时间 Jarvis 只存消息、不处理，有人 @ 你会提醒你；那里待处理的回复草稿已作废。要提前接回就说「${[...targets.values()].join('、')} 你接回来吧」。${rest}`, 'conversation_handed_off');
-        return;
-      }
-      case 'edit_playbook': {
-        const learned = this.#d.learnedPlaybook;
-        if (learned === undefined) {
-          await this.#answerOwner(task, requests, '没有更新手册：这里没有可写的学习手册（需要从配置文件启动）。你可以直接编辑 playbook.md。', 'playbook_unavailable');
-          return;
-        }
-        let notes: PlaybookNote[];
-        try {
-          notes = learned.notes();
-        } catch (error) {
-          this.#d.log.warn('playbook.learned_unreadable', { error: String(error instanceof Error ? error.message : error) });
-          await this.#answerOwner(task, requests, '没有更新手册：读不了学习手册文件。', 'playbook_failed');
-          return;
-        }
-        const checked = checkPlaybookEdits(decision.edits, notes);
-        const refused = checked.refused.length === 0 ? '' : `\n没有采用：${checked.refused.join('；')}`;
-        if (checked.edits.length === 0) {
-          await this.#answerOwner(task, requests, `没有更新手册：${checked.refused.join('；') || '没有要改的内容'}。`, 'playbook_refused');
-          return;
-        }
-        // R2: only the owner's own words go in directly; a worker report or an image in the round is data.
-        const ownWords = store.workerRuns(task.id).length === 0 && requests.every((message) => (message.images ?? []).length === 0);
-        if (!ownWords) {
-          const queued = await this.#proposePlaybook(task.id, checked.edits, '你在私聊里交代的整理（含助手报告或图片）');
-          await this.#answerOwner(task, requests, queued > 0
-            ? `整理出 ${queued} 条手册条目，放在「手册提议」卡片上，请确认后采纳。${refused}`
-            : `没有新的手册条目要提议。${refused}`, 'playbook_proposed');
-          return;
-        }
-        try {
-          const after = await learned.apply(checked.edits);
-          store.audit('playbook.edited', task.id, { count: checked.edits.length, via: 'owner_chat' }, this.#d.now());
-          const before = new Set(notes.map((note) => note.id));
-          const lines = checked.edits.map((edit) => edit.id === null ? '' : describePlaybookEdit(edit, notes)).filter((line) => line !== '');
-          for (const note of after) if (!before.has(note.id)) lines.push(`新增 [${note.id}]：${note.text}`);
-          await this.#answerOwner(task, requests, `已记入手册：\n${lines.join('\n')}\n（要撤销就说「删掉手册 n…」）${refused}`, 'playbook_edited');
-        } catch (error) {
-          this.#d.log.error('playbook.write_failed', { error: String(error instanceof Error ? error.message : error) });
-          await this.#answerOwner(task, requests, '没有更新手册：写入学习手册文件失败。', 'playbook_failed');
-        }
+        await this.#answerOwner(task, requests, `已发确认卡片：停止监听「${targetLabel}」。`, 'unwatch_proposed');
         return;
       }
       case 'delete_rule': {
@@ -1746,11 +1903,11 @@ export class Engine {
           if (chosen === undefined) throw new Error('没有这个选项');
           await editor.addConversation({ id: chosen.id, kind: 'group', name: chosen.name, ...(chosen.platform === 'slack' ? { platform: 'slack' as const } : {}) });
           store.audit('conversation.watched', null, { conversation: chosen.id }, now);
-          footnote = `已加入监听：${chosen.name}，几秒内生效`;
+          footnote = `已加入监听：${formatConversationName(chosen.name, chosen.platform)}，几秒内生效`;
         } else {
           await editor.removeConversation(saved.target.id);
           store.audit('conversation.unwatched', null, { conversation: saved.target.id }, now);
-          footnote = `已停止监听：${saved.target.name}，几秒内生效`;
+          footnote = `已停止监听：${formatConversationName(saved.target.name, saved.target.platform)}，几秒内生效`;
         }
         tone = 'success';
       } catch (error) {
@@ -2102,8 +2259,8 @@ export class Engine {
     const parsed = parseThreadKey(key);
     if (parsed === null) return null;
     const chat = parsed.conversationId;
-    const name = this.#d.config.conversations.get(chat)?.name;
-    if (name === undefined) return null;
+    if (!this.#d.config.conversations.has(chat)) return null;
+    const name = this.#label(chat);
     if (parsed.threadId !== null) return `${name} · 话题`;
     if (parsed.personId !== null) return `${name} · ${this.#d.store.senderNameIn(chat, parsed.personId) ?? '某人'}`;
     return name;
@@ -2235,9 +2392,11 @@ export class Engine {
       if (chain !== null && chain !== '') store.setSetting(`${ownerWorkAnswerKey}${sent.messageId}`, chain);
       store.updateTask(task.id, { state: 'done', outcome }, this.#d.now());
       store.audit('owner_task.answered', task.id, {}, this.#d.now());
+      await this.#unack(task.id);
     } catch (error) {
       this.#d.log.error('owner_reply.failed', { taskId: task.id, error: String(error) });
       store.updateTask(task.id, { state: 'failed', outcome: 'owner_reply_failed' }, this.#d.now());
+      await this.#unack(task.id);
       store.audit('owner_task.reply_failed', task.id, {}, this.#d.now());
     }
   }
@@ -2249,8 +2408,7 @@ export class Engine {
    */
   async #proposeForOwner(task: TaskRecord, requests: readonly Message[], decision: Extract<OwnerDecision, { kind: 'propose_message' }>): Promise<void> {
     const { store, config } = this.#d;
-    const entries = [...config.conversations.entries()].map(([id, conversation]) => ({ id, name: conversation.name, kind: conversation.kind }));
-    const found = findConversation(entries, decision.conversation);
+    const found = findConversation(this.#watchedEntries(), decision.conversation, decision.platform);
     if (!found.ok) {
       await this.#answerOwner(task, requests, `没有起草：${found.reason}。`, 'owner_propose_unknown');
       return;
@@ -2283,6 +2441,7 @@ export class Engine {
     const hash = this.#replyHashOf(task, payload);
     await this.#requestApproval(task, 'reply', hash, payload, this.#labelFor(task, requests, target.id), false);
     store.updateTask(task.id, { state: 'done', outcome: 'owner_proposed' }, this.#d.now());
+    await this.#unack(task.id);
   }
 
   async #think(taskId: string): Promise<void> {
@@ -2412,6 +2571,7 @@ export class Engine {
       this.#d.log.error('brain.failed', { taskId: task.id, error: String(error) });
       store.updateTask(task.id, { state: 'failed', outcome: 'brain_failed' }, this.#d.now());
       store.audit('brain.failed', task.id, {}, this.#d.now());
+      await this.#unack(task.id);
       // What a worker already found is not lost with the round: the owner can answer from it.
       const reports = runs.filter((run) => run.status === 'succeeded' && run.report !== null).slice(-1).map((run) => {
         const chars = [...(run.report ?? '').trim()];
@@ -2514,10 +2674,7 @@ export class Engine {
           ], 'warning');
           return;
         }
-        const entries = [...config.conversations.entries()]
-          .filter(([id]) => id !== task.conversationId)
-          .map(([id, watched]) => ({ id, name: watched.name, kind: watched.kind }));
-        const found = findConversation(entries, decision.conversation);
+        const found = findConversation(this.#watchedEntries(task.conversationId), decision.conversation, decision.platform);
         if (!found.ok) {
           // The brain never sees the other conversation names: they are not this colleague's business.
           const wanted = [...decision.conversation.trim()].slice(0, 40).join('');
@@ -2533,7 +2690,7 @@ export class Engine {
         store.updateTask(task.id, { clarifyRounds: task.clarifyRounds + 1 }, now);
         const payload: ReadPayload = {
           conversationId: found.entry.id,
-          conversationName: found.entry.name,
+          conversationName: this.#label(found.entry.id),
           reason: [...decision.reason.trim()].slice(0, 300).join(''),
           summary: decision.summary,
         };
@@ -2749,13 +2906,30 @@ export class Engine {
     store.insertWorkerRun({ id: runId, taskId: task.id, worker: worker.name, repo, brief: decision.brief, createdAt: now });
     store.updateTask(task.id, { state: 'working', outcome: 'delegated' }, now);
     store.audit('worker.started', task.id, { worker: worker.name, mode: decision.mode, repo, brief: decision.brief, ...(session === null ? {} : { session: session.source }) }, now);
-    await this.#notify(`已委派 ${workerTitle(worker.name)}${decision.mode === 'fix' ? ' 修复' : decision.mode === 'act' ? ' 执行' : ' 排查'} · ${conversation.name}`, [
-      { label: `${label.requester} 的请求`, text: label.requestPreview },
-      { label: '委派说明', text: decision.brief },
-      ...(repo === null ? [] : [{ label: '代码', text: repo }]),
-      // Which of the owner's sessions it carries on: for the owner's eyes only (this card goes to the bot chat).
-      ...(session === null ? [] : [{ label: '接着的会话', text: sessionLabel(session) }]),
-    ], 'neutral');
+    const initialMessageIds = new Set(store.taskMessages(task.id).map((message) => message.id));
+    const cancelNonce = this.#d.newId();
+    const progressCard: OwnerCard = {
+      title: `已委派 ${workerTitle(worker.name)}${decision.mode === 'fix' ? ' 修复' : decision.mode === 'act' ? ' 执行' : ' 排查'} · ${conversation.name}`,
+      tone: 'neutral',
+      sections: [
+        { label: `${label.requester} 的请求`, text: label.requestPreview },
+        { label: '委派说明', text: decision.brief },
+        ...(repo === null ? [] : [{ label: '代码', text: repo }]),
+        // Which of the owner's sessions it carries on: for the owner's eyes only (this card goes to the bot chat).
+        ...(session === null ? [] : [{ label: '接着的会话', text: sessionLabel(session) }]),
+      ],
+      buttons: [
+        { label: '中止本次委派', style: 'danger', value: { verb: 'cancel_worker', nonce: cancelNonce } },
+      ],
+      footnote: '执行中… 只有你本人点击中止有效。',
+    };
+    let progressCardId: string | null = null;
+    try {
+      const sent = await this.#d.channel.sendOwnerCard({ card: progressCard, idempotencyKey: `worker-start-${runId}`, signal: this.#abort.signal });
+      progressCardId = sent.messageId;
+    } catch (error) {
+      this.#d.log.warn('notify.failed', { error: String(error) });
+    }
 
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, this.#abort.signal, AbortSignal.timeout(workerTimeoutMs(config, worker.name, decision.mode))]);
@@ -2763,7 +2937,28 @@ export class Engine {
     // Registered before the run starts: a run that fails before its first await must still be removed.
     let acted = false;
     let outcome = '';
-    const entry = { controller, done: Promise.resolve() };
+    let cancelledPath = false;
+    let cardState: { tone: OwnerCard['tone']; footnote: string } | null = null;
+    const formatElapsed = (ms: number): string => {
+      const sec = Math.max(0, Math.round(ms / 1_000));
+      if (sec < 60) return `${sec} 秒`;
+      const min = Math.floor(sec / 60);
+      const rem = sec % 60;
+      return rem === 0 ? `${min} 分钟` : `${min} 分 ${rem} 秒`;
+    };
+    const entry = {
+      controller,
+      done: Promise.resolve(),
+      taskId: task.id,
+      mode: decision.mode,
+      workerName: worker.name,
+      brief: decision.brief,
+      nonce: cancelNonce,
+      startedAt: now,
+      cardMessageId: progressCardId,
+      card: progressCard,
+      cancelledByOwner: false,
+    };
     this.#workerRuns.set(runId, entry);
     entry.done = (async () => {
       try {
@@ -2823,8 +3018,10 @@ export class Engine {
         const refused = this.#collectFiles(task.id, runId);
         const report = [...result.report].slice(0, 8_000).join('') + refused;
         outcome = report;
-        store.finishWorkerRun(runId, { status: 'succeeded', report }, this.#d.now());
-        store.audit('worker.succeeded', task.id, { worker: worker.name, report, change: result.change === undefined ? 0 : result.change.files.length }, this.#d.now());
+        const finishedAt = this.#d.now();
+        store.finishWorkerRun(runId, { status: 'succeeded', report }, finishedAt);
+        store.audit('worker.succeeded', task.id, { worker: worker.name, report, change: result.change === undefined ? 0 : result.change.files.length }, finishedAt);
+        cardState = { tone: 'success', footnote: `已完成 · 用时 ${formatElapsed(finishedAt - entry.startedAt)}` };
         const waiting = result.change !== undefined && decision.mode === 'fix'
           ? await this.#submitChange(task, result.change, conversation, label)
           : false;
@@ -2834,23 +3031,48 @@ export class Engine {
           if (!isPaused(store)) this.#runner.request(task.conversationId, 'background');
         }
       } catch (error) {
+        const failedAt = this.#d.now();
+        if (entry.cancelledByOwner) {
+          cancelledPath = true;
+          const reason = '已被主人中止';
+          store.finishWorkerRun(runId, { status: 'failed', error: reason }, failedAt);
+          outcome = reason;
+          // R6: aborting an act/fix run leaves external/local mutation state unknown; only read-only investigate closes cleanly.
+          const uncertain = decision.mode === 'act' || decision.mode === 'fix';
+          store.updateTask(task.id, { state: uncertain ? 'uncertain' : 'done', outcome: 'worker_cancelled' }, failedAt);
+          await this.#unack(task.id);
+          // Any messages that arrived and attached while the worker ran (e.g. quote-replying the progress card) must not be stranded.
+          const lateMessages = store.taskMessages(task.id).filter((message) => !initialMessageIds.has(message.id));
+          if (lateMessages.length > 0) {
+            store.releaseMessages(task.id, lateMessages.map((message) => message.id));
+            if (!isPaused(store)) this.#runner.request(task.conversationId);
+          }
+          cardState = uncertain
+            ? { tone: 'warning', footnote: `已中止（用时 ${formatElapsed(failedAt - entry.startedAt)}）· 改动或外部操作状态不明，请亲自确认` }
+            : { tone: 'neutral', footnote: `已中止排查 · 用时 ${formatElapsed(failedAt - entry.startedAt)}` };
+          return;
+        }
         if (error instanceof ChosenUnavailable) {
-          store.finishWorkerRun(runId, { status: 'failed', error: error.message }, this.#d.now());
+          store.finishWorkerRun(runId, { status: 'failed', error: error.message }, failedAt);
+          await this.#unack(task.id);
+          cardState = { tone: 'warning', footnote: `未运行 · ${error.message}` };
           await this.#chosenUnavailable(task, label, worker.name, error.message);
           return;
         }
         const reason = signal.aborted ? (controller.signal.aborted ? '已被暂停' : this.#abort.signal.aborted ? 'Jarvis 正在停止' : '超时')
           : [...String(error instanceof Error ? error.message : error)].slice(0, 300).join('');
-        store.finishWorkerRun(runId, { status: 'failed', error: reason }, this.#d.now());
-        store.audit('worker.failed', task.id, { worker: worker.name, reason }, this.#d.now());
+        store.finishWorkerRun(runId, { status: 'failed', error: reason }, failedAt);
+        store.audit('worker.failed', task.id, { worker: worker.name, reason }, failedAt);
         outcome = `没有办成：${reason}`;
+        cardState = { tone: 'warning', footnote: `未完成（${reason}）· 用时 ${formatElapsed(failedAt - entry.startedAt)}` };
         if (controller.signal.aborted || this.#abort.signal.aborted) {
           // Paused or stopping: nothing more happens on this task.
-          store.updateTask(task.id, { state: 'done', outcome: 'worker_failed' }, this.#d.now());
+          store.updateTask(task.id, { state: 'done', outcome: 'worker_failed' }, failedAt);
+          await this.#unack(task.id);
         } else {
           // The brain thinks again with the failure (answer itself, ask, or try otherwise)
           // instead of dropping the request on the owner.
-          store.updateTask(task.id, { state: 'open' }, this.#d.now());
+          store.updateTask(task.id, { state: 'open' }, failedAt);
           if (!isPaused(store)) this.#runner.request(task.conversationId, 'background');
         }
       } finally {
@@ -2861,7 +3083,16 @@ export class Engine {
         } catch (error) {
           this.#d.log.warn('attachment.clear_failed', { error: String(error) });
         }
-        if (acted && outcome !== '') {
+        if (entry.cardMessageId !== null && cardState !== null && !this.#abort.signal.aborted) {
+          await this.#d.channel.updateOwnerCard({
+            messageId: entry.cardMessageId,
+            card: { ...entry.card, tone: cardState.tone, buttons: [], footnote: cardState.footnote },
+            signal: this.#abort.signal,
+          }).catch((error) => {
+            this.#d.log.warn('worker.card_update_failed', { error: String(error) });
+          });
+        }
+        if (acted && outcome !== '' && !cancelledPath) {
           // Done in the owner's name: the owner sees what was done and on whose word.
           await this.#notify(`已代你执行 · ${conversation.name}`, [
             { label: `${label.requester} 的请求`, text: label.requestPreview },
@@ -3274,10 +3505,48 @@ export class Engine {
 
   // -- owner actions ---------------------------------------------------------
 
-  async #handleCardAction(action: CardAction): Promise<void> {
-    const { store, config } = this.#d;
+  /**
+   * Claims a card event synchronously and runs its handler asynchronously on a
+   * per-card queue so slow replies/uploads never block inbound message events.
+   */
+  #dispatchCardAction(action: CardAction): void {
     const now = this.#d.now();
-    if (!store.claimEvent(action.eventId, now)) return;
+    if (!this.#d.store.claimEvent(action.eventId, now)) return;
+    const key = action.cardMessageId;
+    const previous = this.#cardChains.get(key);
+    const work = (previous === undefined
+      ? this.#handleCardActionBody(action, now)
+      : previous.then(() => this.#handleCardActionBody(action, now)))
+      .catch((error) => {
+        this.#d.log.error('card.action_failed', { error: String(error) });
+      });
+    this.#cardTasks.add(work);
+    this.#cardChains.set(key, work);
+    void work.finally(() => {
+      this.#cardTasks.delete(work);
+      if (this.#cardChains.get(key) === work) this.#cardChains.delete(key);
+    });
+  }
+
+  /** Owner clicking the cancel button on a running delegation progress card (R2). */
+  #handleWorkerCancel(action: CardAction, now: number): boolean {
+    const run = [...this.#workerRuns.values()].find((entry) => entry.cardMessageId !== null && entry.cardMessageId === action.cardMessageId);
+    if (run === undefined) return false;
+    const { store, config } = this.#d;
+    if (action.operatorId !== config.owner.id || action.value.nonce !== run.nonce || action.value.verb !== 'cancel_worker') {
+      store.audit('card.rejected', run.taskId, { reason: action.operatorId !== config.owner.id ? 'not_owner' : 'binding_mismatch', card: 'worker' }, now);
+      return true;
+    }
+    if (!run.cancelledByOwner) {
+      run.cancelledByOwner = true;
+      store.audit('worker.cancelled', run.taskId, { worker: run.workerName, mode: run.mode }, now);
+      run.controller.abort();
+    }
+    return true;
+  }
+
+  async #handleCardActionBody(action: CardAction, now: number): Promise<void> {
+    const { store, config } = this.#d;
     if (action.cardMessageId === store.getSetting(controlCardKey)) {
       await this.#handleControlAction(action);
       return;
@@ -3287,6 +3556,7 @@ export class Engine {
       await this.#handleFollowUpAction(action, followUp);
       return;
     }
+    if (this.#handleWorkerCancel(action, now)) return;
     if (this.#handleWorkerApproval(action)) return;
     const proposals = this.#playbookProposals();
     if (proposals.messageId !== null && proposals.messageId === action.cardMessageId) {
@@ -3365,7 +3635,58 @@ export class Engine {
         await this.#answerClarify(approval, verdict.answer, 'card', now);
         return;
       }
+      case 'revise': {
+        if (verdict.answer === null) return;
+        await this.#reviseReply(approval, verdict.answer, 'card', now);
+        return;
+      }
     }
+  }
+
+  /**
+   * Supersedes a pending reply approval card with the owner's revision note
+   * and schedules a fresh brain pass (producing a brand-new card & nonce, R4).
+   */
+  async #reviseReply(approval: ApprovalRecord, note: string, via: 'card' | 'quote', now: number): Promise<void> {
+    const { store } = this.#d;
+    const task = store.getTask(approval.taskId);
+    const payload = approval.payload as ReplyPayload | null;
+    if (task === null || payload === null || approval.kind !== 'reply' || approval.status !== 'pending') return;
+    if (isPaused(store)) {
+      store.audit('card.rejected', task.id, { reason: 'paused' }, now);
+      if (via === 'quote') await this.#notify('修改意见未生效', [{ text: 'Jarvis 当前已暂停，请恢复后再修改或重新处理。' }], 'warning');
+      return;
+    }
+    if (this.#replyHashOf(task, payload) !== approval.hash) {
+      store.audit('card.rejected', task.id, { reason: 'payload_mismatch' }, now);
+      if (via === 'quote') await this.#notify('修改意见未生效', [{ text: '原审批卡片内容已失效，无法按意见重拟。' }], 'warning');
+      return;
+    }
+    if (now >= approval.expiresAt) {
+      store.audit('card.rejected', task.id, { reason: 'expired' }, now);
+      if (store.resolveApproval(approval.id, 'expired', now)) {
+        store.updateTask(task.id, { state: 'done', outcome: 'approval_expired' }, now);
+      }
+      await this.#syncCard(store.getApproval(approval.id) ?? approval);
+      if (via === 'quote') await this.#notify('修改意见未生效', [{ text: '这张回复审批卡片已过期，请直接处理或重新发起。' }], 'warning');
+      return;
+    }
+    if (looksLikeCredential(note)) {
+      store.audit('reply.revision_secret_refused', task.id, { via }, now);
+      await this.#notify('修改意见没有收下 · 疑似凭据', [
+        { text: '你写的修改意见像是密钥或令牌，Jarvis 没有收下，也没有交给模型。凭据请你直接私下发给对方。' },
+        { text: '原来的回复审批卡片仍然有效，可以换个说法再改，或直接同意/不发送。' },
+      ], 'warning');
+      return;
+    }
+    if (!store.resolveApproval(approval.id, 'superseded', now)) return;
+    store.updateTask(task.id, {
+      state: 'open',
+      ownerNotes: [...task.ownerNotes, { question: '对拟回复的修改意见', answer: note }],
+    }, now);
+    store.audit('reply.revised', task.id, { via }, now);
+    await this.#syncCard(store.getApproval(approval.id) ?? approval, '已收到你的修改意见，正在重拟');
+    this.#runner.request(task.conversationId);
   }
 
   /**
@@ -3423,7 +3744,7 @@ export class Engine {
     if (saved === null || saved === '') return [];
     return (JSON.parse(saved) as string[]).flatMap((id) => {
       const watched = this.#d.config.conversations.get(id);
-      return watched === undefined ? [] : [{ id, name: watched.name }];
+      return watched === undefined ? [] : [{ id, name: this.#label(id) }];
     });
   }
 
@@ -3525,6 +3846,13 @@ export class Engine {
         return '附件已变化，没有发送';
       }
       files.push({ file, data });
+    }
+    if (isPaused(store)) {
+      const now = this.#d.now();
+      store.updateTask(task.id, { state: 'done', outcome: 'cancelled_by_pause' }, now);
+      store.audit('reply.paused', task.id, {}, now);
+      await this.#unack(task.id);
+      return 'Jarvis 已暂停，未发送';
     }
     const outboxId = this.#d.newId();
     store.insertOutbox({
@@ -3633,9 +3961,27 @@ export class Engine {
 
   // -- cards & notices -------------------------------------------------------
 
+  #watchedEntries(excludeId?: string): NamedConversation[] {
+    return [...this.#d.config.conversations.entries()]
+      .filter(([id]) => id !== excludeId)
+      .map(([id, conversation]) => ({
+        id,
+        name: conversation.name,
+        kind: conversation.kind,
+        platform: conversation.platform ?? 'lark',
+      }));
+  }
+
   #label(conversationId: string): string {
     if (conversationId === this.#d.store.getSetting(ownerChatKey)) return '你的请求';
-    return this.#d.config.conversations.get(conversationId)?.name ?? '未知会话';
+    const conversation = this.#d.config.conversations.get(conversationId);
+    if (conversation === undefined) return '未知会话';
+    if (conversation.platform === 'slack') return formatConversationName(conversation.name, 'slack');
+    const lower = conversation.name.toLocaleLowerCase();
+    const sharedWithOtherPlatform = [...this.#d.config.conversations.entries()].some(
+      ([id, other]) => id !== conversationId && (other.platform ?? 'lark') !== 'lark' && other.name.toLocaleLowerCase() === lower,
+    );
+    return sharedWithOtherPlatform ? formatConversationName(conversation.name, 'lark') : conversation.name;
   }
 
   /** `target`: where a reply goes when it is not the task's own conversation (owner-requested messages). */
@@ -3782,13 +4128,13 @@ export class Engine {
     }
   }
 
-  /** «Got it» on a colleague's request, as the owner. Best effort: a failure only logs. */
-  async #ack(taskId: string, messageId: string): Promise<void> {
+  /** «Got it» on a request (as the owner for colleagues, or as the bot in the owner chat). Best effort: a failure only logs. */
+  async #ack(taskId: string, messageId: string, asBot = false): Promise<void> {
     const emoji = this.#d.config.ackEmoji;
     if (emoji === undefined || emoji === '') return;
     try {
-      const { reactionId } = await this.#d.channel.addReaction({ messageId, emoji, signal: this.#abort.signal });
-      this.#d.store.setSetting(`ack.${taskId}`, JSON.stringify({ messageId, reactionId }));
+      const { reactionId } = await this.#d.channel.addReaction({ messageId, emoji, ...(asBot ? { asBot: true } : {}), signal: this.#abort.signal });
+      this.#d.store.setSetting(`ack.${taskId}`, JSON.stringify({ messageId, reactionId, ...(asBot ? { asBot: true } : {}) }));
     } catch (error) {
       this.#d.log.warn('ack.add_failed', { error: String(error) });
     }
@@ -3801,8 +4147,8 @@ export class Engine {
     if (saved === null || saved === '') return;
     store.setSetting(`ack.${taskId}`, '');
     try {
-      const { messageId, reactionId } = JSON.parse(saved) as { messageId: string; reactionId: string };
-      await this.#d.channel.removeReaction({ messageId, reactionId, signal: this.#abort.signal });
+      const { messageId, reactionId, asBot } = JSON.parse(saved) as { messageId: string; reactionId: string; asBot?: boolean };
+      await this.#d.channel.removeReaction({ messageId, reactionId, ...(asBot === true ? { asBot: true } : {}), signal: this.#abort.signal });
     } catch (error) {
       this.#d.log.warn('ack.remove_failed', { error: String(error) });
     }

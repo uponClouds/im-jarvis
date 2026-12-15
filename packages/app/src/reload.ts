@@ -37,13 +37,16 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
     ['handoff', running.handoff, next.handoff],
     ['attachments', running.attachments, next.attachments],
     ['digest', running.digest, next.digest],
+    ['workers.max_delegations', running.maxDelegations, next.maxDelegations],
   ];
   const restart: [string, unknown, unknown][] = [
     ['owner.open_id', running.owner.openId, next.owner.openId],
+    ['owner.slack_user_id', running.owner.slackUserId, next.owner.slackUserId],
     ['owner.profile', running.owner.profile, next.owner.profile],
     ['owner.playbook_file', running.owner.playbookFile, next.owner.playbookFile],
     ['brain', running.brain, next.brain],
     ['lark', running.lark, next.lark],
+    ['slack', running.slack, next.slack],
     ['workers.codex', running.codex, next.codex],
     ['github', running.github, next.github],
     ['log', running.log, next.log],
@@ -53,6 +56,9 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
     ['probes', running.probes, next.probes],
     ['work_context', running.workContext, next.workContext],
     ['workers.claude', running.claude, next.claude],
+    ['workers.antigravity', running.antigravity, next.antigravity],
+    ['workers.default', running.defaultWorker, next.defaultWorker],
+    ['workers.update_check', running.updateCheck, next.updateCheck],
     ['service', running.service, next.service],
   ];
   const changed = (entries: [string, unknown, unknown][]) => entries.filter(([, a, b]) => !same(a, b)).map(([path]) => path);
@@ -63,10 +69,22 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
 function withRunningRestartSettings(running: JarvisConfig, next: JarvisConfig): JarvisConfig {
   return {
     ...next,
-    owner: { ...next.owner, openId: running.owner.openId, profile: running.owner.profile, playbookFile: running.owner.playbookFile },
+    owner: {
+      ...next.owner,
+      openId: running.owner.openId,
+      slackUserId: running.owner.slackUserId,
+      profile: running.owner.profile,
+      playbookFile: running.owner.playbookFile,
+    },
     brain: running.brain,
     lark: running.lark,
+    slack: running.slack,
     codex: running.codex,
+    claude: running.claude,
+    antigravity: running.antigravity,
+    defaultWorker: running.defaultWorker,
+    updateCheck: running.updateCheck,
+    workContext: running.workContext,
     github: running.github,
     log: running.log,
     topics: running.topics,

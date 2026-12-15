@@ -83,6 +83,7 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     attachmentMaxBytes: config.attachments.maxBytes,
     digestIntervalMs: config.digest.intervalMs,
     groupDebounceMs: config.groups.debounceMs,
+    groupDirectDebounceMs: config.groups.directDebounceMs,
     ...(config.owner.timeZone === null ? {} : { timeZone: config.owner.timeZone }),
     maxClarifyRounds: 3,
     replyMark: config.reply.mark,
@@ -109,7 +110,7 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     ],
     probeIntervalMs: config.probes.intervalMs,
     probeUrls: config.probes.httpUrls,
-    maxDelegations: 2,
+    maxDelegations: config.maxDelegations,
     workerTimeoutMs: config.codex.timeoutMs,
     workerTimeoutsMs: { claude: config.claude.timeoutMs, ...(config.antigravity.enabled ? { antigravity: config.antigravity.timeoutMs } : {}) },
     ...(config.updateCheck && updatableTools(config).length > 0 ? { toolUpdateCheck: true } : {}),
@@ -143,14 +144,16 @@ export interface Components {
 export function createEngine(config: JarvisConfig, components: Components): Engine {
   const { store, log } = components;
   const now = components.now ?? Date.now;
+  const current = () => components.currentConfig?.() ?? config;
+  const timeZone = () => current().owner.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
   const capabilities: Capability[] = [
     eraseCapability(imHistoryCapability({
       source: (conversationId, sinceMs, limit) => store.recentMessages(conversationId, sinceMs, limit),
       ownerId: config.owner.openId,
       now,
+      timeZone,
     })),
   ];
-  const current = () => components.currentConfig?.() ?? config;
   // The owner's Claude Code and Codex sessions (and Antigravity's, when it works for Jarvis),
   // for the brain's search and the kernel's check of a delegation's session.
   const workSessions: (sinceMs: number) => WorkSession[] = combineSessions(
@@ -158,7 +161,12 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
     codexSessions(config.workContext.codexSessionsDir),
     ...(config.antigravity.enabled ? [antigravitySessionSource(components.workdirRoot)] : []),
   );
-  const directory = () => current().conversations.entries().map(([id, conversation]) => ({ id, name: conversation.name, kind: conversation.kind }));
+  const directory = () => current().conversations.entries().map(([id, conversation]) => ({
+    id,
+    name: conversation.name,
+    kind: conversation.kind,
+    platform: conversation.platform ?? 'lark',
+  }));
   // Weekly update offers (granted to the kernel's check only; the update itself is L2).
   if (config.updateCheck && updatableTools(config).length > 0) capabilities.push(...toolCapabilities(updatableTools(config), toolDeps()).map((capability) => eraseCapability(capability)));
   capabilities.push(
@@ -168,6 +176,7 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
       source: (conversationId, sinceMs, limit) => store.recentMessages(conversationId, sinceMs, limit),
       ownerId: config.owner.openId,
       now,
+      timeZone,
     })),
     ...(components.channel.downloadImage === undefined ? [] : [eraseCapability(imConversationImageCapability({
       conversations: directory,
@@ -181,14 +190,19 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
       source: (conversationId, sinceMs, limit) => store.recentMessages(conversationId, sinceMs, limit),
       ownerId: config.owner.openId,
       now,
+      timeZone,
     })),
     ...(config.workContext.enabled
-      ? [eraseCapability(workSearchCapability({ sessions: workSessions, now, maxDays: config.workContext.days }))]
+      ? [eraseCapability(workSearchCapability({ sessions: workSessions, now, maxDays: config.workContext.days, timeZone }))]
       : []),
     eraseCapability(jarvisStatusCapability({
       store,
       mode: () => current().mode,
-      label: (conversationId) => current().conversations.get(conversationId)?.name ?? '你与 Jarvis 的私聊',
+      label: (conversationId) => {
+        const conversation = current().conversations.get(conversationId);
+        if (conversation === undefined) return '你与 Jarvis 的私聊';
+        return conversation.platform === 'slack' ? `Slack · ${conversation.name}` : conversation.name;
+      },
       now,
     })),
   );
@@ -286,7 +300,7 @@ export async function httpStatus(url: string, signal: AbortSignal, fetcher: type
  * a reload that moves or adds conversations takes effect at once; the
  * owner's Slack ID is known to the kernel by their Lark ID.
  */
-export function routedChannel(lark: Channel, store: Store, config: () => JarvisConfig, slack?: Channel | null): RoutedChannel {
+export function routedChannel(lark: Channel, store: Store, config: () => JarvisConfig, slack?: Channel | null, log?: Logger): RoutedChannel {
   const platformOf = (conversationId: string) => config().conversations.get(conversationId)?.platform ?? 'lark';
   const slackOwner = config().owner.slackUserId;
   return new RoutedChannel({
@@ -298,6 +312,7 @@ export function routedChannel(lark: Channel, store: Store, config: () => JarvisC
       return message === null ? 'lark' : platformOf(message.conversationId);
     },
     ownerAliases: new Map(slackOwner === null ? [] : [[slackOwner, config().owner.openId]]),
+    ...(log === undefined ? {} : { onError: (platform, error) => log.error('channel.platform_failed', { platform, error: String(error) }) }),
   });
 }
 

@@ -56,6 +56,23 @@ conversations:
     expect(configChanges(before, parseConfig(base))).toEqual({ live: [], restart: [] });
     // The file size limit applies at once.
     expect(configChanges(before, parseConfig(`${base}\nattachments: { max_mb: 10 }\n`))).toEqual({ live: ['attachments'], restart: [] });
+
+    // Slack, Antigravity, default worker and update_check are all tracked as restart-only.
+    const extras = parseConfig(`
+owner: { open_id: ou_test_owner, name: 主人, slack_user_id: U0TESTOWNER }
+mode: ask
+slack: { enabled: true }
+workers:
+  default: claude
+  update_check: false
+  antigravity: { enabled: true }
+conversations:
+  - { id: oc_test_group, kind: group, name: 测试群 }
+`);
+    expect(configChanges(before, extras)).toEqual({
+      live: [],
+      restart: ['owner.slack_user_id', 'slack', 'workers.antigravity', 'workers.default', 'workers.update_check', 'service'],
+    });
   });
 });
 
@@ -76,6 +93,32 @@ describe('ConfigReloader', () => {
     expect(t.running().lark.pollIntervalMs).toBe(30_000);
     expect(t.audits).toEqual([{ type: 'config.reloaded', data: { live: ['mode'], restart: ['lark'] } }]);
     expect(t.notices).toEqual([{ title: '配置已更新', lines: ['已生效：mode', '需重启 Jarvis 才生效：lark'], tone: 'warning' }]);
+  });
+
+  it('keeps newer restart-only settings (slack, work_context, claude, antigravity, defaultWorker, updateCheck) untouched during live reloads', async () => {
+    const t = reloader(base);
+    t.write(`
+owner: { open_id: ou_test_owner, name: 主人, slack_user_id: U0TESTOWNER }
+mode: auto
+slack: { enabled: true }
+work_context: { enabled: true }
+workers:
+  default: claude
+  update_check: false
+  claude: { enabled: true }
+  antigravity: { enabled: true }
+conversations:
+  - { id: oc_test_group, kind: group, name: 测试群 }
+`);
+    await t.instance.check();
+    expect(t.running().mode).toBe('auto');
+    expect(t.running().owner.slackUserId).toBeNull();
+    expect(t.running().slack.enabled).toBe(false);
+    expect(t.running().workContext.enabled).toBe(false);
+    expect(t.running().claude.enabled).toBe(false);
+    expect(t.running().antigravity.enabled).toBe(false);
+    expect(t.running().defaultWorker).toBe('codex');
+    expect(t.running().updateCheck).toBe(true);
   });
 
   it('keeps looked-up conversation names across a reload', async () => {

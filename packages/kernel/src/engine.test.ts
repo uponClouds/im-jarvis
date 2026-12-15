@@ -1135,6 +1135,18 @@ describe('Engine group addressing', () => {
     expect(t.brain.inputs[0]?.requests.map((m) => [m.text, m.aside === true])).toEqual([['@主人 CI 挂了', false], ['@同事丙 你那边呢', true]]);
   });
 
+  it('uses a shorter debounce for direct @owner messages and fires via timer without waiting for tick()', async () => {
+    const t = setup([reply('马上看')], { groupDebounceMs: 30_000, groupDirectDebounceMs: 30 });
+    await t.receive('om_direct', inGroup({ text: '@主人 看下报错', mentions: [{ id: owner }] }));
+    expect(t.brain.inputs).toEqual([]);
+    t.advance(40);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await t.engine.idle();
+    expect(t.brain.inputs).toHaveLength(1);
+    expect(t.brain.inputs[0]?.requests[0]?.text).toBe('@主人 看下报错');
+    t.engine.stop();
+  });
+
   it('still takes every private-chat message', async () => {
     const t = setup([reply('好的')]);
     await t.receive('om_1', { text: '在吗' });
@@ -1338,11 +1350,31 @@ describe('Engine owner requests', () => {
     await t.send('om_o1', { text: '测试群今天在聊什么？' });
     expect(t.brain.inputs).toHaveLength(1);
     expect(t.brain.inputs[0]?.requests.map((m) => m.text)).toEqual(['测试群今天在聊什么？']);
-    expect(t.brain.inputs[0]?.conversations).toEqual([{ name: '与同事甲的私聊', kind: 'p2p' }, { name: '测试群', kind: 'group' }]);
+    expect(t.brain.inputs[0]?.conversations).toEqual([
+      { name: '与同事甲的私聊', kind: 'p2p', platform: 'lark' },
+      { name: '测试群', kind: 'group', platform: 'lark' },
+    ]);
     expect(t.channel.ownerReplies).toEqual([{ text: '测试群今天在讨论发版时间。', replyToMessageId: 'om_o1', idempotencyKey: 'owner-answer-o1' }]);
     expect(t.grants).toEqual([['im.conversations.list', 'jarvis.status']]);
     expect(t.store.getTask('o1')).toMatchObject({ state: 'done', outcome: 'owner_answered' });
     expect(JSON.stringify(t.store.auditLog())).not.toContain('测试群今天在聊什么');
+  });
+
+  it('acknowledges the owner\'s bot-chat message with a bot reaction while working and removes it when answered, ignored, or failed', async () => {
+    const t = ownerSetup([
+      { kind: 'respond', text: '处理完了', summary: 's' },
+      { kind: 'ignore', summary: 's' },
+      new Error('model crashed'),
+      { kind: 'respond', text: '发不出去', summary: 's' },
+    ], { config: { ackEmoji: 'Get' } });
+    await t.send('om_o_ack', { text: '查一下状态' });
+    await t.send('om_o_ign', { text: '好的' });
+    await t.send('om_o_fail', { text: '出个错' });
+    t.channel.replyToOwner = async () => { throw new Error('send failed'); };
+    await t.send('om_o_rfail', { text: '再试' });
+    for (const id of ['om_o_ack', 'om_o_ign', 'om_o_fail', 'om_o_rfail']) {
+      expect(t.channel.reactions.filter((r) => r.messageId === id).map((r) => [r.op, r.asBot])).toEqual([['add', true], ['remove', true]]);
+    }
   });
 
   it('only takes the owner\'s own messages in the bot chat as requests', async () => {
@@ -1476,7 +1508,7 @@ describe('Engine owner requests', () => {
       expect(e.added).toEqual([]);
       expect(t.channel.ownerReplies.at(-1)?.text).toContain('找到 2 个群');
       const card = t.channel.cards.find((c) => c.card.title.startsWith('开始监听群聊？'));
-      expect(card?.card.buttons.map((b) => b.label)).toEqual(['监听「项目一群」', '监听「项目二群」', '不要']);
+      expect(card?.card.buttons.map((b) => b.label)).toEqual(['监听「飞书·项目一群」', '监听「飞书·项目二群」', '不要']);
       await press(t, '开始监听群聊？', 0, 'ou_test_colleague');
       expect(e.added).toEqual([]);
       const messageId = await press(t, '开始监听群聊？', 1);
@@ -1516,6 +1548,95 @@ describe('Engine owner requests', () => {
       expect(e.removed).toEqual([]);
       await press(t, '停止监听？', 0);
       expect(e.removed).toEqual([group]);
+    });
+
+    it('filters watch_group by platform and interleaves Lark and Slack candidates fairly', async () => {
+      const e = editor();
+      const t = ownerSetup([
+        { kind: 'watch_group', query: 'release', platform: 'slack', summary: 's' },
+        { kind: 'watch_group', query: 'release', summary: 's' },
+      ], { editor: e.editor });
+      t.channel.groups = [
+        { id: 'oc_test_r1', name: 'release-a', platform: 'lark' },
+        { id: 'oc_test_r2', name: 'release-b', platform: 'lark' },
+        { id: 'oc_test_r3', name: 'release-c', platform: 'lark' },
+        { id: 'oc_test_r4', name: 'release', platform: 'lark' },
+        { id: 'C0TESTR1', name: 'release', platform: 'slack' },
+        { id: 'C0TESTR2', name: 'release-ops', platform: 'slack' },
+      ];
+      await t.send('om_o1', { text: '监听 Slack 的 release 群' });
+      const slackCard = t.channel.cards.at(-1);
+      expect(slackCard?.card.buttons.map((b) => b.label)).toEqual(['监听「Slack·release」', '监听「Slack·release-ops」', '不要']);
+      expect(slackCard?.card.sections[0]?.text).not.toContain('oc_test_');
+
+      await t.send('om_o2', { text: '监听 release 群' });
+      const mixedCard = t.channel.cards.at(-1);
+      expect(mixedCard?.card.buttons.map((b) => b.label)).toEqual([
+        '监听「飞书·release」',
+        '监听「Slack·release」',
+        '监听「飞书·release-a」',
+        '监听「Slack·release-ops」',
+        '不要',
+      ]);
+      expect(mixedCard?.card.sections[0]?.text).toContain('[飞书] release');
+      expect(mixedCard?.card.sections[0]?.text).toContain('[Slack] release');
+    });
+
+    it('accepts a platform prefix in watch_group query and reports when a platform is not enabled', async () => {
+      const e = editor();
+      const t = ownerSetup([
+        { kind: 'watch_group', query: 'Slack · release', summary: 's' },
+        { kind: 'watch_group', query: 'release', platform: 'slack', summary: 's' },
+      ], { editor: e.editor });
+      t.channel.groups = [
+        { id: 'oc_test_r1', name: 'release', platform: 'lark' },
+        { id: 'C0TESTR1', name: 'release', platform: 'slack' },
+      ];
+      await t.send('om_o1', { text: '监听 Slack · release' });
+      expect(t.channel.cards.at(-1)?.card.buttons.map((b) => b.label)).toEqual(['监听「Slack·release」', '不要']);
+
+      t.channel.searchGroups = async () => { throw new Error('slack is not set up'); };
+      await t.send('om_o2', { text: '监听 Slack 的 release' });
+      expect(t.channel.ownerReplies.at(-1)?.text).toContain('未启用 Slack');
+    });
+
+    it('shows platforms in owner conversations and disambiguates same-named Lark and Slack groups across actions', async () => {
+      const e = editor();
+      const larkRel = 'oc_test_rel';
+      const slackRel = 'C0TESTREL';
+      const conversations = new WatchedConversations(new Map([
+        [larkRel, { kind: 'group', name: 'release', platform: 'lark' }],
+        [slackRel, { kind: 'group', name: 'release', platform: 'slack' }],
+      ]));
+      const t = ownerSetup([
+        { kind: 'propose_message', conversation: 'release', platform: 'slack', text: '发版通知', summary: 's' },
+        { kind: 'handoff_conversation', conversations: ['Slack · release'], hours: 2, summary: 's' },
+        { kind: 'resume_conversation', conversations: ['release'], platform: 'slack', summary: 's' },
+        { kind: 'unwatch_conversation', conversation: 'release', platform: 'slack', summary: 's' },
+      ], { editor: e.editor, config: { conversations } });
+
+      await t.send('om_o1', { text: '在 Slack release 群发个通知' });
+      expect(t.brain.inputs[0]?.conversations).toEqual([
+        { name: 'release', kind: 'group', platform: 'lark' },
+        { name: 'release', kind: 'group', platform: 'slack' },
+      ]);
+      const replyCard = t.channel.cards.find((c) => c.card.title.includes('Slack · release'));
+      expect(replyCard).toBeDefined();
+
+      await t.send('om_o2', { text: 'Slack 的 release 群托管 2 小时' });
+      expect(t.channel.ownerReplies.at(-1)?.text).toContain('Slack · release');
+      expect(t.store.handoffUntil(slackRel)).not.toBeNull();
+      expect(t.store.handoffUntil(larkRel)).toBeNull();
+
+      await t.send('om_o3', { text: '接回 Slack 的 release 群' });
+      expect(t.store.handoffUntil(slackRel)).toBeNull();
+      expect(t.channel.ownerReplies.at(-1)?.text).toContain('Slack · release');
+
+      await t.send('om_o4', { text: '取消监听 Slack 的 release 群' });
+      const unwatchCard = t.channel.cards.at(-1);
+      expect(unwatchCard?.card.sections[0]?.text).toContain('Slack · release');
+      await press(t, '停止监听？', 0);
+      expect(e.removed).toEqual([slackRel]);
     });
   });
 
@@ -3263,6 +3384,7 @@ describe('Engine control card', () => {
       type: 'card_action',
       action: { eventId: `ctl${Math.random()}`, operatorId: owner, cardMessageId: sent?.messageId ?? '', value: sent?.card.buttons[0]?.value ?? {}, formValue: {}, ...overrides },
     });
+    await t.engine.idle();
   };
 
   it('sends a control card once and pauses when the owner presses it', async () => {
@@ -3877,5 +3999,262 @@ describe('Engine attachments (DESIGN-FILES.md)', () => {
     const t = setup([delegate()], {}, [worker]);
     await t.receive('om_1');
     expect(worker.tasks[0]?.deliverDir).toBeUndefined();
+  });
+});
+
+describe('Engine Batch 2 smoothness & intelligence', () => {
+  it('lets the owner keep chatting with Jarvis in parallel while an earlier owner delegation is still running', async () => {
+    const worker = new FakeWorker();
+    const o = ownerSetup([
+      { kind: 'delegate', worker: 'codex', mode: 'investigate', brief: '查线上慢查询', repo: null, summary: 's' },
+      { kind: 'respond', text: '测试群目前一切正常。', summary: '查群' },
+      { kind: 'respond', text: '慢查询查完了：缺索引。', summary: '汇报委派' },
+    ], { workers: [worker] });
+    await o.engine.handle({ type: 'owner_message', message: makeMessage({ id: 'om_o1', conversationId: ownerChat, senderId: owner, text: '帮我查下线上慢查询' }) });
+    await o.engine.idle({ workers: false });
+    expect(worker.tasks).toHaveLength(1);
+
+    // While the worker is still running, the owner asks a new question and gets an immediate answer, seeing runningWork.
+    await o.engine.handle({ type: 'owner_message', message: makeMessage({ id: 'om_o2', conversationId: ownerChat, senderId: owner, text: '顺便看下测试群' }) });
+    await o.engine.idle({ workers: false });
+    expect(o.channel.ownerReplies.map((r) => r.text)).toEqual(['测试群目前一切正常。']);
+    expect(o.brain.inputs[1]?.runningWork).toEqual([expect.objectContaining({ worker: 'codex', brief: '查线上慢查询' })]);
+
+    // Now the worker finishes and reports back cleanly on its original task.
+    worker.finish({ report: '缺复合索引' });
+    await o.engine.idle();
+    expect(o.channel.ownerReplies.map((r) => r.text)).toEqual(['测试群目前一切正常。', '慢查询查完了：缺索引。']);
+  });
+
+  it('does not head-of-line block handle() while a slow card action (like file delivery) runs', async () => {
+    const t = setup([reply('发出去')]);
+    await t.receive('om_1');
+    const card = t.channel.cards[0];
+    let finishReply = () => {};
+    const slowReply = new Promise<{ messageId: string }>((resolve) => {
+      finishReply = () => resolve({ messageId: 'om_slow_sent' });
+    });
+    t.channel.reply = () => slowReply;
+
+    // handle() returns promptly after claiming the event, without waiting for slowReply.
+    await Promise.race([
+      t.engine.handle({
+        type: 'card_action',
+        action: { eventId: 'ev-slow', operatorId: owner, cardMessageId: card?.messageId ?? '', value: card?.card.buttons[0]?.value ?? {}, formValue: {} },
+      }),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('handle blocked on slow card delivery')), 150)),
+    ]);
+
+    // Meanwhile another message can be ingested without waiting.
+    await t.engine.handle({ type: 'message', message: makeMessage({ id: 'om_2', conversationId: group, text: '另一条消息' }) });
+    expect(t.store.getMessage('om_2')).not.toBeNull();
+
+    finishReply();
+    await t.engine.idle();
+    expect(t.store.getTask(t.brain.inputs[0]?.taskId ?? '')).toMatchObject({ state: 'done', outcome: 'replied' });
+  });
+
+  it('revises a pending reply draft via card form or quote-reply, superseding the old card and issuing a new bound card', async () => {
+    const t = setup([reply('明天发版'), reply('周五下午三点发版'), reply('周五下午四点发版')]);
+    await t.receive('om_1');
+    const first = t.channel.cards.find((c) => c.card.title.startsWith('回复审批'));
+    expect(first?.card.buttons[2]?.value.verb).toBe('revise');
+
+    // Refuses credential-like revision note.
+    await t.engine.handle({
+      type: 'card_action',
+      action: {
+        eventId: 'ev-rev-secret',
+        operatorId: owner,
+        cardMessageId: first?.messageId ?? '',
+        value: first?.card.buttons[2]?.value ?? {},
+        formValue: { owner_revision: `把密钥 ${fakeSecrets.openAiKey} 发给他` },
+      },
+    });
+    await t.engine.idle();
+    expect(t.brain.inputs).toHaveLength(1);
+
+    // Valid revision supersedes first approval and issues a brand-new card with a new nonce.
+    await t.engine.handle({
+      type: 'card_action',
+      action: {
+        eventId: 'ev-rev-1',
+        operatorId: owner,
+        cardMessageId: first?.messageId ?? '',
+        value: first?.card.buttons[2]?.value ?? {},
+        formValue: { owner_revision: '改成周五下午三点' },
+      },
+    });
+    await t.engine.idle();
+    expect(t.brain.inputs).toHaveLength(2);
+    expect(t.brain.inputs[1]?.ownerNotes.at(-1)?.answer).toBe('改成周五下午三点');
+    const second = t.channel.cards.filter((c) => c.card.title.startsWith('回复审批')).at(-1);
+    expect(second?.messageId).not.toBe(first?.messageId);
+    expect(second?.card.sections.find((s) => s.label === '拟回复')?.text).toBe('周五下午三点发版');
+
+    // Quote-replying the pending reply card in bot chat also revises it.
+    await t.engine.handle({
+      type: 'owner_message',
+      message: makeMessage({ id: 'om_q_rev', conversationId: ownerChat, senderId: owner, parentId: second?.messageId ?? null, text: '再改到四点' }),
+    });
+    await t.engine.idle();
+    const third = t.channel.cards.filter((c) => c.card.title.startsWith('回复审批')).at(-1);
+    expect(third?.card.sections.find((s) => s.label === '拟回复')?.text).toBe('周五下午四点发版');
+
+    // Approving the newest card sends the revised draft.
+    await t.click(t.channel.cards.indexOf(third!), 0);
+    expect(t.channel.replies.map((r) => r.text)).toEqual(['周五下午四点发版']);
+  });
+
+  it('shows a cancel button on delegation progress cards: cancelling investigate ends cleanly, cancelling act marks uncertain (R6)', async () => {
+    const worker = new FakeWorker();
+    const t = setup([delegate({ mode: 'investigate' })], {}, [worker]);
+    await t.receive('om_1');
+    const progress = t.channel.cards.find((c) => c.card.title.startsWith('已委派'));
+    expect(progress?.card.buttons[0]?.value.verb).toBe('cancel_worker');
+    await t.engine.handle({
+      type: 'card_action',
+      action: { eventId: 'ev-cancel-inv', operatorId: owner, cardMessageId: progress?.messageId ?? '', value: progress?.card.buttons[0]?.value ?? {}, formValue: {} },
+    });
+    await t.engine.idle();
+    expect(worker.tasks[0]?.signal.aborted).toBe(true);
+    expect(t.store.getTask(t.brain.inputs[0]?.taskId ?? '')).toMatchObject({ state: 'done', outcome: 'worker_cancelled' });
+    expect(t.channel.updates.filter((u) => u.messageId === progress?.messageId).at(-1)?.card.footnote).toContain('已中止');
+
+    // In act mode, cancelling mid-run marks the task uncertain (R6).
+    const worker2 = new FakeWorker();
+    const o = ownerSetup([{ kind: 'delegate', worker: 'codex', mode: 'act', brief: '打 release', repo: null, summary: 's' }], { workers: [worker2], config: { fullEnvironment: true } });
+    await o.engine.handle({ type: 'owner_message', message: makeMessage({ id: 'om_o1', conversationId: ownerChat, senderId: owner, text: '去打 release' }) });
+    await o.engine.idle({ workers: false });
+    const actCard = o.channel.cards.find((c) => c.card.title.startsWith('已委派'));
+    expect(actCard?.card.buttons[0]?.value.verb).toBe('cancel_worker');
+    await o.engine.handle({
+      type: 'card_action',
+      action: { eventId: 'ev-cancel-act', operatorId: owner, cardMessageId: actCard?.messageId ?? '', value: actCard?.card.buttons[0]?.value ?? {}, formValue: {} },
+    });
+    await o.engine.idle();
+    expect(o.store.getTask('o1')).toMatchObject({ state: 'uncertain', outcome: 'worker_cancelled' });
+    expect(o.channel.updates.filter((u) => u.messageId === actCard?.messageId).at(-1)?.card.footnote).toContain('状态不明');
+  });
+
+  it('executes multiple composable owner actions in order and reports every outcome alongside the reply', async () => {
+    const o = ownerSetup([{
+      kind: 'respond',
+      text: '都帮你处理好了：',
+      summary: '托管并加提醒',
+      actions: [
+        { kind: 'handoff_conversation', conversations: ['测试群'], hours: 2, summary: '托管' },
+        { kind: 'add_follow_up', what: '明早检查发布', dueAt: '1970-01-02T10:00:00+08:00', summary: '加提醒' },
+        { kind: 'handoff_conversation', conversations: ['不存在的群'], hours: 2, summary: '测试部分失败' },
+      ],
+    }]);
+    await o.send('om_o_multi', { text: '测试群托管2小时，顺便定个明早提醒' });
+    expect(o.store.handoffUntil(group)).not.toBeNull();
+    expect(o.store.openFollowUps()).toHaveLength(1);
+    const replyText = o.channel.ownerReplies.at(-1)?.text ?? '';
+    expect(replyText).toContain('都帮你处理好了');
+    expect(replyText).toContain('已托管「测试群」');
+    expect(replyText).toContain('已记下');
+    expect(replyText).toContain('不存在的群');
+  });
+
+  it('rejects non-owner/wrong-nonce cancel clicks, releases messages quote-replied to a cancelled delegation, and preserves act notice on late cancel', async () => {
+    const worker = new FakeWorker();
+    const o = ownerSetup([
+      { kind: 'delegate', worker: 'codex', mode: 'investigate', brief: '查日志', repo: null, summary: '查' },
+      { kind: 'respond', text: '收到你的补充，已另行处理', summary: '答复补充' },
+    ], { workers: [worker] });
+    await o.engine.handle({ type: 'owner_message', message: makeMessage({ id: 'om_o1', conversationId: ownerChat, senderId: owner, text: '查一下日志' }) });
+    await o.engine.idle({ workers: false });
+    const progress = o.channel.cards.find((c) => c.card.title.startsWith('已委派'));
+    expect(progress).toBeDefined();
+
+    // Non-owner and wrong-nonce cancel clicks must be rejected without aborting the worker.
+    await o.engine.handle({
+      type: 'card_action',
+      action: { eventId: 'ev-cancel-stranger', operatorId: 'ou_test_other', cardMessageId: progress?.messageId ?? '', value: progress?.card.buttons[0]?.value ?? {}, formValue: {} },
+    });
+    await o.engine.handle({
+      type: 'card_action',
+      action: { eventId: 'ev-cancel-badnonce', operatorId: owner, cardMessageId: progress?.messageId ?? '', value: { verb: 'cancel_worker', nonce: 'wrong' }, formValue: {} },
+    });
+    await o.engine.idle({ workers: false });
+    expect(worker.tasks[0]?.signal.aborted).toBe(false);
+
+    // Owner quote-replies the progress card (attaching to the running delegation), then cancels it:
+    // the attached message must be released and answered instead of stranded.
+    await o.engine.handle({
+      type: 'owner_message',
+      message: makeMessage({ id: 'om_attached', conversationId: ownerChat, senderId: owner, parentId: progress?.messageId ?? null, text: '算了改看测试群吧' }),
+    });
+    await o.engine.idle({ workers: false });
+    expect(o.channel.ownerReplies).toHaveLength(0);
+
+    await o.engine.handle({
+      type: 'card_action',
+      action: { eventId: 'ev-cancel-owner', operatorId: owner, cardMessageId: progress?.messageId ?? '', value: progress?.card.buttons[0]?.value ?? {}, formValue: {} },
+    });
+    await o.engine.idle();
+    expect(worker.tasks[0]?.signal.aborted).toBe(true);
+    expect(o.channel.ownerReplies.map((r) => r.text)).toEqual(['收到你的补充，已另行处理']);
+
+    // Late cancel on an act worker that ignores abort and finishes normally must still emit the act notification.
+    const stubbornWorker: Worker = {
+      name: 'codex',
+      description: 'test',
+      run: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return { report: '已发布 v2.0' };
+      },
+    };
+    const o2 = ownerSetup([
+      { kind: 'delegate', worker: 'codex', mode: 'act', brief: '发 v2.0', repo: null, summary: '发' },
+      { kind: 'respond', text: '已发布', summary: '答' },
+    ], { workers: [stubbornWorker], config: { fullEnvironment: true } });
+    await o2.engine.handle({ type: 'owner_message', message: makeMessage({ id: 'om_act', conversationId: ownerChat, senderId: owner, text: '发 v2.0' }) });
+    await o2.engine.idle({ workers: false });
+    const actCard = o2.channel.cards.find((c) => c.card.title.startsWith('已委派'));
+    await o2.engine.handle({
+      type: 'card_action',
+      action: { eventId: 'ev-late-cancel', operatorId: owner, cardMessageId: actCard?.messageId ?? '', value: actCard?.card.buttons[0]?.value ?? {}, formValue: {} },
+    });
+    await o2.engine.idle();
+    expect(o2.channel.cards.some((c) => c.card.title.startsWith('已代你执行'))).toBe(true);
+  });
+
+  it('notifies and audits when quote-reply revision hits paused, expired, or credential-like input', async () => {
+    const t = setup([reply('明天发版')]);
+    await t.receive('om_1');
+    const card = t.channel.cards.find((c) => c.card.title.startsWith('回复审批'));
+
+    // Credential-like quote revision is refused and audited.
+    await t.engine.handle({
+      type: 'owner_message',
+      message: makeMessage({ id: 'om_q_sec', conversationId: ownerChat, senderId: owner, parentId: card?.messageId ?? null, text: `加上 ${fakeSecrets.openAiKey}` }),
+    });
+    await t.engine.idle();
+    expect(t.store.auditLog().map((r) => r.type)).toContain('reply.revision_secret_refused');
+
+    // Paused quote revision notifies owner and audits card.rejected.
+    t.store.setSetting('jarvis.paused', '1');
+    await t.engine.handle({
+      type: 'owner_message',
+      message: makeMessage({ id: 'om_q_paused', conversationId: ownerChat, senderId: owner, parentId: card?.messageId ?? null, text: '改到周六' }),
+    });
+    await t.engine.idle();
+    expect(t.channel.cards.some((c) => c.card.title === '修改意见未生效')).toBe(true);
+
+    // Expired quote revision resolves approval as expired and notifies owner.
+    const t2 = setup([reply('明天发版')]);
+    await t2.receive('om_1');
+    const card2 = t2.channel.cards.find((c) => c.card.title.startsWith('回复审批'));
+    t2.advance(100_000);
+    await t2.engine.handle({
+      type: 'owner_message',
+      message: makeMessage({ id: 'om_q_exp', conversationId: ownerChat, senderId: owner, parentId: card2?.messageId ?? null, text: '改到周六' }),
+    });
+    await t2.engine.idle();
+    expect(t2.channel.cards.some((c) => c.card.title === '修改意见未生效' && c.card.sections[0]?.text.includes('过期'))).toBe(true);
+    expect(t2.store.pendingApprovals()).toHaveLength(0);
   });
 });

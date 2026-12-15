@@ -91,9 +91,15 @@ conversations:
   });
 
   it('reads group follow-up and debounce settings, with defaults', () => {
-    expect(parseConfig(minimal).groups).toEqual({ followUpMs: 15 * 60_000, debounceMs: 30_000 });
-    expect(parseConfig(`${minimal}\ngroups: { follow_up_minutes: 5, debounce_seconds: 0 }\n`).groups).toEqual({ followUpMs: 5 * 60_000, debounceMs: 0 });
+    expect(parseConfig(minimal).groups).toEqual({ followUpMs: 15 * 60_000, debounceMs: 30_000, directDebounceMs: 5_000 });
+    expect(parseConfig(`${minimal}\ngroups: { follow_up_minutes: 5, debounce_seconds: 0, direct_debounce_seconds: 2 }\n`).groups).toEqual({ followUpMs: 5 * 60_000, debounceMs: 0, directDebounceMs: 2_000 });
     expect(() => parseConfig(`${minimal}\ngroups: { debounce_seconds: 9999 }\n`)).toThrow(/groups.debounce_seconds/);
+  });
+
+  it('reads workers.max_delegations with a default of 2', () => {
+    expect(parseConfig(minimal).maxDelegations).toBe(2);
+    expect(parseConfig(`${minimal}\nworkers: { max_delegations: 4 }\n`).maxDelegations).toBe(4);
+    expect(() => parseConfig(`${minimal}\nworkers: { max_delegations: 0 }\n`)).toThrow(/workers.max_delegations/);
   });
 
   it('reads the owner time zone, leaving it unset to use this machine\'s', () => {

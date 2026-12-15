@@ -2,7 +2,7 @@ import { Agent } from '@earendil-works/pi-agent-core';
 import type { AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
 import type { Api, Model } from '@earendil-works/pi-ai';
 import { capabilityToolName } from '@im-jarvis/kernel';
-import type { AskClosure, Brain, BrainDecision, BrainFile, BrainInput, CapabilityDescriptor, LocalActionCheck, LocalActionVerdict, CapabilitySession, OwnerDecision, OwnerTaskInput, PlaybookEdit, RiskLevel, RouteDecision, RouteInput, TicketUpdate, WaitSpec } from '@im-jarvis/kernel';
+import type { AskClosure, Brain, BrainDecision, BrainFile, BrainInput, CapabilityDescriptor, LocalActionCheck, LocalActionVerdict, CapabilitySession, OwnerAction, OwnerDecision, OwnerTaskInput, PlaybookEdit, RiskLevel, RouteDecision, RouteInput, TicketUpdate, WaitSpec } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 import type { Static } from 'typebox';
 import { imagesNote, judgeSystemPrompt, judgeUserPrompt, ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
@@ -87,9 +87,14 @@ function playbookField(edits: readonly Static<typeof playbookEdit>[] | undefined
   return converted.length === 0 ? {} : { playbook: converted };
 }
 
+const platformParam = Type.Optional(Type.Union([Type.Literal('lark'), Type.Literal('slack')], {
+  description: '限定渠道：lark（飞书）或 slack；主人指明了渠道或跨渠道有同名会话时填写，未指明时省略',
+}));
+
 const decisionTools = {
   request_read: Type.Object({
     conversation: Type.String({ minLength: 1, maxLength: 100, description: '要读取的会话名称（主人说的，如「与 Matthew 的私聊」或群名）' }),
+    platform: platformParam,
     reason: Type.String({ minLength: 1, maxLength: 300, description: '为什么这件事需要读它，给主人看' }),
     summary,
   }, { additionalProperties: false }),
@@ -172,7 +177,8 @@ const ownerDecisionTools = {
     attachments,
   }, { additionalProperties: false }),
   propose_message: Type.Object({
-    conversation: Type.String({ minLength: 1, maxLength: 100, description: '要发到的监听会话名称（可写能唯一确定的一部分）' }),
+    conversation: Type.String({ minLength: 1, maxLength: 100, description: '要发到的监听会话名称（可写能唯一确定的一部分，或带渠道前缀）' }),
+    platform: platformParam,
     text: Type.String({ minLength: 1, maxLength: 4_000, description: '以主人口吻写的消息正文' }),
     summary,
     attachments,
@@ -201,6 +207,7 @@ const ownerDecisionTools = {
   attach_thread: Type.Object({
     ticket_id: Type.String({ minLength: 1, maxLength: 64, description: '<tickets> 里方括号中的编号' }),
     conversation: Type.String({ minLength: 1, maxLength: 100, description: '要挂上的监听会话名称' }),
+    platform: platformParam,
     person: Type.Optional(Type.String({ maxLength: 100, description: '群聊时必填：群里哪个人（显示名）' })),
     summary,
   }, { additionalProperties: false }),
@@ -230,20 +237,24 @@ const ownerDecisionTools = {
     summary,
   }, { additionalProperties: false }),
   watch_group: Type.Object({
-    query: Type.String({ minLength: 1, maxLength: 64, description: '主人说的群名或群名里的关键词' }),
+    query: Type.String({ minLength: 1, maxLength: 64, description: '主人说的群名或群名里的关键词（不含渠道名）' }),
+    platform: platformParam,
     summary,
   }, { additionalProperties: false }),
   unwatch_conversation: Type.Object({
-    conversation: Type.String({ minLength: 1, maxLength: 100, description: '要停止监听的会话名称（<conversations> 里的）' }),
+    conversation: Type.String({ minLength: 1, maxLength: 100, description: '要停止监听的会话名称（<conversations> 里的，可带渠道前缀）' }),
+    platform: platformParam,
     summary,
   }, { additionalProperties: false }),
   handoff_conversation: Type.Object({
-    conversations: Type.Array(Type.String({ minLength: 1, maxLength: 100 }), { minItems: 1, maxItems: 20, description: '要托管的会话名称（<conversations> 里的），主人一次说了几个就全部列上' }),
+    conversations: Type.Array(Type.String({ minLength: 1, maxLength: 100 }), { minItems: 1, maxItems: 20, description: '要托管的会话名称（<conversations> 里的），跨渠道同名时带渠道前缀如「Slack · 群名」；主人一次说了几个就全部列上' }),
+    platform: platformParam,
     hours: Type.Optional(Type.Number({ exclusiveMinimum: 0, maximum: 168, description: '托管多少小时；主人没说时省略，用默认时长' })),
     summary,
   }, { additionalProperties: false }),
   resume_conversation: Type.Object({
-    conversations: Type.Array(Type.String({ minLength: 1, maxLength: 100 }), { minItems: 1, maxItems: 20, description: '要接回的会话名称（<conversations> 里标着托管的），可以一次列几个' }),
+    conversations: Type.Array(Type.String({ minLength: 1, maxLength: 100 }), { minItems: 1, maxItems: 20, description: '要接回的会话名称（<conversations> 里标着托管的），跨渠道同名时带渠道前缀如「Slack · 群名」；可以一次列几个' }),
+    platform: platformParam,
     summary,
   }, { additionalProperties: false }),
   edit_playbook: Type.Object({
@@ -255,6 +266,14 @@ const ownerDecisionTools = {
 
 /** A rule firing may only report, draft (owner-approved), delegate, remind or do nothing (7.3). */
 const ruleTools: ReadonlySet<string> = new Set(['respond_to_owner', 'propose_message', 'delegate', 'add_follow_up', 'ignore']);
+/**
+ * Owner-mode actions that can be bundled sequentially within one owner turn and executed by the kernel.
+ * Note: `remainingComposableInBatch` tracking relies on all owner decision tools having `executionMode: 'sequential'`,
+ * so `beforeToolCall` and `execute` run in strict source order within each batch.
+ */
+const composableOwnerTools: ReadonlySet<string> = new Set([
+  'handoff_conversation', 'resume_conversation', 'add_follow_up', 'cancel_follow_up', 'close_ticket', 'rename_topic', 'edit_playbook',
+]);
 
 /** Said before the last turn, when only decision tools are left. */
 const lastTurnNote = '这是最后一轮：查询工具已收起，现在必须用已有的信息调用一个决策工具。没找到的东西，就在答复里如实说明找了哪里、没找到什么（例如某个群不在监听列表里），不要再去查。';
@@ -425,6 +444,7 @@ export class PiBrain implements Brain {
       toolExecution: 'sequential',
       finishTurn: async () => ({ action: 'end' }),
     });
+    if (input.signal.aborted) throw new Error('router run aborted');
     const timeout = AbortSignal.timeout(30_000);
     const stop = () => agent.abort();
     input.signal.addEventListener('abort', stop, { once: true });
@@ -435,7 +455,11 @@ export class PiBrain implements Brain {
       input.signal.removeEventListener('abort', stop);
       timeout.removeEventListener('abort', stop);
     }
-    if (decision === null) throw new Error('router made no decision');
+    if (input.signal.aborted) throw new Error('router run aborted');
+    if (decision === null) {
+      const detail = timeout.aborted ? 'timeout' : agent.state.errorMessage ?? 'no decision';
+      throw new Error(`router made no decision: ${detail}`);
+    }
     return decision;
   }
 
@@ -462,6 +486,7 @@ export class PiBrain implements Brain {
       toolExecution: 'sequential',
       finishTurn: async () => ({ action: 'end' }),
     });
+    if (input.signal.aborted) throw new Error('judge run aborted');
     const timeout = AbortSignal.timeout(60_000);
     const stop = () => agent.abort();
     input.signal.addEventListener('abort', stop, { once: true });
@@ -472,7 +497,11 @@ export class PiBrain implements Brain {
       input.signal.removeEventListener('abort', stop);
       timeout.removeEventListener('abort', stop);
     }
-    if (verdict === null) throw new Error('judge gave no verdict');
+    if (input.signal.aborted) throw new Error('judge run aborted');
+    if (verdict === null) {
+      const detail = timeout.aborted ? 'timeout' : agent.state.errorMessage ?? 'no verdict';
+      throw new Error(`judge gave no verdict: ${detail}`);
+    }
     return verdict;
   };
 
@@ -526,6 +555,9 @@ export class PiBrain implements Brain {
         }
         const files = pickFiles(args.attachments, input.files);
         if (typeof files === 'string') return { ...text(files), terminate: false };
+        if (args.then !== undefined && !input.canDelegate) {
+          return { ...text('当前任务已不能再委派（已达委派次数上限或无可用助手），不能在 reply 中附带 then 承诺马上去办；请如实说明现状或改用 ask_owner。'), terminate: false };
+        }
         return decide({
         kind: 'reply',
         draft: args.draft,
@@ -533,7 +565,7 @@ export class PiBrain implements Brain {
         riskHint: args.risk as RiskLevel,
         summary: args.summary,
         ...(args.defer_minutes === undefined ? {} : { deferMinutes: args.defer_minutes }),
-        ...(args.then === undefined || !input.canDelegate ? {} : {
+        ...(args.then === undefined ? {} : {
           then: {
             worker: args.then.worker,
             mode: 'act' as const,
@@ -555,7 +587,13 @@ export class PiBrain implements Brain {
         ...(args.options === undefined ? {} : { options: args.options }),
         summary: args.summary,
       })),
-      this.#decisionTool('request_read', async (args) => decide({ kind: 'request_read', conversation: args.conversation, reason: args.reason, summary: args.summary })),
+      this.#decisionTool('request_read', async (args) => decide({
+        kind: 'request_read',
+        conversation: args.conversation,
+        ...(args.platform === undefined ? {} : { platform: args.platform }),
+        reason: args.reason,
+        summary: args.summary,
+      })),
       this.#decisionTool('notify_owner', async (args) => {
         const left = unsettled([]);
         if (left.length > 0) return settleFirst(left);
@@ -585,8 +623,9 @@ export class PiBrain implements Brain {
 
     const canSee = this.#canSeeImages;
     let transcript: readonly unknown[];
+    const lastTurnTools = new Set([...Object.keys(decisionTools), ...(asks.length > 0 ? ['close_ask'] : [])]);
     try {
-      transcript = await this.#runAgent(input.taskId, systemPrompt(input.owner, this.#options.ownerProfile ?? ''), `${userPrompt(input)}${imagesNote(input.images, canSee)}`, tools, input.signal, () => decision !== null, new Set(Object.keys(decisionTools)), canSee ? input.images ?? [] : []);
+      transcript = await this.#runAgent(input.taskId, systemPrompt(input.owner, this.#options.ownerProfile ?? ''), `${userPrompt(input)}${imagesNote(input.images, canSee)}`, tools, input.signal, () => decision !== null, lastTurnTools, canSee ? input.images ?? [] : []);
     } catch (error) {
       // What the model tried, rejected decision calls included, so a failed round can be explained afterwards.
       if (error instanceof NoDecisionError && input.record !== undefined) {
@@ -609,14 +648,57 @@ export class PiBrain implements Brain {
   /** Owner mode: a task the owner gave in their private chat with the bot. */
   async runOwnerTask(input: OwnerTaskInput): Promise<OwnerDecision> {
     let decision: OwnerDecision | null = null;
+    const queuedActions: OwnerAction[] = [];
+    let pendingRespond: { text: string; summary: string; attachments?: string[] } | null = null;
+    let remainingComposableInBatch = 0;
+    const flushQueued = (): OwnerDecision | null => {
+      if (pendingRespond !== null) {
+        return {
+          kind: 'respond',
+          text: pendingRespond.text,
+          summary: pendingRespond.summary,
+          ...(pendingRespond.attachments === undefined ? {} : { attachments: pendingRespond.attachments }),
+          ...(queuedActions.length === 0 ? {} : { actions: [...queuedActions] }),
+        };
+      }
+      if (queuedActions.length === 0) return null;
+      if (queuedActions.length === 1) return queuedActions[0] ?? null;
+      return {
+        kind: 'respond',
+        text: '',
+        summary: queuedActions.map((action) => action.summary).join('；'),
+        actions: [...queuedActions],
+      };
+    };
     const decide = (next: OwnerDecision) => {
       if (decision !== null) throw new Error('已经做出决策，不能再次决策');
+      if (queuedActions.length > 0 && next.kind !== 'respond') {
+        return { ...text('已有待执行的组合动作，本轮不能再混合委派、草拟消息或监听等非组合决策；请调用 respond_to_owner 收尾，并在正文中说明未办的那一项以便主人另发指令。'), terminate: false as const };
+      }
       decision = next;
-      return { ...text('已记录'), terminate: true };
+      return { ...text('已记录'), terminate: true as const };
+    };
+    const composable = (action: OwnerAction) => {
+      if (input.rule !== undefined) return decide(action);
+      queuedActions.push(action);
+      // If respond_to_owner ran earlier in the same batch, finalize once the last composable action is collected.
+      if (pendingRespond !== null && remainingComposableInBatch === 0) {
+        return decide({
+          kind: 'respond',
+          text: pendingRespond.text,
+          summary: pendingRespond.summary,
+          ...(pendingRespond.attachments === undefined ? {} : { attachments: pendingRespond.attachments }),
+          actions: [...queuedActions],
+        });
+      }
+      return {
+        ...text('已加入待执行队列；若还有其他管理动作请继续调用，否则调用 respond_to_owner 收尾（执行结果会由系统附在答复前，正文无需宣称动作已办成）。'),
+        terminate: false as const,
+      };
     };
     const tool = <K extends keyof typeof ownerDecisionTools>(
       name: K,
-      execute: (args: Static<(typeof ownerDecisionTools)[K]>) => ReturnType<typeof decide> | (ReturnType<typeof text> & { terminate: false }),
+      execute: (args: Static<(typeof ownerDecisionTools)[K]>) => ReturnType<typeof text> & { terminate: boolean },
     ): AgentTool => ({
       name,
       label: name,
@@ -629,12 +711,30 @@ export class PiBrain implements Brain {
       tool('respond_to_owner', (args) => {
         const files = pickFiles(args.attachments, input.files);
         if (typeof files === 'string') return { ...text(files), terminate: false };
-        return decide({ kind: 'respond', text: args.text, summary: args.summary, ...(files.length === 0 ? {} : { attachments: files }) });
+        if (input.rule === undefined && remainingComposableInBatch > 0) {
+          // Composable actions appear after respond_to_owner in this batch: defer finalizing so none are dropped.
+          pendingRespond = { text: args.text, summary: args.summary, ...(files.length === 0 ? {} : { attachments: files }) };
+          return { ...text('已记录答复，继续收集本批其余动作。'), terminate: false };
+        }
+        return decide({
+          kind: 'respond',
+          text: args.text,
+          summary: args.summary,
+          ...(files.length === 0 ? {} : { attachments: files }),
+          ...(queuedActions.length === 0 ? {} : { actions: [...queuedActions] }),
+        });
       }),
       tool('propose_message', (args) => {
         const files = pickFiles(args.attachments, input.files);
         if (typeof files === 'string') return { ...text(files), terminate: false };
-        return decide({ kind: 'propose_message', conversation: args.conversation, text: args.text, summary: args.summary, ...(files.length === 0 ? {} : { attachments: files }) });
+        return decide({
+          kind: 'propose_message',
+          conversation: args.conversation,
+          ...(args.platform === undefined ? {} : { platform: args.platform }),
+          text: args.text,
+          summary: args.summary,
+          ...(files.length === 0 ? {} : { attachments: files }),
+        });
       }),
       ...(input.canDelegate
         ? [tool('delegate', (args) => decide({
@@ -649,15 +749,16 @@ export class PiBrain implements Brain {
           ...(args.owner_chose === true ? { ownerChose: true } : {}),
         }))]
         : []),
-      tool('add_follow_up', (args) => decide({ kind: 'add_follow_up', what: args.what, dueAt: args.due_at, summary: args.summary })),
+      tool('add_follow_up', (args) => composable({ kind: 'add_follow_up', what: args.what, dueAt: args.due_at, summary: args.summary })),
       tool('renew_lark_login', (args) => decide({ kind: 'renew_login', summary: args.summary })),
-      tool('cancel_follow_up', (args) => decide({ kind: 'cancel_follow_up', followUpId: args.follow_up_id, summary: args.summary })),
-      tool('close_ticket', (args) => decide({ kind: 'close_ticket', ticketId: args.ticket_id, how: args.how, summary: args.summary })),
-      tool('rename_topic', (args) => decide({ kind: 'rename_topic', topicId: args.topic_id, name: args.name, summary: args.summary })),
+      tool('cancel_follow_up', (args) => composable({ kind: 'cancel_follow_up', followUpId: args.follow_up_id, summary: args.summary })),
+      tool('close_ticket', (args) => composable({ kind: 'close_ticket', ticketId: args.ticket_id, how: args.how, summary: args.summary })),
+      tool('rename_topic', (args) => composable({ kind: 'rename_topic', topicId: args.topic_id, name: args.name, summary: args.summary })),
       tool('attach_thread', (args) => decide({
         kind: 'attach_thread',
         ticketId: args.ticket_id,
         conversation: args.conversation,
+        ...(args.platform === undefined ? {} : { platform: args.platform }),
         ...(args.person === undefined || args.person.trim().length === 0 ? {} : { person: args.person.trim() }),
         summary: args.summary,
       })),
@@ -671,16 +772,58 @@ export class PiBrain implements Brain {
       })),
       tool('set_rule_mode', (args) => decide({ kind: 'set_rule_mode', ruleId: args.rule_id, mode: args.mode, summary: args.summary })),
       tool('delete_rule', (args) => decide({ kind: 'delete_rule', ruleId: args.rule_id, summary: args.summary })),
-      tool('watch_group', (args) => decide({ kind: 'watch_group', query: args.query, summary: args.summary })),
-      tool('unwatch_conversation', (args) => decide({ kind: 'unwatch_conversation', conversation: args.conversation, summary: args.summary })),
-      tool('handoff_conversation', (args) => decide({ kind: 'handoff_conversation', conversations: [...args.conversations], ...(args.hours === undefined ? {} : { hours: args.hours }), summary: args.summary })),
-      tool('resume_conversation', (args) => decide({ kind: 'resume_conversation', conversations: [...args.conversations], summary: args.summary })),
-      tool('edit_playbook', (args) => decide({ kind: 'edit_playbook', edits: playbookEdits(args.edits), summary: args.summary })),
+      tool('watch_group', (args) => decide({
+        kind: 'watch_group',
+        query: args.query,
+        ...(args.platform === undefined ? {} : { platform: args.platform }),
+        summary: args.summary,
+      })),
+      tool('unwatch_conversation', (args) => decide({
+        kind: 'unwatch_conversation',
+        conversation: args.conversation,
+        ...(args.platform === undefined ? {} : { platform: args.platform }),
+        summary: args.summary,
+      })),
+      tool('handoff_conversation', (args) => composable({
+        kind: 'handoff_conversation',
+        conversations: [...args.conversations],
+        ...(args.platform === undefined ? {} : { platform: args.platform }),
+        ...(args.hours === undefined ? {} : { hours: args.hours }),
+        summary: args.summary,
+      })),
+      tool('resume_conversation', (args) => composable({
+        kind: 'resume_conversation',
+        conversations: [...args.conversations],
+        ...(args.platform === undefined ? {} : { platform: args.platform }),
+        summary: args.summary,
+      })),
+      tool('edit_playbook', (args) => composable({ kind: 'edit_playbook', edits: playbookEdits(args.edits), summary: args.summary })),
       tool('ignore', (args) => decide({ kind: 'ignore', summary: args.summary })),
     ].filter((candidate) => input.rule === undefined || ruleTools.has(candidate.name));
     tools.push(...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities, this.#canSeeImages)));
     const canSee = this.#canSeeImages;
-    await this.#runAgent(input.taskId, ownerSystemPrompt(input.owner, this.#options.ownerProfile ?? ''), `${ownerUserPrompt(input)}${imagesNote(input.images, canSee)}`, tools, input.signal, () => decision !== null, new Set(Object.keys(ownerDecisionTools)), canSee ? input.images ?? [] : []);
+    await this.#runAgent(
+      input.taskId,
+      ownerSystemPrompt(input.owner, this.#options.ownerProfile ?? ''),
+      `${ownerUserPrompt(input)}${imagesNote(input.images, canSee)}`,
+      tools,
+      input.signal,
+      () => decision !== null,
+      new Set(Object.keys(ownerDecisionTools)),
+      canSee ? input.images ?? [] : [],
+      {
+        onBeforeCall: (laterToolNames) => {
+          remainingComposableInBatch = laterToolNames.filter((name) => composableOwnerTools.has(name)).length;
+        },
+        onTurnFinish: (noTools, budgetExhausted) => {
+          if (!noTools && !budgetExhausted) return false;
+          const flushed = flushQueued();
+          if (flushed === null) return false;
+          decision = flushed;
+          return true;
+        },
+      },
+    );
     if (decision === null) throw new Error('brain made no decision');
     return decision;
   }
@@ -700,8 +843,13 @@ export class PiBrain implements Brain {
     decided: () => boolean,
     decisionNames: ReadonlySet<string>,
     images: readonly { mimeType: string; data: string }[] = [],
+    hooks: {
+      onBeforeCall?: (laterToolNames: string[]) => void;
+      onTurnFinish?: (noTools: boolean, budgetExhausted: boolean) => boolean;
+    } = {},
   ): Promise<readonly unknown[]> {
     const maxTurns = this.#options.maxTurns ?? 6;
+    const timeout = AbortSignal.timeout(this.#options.timeoutMs ?? 120_000);
     let turns = 0;
     let lastTurn = false;
     const agent = new Agent({
@@ -714,9 +862,22 @@ export class PiBrain implements Brain {
       streamFn: this.#options.streamFn,
       sessionId: taskId,
       identity: { attribution: null, userAgent: 'short' },
-      toolExecution: 'sequential',
-      finishTurn: async () => {
+      toolExecution: 'parallel',
+      beforeToolCall: async (ctx) => {
+        if (decided()) return { block: true, reason: '已经做出决策，后续工具调用已跳过', terminate: true };
+        const batch = ctx.assistantMessage.content.filter((part) => part.type === 'toolCall');
+        const pos = batch.findIndex((part) => part.id === ctx.toolCall.id);
+        const later = pos < 0 ? [] : batch.slice(pos + 1).map((part) => part.name);
+        hooks.onBeforeCall?.(later);
+        return undefined;
+      },
+      finishTurn: async (turn) => {
         turns += 1;
+        // pi-agent-core also invokes finishTurn with empty toolResults on error/aborted turns: never flush partial queued actions then.
+        const failed = turn.message.stopReason === 'error' || turn.message.stopReason === 'aborted' || timeout.aborted || signal.aborted;
+        if (!failed && !decided() && hooks.onTurnFinish?.(turn.toolResults.length === 0, turns >= maxTurns) === true) {
+          return { action: 'end' };
+        }
         return decided() || turns >= maxTurns ? { action: 'end' } : undefined;
       },
       // The last turn may only decide: reading cannot use up the budget, and what was not found is said, not failed on.
@@ -730,7 +891,6 @@ export class PiBrain implements Brain {
       },
     });
 
-    const timeout = AbortSignal.timeout(this.#options.timeoutMs ?? 120_000);
     const stop = () => agent.abort();
     signal.addEventListener('abort', stop, { once: true });
     timeout.addEventListener('abort', stop, { once: true });
@@ -775,6 +935,7 @@ function capabilityTool(descriptor: CapabilityDescriptor, session: CapabilitySes
     label: descriptor.name,
     description: descriptor.description,
     parameters: descriptor.parameters,
+    executionMode: descriptor.readOnly === true ? 'parallel' : 'sequential',
     execute: async (_id, params) => {
       // The hub enforces grant, schema, risk and audit; the brain only relays.
       const result = await session.invoke(descriptor.name, params);

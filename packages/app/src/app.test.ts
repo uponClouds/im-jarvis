@@ -59,6 +59,7 @@ describe('end to end with the Pi brain', () => {
       type: 'card_action',
       action: { eventId: 'e1', operatorId: 'ou_test_owner', cardMessageId: card?.messageId ?? '', value: card?.card.buttons[0]?.value ?? {}, formValue: {} },
     });
+    await engine.idle();
     expect(channel.replies.map((r) => r.text)).toEqual(['周五发版。']);
     const audit = store.auditLog().map((r) => r.type);
     expect(audit).toEqual(expect.arrayContaining(['capability.executed', 'brain.decision', 'approval.approved', 'reply.sent']));
