@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DeliveryRejectedError, OwnerCardExpiredError } from '@im-jarvis/kernel';
 import type { CardAction, Channel, ChannelEvent, Message, OwnerCard, UserLogin, UserLoginResult } from '@im-jarvis/kernel';
-import { renderOwnerCard, renderReplyCard, parseButtonName } from './cards.ts';
+import { renderOwnerCard, renderOwnerReplyCard, renderReplyCard, parseButtonName } from './cards.ts';
 import { LarkApiError } from './cli.ts';
 import type { LarkCli } from './cli.ts';
 import { cardText, isPlaceholderOnly, mergeForwardPlaceholder, normalizeMessage, parseHistoryPage, tidyCardText, withCardMentions } from './normalize.ts';
@@ -942,13 +942,14 @@ export class LarkChannel implements Channel {
   }
 
   /**
-   * Plain text through `--content`: the `--text` and `--markdown` flags would
-   * read a local file for values starting with `@`, and `--markdown` fetches image URLs.
+   * Card JSON 2.0 markdown through `--content`: renders bold/code/lists safely
+   * while avoiding `--text`/`--markdown` (which would read local `@file` paths
+   * or fetch image URLs).
    */
   async replyToOwner(input: { text: string; replyToMessageId: string; idempotencyKey: string; signal: AbortSignal }) {
     const data = await this.#botCall(
-      ['im', '+messages-reply', '--as', 'bot', '--message-id', input.replyToMessageId, '--msg-type', 'text',
-        '--content', JSON.stringify({ text: input.text }), '--idempotency-key', input.idempotencyKey, '--format', 'json'],
+      ['im', '+messages-reply', '--as', 'bot', '--message-id', input.replyToMessageId, '--msg-type', 'interactive',
+        '--content', JSON.stringify(renderOwnerReplyCard(input.text)), '--idempotency-key', input.idempotencyKey, '--format', 'json'],
       input.signal,
     );
     return { messageId: messageIdOf(data) };

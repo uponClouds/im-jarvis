@@ -29,7 +29,7 @@ export function escapeMarkdown(value: string): string {
 /** Code stays literal; angle brackets become full-width so no tag can form inside it. */
 const codeSafe = (value: string) => escapeMarkdown(value.replace(/</gu, '＜').replace(/>/gu, '＞')).replace(/&#(?:42|126|91|93|40|41|35|95|96);/gu, (entity) => String.fromCodePoint(Number(entity.slice(2, -1))));
 
-const inlinePattern = /(`[^`\n]+`)|(\*\*(?=\S)[^*\n]*?\S\*\*)|(~~(?=\S)[^~\n]*?\S~~)|(!?\[[^\]\n]+\]\([^)\s]+\))|(\*(?=[^\s*])[^*\n]*?[^\s*]\*)/gu;
+const inlinePattern = /(`[^`\n]+`)|(\*\*[^*\n]+?\*\*)|(~~(?=\S)[^~\n]*?\S~~)|(!?\[[^\]\n]+\]\([^)\s]+\))|(\*(?=[^\s*])[^*\n]*?[^\s*]\*)/gu;
 
 /** One line of the safe subset: bold, italic, strikethrough, inline code; links shown as text with their address. */
 function inline(line: string): string {
@@ -41,8 +41,10 @@ function inline(line: string): string {
     out += escapeMarkdown(line.slice(last, index));
     last = index + token.length;
     if (match[1] !== undefined) out += `\`${codeSafe(token.slice(1, -1))}\``;
-    else if (match[2] !== undefined) out += `**${escapeMarkdown(token.slice(2, -2))}**`;
-    else if (match[3] !== undefined) out += `~~${escapeMarkdown(token.slice(2, -2))}~~`;
+    else if (match[2] !== undefined) {
+      const inner = token.slice(2, -2).trim();
+      out += inner === '' ? escapeMarkdown(token) : `**${escapeMarkdown(inner)}**`;
+    } else if (match[3] !== undefined) out += `~~${escapeMarkdown(token.slice(2, -2))}~~`;
     else if (match[4] !== undefined) {
       const link = /^!?\[([^\]]+)\]\(([^)]+)\)$/u.exec(token);
       out += `${escapeMarkdown(link?.[1] ?? '')}（${escapeMarkdown(link?.[2] ?? '')}）`;
@@ -239,6 +241,18 @@ export function splitLongReply(text: string): { lead: string; rest: string } | n
   while (start < lines.length && (lines[start] ?? '').trim() === '') start += 1;
   const rest = lines.slice(start).join('\n');
   return lead === '' || rest.trim() === '' ? null : { lead, rest };
+}
+
+/** An answer to the owner in their private chat with the bot: Card 2.0 markdown, no header or reply mark. */
+export function renderOwnerReplyCard(text: string): Record<string, unknown> {
+  return {
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'default' },
+    body: {
+      direction: 'vertical',
+      elements: [{ tag: 'markdown', content: safeMarkdown(text) }],
+    },
+  };
 }
 
 /** The reply as sent to colleagues: the text plus the grey reply mark. */

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { DeliveryRejectedError, OwnerCardExpiredError } from '@im-jarvis/kernel';
 import type { OwnerCard } from '@im-jarvis/kernel';
 import { describe, expect, it } from 'vitest';
-import { buttonName, escapeMarkdown, renderOwnerCard, renderReplyCard, safeMarkdown } from './cards.ts';
+import { buttonName, escapeMarkdown, renderOwnerCard, renderOwnerReplyCard, renderReplyCard, safeMarkdown } from './cards.ts';
 import { LarkChannel, parseCardAction } from './channel.ts';
 import { LarkApiError, LarkCli, LarkTransportError } from './cli.ts';
 import type { Exec, Spawn } from './cli.ts';
@@ -201,6 +201,9 @@ describe('safeMarkdown', () => {
     expect(safeMarkdown('这是 *重点* 和 ~~旧的~~')).toBe('这是 *重点* 和 ~~旧的~~');
     expect(safeMarkdown('1. 第一\n2. 第二\n- 甲\n  * 乙')).toBe('1. 第一\n2. 第二\n- 甲\n  - 乙');
     expect(safeMarkdown('## 结论')).toBe('**结论**');
+    // Models occasionally pad bold markers with stray spaces (e.g. `**飞书（8） **`): trim so bold still renders.
+    expect(safeMarkdown('**飞书（8） **\n** Slack (3) **')).toBe('**飞书（8）**\n**Slack &#40;3&#41;**');
+    expect(safeMarkdown('**   **')).toBe('&#42;&#42;   &#42;&#42;');
   });
 
   it('never renders links, mentions, colours or other tags', () => {
@@ -870,11 +873,12 @@ describe('LarkChannel', () => {
     const t = channel(() => ok({ message_id: 'om_x', chat_id: 'oc_test_owner_bot' }));
     await t.instance.sendOwnerCard({ card: { title: 't', tone: 'info', sections: [], buttons: [] }, idempotencyKey: 'k1', signal });
     expect(t.cursors.get('lark.owner_chat')).toBe('oc_test_owner_bot');
-    await t.instance.replyToOwner({ text: '@/etc/hosts 测试群在讨论发版', replyToMessageId: 'om_o1', idempotencyKey: 'owner-answer-1', signal });
+    await t.instance.replyToOwner({ text: '@/etc/hosts **飞书（8） **\n- 测试群', replyToMessageId: 'om_o1', idempotencyKey: 'owner-answer-1', signal });
     expect(t.calls.at(-1)).toEqual([
-      'im', '+messages-reply', '--as', 'bot', '--message-id', 'om_o1', '--msg-type', 'text',
-      '--content', JSON.stringify({ text: '@/etc/hosts 测试群在讨论发版' }), '--idempotency-key', 'owner-answer-1', '--format', 'json',
+      'im', '+messages-reply', '--as', 'bot', '--message-id', 'om_o1', '--msg-type', 'interactive',
+      '--content', JSON.stringify(renderOwnerReplyCard('@/etc/hosts **飞书（8） **\n- 测试群')), '--idempotency-key', 'owner-answer-1', '--format', 'json',
     ]);
+    expect(JSON.stringify(renderOwnerReplyCard('**飞书（8） **\n- 测试群'))).toContain('**飞书（8）**\\n- 测试群');
   });
 
   it('streams reactions only when enabled and turns them into reaction events', async () => {
