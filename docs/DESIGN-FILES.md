@@ -152,7 +152,7 @@
 - [x] 2. 三个助手：`deliverDir` 在各模式下可写（Codex `writable_roots`、Claude / agy `--add-dir`）。沙箱里的 Codex 暂不给（见 §4.1）；
   agy plan 模式能否写，留到第 8 步试用时看。
 - [x] 3. 扫描与预览：文本类；zip 小解包器与 xlsx / docx / pptx 文本提取；凭据扫描接入。
-- [ ] 4. 大脑：`<files>` 段、`attachments` 参数（`reply`、`respond_to_owner`、`propose_message`），编号校验。
+- [x] 4. 大脑：`<files>` 段、`attachments` 参数（`reply`、`respond_to_owner`、`propose_message`），编号校验。
 - [ ] 5. 定级与审批：附件上调等级、`replyHash` 绑定、卡片展示、发送前 sha256 校验。
 - [ ] 6. 渠道：飞书 `--file`（临时目录 + 相对路径、30 MB 限制）；Slack 三步上传；`Channel` 接口加发文件；幂等与失败处理。
 - [ ] 7. 配置与面板：`attachments.max_mb`；文档（`ARCHITECTURE.md`、`OPERATIONS.md`、`config.example.yaml`、`DESIGN-SLACK.md` 权限清单）。

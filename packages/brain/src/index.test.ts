@@ -957,3 +957,52 @@ describe('PiBrain passes on the worker the owner named', () => {
     expect(await brain.run({ ...input(), canDelegate: true })).not.toHaveProperty('ownerChose');
   });
 });
+
+describe('PiBrain files a worker delivered (DESIGN-FILES.md)', () => {
+  const files = [
+    { label: 'f1', name: '埋点统计.xlsx', kind: 'xlsx', size: 86_016, verdict: 'clean' as const, summary: '1 个表', preview: '表「统计」\n事件 | 次数' },
+    { label: 'f2', name: '截图.png', kind: 'png', size: 2_048, verdict: 'unscanned' as const, summary: null, preview: '' },
+    { label: 'f3', name: 'env.txt', kind: 'txt', size: 40, verdict: 'secret' as const, summary: null, preview: 'token: …' },
+  ];
+
+  it('shows the files as data and lets a reply carry known ones; unknown or secret ones are refused', async () => {
+    const { faux, brain } = harness();
+    let request = '';
+    faux.setResponses([
+      (context) => {
+        request = JSON.stringify(context);
+        return fauxAssistantMessage([fauxToolCall('reply', { draft: '表在附件里', confidence: 0.9, risk: 1, summary: 's', attachments: ['f9'] })], { stopReason: 'toolUse' });
+      },
+      fauxAssistantMessage([fauxToolCall('reply', { draft: '表在附件里', confidence: 0.9, risk: 1, summary: 's', attachments: ['f3'] })], { stopReason: 'toolUse' }),
+      fauxAssistantMessage([fauxToolCall('reply', { draft: '表在附件里', confidence: 0.9, risk: 1, summary: 's', attachments: ['f1', 'f2', 'f1'] })], { stopReason: 'toolUse' }),
+    ]);
+    const decision = await brain.run({ ...input(), files });
+    expect(decision).toMatchObject({ kind: 'reply', attachments: ['f1', 'f2'] });
+    expect(request).toContain('<files>');
+    expect(request).toContain('[f1] 埋点统计.xlsx');
+    expect(request).toContain('事件 | 次数');
+    expect(request).toContain('读不了内容');
+    expect(request).toContain('疑似含凭据');
+  });
+
+  it('leaves the files out of a reply that names none, and has no section without files', async () => {
+    const { faux, brain } = harness();
+    let request = '';
+    faux.setResponses([(context) => {
+      request = JSON.stringify(context);
+      return fauxAssistantMessage([fauxToolCall('reply', { draft: '九点', confidence: 0.9, risk: 1, summary: 's' })], { stopReason: 'toolUse' });
+    }]);
+    expect(await brain.run(input())).not.toHaveProperty('attachments');
+    expect(request).not.toContain('<files>（');
+  });
+
+  it('lets the owner\'s answer and a proposed message carry files too', async () => {
+    const { faux, brain } = harness();
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall('respond_to_owner', { text: '表做好了', summary: 's', attachments: ['f1'] })], { stopReason: 'toolUse' }),
+      fauxAssistantMessage([fauxToolCall('propose_message', { conversation: '测试群', text: '表见附件', summary: 's', attachments: ['f1'] })], { stopReason: 'toolUse' }),
+    ]);
+    await expect(brain.runOwnerTask({ ...ownerInput(), files })).resolves.toEqual({ kind: 'respond', text: '表做好了', summary: 's', attachments: ['f1'] });
+    await expect(brain.runOwnerTask({ ...ownerInput(), files })).resolves.toEqual({ kind: 'propose_message', conversation: '测试群', text: '表见附件', summary: 's', attachments: ['f1'] });
+  });
+});

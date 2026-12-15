@@ -402,7 +402,8 @@ export type BrainDecision = (
   /** `then`: what to get done once the reply is out (the reply says it will be done); started as a delegation. */
   /** `resolves`: the asks (shown in `ticket.asks`) this reply answers; the kernel picks the message it quotes and whom it @s from them. */
   /** `stillNeeded`: why it still goes out though the owner already spoke after an ask it answers (shown on the card). */
-  | { kind: 'reply'; draft: string; confidence: number; riskHint: RiskLevel; summary: string; deferMinutes?: number; then?: FollowAction; resolves?: string[]; stillNeeded?: string }
+  /** `attachments`: labels of `files` to send with it (f1, f2…). */
+  | { kind: 'reply'; draft: string; confidence: number; riskHint: RiskLevel; summary: string; deferMinutes?: number; then?: FollowAction; resolves?: string[]; stillNeeded?: string; attachments?: string[] }
   /** `options`: 2–4 one-tap answers; the owner may still type their own. */
   | { kind: 'ask_owner'; question: string; options?: string[]; summary: string }
   | { kind: 'notify_owner'; notice: string; summary: string }
@@ -494,11 +495,12 @@ export interface OwnerTaskInput {
 }
 
 export type OwnerDecision =
-  | { kind: 'respond'; text: string; summary: string }
+  /** `attachments`: labels of `files` to send the owner with it. */
+  | { kind: 'respond'; text: string; summary: string; attachments?: string[] }
   /** Renew the channel's user login: a card with the official authorization page. */
   | { kind: 'renew_login'; summary: string }
   /** A message for a watched conversation, sent as the owner only after the owner approves the card. */
-  | { kind: 'propose_message'; conversation: string; text: string; summary: string }
+  | { kind: 'propose_message'; conversation: string; text: string; summary: string; attachments?: string[] }
   /** `continueWork`: one of `recentWork`'s IDs, to carry on in that work's directory and worker session. */
   | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string; session?: string; continueWork?: string; ownerChose?: boolean }
   /** `dueAt`: ISO 8601 with offset, as the brain wrote it; the kernel validates it. */

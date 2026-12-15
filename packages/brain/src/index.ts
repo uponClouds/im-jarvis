@@ -2,7 +2,7 @@ import { Agent } from '@earendil-works/pi-agent-core';
 import type { AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
 import type { Api, Model } from '@earendil-works/pi-ai';
 import { capabilityToolName } from '@im-jarvis/kernel';
-import type { AskClosure, Brain, BrainDecision, BrainInput, CapabilityDescriptor, LocalActionCheck, LocalActionVerdict, CapabilitySession, OwnerDecision, OwnerTaskInput, PlaybookEdit, RiskLevel, RouteDecision, RouteInput, TicketUpdate, WaitSpec } from '@im-jarvis/kernel';
+import type { AskClosure, Brain, BrainDecision, BrainFile, BrainInput, CapabilityDescriptor, LocalActionCheck, LocalActionVerdict, CapabilitySession, OwnerDecision, OwnerTaskInput, PlaybookEdit, RiskLevel, RouteDecision, RouteInput, TicketUpdate, WaitSpec } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 import type { Static } from 'typebox';
 import { imagesNote, judgeSystemPrompt, judgeUserPrompt, ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
@@ -22,6 +22,25 @@ export interface PiBrainOptions {
 }
 
 const summary = Type.String({ minLength: 1, maxLength: 500, description: '一句话：你对请求的理解与决定理由' });
+const attachments = Type.Optional(Type.Array(Type.String({ maxLength: 10 }), {
+  maxItems: 10,
+  description: '要随这条消息发出的文件：<files> 里的编号（f1、f2…）。正文里要说明附件是什么；不发文件就不填',
+}));
+
+/**
+ * The files a decision names, checked against `<files>`: known, not looking
+ * like a credential, each once. A string is the refusal to show the model.
+ */
+function pickFiles(labels: readonly string[] | undefined, files: readonly BrainFile[] | undefined): string[] | string {
+  const picked: string[] = [];
+  for (const label of labels ?? []) {
+    const file = (files ?? []).find((candidate) => candidate.label === label);
+    if (file === undefined) return `没有编号为 ${label} 的文件；只能附 <files> 里列出的。`;
+    if (file.verdict === 'secret') return `[${label}] 疑似含凭据，不能发出。去掉它，或在正文里说明需要主人处理。`;
+    if (!picked.includes(label)) picked.push(label);
+  }
+  return picked;
+}
 
 const ticketNote = Type.Optional(Type.String({ maxLength: 2_000, description: '更新这张工单的摘要笔记：这件事是什么、进展到哪、还差什么（不写则不变）' }));
 const ticketTitle = Type.Optional(Type.String({ maxLength: 40, description: '这件事的标题已经不贴切（例如讨论转向了别的方向）时，给一个新的简短标题；不写则不变' }));
@@ -94,6 +113,7 @@ const decisionTools = {
       maxLength: 300,
       description: 'resolves 里有标了〔待核对〕的诉求（主人之后已经说过话）时必填：主人的话还缺什么、为什么仍要发这条回复；会显示在审批卡片上',
     })),
+    attachments,
     ticket_title: ticketTitle,
     ticket_note: ticketNote,
     ticket_done: ticketDone,
@@ -127,7 +147,7 @@ const decisionTools = {
       description: 'investigate：只读排查（默认）；fix：修改代码并开 Draft PR，需指定仓库，仅在对方明确需要修复时使用；'
         + 'act：去把要求的事办成（打 release、跑发布步骤、操作某个系统等你的工具做不了的事），在主人电脑上以主人身份进行，每一步对外操作都由主人批准',
     })),
-    brief: Type.String({ minLength: 1, maxLength: 4_000, description: '交给助手的任务说明：要查或要做什么、已知线索、希望得到什么结论；act 时写清要办成的结果和具体参数（仓库、版本号、目标分支等）' }),
+    brief: Type.String({ minLength: 1, maxLength: 4_000, description: '交给助手的任务说明：要查或要做什么、已知线索、希望得到什么结论；act 时写清要办成的结果和具体参数（仓库、版本号、目标分支等）；要助手做文件（表格、文档等）交给对方时，写清要什么文件、什么格式' }),
     repo: Type.Optional(Type.String({ maxLength: 200, description: '需要阅读的仓库（owner/repo，必须在可用列表中）；不需要代码时省略' })),
     continue_work: Type.Optional(Type.String({ maxLength: 80, description: '仅主人私聊：接着 <recent_work> 里的哪件事（填编号），助手会在原来的目录和会话里接着干' })),
     session_id: Type.Optional(Type.String({ maxLength: 100, description: 'work_sessions_search 找到的相关会话的 id：接着主人那个会话干活（worker 填结果里的 assistant：claude 或 codex）。没有相关会话就不填' })),
@@ -149,11 +169,13 @@ const ownerDecisionTools = {
   respond_to_owner: Type.Object({
     text: Type.String({ minLength: 1, maxLength: 4_000, description: '发给主人的答复正文（纯文本）' }),
     summary,
+    attachments,
   }, { additionalProperties: false }),
   propose_message: Type.Object({
     conversation: Type.String({ minLength: 1, maxLength: 100, description: '要发到的监听会话名称（可写能唯一确定的一部分）' }),
     text: Type.String({ minLength: 1, maxLength: 4_000, description: '以主人口吻写的消息正文' }),
     summary,
+    attachments,
   }, { additionalProperties: false }),
   delegate: decisionTools.delegate,
   add_follow_up: Type.Object({
@@ -502,6 +524,8 @@ export class PiBrain implements Brain {
         if (stillNeeded === '' && asks.some((ask) => toCheck(ask) && resolves.includes(ask.id))) {
           return { ...text('resolves 里有标了〔待核对〕的诉求：主人之后已经说过话。确实还要发，请在 still_needed 写明主人的话还缺什么；主人已经答了的，改用 close_ask 标记 owner_answered。'), terminate: false };
         }
+        const files = pickFiles(args.attachments, input.files);
+        if (typeof files === 'string') return { ...text(files), terminate: false };
         return decide({
         kind: 'reply',
         draft: args.draft,
@@ -520,6 +544,7 @@ export class PiBrain implements Brain {
         }),
         ...(resolves.length === 0 ? {} : { resolves }),
         ...(stillNeeded === '' ? {} : { stillNeeded }),
+        ...(files.length === 0 ? {} : { attachments: files }),
         ...ticketUpdate(args),
         ...playbookField(args.playbook),
       });
@@ -591,7 +616,7 @@ export class PiBrain implements Brain {
     };
     const tool = <K extends keyof typeof ownerDecisionTools>(
       name: K,
-      execute: (args: Static<(typeof ownerDecisionTools)[K]>) => ReturnType<typeof decide>,
+      execute: (args: Static<(typeof ownerDecisionTools)[K]>) => ReturnType<typeof decide> | (ReturnType<typeof text> & { terminate: false }),
     ): AgentTool => ({
       name,
       label: name,
@@ -601,8 +626,16 @@ export class PiBrain implements Brain {
       execute: async (_id, params) => execute(params as Static<(typeof ownerDecisionTools)[K]>),
     });
     const tools: AgentTool[] = [
-      tool('respond_to_owner', (args) => decide({ kind: 'respond', text: args.text, summary: args.summary })),
-      tool('propose_message', (args) => decide({ kind: 'propose_message', conversation: args.conversation, text: args.text, summary: args.summary })),
+      tool('respond_to_owner', (args) => {
+        const files = pickFiles(args.attachments, input.files);
+        if (typeof files === 'string') return { ...text(files), terminate: false };
+        return decide({ kind: 'respond', text: args.text, summary: args.summary, ...(files.length === 0 ? {} : { attachments: files }) });
+      }),
+      tool('propose_message', (args) => {
+        const files = pickFiles(args.attachments, input.files);
+        if (typeof files === 'string') return { ...text(files), terminate: false };
+        return decide({ kind: 'propose_message', conversation: args.conversation, text: args.text, summary: args.summary, ...(files.length === 0 ? {} : { attachments: files }) });
+      }),
       ...(input.canDelegate
         ? [tool('delegate', (args) => decide({
           kind: 'delegate',
