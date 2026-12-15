@@ -2,16 +2,17 @@ import { hashOf } from './canonical.ts';
 import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, ReadPayload, ReplyAttachment, ReplyPayload } from './store.ts';
 import type { CardAction, FollowAction, OwnerCard, RiskLevel } from './types.ts';
 
-export type CardVerb = 'approve' | 'reject' | 'answer' | 'cancel';
+export type CardVerb = 'approve' | 'reject' | 'answer' | 'cancel' | 'revise';
 
 const verbsByKind: Record<ApprovalRecord['kind'], readonly CardVerb[]> = {
-  reply: ['approve', 'reject'],
+  reply: ['approve', 'reject', 'revise'],
   clarify: ['answer', 'cancel'],
   action: ['approve', 'reject'],
   read: ['approve', 'reject'],
 };
 
 export const clarifyInputName = 'owner_answer';
+export const reviseInputName = 'owner_revision';
 
 export function replyHash(input: {
   taskId: string;
@@ -133,11 +134,13 @@ export function buildReplyApprovalCard(
         text: payload.reasons.length === 0 ? riskLabel[level] : `${riskLabel[level]}（${describeReasons(payload.reasons)}）`,
       },
     ],
+    input: { name: reviseInputName, placeholder: '有修改意见？写在这里再点「按意见重拟」' },
     buttons: [
       { label: '同意发送', style: 'primary', value: buttonValue(approval, 'approve') },
       { label: '不发送', style: 'default', value: buttonValue(approval, 'reject') },
+      { label: '按意见重拟', style: 'default', value: buttonValue(approval, 'revise'), submit: true },
     ],
-    footnote: `同意后将以你的身份发送。审批编号 ${approval.id.slice(0, 8)}`,
+    footnote: `同意后将以你的身份发送，也可直接引用本卡回复修改意见。审批编号 ${approval.id.slice(0, 8)}`,
   };
 }
 
@@ -294,6 +297,11 @@ export function verifyCardAction(input: {
   if (input.now >= approval.expiresAt) return { ok: false, reason: 'expired' };
   const verb = action.value.verb as CardVerb;
   if (!verbsByKind[approval.kind].includes(verb)) return { ok: false, reason: 'invalid_verb' };
+  if (verb === 'revise') {
+    const note = (action.formValue[reviseInputName] ?? '').trim();
+    if (note.length === 0) return { ok: false, reason: 'empty_answer' };
+    return { ok: true, verb, answer: [...note].slice(0, 1_000).join('') };
+  }
   if (verb !== 'answer') return { ok: true, verb, answer: null };
   const option = action.value.option;
   if (option !== undefined) {

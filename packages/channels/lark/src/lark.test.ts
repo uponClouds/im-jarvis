@@ -344,6 +344,31 @@ describe('parseCardAction', () => {
       event_id: 'e1', operator_id: { open_id: owner }, message_id: 'om_card', action_name: 'jv_answer_n1',
       form_value: { owner_answer: '周五' },
     }))).toMatchObject({ value: { verb: 'answer', nonce: 'n1' }, formValue: { owner_answer: '周五' } });
+    expect(parseCardAction(JSON.stringify({
+      event_id: 'e2', operator_id: { open_id: owner }, message_id: 'om_card', action_name: 'jv_revise_n2',
+      form_value: { owner_revision: '补充链接' },
+    }))).toMatchObject({ value: { verb: 'revise', nonce: 'n2' }, formValue: { owner_revision: '补充链接' } });
+  });
+
+  it('keeps non-submit action buttons above the form when a later button is marked submit', () => {
+    const rendered = renderOwnerCard({
+      title: '回复审批',
+      tone: 'info',
+      sections: [{ label: '拟回复', text: '好的' }],
+      input: { name: 'owner_revision', placeholder: '修改意见' },
+      buttons: [
+        { label: '同意发送', style: 'primary', value: { verb: 'approve', nonce: 'n1' } },
+        { label: '不发送', style: 'default', value: { verb: 'reject', nonce: 'n1' } },
+        { label: '按意见重拟', style: 'default', value: { verb: 'revise', nonce: 'n1' }, submit: true },
+      ],
+    });
+    const elements = (rendered.body as { elements: Record<string, unknown>[] }).elements;
+    const formIndex = elements.findIndex((el) => el.tag === 'form');
+    const colIndex = elements.findIndex((el) => el.tag === 'column_set');
+    expect(colIndex).toBeGreaterThan(-1);
+    expect(formIndex).toBeGreaterThan(colIndex);
+    const formEls = (elements[formIndex] as { elements: { name?: string; form_action_type?: string }[] }).elements;
+    expect(formEls.find((el) => el.form_action_type === 'submit')?.name).toBe('jv_revise_n1');
   });
 
   it('rejects malformed lines', () => {
@@ -352,9 +377,10 @@ describe('parseCardAction', () => {
   });
 });
 
-function channel(respond: (args: readonly string[], cwd?: string) => { stdout: string; failed?: boolean }, extra: { sleep?: (ms: number, signal: AbortSignal) => Promise<void> } = {}) {
+function channel(respond: (args: readonly string[], cwd?: string) => { stdout: string; failed?: boolean }, extra: { sleep?: (ms: number, signal: AbortSignal) => Promise<void>; pollIntervalMs?: number } = {}) {
   const { calls, cli } = fakeCli(respond);
   const cursors = new Map<string, string>();
+  const warnings: [string, Record<string, unknown>][] = [];
   let now = 1_000_000;
   const instance = new LarkChannel({
     cli,
@@ -363,10 +389,11 @@ function channel(respond: (args: readonly string[], cwd?: string) => { stdout: s
     replyMark: 'Agent Reply',
     cursors: { get: (k) => cursors.get(k) ?? null, set: (k, v) => { cursors.set(k, v); } },
     now: () => now,
-    warn: () => {},
+    warn: (name, fields) => { warnings.push([name, fields ?? {}]); },
     ...(extra.sleep === undefined ? {} : { sleep: extra.sleep }),
+    ...(extra.pollIntervalMs === undefined ? {} : { pollIntervalMs: extra.pollIntervalMs }),
   });
-  return { calls, cursors, instance, advance: (ms: number) => { now += ms; } };
+  return { calls, cursors, warnings, instance, advance: (ms: number) => { now += ms; } };
 }
 
 describe('LarkChannel', () => {
@@ -1184,5 +1211,81 @@ describe('LarkChannel user login', () => {
   it('refuses to start when lark-cli gives no page', async () => {
     const t = channel((args) => (args.join(' ').startsWith('auth login --no-wait') ? { stdout: '{}' } : status(owner)));
     await expect(t.instance.userLogin.start(signal)).rejects.toThrow();
+  });
+});
+
+describe('LarkChannel resilience & hygiene', () => {
+  it('still delivers chat timeline messages when one active thread fails to poll', async () => {
+    const t = channel((args) => {
+      const params = args.includes('--params') ? JSON.parse(args[args.indexOf('--params') + 1] ?? '{}') as Record<string, string> : {};
+      if (params.container_id_type === 'thread' && params.container_id === 'omt_broken') {
+        return { stdout: '{"ok":false,"error":{"type":"api","code":230002,"message":"thread deleted"}}', failed: true };
+      }
+      if (params.container_id_type === 'thread' && params.container_id === 'omt_ok') {
+        return ok({ items: [{ message_id: 'om_r1', chat_id: 'oc_test_dm', thread_id: 'omt_ok', msg_type: 'text', create_time: '1000000', sender: { id: 'ou_test_b' }, body: { content: '{"text":"话题回复"}' } }], has_more: false });
+      }
+      if (args.includes('/open-apis/im/v1/messages')) {
+        return ok({ items: [
+          { message_id: 'om_main', chat_id: 'oc_test_dm', thread_id: 'omt_broken', msg_type: 'text', create_time: '1000000', sender: { id: 'ou_test_a' }, body: { content: '{"text":"主线新消息"}' } },
+          { message_id: 'om_main2', chat_id: 'oc_test_dm', thread_id: 'omt_ok', msg_type: 'text', create_time: '1000001', sender: { id: 'ou_test_a' }, body: { content: '{"text":"另一话题"}' } },
+        ], has_more: false });
+      }
+      return ok({ user: { name: '同事甲' } });
+    }, { pollIntervalMs: 5, sleep: async () => { await new Promise((r) => setTimeout(r, 5)); } });
+    const controller = new AbortController();
+    const received: string[] = [];
+    for await (const event of t.instance.events(controller.signal)) {
+      if (event.type === 'message') received.push(event.message.id);
+      if (received.length >= 3) {
+        controller.abort();
+        break;
+      }
+    }
+    expect(received).toEqual(['om_main', 'om_main2', 'om_r1']);
+    expect(t.warnings.some(([name]) => name === 'lark.thread_poll_failed')).toBe(true);
+  });
+
+  it('does not leak abort listeners across poll cycles', async () => {
+    let cycles = 0;
+    const controller = new AbortController();
+    let activeListeners = 0;
+    const origAdd = controller.signal.addEventListener.bind(controller.signal);
+    const origRemove = controller.signal.removeEventListener.bind(controller.signal);
+    controller.signal.addEventListener = ((...args: Parameters<typeof origAdd>) => {
+      if (args[0] === 'abort') activeListeners += 1;
+      return origAdd(...args);
+    }) as typeof origAdd;
+    controller.signal.removeEventListener = ((...args: Parameters<typeof origRemove>) => {
+      if (args[0] === 'abort') activeListeners -= 1;
+      return origRemove(...args);
+    }) as typeof origRemove;
+    let atCycle2 = -1;
+    let atCycle6 = -1;
+    const t = channel(() => ok({ items: [], has_more: false }), {
+      pollIntervalMs: 1,
+      sleep: async () => {
+        cycles += 1;
+        if (cycles === 2) atCycle2 = activeListeners;
+        if (cycles === 6) {
+          atCycle6 = activeListeners;
+          controller.abort();
+        }
+      },
+    });
+    const seen: unknown[] = [];
+    for await (const event of t.instance.events(controller.signal)) seen.push(event);
+    expect(seen).toEqual([]);
+    expect(cycles).toBeGreaterThanOrEqual(6);
+    expect(atCycle6).toBe(atCycle2);
+  });
+
+  it('uses --as bot for addReaction/removeReaction when asBot is true', async () => {
+    const t = channel(() => ok({ reaction_id: 'r_bot_1' }));
+    const signal = new AbortController().signal;
+    expect(await t.instance.addReaction({ messageId: 'om_o1', emoji: 'Get', asBot: true, signal })).toEqual({ reactionId: 'r_bot_1' });
+    await t.instance.removeReaction({ messageId: 'om_o1', reactionId: 'r_bot_1', asBot: true, signal });
+    expect(t.calls[0]).toContain('--as');
+    expect(t.calls[0]?.[t.calls[0].indexOf('--as') + 1]).toBe('bot');
+    expect(t.calls[1]?.[t.calls[1].indexOf('--as') + 1]).toBe('bot');
   });
 });

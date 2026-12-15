@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { Check } from 'typebox/value';
 import { antigravitySessions, claudeSessions, codexSessions, combineSessions, recentTurns, searchSessions, workSearchCapability } from './index.ts';
 
 const day = 86_400_000;
@@ -74,11 +75,18 @@ describe('claude sessions', () => {
   it('serves the search as a read-only capability', async () => {
     const capability = workSearchCapability({ sessions: claudeSessions(dir), now: () => now });
     expect(capability.name).toBe('work.sessions.search');
+    expect(capability.readOnly).toBe(true);
     expect(capability.risk({ query: 'x', days: 14, limit: 3 }, { taskId: 't', conversationId: 'c', caller: 'brain', signal: new AbortController().signal })).toBe(0);
     const result = await capability.execute({ query: 'CSV', days: 14, limit: 3 }, { taskId: 't', conversationId: 'c', caller: 'brain', signal: new AbortController().signal }) as { title: string | null; project: string }[];
     expect(result).toEqual([expect.objectContaining({ project: 'billing', title: null })]);
     const short = workSearchCapability({ sessions: claudeSessions(dir), now: () => now, maxDays: 1 });
     expect(await short.execute({ query: 'KEDA', days: 30, limit: 3 }, { taskId: 't', conversationId: 'c', caller: 'brain', signal: new AbortController().signal })).toEqual([]);
+    // Omitting defaulted days/limit passes schema validation, and timestamps respect the owner's timeZone.
+    const zoned = workSearchCapability({ sessions: claudeSessions(dir), now: () => now, timeZone: 'Asia/Shanghai' });
+    expect(Check(zoned.parameters, { query: 'CSV' })).toBe(true);
+    const local = await zoned.execute({ query: 'CSV' }, { taskId: 't', conversationId: 'c', caller: 'brain', signal: new AbortController().signal }) as { lastActive: string; matches: { at: string }[] }[];
+    expect(local[0]?.lastActive).toBe('2026-11-10 17:00');
+    expect(local[0]?.matches[0]?.at).toBe('2026-11-10 17:00');
   });
 });
 
@@ -243,5 +251,31 @@ describe('antigravity sessions', () => {
     const answered = await capability.execute({ query: '心跳', days: 14, limit: 5 }, context) as { matches: { who: string }[] }[];
     expect(answered[0]?.matches.map((match) => match.who)).toEqual(['主人', 'Antigravity']);
     expect(capability.description).toContain('Antigravity');
+  });
+
+  it('filters conversations_fts by recent non-excluded conversation ids instead of scanning old rows', () => {
+    const filteredDbPath = join(dir, 'filtered.db');
+    const db = new DatabaseSync(filteredDbPath);
+    db.exec('CREATE TABLE conversation_summaries (conversation_id text, title text, workspace_uris text, last_modified_time datetime, step_count integer)');
+    db.exec('CREATE TABLE fts_backing (conversation_id text, chunk_index integer, user_body text, agent_body text, user_step_byte_offsets text, agent_step_byte_offsets text)');
+    // A view that throws (malformed JSON) if SQLite projects any row belonging to oldId or jarvisId.
+    db.exec(`CREATE VIEW conversations_fts AS
+      SELECT conversation_id, chunk_index,
+        CASE WHEN conversation_id IN ('${oldId}', '${jarvisId}') THEN json('{invalid') ELSE user_body END AS user_body,
+        agent_body, user_step_byte_offsets, agent_step_byte_offsets
+      FROM fts_backing`);
+    const summary = db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, 0)');
+    const chunk = db.prepare('INSERT INTO fts_backing VALUES (?, ?, ?, ?, ?, ?)');
+    summary.run(desktopId, '最近任务', '["file:///work/voice-service"]', '2026-11-10 09:00:00+00:00');
+    chunk.run(desktopId, 0, '看下最新的日志', '好的', '[[0,0]]', '[[1,0]]');
+    summary.run(oldId, '很久以前', '["file:///work/old"]', '2026-09-01 09:00:00+00:00');
+    chunk.run(oldId, 0, '旧内容', '', '[[0,0]]', '[]');
+    summary.run(jarvisId, 'Jarvis 自己的', '["file:///work/voice-service"]', '2026-11-10 10:00:00+00:00');
+    chunk.run(jarvisId, 0, '委派内容', '', '[[0,0]]', '[]');
+    db.close();
+
+    const sessions = antigravitySessions({ databases: [filteredDbPath], exclude: () => new Set([jarvisId]) })(now - 7 * day);
+    expect(sessions.map((s) => s.id)).toEqual([desktopId]);
+    expect(sessions[0]?.texts[0]?.text).toBe('看下最新的日志');
   });
 });

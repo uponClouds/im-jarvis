@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { findConversation, WatchedConversations } from './conversations.ts';
+import { findConversation, pickWatchCandidates, WatchedConversations } from './conversations.ts';
 
 const listed = new Map([['oc_test_dm', { kind: 'p2p' as const, name: '与同事甲的私聊', mode: 'auto' as const }]]);
 
@@ -102,6 +102,55 @@ describe('findConversation', () => {
   it('explains unknown and ambiguous names with the candidates', () => {
     expect(findConversation(entries, '运营群')).toEqual({ ok: false, reason: '找不到会话「运营群」，可用的有：后端测试群、前端测试群、测试' });
     expect(findConversation(entries, '测试群')).toEqual({ ok: false, reason: '有多个会话匹配「测试群」：后端测试群、前端测试群，请写得更具体' });
+  });
+
+  it('disambiguates same-named groups across Lark and Slack by platform or prefix', () => {
+    const cross = [
+      { id: 'oc_test_rel', name: 'release', kind: 'group' as const, platform: 'lark' as const },
+      { id: 'C0TESTREL', name: 'release', kind: 'group' as const, platform: 'slack' as const },
+      { id: 'C0TESTDEV', name: 'dev-ops', kind: 'group' as const, platform: 'slack' as const },
+    ];
+    expect(findConversation(cross, 'release')).toEqual({
+      ok: false,
+      reason: '有多个会话匹配「release」：飞书 · release、Slack · release，请指明渠道（飞书或 Slack）',
+    });
+    expect(findConversation(cross, 'release', 'lark')).toEqual({ ok: true, entry: cross[0] });
+    expect(findConversation(cross, 'release', 'slack')).toEqual({ ok: true, entry: cross[1] });
+    expect(findConversation(cross, '[Slack] release')).toEqual({ ok: true, entry: cross[1] });
+    expect(findConversation(cross, 'Slack · release')).toEqual({ ok: true, entry: cross[1] });
+    expect(findConversation(cross, 'slack:release')).toEqual({ ok: true, entry: cross[1] });
+    expect(findConversation(cross, '[飞书] release')).toEqual({ ok: true, entry: cross[0] });
+    expect(findConversation(cross, '飞书 · release')).toEqual({ ok: true, entry: cross[0] });
+    expect(findConversation(cross, 'lark/release')).toEqual({ ok: true, entry: cross[0] });
+    expect(findConversation(cross, '[Slack] release', 'slack')).toEqual({ ok: true, entry: cross[1] });
+    expect(findConversation(cross, '[Slack] release', 'lark')).toEqual({
+      ok: false,
+      reason: '渠道冲突：「[Slack] release」指明的是 Slack，但参数限定为飞书',
+    });
+    expect(findConversation(cross, 'dev', 'slack')).toEqual({ ok: true, entry: cross[2] });
+    expect(findConversation(cross, 'dev', 'lark')).toEqual({
+      ok: false,
+      reason: '找不到飞书会话「dev」，可用的有：飞书 · release',
+    });
+  });
+});
+
+describe('pickWatchCandidates', () => {
+  it('ranks exact matches first and interleaves platforms fairly so neither crowds out the other', () => {
+    const found = [
+      { id: 'oc_test_1', name: 'release-alpha', platform: 'lark' as const },
+      { id: 'oc_test_2', name: 'release-beta', platform: 'lark' as const },
+      { id: 'oc_test_3', name: 'release-gamma', platform: 'lark' as const },
+      { id: 'oc_test_4', name: 'release', platform: 'lark' as const },
+      { id: 'C0TEST1', name: 'release-ops', platform: 'slack' as const },
+      { id: 'C0TEST2', name: 'release', platform: 'slack' as const },
+    ];
+    expect(pickWatchCandidates(found, 'release', 4)).toEqual([
+      { id: 'oc_test_4', name: 'release', platform: 'lark' },
+      { id: 'C0TEST2', name: 'release', platform: 'slack' },
+      { id: 'oc_test_1', name: 'release-alpha', platform: 'lark' },
+      { id: 'C0TEST1', name: 'release-ops', platform: 'slack' },
+    ]);
   });
 });
 

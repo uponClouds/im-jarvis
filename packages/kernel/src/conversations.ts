@@ -112,20 +112,114 @@ export interface NamedConversation {
   id: string;
   name: string;
   kind: ConversationKind;
+  platform?: ChatPlatform;
 }
 
-/** Exact name first, then a unique partial match (case and surrounding spaces ignored). */
+/** Human-readable label for a chat platform. */
+export function platformLabel(platform: ChatPlatform = 'lark'): string {
+  return platform === 'slack' ? 'Slack' : '飞书';
+}
+
+/** A conversation name prefixed with its platform (`飞书 · 名称` / `Slack · 名称`). */
+export function formatConversationName(name: string, platform: ChatPlatform = 'lark'): string {
+  return `${platformLabel(platform)} · ${name}`;
+}
+
+const platformPrefixPattern = /^(?:\[(飞书|lark|slack)\]\s*|【(飞书|lark|slack)】\s*|(飞书|lark|slack)\s*[·•:：/]\s*)(.+)$/iu;
+
+/** Extracts an optional platform prefix (e.g. `[Slack] foo`, `飞书 · foo`, `slack:foo`) from a query. */
+export function parseConversationQuery(query: string): { name: string; platform?: ChatPlatform } {
+  const trimmed = query.trim();
+  const match = platformPrefixPattern.exec(trimmed);
+  if (match === null) return { name: trimmed };
+  const tag = (match[1] ?? match[2] ?? match[3] ?? '').toLocaleLowerCase();
+  const name = (match[4] ?? '').trim();
+  if (name.length === 0) return { name: trimmed };
+  return { name, platform: tag === 'slack' ? 'slack' : 'lark' };
+}
+
+function matchByName(entries: readonly NamedConversation[], wanted: string): NamedConversation[] {
+  const exact = entries.filter((entry) => entry.name.toLocaleLowerCase() === wanted);
+  return exact.length > 0 ? exact : entries.filter((entry) => wanted.length > 0 && entry.name.toLocaleLowerCase().includes(wanted));
+}
+
+/** Exact name first, then a unique partial match (case and surrounding spaces ignored), optionally scoped by platform. */
 export function findConversation(
   entries: readonly NamedConversation[],
   query: string,
+  platform?: ChatPlatform,
 ): { ok: true; entry: NamedConversation } | { ok: false; reason: string } {
-  const wanted = query.trim().toLocaleLowerCase();
-  const exact = entries.filter((entry) => entry.name.toLocaleLowerCase() === wanted);
-  const matches = exact.length > 0 ? exact : entries.filter((entry) => wanted.length > 0 && entry.name.toLocaleLowerCase().includes(wanted));
-  const names = (list: readonly NamedConversation[]) => list.map((entry) => entry.name).join('、');
+  const raw = query.trim();
+  const parsed = parseConversationQuery(raw);
+  if (platform !== undefined && parsed.platform !== undefined && platform !== parsed.platform) {
+    return { ok: false, reason: `渠道冲突：「${raw}」指明的是 ${platformLabel(parsed.platform)}，但参数限定为${platformLabel(platform)}` };
+  }
+  const effectivePlatform = platform ?? parsed.platform;
+  const wantedName = parsed.platform !== undefined ? parsed.name : raw;
+  const pool = effectivePlatform === undefined
+    ? entries
+    : entries.filter((entry) => (entry.platform ?? 'lark') === effectivePlatform);
+  let matches = matchByName(pool, wantedName.toLocaleLowerCase());
+  // If no explicit platform was passed and stripping a prefix found nothing, fall back to the literal name.
+  if (matches.length === 0 && platform === undefined && parsed.platform !== undefined) {
+    matches = matchByName(entries, raw.toLocaleLowerCase());
+  }
+  const platforms = new Set(entries.map((entry) => entry.platform ?? 'lark'));
+  const showPlatform = effectivePlatform !== undefined || platforms.size > 1 || platforms.has('slack');
+  const names = (list: readonly NamedConversation[]) =>
+    list.map((entry) => (showPlatform ? formatConversationName(entry.name, entry.platform) : entry.name)).join('、');
   const [only] = matches;
   if (matches.length === 1 && only !== undefined) return { ok: true, entry: only };
-  if (matches.length === 0) return { ok: false, reason: `找不到会话「${query.trim()}」，可用的有：${names(entries) || '（无）'}` };
-  return { ok: false, reason: `有多个会话匹配「${query.trim()}」：${names(matches)}，请写得更具体` };
+  if (matches.length === 0) {
+    const scope = effectivePlatform === undefined ? '' : platformLabel(effectivePlatform);
+    const available = pool.length > 0 ? pool : entries;
+    return { ok: false, reason: `找不到${scope}会话「${wantedName}」，可用的有：${names(available) || '（无）'}` };
+  }
+  const crossPlatform = new Set(matches.map((entry) => entry.platform ?? 'lark')).size > 1;
+  const advice = crossPlatform ? '请指明渠道（飞书或 Slack）' : '请写得更具体';
+  return { ok: false, reason: `有多个会话匹配「${wantedName}」：${names(matches)}，${advice}` };
+}
+
+/**
+ * Picks up to `limit` group-watch candidates: exact matches before prefix/substring
+ * matches within each platform, interleaved across platforms so neither crowds out the other.
+ */
+export function pickWatchCandidates<T extends { id: string; name: string; platform?: ChatPlatform }>(
+  found: readonly T[],
+  query: string,
+  limit = 4,
+): T[] {
+  const wanted = query.trim().toLocaleLowerCase();
+  const score = (name: string): number => {
+    const lower = name.trim().toLocaleLowerCase();
+    if (wanted.length === 0) return 2;
+    if (lower === wanted) return 0;
+    if (lower.startsWith(wanted)) return 1;
+    return 2;
+  };
+  const buckets = new Map<ChatPlatform, T[]>();
+  for (const item of found) {
+    const key = item.platform ?? 'lark';
+    const list = buckets.get(key) ?? [];
+    list.push(item);
+    buckets.set(key, list);
+  }
+  for (const list of buckets.values()) {
+    list.sort((a, b) => score(a.name) - score(b.name));
+  }
+  const queues = [...buckets.values()];
+  const result: T[] = [];
+  for (let round = 0; result.length < limit; round += 1) {
+    let added = false;
+    for (const queue of queues) {
+      const item = queue[round];
+      if (item === undefined) continue;
+      result.push(item);
+      added = true;
+      if (result.length >= limit) break;
+    }
+    if (!added) break;
+  }
+  return result;
 }
 

@@ -1,5 +1,7 @@
+import { CapabilityUserError } from '@im-jarvis/kernel';
 import type { CapabilityContext } from '@im-jarvis/kernel';
 import { makeMessage } from '@im-jarvis/kernel/testing';
+import { Check } from 'typebox/value';
 import { describe, expect, it, vi } from 'vitest';
 import { imageRef, imConversationImageCapability, imConversationReadCapability, imConversationsCapability, imGrantedReadCapability, imHistoryCapability } from './index.ts';
 
@@ -27,10 +29,19 @@ const directory = () => [
 ];
 
 describe('im.conversations.list', () => {
-  it('lists watched conversations by name and kind, without platform IDs', async () => {
-    const capability = imConversationsCapability({ conversations: directory });
+  it('lists watched conversations by name, kind and platform, without platform IDs', async () => {
+    const mixed = () => [
+      ...directory(),
+      { id: 'C0TESTSL', name: '后端测试群', kind: 'group' as const, platform: 'slack' as const },
+    ];
+    const capability = imConversationsCapability({ conversations: mixed });
     const result = await capability.execute({}, ctx);
-    expect(result).toEqual([{ name: '后端测试群', kind: 'group' }, { name: '前端测试群', kind: 'group' }, { name: '与同事甲的私聊', kind: 'p2p' }]);
+    expect(result).toEqual([
+      { name: '后端测试群', kind: 'group', platform: 'lark' },
+      { name: '前端测试群', kind: 'group', platform: 'lark' },
+      { name: '与同事甲的私聊', kind: 'p2p', platform: 'lark' },
+      { name: '后端测试群', kind: 'group', platform: 'slack' },
+    ]);
     expect(capability.risk({}, ctx)).toBe(0);
   });
 });
@@ -52,6 +63,21 @@ describe('im.conversation.read', () => {
     await expect(capability.execute({ conversation: '运营群', days: 1, limit: 5 }, ctx)).rejects.toThrow(/找不到.*后端测试群/u);
     await expect(capability.execute({ conversation: '测试群', days: 1, limit: 5 }, ctx)).rejects.toThrow(/多个.*后端测试群.*前端测试群/u);
   });
+
+  it('disambiguates same-named Lark and Slack conversations by platform or prefix', async () => {
+    const mixed = () => [
+      { id: 'oc_test_rel', name: 'release', kind: 'group' as const, platform: 'lark' as const },
+      { id: 'C0TESTREL', name: 'release', kind: 'group' as const, platform: 'slack' as const },
+    ];
+    const read = imConversationReadCapability({ conversations: mixed, source, ownerId: 'ou_test_owner', now: () => 86_400_000, timeZone: 'Asia/Shanghai' });
+    await expect(read.execute({ conversation: 'release', days: 1, limit: 5 }, ctx)).rejects.toThrow(CapabilityUserError);
+    await expect(read.execute({ conversation: 'release', days: 1, limit: 5 }, ctx)).rejects.toThrow(/飞书 · release.*Slack · release/u);
+    const entries = await read.execute({ conversation: 'release', platform: 'slack', days: 1, limit: 5 }, ctx) as { at: string }[];
+    expect(source).toHaveBeenLastCalledWith('C0TESTREL', 0, 5);
+    expect(entries[0]?.at).toBe('1970-01-01 08:00');
+    await read.execute({ conversation: '飞书 · release', days: 1, limit: 5 }, ctx);
+    expect(source).toHaveBeenLastCalledWith('oc_test_rel', 0, 5);
+  });
 });
 
 describe('im.granted.read', () => {
@@ -70,6 +96,18 @@ describe('im.granted.read', () => {
     await expect(capability().execute({ conversation: '前端', days: 1, limit: 10 }, { ...ctx, readable: ['oc_test_group'] })).rejects.toThrow('没有允许');
     await expect(capability().execute({ conversation: '后端', days: 1, limit: 10 }, ctx)).rejects.toThrow('没有允许');
     await expect(capability().execute({ conversation: '前端', days: 1, limit: 10 }, { ...ctx, readable: ['oc_test_group'] })).rejects.not.toThrow('后端');
+  });
+
+  it('disambiguates granted conversations across platforms when both share a name', async () => {
+    const mixed = () => [
+      { id: 'oc_test_rel', name: 'release', kind: 'group' as const, platform: 'lark' as const },
+      { id: 'C0TESTREL', name: 'release', kind: 'group' as const, platform: 'slack' as const },
+    ];
+    const readSource = vi.fn((conversationId: string) => [makeMessage({ id: 'm1', conversationId, senderName: '同事乙', text: conversationId, createdAt: 0 })]);
+    const cap = imGrantedReadCapability({ conversations: mixed, source: readSource, ownerId: 'ou_test_owner', now: () => 86_400_000 });
+    const allowed = { ...ctx, readable: ['oc_test_rel', 'C0TESTREL'] };
+    await cap.execute({ conversation: 'release', platform: 'slack', days: 1, limit: 10 }, allowed);
+    expect(readSource).toHaveBeenLastCalledWith('C0TESTREL', 0, 10);
   });
 });
 
@@ -99,6 +137,8 @@ describe('images in another conversation', () => {
     const result = await view.execute({ conversation: '后端', image: imageRef('om_img', 'img_key_2'), days: 7 }, ctx);
     expect(result).toEqual({ $image: { mimeType: 'image/png', data: 'aGVsbG8=' }, from: '同事甲' });
     expect(downloads).toEqual([expect.objectContaining({ messageId: 'om_img', imageKey: 'img_key_2' })]);
-    await expect(view.execute({ conversation: '后端', image: 'img-0000000000', days: 7 }, ctx)).rejects.toThrow(/找不到/u);
+    expect(Check(view.parameters, { conversation: '后端', image: imageRef('om_img', 'img_key_2') })).toBe(true);
+    await expect(view.execute({ conversation: '后端', image: imageRef('om_img', 'img_key_2') }, ctx)).resolves.toMatchObject({ from: '同事甲' });
+    await expect(view.execute({ conversation: '后端', image: 'img-0000000000', days: 7 }, ctx)).rejects.toThrow(CapabilityUserError);
   });
 });

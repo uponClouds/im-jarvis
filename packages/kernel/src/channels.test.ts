@@ -94,13 +94,93 @@ describe('RoutedChannel', () => {
     expect(seen.find((event) => event.type === 'owner_message')).toMatchObject({ message: { id: 'om_o1' } });
   });
 
-  it('searches groups on every platform that can', async () => {
+  it('searches groups on every platform that can, or only the requested platform', async () => {
     const { lark, slack, routed } = setup();
-    lark.searchGroups = async () => [{ id: 'oc_test_g', name: '测试群' }];
-    slack.searchGroups = async () => [{ id: 'C0TESTG', name: 'test-channel' }];
+    let larkCalls = 0;
+    let slackCalls = 0;
+    lark.searchGroups = async () => { larkCalls += 1; return [{ id: 'oc_test_g', name: '测试群' }]; };
+    slack.searchGroups = async () => { slackCalls += 1; return [{ id: 'C0TESTG', name: 'test-channel' }]; };
     expect(await routed.searchGroups?.({ query: 'test', signal })).toEqual([
       { id: 'oc_test_g', name: '测试群', platform: 'lark' },
       { id: 'C0TESTG', name: 'test-channel', platform: 'slack' },
     ]);
+    expect([larkCalls, slackCalls]).toEqual([1, 1]);
+    expect(await routed.searchGroups?.({ query: 'test', platform: 'slack', signal })).toEqual([
+      { id: 'C0TESTG', name: 'test-channel', platform: 'slack' },
+    ]);
+    expect([larkCalls, slackCalls]).toEqual([1, 2]);
+    expect(await routed.searchGroups?.({ query: 'test', platform: 'lark', signal })).toEqual([
+      { id: 'oc_test_g', name: '测试群', platform: 'lark' },
+    ]);
+    expect([larkCalls, slackCalls]).toEqual([2, 2]);
+
+    const larkOnly = new RoutedChannel({
+      lark,
+      platformOf: () => 'lark',
+      platformOfMessage: () => 'lark',
+    });
+    await expect(larkOnly.searchGroups?.({ query: 'test', platform: 'slack', signal })).rejects.toThrow(/slack/u);
+
+    // Partial failure when searching all platforms still returns results from healthy platforms.
+    slack.searchGroups = async () => { throw new Error('slack 429'); };
+    expect(await routed.searchGroups?.({ query: 'test', signal })).toEqual([
+      { id: 'oc_test_g', name: '测试群', platform: 'lark' },
+    ]);
+    lark.searchGroups = async () => { throw new Error('lark down'); };
+    await expect(routed.searchGroups?.({ query: 'test', signal })).rejects.toThrow(/lark down|slack 429/u);
+  });
+
+  it('isolates a failing secondary platform stream so Lark keeps running and reports the error', async () => {
+    const lark = scripted([
+      { type: 'message', message: makeMessage({ id: 'om_1', conversationId: 'oc_test_dm' }) },
+      { type: 'owner_message', message: makeMessage({ id: 'om_o1', conversationId: 'oc_test_owner_bot', senderId: owner }) },
+    ]);
+    const brokenSlack = new FakeChannel();
+    brokenSlack.events = async function* fail() {
+      yield { type: 'message', message: makeMessage({ id: 'C0TEST1/1', conversationId: 'C0TEST1', senderId: ownerOnSlack }) };
+      throw new Error('slack socket exploded');
+    };
+    const errors: [string, string][] = [];
+    const routed = new RoutedChannel({
+      lark,
+      others: { slack: brokenSlack },
+      platformOf: (conversationId) => (conversationId.startsWith('C0') ? 'slack' : 'lark'),
+      platformOfMessage: (messageId) => (messageId.includes('/') ? 'slack' : 'lark'),
+      ownerAliases: new Map([[ownerOnSlack, owner]]),
+      onError: (platform, error) => { errors.push([platform, String(error)]); },
+    });
+    const seen: ChannelEvent[] = [];
+    for await (const event of routed.events(signal)) seen.push(event);
+    expect(seen.map((event) => event.type).sort()).toEqual(['message', 'message', 'owner_message']);
+    expect(errors).toEqual([['slack', 'Error: slack socket exploded']]);
+  });
+
+  it('rejects promptly when Lark fails even if a secondary platform iterator is still waiting', async () => {
+    const brokenLark = new FakeChannel();
+    brokenLark.events = async function* fail() { throw new Error('lark fatal'); };
+    const hangingSlack = new FakeChannel();
+    hangingSlack.events = async function* hang() {
+      await new Promise(() => { /* never settles */ });
+      yield { type: 'message', message: makeMessage({ id: 'C0TEST1/1', conversationId: 'C0TEST1' }) };
+    };
+    const routed = new RoutedChannel({
+      lark: brokenLark,
+      others: { slack: hangingSlack },
+      platformOf: () => 'lark',
+      platformOfMessage: () => 'lark',
+    });
+    const iter = routed.events(signal)[Symbol.asyncIterator]();
+    await expect(Promise.race([
+      iter.next(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('hung in finally')), 200)),
+    ])).rejects.toThrow('lark fatal');
+  });
+
+  it('routes asBot reactions to Lark regardless of message ID', async () => {
+    const { lark, slack, routed } = setup();
+    await routed.addReaction({ messageId: 'om_owner_1', emoji: 'Get', asBot: true, signal });
+    await routed.removeReaction({ messageId: 'om_owner_1', reactionId: 'r1', asBot: true, signal });
+    expect(lark.reactions.map((r) => r.op)).toEqual(['add', 'remove']);
+    expect(slack.reactions).toEqual([]);
   });
 });

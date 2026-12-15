@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildClarifyCard, buildReadCard, buildReplyApprovalCard, buildResolvedCard, clarifyInputName, readHash, replyHash, verifyCardAction } from './approval.ts';
+import { buildClarifyCard, buildReadCard, buildReplyApprovalCard, buildResolvedCard, clarifyInputName, readHash, replyHash, reviseInputName, verifyCardAction } from './approval.ts';
 import type { ApprovalRecord } from './store.ts';
 import type { CardAction } from './types.ts';
 
@@ -65,6 +65,12 @@ describe('verifyCardAction', () => {
     expect(check(action({ formValue: { [clarifyInputName]: ' 周五上线 ' } }, { verb: 'answer' }), clarify))
       .toEqual({ ok: true, verb: 'answer', answer: '周五上线' });
   });
+
+  it('accepts a non-empty revision note on a reply approval card', () => {
+    expect(check(action({}, { verb: 'revise' }))).toMatchObject({ ok: false, reason: 'empty_answer' });
+    expect(check(action({ formValue: { [reviseInputName]: ' 语气柔和点，补充周五上线 ' } }, { verb: 'revise' })))
+      .toEqual({ ok: true, verb: 'revise', answer: '语气柔和点，补充周五上线' });
+  });
 });
 
 describe('cards', () => {
@@ -75,7 +81,10 @@ describe('cards', () => {
     expect(card.buttons.map((b) => b.value)).toEqual([
       { verb: 'approve', nonce: 'n1' },
       { verb: 'reject', nonce: 'n1' },
+      { verb: 'revise', nonce: 'n1' },
     ]);
+    expect(card.buttons[2]?.submit).toBe(true);
+    expect(card.input?.name).toBe(reviseInputName);
     expect(card.tone).toBe('warning');
   });
 

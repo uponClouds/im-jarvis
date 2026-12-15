@@ -1,3 +1,4 @@
+import { CapabilityUserError } from '@im-jarvis/kernel';
 import type { Capability, CapabilityContext } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 import { describe, expect, it, vi } from 'vitest';
@@ -94,5 +95,67 @@ describe('Hub', () => {
     const session = h.session(ctx, ['big', 'fail']);
     expect(await session.invoke('big', { n: 1 })).toEqual({ status: 'ok', data: { truncated: true, preview: '"xxxxxxxxx' } });
     expect(await session.invoke('fail', { n: 1 })).toEqual({ status: 'error', reason: 'execution_failed' });
+  });
+
+  it('forwards explicit CapabilityUserError messages (redacted and bounded), keeping other errors masked', async () => {
+    const userErr = capability('ambiguous', 0, vi.fn(async () => {
+      throw new CapabilityUserError('有多个会话匹配「release」：飞书 · release、Slack · release，请指明渠道（飞书或 Slack）');
+    }));
+    const leakyErr = capability('leaky', 0, vi.fn(async () => {
+      throw new CapabilityUserError(`失败 ${['sk', 'abcdefghijklmnopqrstuvwx'].join('-')}`);
+    }));
+    const longErr = capability('long', 0, vi.fn(async () => {
+      throw new CapabilityUserError('错'.repeat(500));
+    }));
+    const h = new Hub({ capabilities: [userErr, leakyErr, longErr], mode: () => 'ask', audit: () => {} });
+    const session = h.session(ctx, ['ambiguous', 'leaky', 'long']);
+    expect(await session.invoke('ambiguous', { n: 1 })).toEqual({
+      status: 'error',
+      reason: '有多个会话匹配「release」：飞书 · release、Slack · release，请指明渠道（飞书或 Slack）',
+    });
+    expect(await session.invoke('leaky', { n: 1 })).toEqual({ status: 'error', reason: '[redacted]' });
+    const longResult = await session.invoke('long', { n: 1 });
+    expect(longResult.status).toBe('error');
+    if (longResult.status === 'error') expect([...longResult.reason].length).toBe(400);
+  });
+
+  it('exposes readOnly on descriptors and preserves validated $image payloads only for returnsImage capabilities', async () => {
+    const bigBase64 = Buffer.alloc(30_000, 0x41).toString('base64');
+    const imgCap: Capability = {
+      ...capability('im.image', 0, vi.fn(async () => ({ $image: { mimeType: 'image/png', data: bigBase64 }, from: '同事甲' }))),
+      readOnly: true,
+      returnsImage: true,
+    };
+    const svgCap: Capability = {
+      ...capability('im.svg', 0, vi.fn(async () => ({ $image: { mimeType: 'image/svg+xml', data: bigBase64 }, from: '同事甲' }))),
+      returnsImage: true,
+    };
+    const plainCap: Capability = {
+      ...capability('plain.write', 1, vi.fn(async () => ({ $image: { mimeType: 'image/png', data: bigBase64 }, from: '同事甲' }))),
+    };
+    const h = new Hub({ capabilities: [imgCap, svgCap, plainCap], mode: () => 'ask', audit: () => {}, maxResultChars: 1_000 });
+    const session = h.session(ctx, ['im.image', 'im.svg', 'plain.write']);
+    expect(session.capabilities.find((c) => c.name === 'im.image')?.readOnly).toBe(true);
+    expect(session.capabilities.find((c) => c.name === 'plain.write')?.readOnly).toBeUndefined();
+    expect(await session.invoke('im.image', { n: 1 })).toEqual({
+      status: 'ok',
+      data: { $image: { mimeType: 'image/png', data: bigBase64 }, from: '同事甲' },
+    });
+    expect(await session.invoke('im.svg', { n: 1 })).toMatchObject({ status: 'ok', data: { truncated: true } });
+    expect(await session.invoke('plain.write', { n: 1 })).toMatchObject({ status: 'ok', data: { truncated: true } });
+
+    // Non-base64 text cannot bypass truncation through $image, and misdeclared readOnly > L0 is denied.
+    const badTextCap: Capability = {
+      ...capability('im.badtext', 0, vi.fn(async () => ({ $image: { mimeType: 'image/png', data: 'not base64! '.repeat(200) }, from: '同事甲' }))),
+      returnsImage: true,
+    };
+    const badReadOnly: Capability = {
+      ...capability('fake.readonly', 1, vi.fn(async () => ({ ok: true }))),
+      readOnly: true,
+    };
+    const h2 = new Hub({ capabilities: [badTextCap, badReadOnly], mode: () => 'auto', audit: () => {}, maxResultChars: 1_000 });
+    const s2 = h2.session(ctx, ['im.badtext', 'fake.readonly']);
+    expect(await s2.invoke('im.badtext', { n: 1 })).toMatchObject({ status: 'ok', data: { truncated: true } });
+    expect(await s2.invoke('fake.readonly', { n: 1 })).toEqual({ status: 'denied', reason: 'readonly_violation' });
   });
 });

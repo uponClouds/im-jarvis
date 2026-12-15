@@ -82,7 +82,9 @@ function parse(id: string, project: string, raw: string): WorkSession {
   return session;
 }
 
-/** Parses each file once per change (by size and modification time). */
+const maxCachedSessions = 200;
+
+/** Parses each file once per change (by size and modification time), keeping the cache bounded. */
 function cachedReader(parseFile: (path: string) => WorkSession | null): (path: string, sinceMs: number) => WorkSession | null {
   const cache = new Map<string, { mtimeMs: number; size: number; session: WorkSession | null }>();
   return (path, sinceMs) => {
@@ -92,6 +94,16 @@ function cachedReader(parseFile: (path: string) => WorkSession | null): (path: s
       let cached = cache.get(path);
       if (cached === undefined || cached.mtimeMs !== info.mtimeMs || cached.size !== info.size) {
         cached = { mtimeMs: info.mtimeMs, size: info.size, session: parseFile(path) };
+        cache.delete(path);
+        cache.set(path, cached);
+        while (cache.size > maxCachedSessions) {
+          const oldest = cache.keys().next().value;
+          if (oldest === undefined) break;
+          cache.delete(oldest);
+        }
+      } else {
+        // Refresh recency for LRU eviction.
+        cache.delete(path);
         cache.set(path, cached);
       }
       const session = cached.session;
@@ -212,22 +224,26 @@ function agyTurns(body: unknown, offsets: unknown): { step: number; text: string
   return points.map((point, index) => ({ step: point.step, text: bytes.subarray(point.at, points[index + 1]?.at ?? bytes.length).toString('utf8').trim() }));
 }
 
-/** One agy index (`conversation_summaries.db`), read-only; nothing when it is missing or unreadable. */
-function readAgyIndex(path: string): WorkSession[] {
+const agyIdBatchSize = 200;
+
+/** One agy index (`conversation_summaries.db`), read-only; filters summaries by time/exclusion before querying FTS chunks. */
+function readAgyIndex(path: string, sinceMs: number, excluded: ReadonlySet<string>): WorkSession[] {
   if (!existsSync(path)) return [];
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(path, { readOnly: true });
     const sessions = new Map<string, WorkSession & { turns: { step: number; role: WorkText['role']; text: string }[] }>();
     for (const row of db.prepare('SELECT conversation_id, title, workspace_uris, last_modified_time FROM conversation_summaries').all()) {
-      if (typeof row.conversation_id !== 'string') continue;
+      if (typeof row.conversation_id !== 'string' || excluded.has(row.conversation_id)) continue;
+      const parsedAt = agyTime(row.last_modified_time);
+      const lastAt = Number.isFinite(parsedAt) ? parsedAt : 0;
+      if (lastAt < sinceMs) continue;
       let cwd: string | null = null;
       try {
         const uris: unknown = JSON.parse(String(row.workspace_uris));
         const first = Array.isArray(uris) ? uris.find((uri): uri is string => typeof uri === 'string' && uri.startsWith('file://')) : undefined;
         if (first !== undefined) cwd = fileURLToPath(first);
       } catch { /* no folder */ }
-      const lastAt = agyTime(row.last_modified_time);
       sessions.set(row.conversation_id, {
         source: 'antigravity',
         id: row.conversation_id,
@@ -235,16 +251,23 @@ function readAgyIndex(path: string): WorkSession[] {
         title: typeof row.title === 'string' && row.title.trim() !== '' ? clean([...row.title.trim()].slice(0, 200).join('')) : null,
         cwd,
         branch: null,
-        lastAt: Number.isFinite(lastAt) ? lastAt : 0,
+        lastAt,
         texts: [],
         turns: [],
       });
     }
-    for (const row of db.prepare('SELECT conversation_id, user_body, agent_body, user_step_byte_offsets, agent_step_byte_offsets FROM conversations_fts WHERE chunk_index >= 0').all()) {
-      const session = typeof row.conversation_id === 'string' ? sessions.get(row.conversation_id) : undefined;
-      if (session === undefined) continue;
-      for (const turn of agyTurns(row.user_body, row.user_step_byte_offsets)) session.turns.push({ ...turn, role: 'user' });
-      for (const turn of agyTurns(row.agent_body, row.agent_step_byte_offsets)) session.turns.push({ ...turn, role: 'assistant' });
+    if (sessions.size === 0) return [];
+    const ids = [...sessions.keys()];
+    for (let offset = 0; offset < ids.length; offset += agyIdBatchSize) {
+      const batch = ids.slice(offset, offset + agyIdBatchSize);
+      const placeholders = batch.map(() => '?').join(', ');
+      const stmt = db.prepare(`SELECT conversation_id, user_body, agent_body, user_step_byte_offsets, agent_step_byte_offsets FROM conversations_fts WHERE chunk_index >= 0 AND conversation_id IN (${placeholders})`);
+      for (const row of stmt.all(...batch)) {
+        const session = typeof row.conversation_id === 'string' ? sessions.get(row.conversation_id) : undefined;
+        if (session === undefined) continue;
+        for (const turn of agyTurns(row.user_body, row.user_step_byte_offsets)) session.turns.push({ ...turn, role: 'user' });
+        for (const turn of agyTurns(row.agent_body, row.agent_step_byte_offsets)) session.turns.push({ ...turn, role: 'assistant' });
+      }
     }
     return [...sessions.values()].map(({ turns, ...session }) => {
       const texts = turns.filter((turn) => turn.text !== '').sort((a, b) => a.step - b.step)
@@ -272,8 +295,8 @@ export function antigravitySessions(options: { databases: readonly string[]; exc
     const excluded = options.exclude();
     const found = new Map<string, WorkSession>();
     for (const path of options.databases) {
-      for (const session of readAgyIndex(path)) {
-        if (excluded.has(session.id) || session.texts.length === 0 || session.lastAt < sinceMs) continue;
+      for (const session of readAgyIndex(path, sinceMs, excluded)) {
+        if (session.texts.length === 0) continue;
         const known = found.get(session.id);
         if (known === undefined || session.texts.length > known.texts.length) found.set(session.id, session);
       }
@@ -360,33 +383,51 @@ export function searchSessions(sessions: readonly WorkSession[], options: { quer
 
 export const workSearchParameters = Type.Object({
   query: Type.String({ maxLength: 200, description: '关键词，空格分隔（任一命中即可）；留空则列出主人最近在做的事' }),
-  days: Type.Integer({ minimum: 1, maximum: 30, default: 14, description: '只看最近几天活动过的会话' }),
-  limit: Type.Integer({ minimum: 1, maximum: 5, default: 3, description: '最多返回几个会话' }),
+  days: Type.Optional(Type.Integer({ minimum: 1, maximum: 30, default: 14, description: '只看最近几天活动过的会话（默认 14）' })),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 5, default: 3, description: '最多返回几个会话（默认 3）' })),
   assistant: Type.Optional(Type.Union([Type.Literal('codex'), Type.Literal('claude'), Type.Literal('antigravity')], { description: '只查某一个助手的会话（主人指定了用哪个助手时）；不填都查' })),
 }, { additionalProperties: false });
 
 const assistantNames: Record<WorkSession['source'], string> = { codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' };
 
+function formatWorkTime(ms: number, timeZone?: string): string {
+  if (timeZone === undefined) return new Date(ms).toISOString();
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(new Date(ms));
+  const part = (type: string) => parts.find((p) => p.type === type)?.value ?? '00';
+  return `${part('year')}-${part('month')}-${part('day')} ${part('hour')}:${part('minute')}`;
+}
+
 /** `work.sessions.search`: what the owner has been doing in Claude Code, read-only (L0). */
-export function workSearchCapability(options: { sessions: (sinceMs: number) => WorkSession[]; now: () => number; maxDays?: number }): Capability<typeof workSearchParameters> {
+export function workSearchCapability(options: {
+  sessions: (sinceMs: number) => WorkSession[];
+  now: () => number;
+  maxDays?: number;
+  timeZone?: string | (() => string | undefined);
+}): Capability<typeof workSearchParameters> {
+  const tz = () => (typeof options.timeZone === 'function' ? options.timeZone() : options.timeZone);
   return {
     name: 'work.sessions.search',
     description: '查主人最近在 Claude Code、Codex 与 Antigravity 里做的工作（主人的提问与助手的答复，不含工具输出），按关键词找相关会话与片段；结果里的 assistant 与 id 可用于 delegate 接着那个会话干活。只读。',
     parameters: workSearchParameters,
+    readOnly: true,
     risk: () => 0,
     targets: (args) => [`work:${args.query.trim() === '' ? '(最近)' : args.query.trim()}`],
     async execute(args) {
-      const days = Math.min(args.days, options.maxDays ?? 30);
+      const days = Math.min(args.days ?? 14, options.maxDays ?? 30);
+      const limit = args.limit ?? 3;
       const sessions = options.sessions(options.now() - days * 86_400_000).filter((session) => args.assistant === undefined || session.source === args.assistant);
-      const found = searchSessions(sessions, { query: args.query, limit: args.limit });
+      const found = searchSessions(sessions, { query: args.query, limit });
+      const zone = tz();
       return found.map((session) => ({
         assistant: session.source,
         id: session.id,
         title: session.title,
         project: session.cwd === null ? session.id : basename(session.cwd),
         branch: session.branch,
-        lastActive: new Date(session.lastAt).toISOString(),
-        matches: session.matches.map((match) => ({ who: match.role === 'user' ? '主人' : assistantNames[session.source], at: new Date(match.at).toISOString(), text: match.text })),
+        lastActive: formatWorkTime(session.lastAt, zone),
+        matches: session.matches.map((match) => ({ who: match.role === 'user' ? '主人' : assistantNames[session.source], at: formatWorkTime(match.at, zone), text: match.text })),
       }));
     },
   };

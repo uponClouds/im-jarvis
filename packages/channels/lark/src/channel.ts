@@ -178,11 +178,17 @@ function imageMimeType(bytes: Buffer): string | null {
   return null;
 }
 
-const defaultSleep = async (ms: number, signal: AbortSignal) =>
+const defaultSleep = async (ms: number, signal: AbortSignal) => {
+  if (signal.aborted) return;
   await new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+    const onAbort = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
   });
+};
 
 /** Unbounded single-consumer queue bridging the background loops to `events()`. */
 class EventQueue<T> {
@@ -202,10 +208,17 @@ class EventQueue<T> {
         continue;
       }
       await new Promise<void>((resolve) => {
-        this.#wake = resolve;
-        signal.addEventListener('abort', () => resolve(), { once: true });
+        const onAbort = () => {
+          this.#wake = null;
+          resolve();
+        };
+        this.#wake = () => {
+          this.#wake = null;
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
       });
-      this.#wake = null;
     }
   }
 }
@@ -354,12 +367,18 @@ export class LarkChannel implements Channel {
         if (failures.length > 0 && !signal.aborted) {
           this.#o.warn('lark.poll_failed', { failed: failures.length, of: targets.length + (pollOwner ? 1 : 0), error: failures[0] });
         }
+        if (signal.aborted) break;
         if (wake.size > 0 || ownerWake) continue;
         const interval = new AbortController();
-        poke = () => interval.abort();
-        signal.addEventListener('abort', () => interval.abort(), { once: true });
-        await sleep(this.#o.pollIntervalMs ?? 15_000, interval.signal);
-        poke = null;
+        const onAbort = () => interval.abort();
+        poke = onAbort;
+        signal.addEventListener('abort', onAbort, { once: true });
+        try {
+          await sleep(this.#o.pollIntervalMs ?? 15_000, interval.signal);
+        } finally {
+          signal.removeEventListener('abort', onAbort);
+          poke = null;
+        }
       }
     };
 
@@ -383,6 +402,7 @@ export class LarkChannel implements Channel {
             this.#o.warn('lark.stream_failed', { stream: args[2], error: String(error), retryInSeconds: Math.round(delay / 1_000) });
           }
         }
+        if (signal.aborted) break;
         await sleep(delay, signal);
         delay = Math.min(delay * 2, max);
       }
@@ -472,16 +492,21 @@ export class LarkChannel implements Channel {
     };
     const chatKey = `lark.cursor.${conversationId}`;
     const messages = await this.#history(conversationId, since(chatKey), now, signal);
-    this.#o.cursors.set(chatKey, String(now));
     // Replies inside topic threads are not on the chat timeline: follow recently active threads.
     this.#touchThreads(conversationId, messages.flatMap((message) => (message.threadId === null ? [] : [[message.threadId, message.createdAt] as const])));
     for (const threadId of this.#activeThreads(conversationId, now)) {
       const threadKey = `lark.cursor.thread.${threadId}`;
-      const replies = await this.#threadHistory(threadId, since(threadKey), signal);
-      this.#o.cursors.set(threadKey, String(now));
-      this.#touchThreads(conversationId, replies.map((message) => [threadId, message.createdAt] as const));
-      messages.push(...replies);
+      try {
+        const replies = await this.#threadHistory(threadId, since(threadKey), signal);
+        this.#o.cursors.set(threadKey, String(now));
+        this.#touchThreads(conversationId, replies.map((message) => [threadId, message.createdAt] as const));
+        messages.push(...replies);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        this.#o.warn('lark.thread_poll_failed', { conversationId, threadId, error: String(error) });
+      }
     }
+    this.#o.cursors.set(chatKey, String(now));
     return messages;
   }
 
@@ -896,9 +921,10 @@ export class LarkChannel implements Channel {
     return { messageId: messageIdOf(data) };
   }
 
-  async addReaction(input: { messageId: string; emoji: string; signal: AbortSignal }) {
+  async addReaction(input: { messageId: string; emoji: string; asBot?: boolean; signal: AbortSignal }) {
+    const identity = input.asBot === true ? 'bot' : 'user';
     const data = await this.#o.cli.call(
-      ['api', 'POST', `/open-apis/im/v1/messages/${encodeURIComponent(input.messageId)}/reactions`, '--as', 'user',
+      ['api', 'POST', `/open-apis/im/v1/messages/${encodeURIComponent(input.messageId)}/reactions`, '--as', identity,
         '--data', JSON.stringify({ reaction_type: { emoji_type: input.emoji } }), '--format', 'json'],
       input.signal,
     );
@@ -907,9 +933,10 @@ export class LarkChannel implements Channel {
     return { reactionId };
   }
 
-  async removeReaction(input: { messageId: string; reactionId: string; signal: AbortSignal }) {
+  async removeReaction(input: { messageId: string; reactionId: string; asBot?: boolean; signal: AbortSignal }) {
+    const identity = input.asBot === true ? 'bot' : 'user';
     await this.#o.cli.call(
-      ['api', 'DELETE', `/open-apis/im/v1/messages/${encodeURIComponent(input.messageId)}/reactions/${encodeURIComponent(input.reactionId)}`, '--as', 'user', '--format', 'json'],
+      ['api', 'DELETE', `/open-apis/im/v1/messages/${encodeURIComponent(input.messageId)}/reactions/${encodeURIComponent(input.reactionId)}`, '--as', identity, '--format', 'json'],
       input.signal,
     );
   }

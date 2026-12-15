@@ -1010,6 +1010,11 @@ export class Store {
     for (const id of messageIds) this.#run('UPDATE messages SET task_id = ? WHERE id = ? AND task_id IS NULL', taskId, id);
   }
 
+  /** Releases messages back to the unassigned request pool (e.g. messages attached to a cancelled delegation). */
+  releaseMessages(taskId: string, messageIds: readonly string[]): void {
+    for (const id of messageIds) this.#run('UPDATE messages SET task_id = NULL WHERE task_id = ? AND id = ?', taskId, id);
+  }
+
   taskMessages(taskId: string): Message[] {
     return this.#all('SELECT * FROM messages WHERE task_id = ? ORDER BY created_at ASC, id ASC', taskId).map(toMessage);
   }

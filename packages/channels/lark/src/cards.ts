@@ -119,7 +119,7 @@ export function buttonName(value: Record<string, string>): string {
   return `jv_${value.verb ?? 'none'}_${value.nonce ?? 'none'}${option}`;
 }
 
-const buttonNamePattern = /^jv_(approve|reject|answer|cancel)_([A-Za-z0-9-]{1,64})$/u;
+const buttonNamePattern = /^jv_(approve|reject|answer|cancel|revise)_([A-Za-z0-9-]{1,64})$/u;
 
 export function parseButtonName(name: string): Record<string, string> | null {
   const match = buttonNamePattern.exec(name);
@@ -148,8 +148,11 @@ export function renderOwnerCard(card: OwnerCard): Record<string, unknown> {
       : `**${escapeMarkdown(section.label)}**\n${safeMarkdown(section.text)}`,
   }));
   if (card.input !== undefined) {
-    const [submit, ...rest] = card.buttons;
-    elements.push({
+    const explicitSubmit = card.buttons.findIndex((spec) => spec.submit === true);
+    const submitIndex = explicitSubmit >= 0 ? explicitSubmit : 0;
+    const submit = card.buttons[submitIndex];
+    const rest = card.buttons.filter((_spec, index) => index !== submitIndex);
+    const form = {
       tag: 'form',
       name: 'jarvis_form',
       elements: [
@@ -165,8 +168,20 @@ export function renderOwnerCard(card: OwnerCard): Record<string, unknown> {
         },
         ...(submit === undefined ? [] : [button(submit, true)]),
       ],
-    });
-    elements.push(...rest.map((spec) => button(spec, false)));
+    };
+    if (explicitSubmit > 0) {
+      if (rest.length > 0) {
+        elements.push({
+          tag: 'column_set',
+          flex_mode: 'bisect',
+          columns: rest.map((spec) => ({ tag: 'column', elements: [button(spec, false)] })),
+        });
+      }
+      elements.push(form);
+    } else {
+      elements.push(form);
+      elements.push(...rest.map((spec) => button(spec, false)));
+    }
   } else if (card.buttons.length > 0) {
     elements.push({
       tag: 'column_set',

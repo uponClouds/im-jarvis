@@ -24,6 +24,7 @@ export function jarvisStatusCapability(options: {
     name: 'jarvis.status',
     description: 'Jarvis 的运行状态：是否暂停、全局模式、等你审批的事项、结果不明的任务、正在运行的委派。',
     parameters: noParameters,
+    readOnly: true,
     risk: () => 0,
     targets: () => ['jarvis'],
     async execute() {

@@ -1,9 +1,18 @@
 import { createHash } from 'node:crypto';
-import { findConversation } from '@im-jarvis/kernel';
+import { CapabilityUserError, findConversation } from '@im-jarvis/kernel';
 import type { Capability, Message, NamedConversation } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 
 export type HistorySource = (conversationId: string, sinceMs: number, limit: number) => Message[];
+
+function formatTime(ms: number, timeZone?: string): string {
+  if (timeZone === undefined) return new Date(ms).toISOString();
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(new Date(ms));
+  const part = (type: string) => parts.find((p) => p.type === type)?.value ?? '00';
+  return `${part('year')}-${part('month')}-${part('day')} ${part('hour')}:${part('minute')}`;
+}
 
 const historyParameters = Type.Object(
   {
@@ -18,13 +27,13 @@ export function imageRef(messageId: string, imageKey: string): string {
   return `img-${createHash('sha256').update(`${messageId}\u0000${imageKey}`).digest('hex').slice(0, 10)}`;
 }
 
-function toEntries(messages: readonly Message[], ownerId: string, maxChars: number) {
+function toEntries(messages: readonly Message[], ownerId: string, maxChars: number, timeZone?: string) {
   return messages
     .filter((message) => !message.recalled && message.text !== null)
     .map((message) => ({
       sender: message.senderName ?? '未知成员',
       role: message.senderId === ownerId ? 'owner' : message.senderIsBot ? 'bot' : 'member',
-      at: new Date(message.createdAt).toISOString(),
+      at: formatTime(message.createdAt, timeZone),
       text: [...(message.text ?? '')].slice(0, maxChars).join(''),
       ...((message.images ?? []).length === 0 ? {} : { images: (message.images ?? []).map((key) => imageRef(message.id, key)) }),
     }));
@@ -35,23 +44,29 @@ export type ConversationEntry = NamedConversation;
 
 const noParameters = Type.Object({}, { additionalProperties: false });
 
-/** `im.conversations.list`: the watched conversations, by name. Owner tasks only. */
+/** `im.conversations.list`: the watched conversations, by name and platform. Owner tasks only. */
 export function imConversationsCapability(options: { conversations: () => ConversationEntry[] }): Capability<typeof noParameters> {
   return {
     name: 'im.conversations.list',
-    description: '列出 Jarvis 监听的全部会话（名称与类型）。',
+    description: '列出 Jarvis 监听的全部会话（名称、类型与所属渠道）。',
     parameters: noParameters,
+    readOnly: true,
     risk: () => 0,
     targets: () => ['conversations'],
     async execute() {
-      return options.conversations().map((entry) => ({ name: entry.name, kind: entry.kind }));
+      return options.conversations().map((entry) => ({ name: entry.name, kind: entry.kind, platform: entry.platform ?? 'lark' }));
     },
   };
 }
 
+const platformParameter = Type.Optional(Type.Union([Type.Literal('lark'), Type.Literal('slack')], {
+  description: '限定渠道（lark 飞书 / slack）；跨渠道同名会话或主人指明了渠道时填写',
+}));
+
 const conversationReadParameters = Type.Object(
   {
-    conversation: Type.String({ minLength: 1, maxLength: 100, description: '会话名称；可写名称中能唯一确定会话的一部分' }),
+    conversation: Type.String({ minLength: 1, maxLength: 100, description: '会话名称；可写名称中能唯一确定会话的一部分，或带渠道前缀如 Slack · 名称' }),
+    platform: platformParameter,
     days: Type.Integer({ minimum: 1, maximum: 7, description: '向前读取的天数（1–7）' }),
     limit: Type.Integer({ minimum: 1, maximum: 100, description: '最多返回的消息条数（1–100）' }),
   },
@@ -60,7 +75,7 @@ const conversationReadParameters = Type.Object(
 
 /**
  * `im.conversation.read`: recent messages of any watched conversation, picked
- * by name. Owner tasks only: what it returns is for the owner's eyes.
+ * by name (and optionally platform). Owner tasks only: what it returns is for the owner's eyes.
  */
 export function imConversationReadCapability(options: {
   conversations: () => ConversationEntry[];
@@ -68,23 +83,26 @@ export function imConversationReadCapability(options: {
   ownerId: string;
   now: () => number;
   maxCharsPerMessage?: number;
+  timeZone?: string | (() => string | undefined);
 }): Capability<typeof conversationReadParameters> {
   const maxChars = options.maxCharsPerMessage ?? 1_000;
-  const resolve = (query: string): ConversationEntry => {
-    const found = findConversation(options.conversations(), query);
-    if (!found.ok) throw new Error(found.reason);
+  const tz = () => (typeof options.timeZone === 'function' ? options.timeZone() : options.timeZone);
+  const resolve = (query: string, platform?: 'lark' | 'slack'): ConversationEntry => {
+    const found = findConversation(options.conversations(), query, platform);
+    if (!found.ok) throw new CapabilityUserError(found.reason);
     return found.entry;
   };
   return {
     name: 'im.conversation.read',
-    description: '按会话名称读取任一监听会话最近的聊天记录（只读）。',
+    description: '按会话名称（可选限定渠道）读取任一监听会话最近的聊天记录（只读）。',
     parameters: conversationReadParameters,
+    readOnly: true,
     risk: () => 0,
-    targets: (args) => [`conversation:${args.conversation}`],
+    targets: (args) => [args.platform === undefined ? `conversation:${args.conversation}` : `conversation:${args.platform}:${args.conversation}`],
     async execute(args) {
-      const entry = resolve(args.conversation);
+      const entry = resolve(args.conversation, args.platform);
       const since = options.now() - args.days * 86_400_000;
-      return toEntries(options.source(entry.id, since, args.limit), options.ownerId, maxChars);
+      return toEntries(options.source(entry.id, since, args.limit), options.ownerId, maxChars, tz());
     },
   };
 }
@@ -98,17 +116,20 @@ export function imHistoryCapability(options: {
   ownerId: string;
   now: () => number;
   maxCharsPerMessage?: number;
+  timeZone?: string | (() => string | undefined);
 }): Capability<typeof historyParameters> {
   const maxChars = options.maxCharsPerMessage ?? 1_000;
+  const tz = () => (typeof options.timeZone === 'function' ? options.timeZone() : options.timeZone);
   return {
     name: 'im.history.read',
     description: '读取当前会话更早的聊天记录（只读，仅限当前会话）。上下文不足时使用。',
     parameters: historyParameters,
+    readOnly: true,
     risk: () => 0,
     targets: (_args, ctx) => [`conversation:${ctx.conversationId}`],
     async execute(args, ctx) {
       const since = options.now() - args.days * 86_400_000;
-      return toEntries(options.source(ctx.conversationId, since, args.limit), options.ownerId, maxChars);
+      return toEntries(options.source(ctx.conversationId, since, args.limit), options.ownerId, maxChars, tz());
     },
   };
 }
@@ -124,28 +145,32 @@ export function imGrantedReadCapability(options: {
   ownerId: string;
   now: () => number;
   maxCharsPerMessage?: number;
+  timeZone?: string | (() => string | undefined);
 }): Capability<typeof conversationReadParameters> {
   const maxChars = options.maxCharsPerMessage ?? 1_000;
+  const tz = () => (typeof options.timeZone === 'function' ? options.timeZone() : options.timeZone);
   return {
     name: 'im.granted.read',
     description: '读取主人已允许这件事读取的会话（见 <readable>）最近的聊天记录（只读）。',
     parameters: conversationReadParameters,
+    readOnly: true,
     risk: () => 0,
-    targets: (args) => [`conversation:${args.conversation}`],
+    targets: (args) => [args.platform === undefined ? `conversation:${args.conversation}` : `conversation:${args.platform}:${args.conversation}`],
     async execute(args, ctx) {
       const allowed = new Set(ctx.readable ?? []);
-      const found = findConversation(options.conversations().filter((entry) => allowed.has(entry.id)), args.conversation);
-      if (!found.ok) throw new Error(`主人没有允许这件事读取「${args.conversation.trim()}」`);
+      const found = findConversation(options.conversations().filter((entry) => allowed.has(entry.id)), args.conversation, args.platform);
+      if (!found.ok) throw new CapabilityUserError(`主人没有允许这件事读取「${args.conversation.trim()}」`);
       const since = options.now() - args.days * 86_400_000;
-      return toEntries(options.source(found.entry.id, since, args.limit), options.ownerId, maxChars);
+      return toEntries(options.source(found.entry.id, since, args.limit), options.ownerId, maxChars, tz());
     },
   };
 }
 
 const conversationImageParameters = Type.Object({
-  conversation: Type.String({ minLength: 1, maxLength: 100, description: '会话名称（可写能唯一确定的一部分）' }),
+  conversation: Type.String({ minLength: 1, maxLength: 100, description: '会话名称（可写能唯一确定的一部分，或带渠道前缀）' }),
+  platform: platformParameter,
   image: Type.String({ minLength: 4, maxLength: 20, description: 'im_conversation_read 结果里 images 中的一个引用，例如 img-1a2b3c4d5e' }),
-  days: Type.Integer({ minimum: 1, maximum: 30, default: 7, description: '在最近几天的消息里找这张图' }),
+  days: Type.Optional(Type.Integer({ minimum: 1, maximum: 30, default: 7, description: '在最近几天的消息里找这张图（默认 7）' })),
 }, { additionalProperties: false });
 
 /**
@@ -163,12 +188,14 @@ export function imConversationImageCapability(options: {
     name: 'im.conversation.image',
     description: '查看某个监听会话里的一张图片（先用 im_conversation_read 拿到 images 里的引用）。只读。',
     parameters: conversationImageParameters,
+    readOnly: true,
+    returnsImage: true,
     risk: () => 0,
-    targets: (args) => [`conversation:${args.conversation}`],
+    targets: (args) => [args.platform === undefined ? `conversation:${args.conversation}` : `conversation:${args.platform}:${args.conversation}`],
     async execute(args, ctx) {
-      const found = findConversation(options.conversations(), args.conversation);
-      if (!found.ok) throw new Error(found.reason);
-      const since = options.now() - args.days * 86_400_000;
+      const found = findConversation(options.conversations(), args.conversation, args.platform);
+      if (!found.ok) throw new CapabilityUserError(found.reason);
+      const since = options.now() - (args.days ?? 7) * 86_400_000;
       for (const message of options.source(found.entry.id, since, 500)) {
         if (message.recalled) continue;
         const imageKey = (message.images ?? []).find((key) => imageRef(message.id, key) === args.image);
@@ -176,7 +203,7 @@ export function imConversationImageCapability(options: {
         const image = await options.download({ messageId: message.id, imageKey, signal: ctx.signal });
         return { $image: image, from: message.senderName ?? '未知成员' };
       }
-      throw new Error(`找不到图片 ${args.image}：请先用 im_conversation_read 读取，再用结果里的引用`);
+      throw new CapabilityUserError(`找不到图片 ${args.image}：请先用 im_conversation_read 读取，再用结果里的引用`);
     },
   };
 }

@@ -42,7 +42,7 @@ export class FakeChannel implements Channel {
   readonly cards: { messageId: string; card: OwnerCard }[] = [];
   readonly updates: { messageId: string; card: OwnerCard }[] = [];
   readonly ownerReplies: { text: string; replyToMessageId: string; idempotencyKey: string }[] = [];
-  readonly reactions: { op: 'add' | 'remove'; messageId: string; emoji?: string; reactionId?: string }[] = [];
+  readonly reactions: { op: 'add' | 'remove'; messageId: string; emoji?: string; reactionId?: string; asBot?: boolean }[] = [];
   historyMessages: Message[] = [];
   replyError: Error | null = null;
   userLogin?: UserLogin;
@@ -85,13 +85,13 @@ export class FakeChannel implements Channel {
     return { messageId: `om_owner_file_${this.ownerFiles.length}` };
   }
 
-  async addReaction(input: { messageId: string; emoji: string }) {
-    this.reactions.push({ op: 'add', messageId: input.messageId, emoji: input.emoji });
+  async addReaction(input: { messageId: string; emoji: string; asBot?: boolean }) {
+    this.reactions.push({ op: 'add', messageId: input.messageId, emoji: input.emoji, ...(input.asBot === true ? { asBot: true } : {}) });
     return { reactionId: `r_${this.reactions.length}` };
   }
 
-  async removeReaction(input: { messageId: string; reactionId: string }) {
-    this.reactions.push({ op: 'remove', messageId: input.messageId, reactionId: input.reactionId });
+  async removeReaction(input: { messageId: string; reactionId: string; asBot?: boolean }) {
+    this.reactions.push({ op: 'remove', messageId: input.messageId, reactionId: input.reactionId, ...(input.asBot === true ? { asBot: true } : {}) });
   }
 
   async replyToOwner(input: { text: string; replyToMessageId: string; idempotencyKey: string }) {
@@ -122,8 +122,11 @@ export class FakeChannel implements Channel {
   /** Group chats `searchGroups` can find, by name. */
   groups: { id: string; name: string; platform?: 'lark' | 'slack' }[] = [];
 
-  async searchGroups(input: { query: string }) {
-    return this.groups.filter((group) => group.name.includes(input.query));
+  async searchGroups(input: { query: string; platform?: 'lark' | 'slack' }) {
+    const wanted = input.query.trim().toLocaleLowerCase();
+    return this.groups.filter((group) =>
+      (input.platform === undefined || (group.platform ?? 'lark') === input.platform)
+      && (wanted === '' || group.name.toLocaleLowerCase().includes(wanted)));
   }
 }
 

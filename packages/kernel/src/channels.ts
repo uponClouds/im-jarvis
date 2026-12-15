@@ -13,6 +13,8 @@ export interface RoutedChannelOptions {
   platformOfMessage(messageId: string): ChatPlatform;
   /** The owner's IDs on other platforms → the one ID the kernel knows the owner by. */
   ownerAliases?: ReadonlyMap<string, string>;
+  /** Called when a secondary platform's event stream or search fails, instead of taking down Lark. */
+  onError?: (platform: ChatPlatform, error: unknown) => void;
 }
 
 /**
@@ -41,21 +43,40 @@ export class RoutedChannel implements Channel {
       ...Object.entries(this.#o.others ?? {}).flatMap(([platform, channel]) =>
         channel === undefined ? [] : [[platform as ChatPlatform, channel.events(signal)[Symbol.asyncIterator]()] as [ChatPlatform, AsyncIterator<ChannelEvent>]]),
     ];
-    const pending = new Map<number, Promise<{ index: number; result: IteratorResult<ChannelEvent> }>>();
+    type Step =
+      | { index: number; ok: true; result: IteratorResult<ChannelEvent> }
+      | { index: number; ok: false; error: unknown };
+    const pending = new Map<number, Promise<Step>>();
     const pull = (index: number) => {
       const source = sources[index];
-      if (source !== undefined) pending.set(index, source[1].next().then((result) => ({ index, result })));
+      if (source === undefined) return;
+      pending.set(index, source[1].next().then(
+        (result): Step => ({ index, ok: true, result }),
+        (error: unknown): Step => ({ index, ok: false, error }),
+      ));
     };
     sources.forEach((_, index) => pull(index));
-    while (pending.size > 0) {
-      const { index, result } = await Promise.race(pending.values());
-      if (result.done === true) {
-        pending.delete(index);
-        continue;
+    try {
+      while (pending.size > 0) {
+        const step = await Promise.race(pending.values());
+        const platform = sources[step.index]?.[0] ?? 'lark';
+        if (!step.ok) {
+          pending.delete(step.index);
+          this.#o.onError?.(platform, step.error);
+          // A secondary platform failure must never take down Lark or the whole process.
+          if (platform === 'lark') throw step.error;
+          continue;
+        }
+        if (step.result.done === true) {
+          pending.delete(step.index);
+          continue;
+        }
+        pull(step.index);
+        const event = this.#accept(platform, step.result.value);
+        if (event !== null) yield event;
       }
-      pull(index);
-      const event = this.#accept(sources[index]?.[0] ?? 'lark', result.value);
-      if (event !== null) yield event;
+    } finally {
+      for (const [, iterator] of sources) void iterator.return?.().catch(() => undefined);
     }
   }
 
@@ -75,11 +96,13 @@ export class RoutedChannel implements Channel {
   }
 
   async addReaction(input: Parameters<Channel['addReaction']>[0]): Promise<{ reactionId: string }> {
-    return await this.#at(this.#o.platformOfMessage(input.messageId)).addReaction(input);
+    const channel = input.asBot === true ? this.#o.lark : this.#at(this.#o.platformOfMessage(input.messageId));
+    return await channel.addReaction(input);
   }
 
   async removeReaction(input: Parameters<Channel['removeReaction']>[0]): Promise<void> {
-    await this.#at(this.#o.platformOfMessage(input.messageId)).removeReaction(input);
+    const channel = input.asBot === true ? this.#o.lark : this.#at(this.#o.platformOfMessage(input.messageId));
+    await channel.removeReaction(input);
   }
 
   async replyToOwner(input: Parameters<Channel['replyToOwner']>[0]): Promise<{ messageId: string }> {
@@ -105,15 +128,35 @@ export class RoutedChannel implements Channel {
     return await channel.downloadImage(input);
   }
 
-  async searchGroups(input: { query: string; signal: AbortSignal }): Promise<{ id: string; name: string; platform: ChatPlatform }[]> {
+  async searchGroups(input: { query: string; platform?: ChatPlatform; signal: AbortSignal }): Promise<{ id: string; name: string; platform: ChatPlatform }[]> {
+    if (input.platform !== undefined) {
+      const platform = input.platform;
+      const channel = this.#at(platform);
+      if (channel.searchGroups === undefined) return [];
+      return (await channel.searchGroups(input)).map((group) => ({ id: group.id, name: group.name, platform }));
+    }
     const channels: [ChatPlatform, Channel][] = [
       ['lark', this.#o.lark],
       ...Object.entries(this.#o.others ?? {}).flatMap(([platform, channel]) => (channel === undefined ? [] : [[platform as ChatPlatform, channel] as [ChatPlatform, Channel]])),
     ];
     // Each result says which platform it is on, so watching it writes the right one.
-    const found = await Promise.all(channels.map(async ([platform, channel]) =>
+    // Partial platform errors do not discard results from healthy platforms.
+    const settled = await Promise.allSettled(channels.map(async ([platform, channel]) =>
       (channel.searchGroups === undefined ? [] : (await channel.searchGroups(input)).map((group) => ({ id: group.id, name: group.name, platform })))));
-    return found.flat();
+    const results: { id: string; name: string; platform: ChatPlatform }[] = [];
+    let firstError: unknown;
+    let succeeded = 0;
+    settled.forEach((outcome, index) => {
+      if (outcome.status === 'fulfilled') {
+        succeeded += 1;
+        results.push(...outcome.value);
+      } else {
+        this.#o.onError?.(channels[index]?.[0] ?? 'lark', outcome.reason);
+        firstError ??= outcome.reason;
+      }
+    });
+    if (succeeded === 0 && firstError !== undefined) throw firstError;
+    return results;
   }
 
   /** The channel for a platform; a platform not set up falls back to nothing being sent (an error, not Lark). */

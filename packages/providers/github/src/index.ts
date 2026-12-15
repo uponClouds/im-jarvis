@@ -53,6 +53,7 @@ export function githubIssueCapability(options: { gh: GhCli; repos: RepoAllowlist
     name: 'github.issue.read',
     description: `读取 GitHub issue（只读）。可用仓库：${options.repos.list.join('、') || '（无）'}`,
     parameters: issueParameters,
+    readOnly: true,
     risk: (args): RiskLevel => (options.repos.resolve(args.repo) === null ? 3 : 0),
     targets: (args) => [`github:${args.repo}#${args.number}`],
     async execute(args, ctx) {
@@ -105,6 +106,7 @@ export function githubBranchesCapability(options: { gh: GhCli; repos: RepoAllowl
     name: 'github.branches.list',
     description: `列出 GitHub 仓库的分支（只读），可按关键字过滤。回答「某功能在哪个分支」时先用它和 github.pr.list。可用仓库：${options.repos.list.join('、') || '（无）'}`,
     parameters: branchParameters,
+    readOnly: true,
     risk: (args): RiskLevel => (options.repos.resolve(args.repo) === null ? 3 : 0),
     targets: (args) => [`github:${args.repo}`],
     async execute(args, ctx) {
@@ -177,6 +179,7 @@ export function githubPrCapability(options: { gh: GhCli; repos: RepoAllowlist })
     name: 'github.pr.list',
     description: `按关键字搜索 GitHub 仓库的 PR（只读），返回标题、状态、来源分支与目标分支。可用仓库：${options.repos.list.join('、') || '（无）'}`,
     parameters: prParameters,
+    readOnly: true,
     risk: (args): RiskLevel => (options.repos.resolve(args.repo) === null ? 3 : 0),
     targets: (args) => [`github:${args.repo}`],
     async execute(args, ctx) {

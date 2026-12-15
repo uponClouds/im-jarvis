@@ -58,6 +58,8 @@ export interface CardButton {
   style: 'primary' | 'danger' | 'default';
   /** Callback payload; returned verbatim in `CardAction.value`. */
   value: Record<string, string>;
+  /** When the card has an input form, submit the form via this button (defaults to the first button). */
+  submit?: boolean;
 }
 
 export interface OwnerCard {
@@ -118,9 +120,9 @@ export interface Channel {
   }): Promise<{ messageId: string }>;
   /** Send a file to the owner as the bot in their private chat (a preview before approving, or an answer). Optional. */
   sendOwnerFile?(input: { name: string; data: Buffer; idempotencyKey: string; signal: AbortSignal }): Promise<{ messageId: string }>;
-  /** Add an emoji reaction to a message as the owner; returns its ID for removal. */
-  addReaction(input: { messageId: string; emoji: string; signal: AbortSignal }): Promise<{ reactionId: string }>;
-  removeReaction(input: { messageId: string; reactionId: string; signal: AbortSignal }): Promise<void>;
+  /** Add an emoji reaction to a message (`asBot`: as the bot in the owner's bot chat); returns its ID for removal. */
+  addReaction(input: { messageId: string; emoji: string; asBot?: boolean; signal: AbortSignal }): Promise<{ reactionId: string }>;
+  removeReaction(input: { messageId: string; reactionId: string; asBot?: boolean; signal: AbortSignal }): Promise<void>;
   /** Answer the owner as the bot in their private chat, as a reply to their message. Plain text. */
   replyToOwner(input: {
     text: string;
@@ -150,7 +152,7 @@ export interface Channel {
   /** One image of a message, base64; optional (without it images stay [图片] placeholders). */
   downloadImage?(input: { messageId: string; imageKey: string; signal: AbortSignal }): Promise<{ mimeType: string; data: string }>;
   /** Group chats the owner can see whose name matches (for watching one); optional. `platform` when not Lark's own. */
-  searchGroups?(input: { query: string; signal: AbortSignal }): Promise<{ id: string; name: string; platform?: 'lark' | 'slack' }[]>;
+  searchGroups?(input: { query: string; platform?: 'lark' | 'slack'; signal: AbortSignal }): Promise<{ id: string; name: string; platform?: 'lark' | 'slack' }[]>;
 }
 
 /** Thrown by `Channel.reply` when the platform definitely did not deliver the message. */
@@ -161,6 +163,15 @@ export class DeliveryRejectedError extends Error {
 /** Thrown by `Channel.updateOwnerCard` when the card is too old for the platform to edit: send a new one instead. */
 export class OwnerCardExpiredError extends Error {
   override readonly name = 'OwnerCardExpiredError';
+}
+
+/**
+ * Thrown by a capability for safe, actionable input/lookup errors (e.g.
+ * ambiguous conversation name across platforms) that the hub may pass back to
+ * the caller (redacted and bounded), instead of masking as `execution_failed`.
+ */
+export class CapabilityUserError extends Error {
+  override readonly name = 'CapabilityUserError';
 }
 
 // ---------------------------------------------------------------------------
@@ -190,6 +201,10 @@ export interface Capability<S extends TSchema = TSchema> {
   name: string;
   description: string;
   parameters: S;
+  /** Safe to invoke concurrently with other read-only capabilities in a single brain turn. */
+  readOnly?: boolean;
+  /** Allowed to return a `$image` payload that bypasses the hub's text truncation limit. */
+  returnsImage?: boolean;
   /** Deterministic risk of this concrete call. */
   risk(args: Static<S>, ctx: CapabilityContext): RiskLevel;
   /** Human-readable targets, used in audit and approval cards. */
@@ -214,6 +229,7 @@ export interface CapabilityDescriptor {
   name: string;
   description: string;
   parameters: TSchema;
+  readOnly?: boolean;
 }
 
 /** The view of the hub granted to one task. */
@@ -432,7 +448,7 @@ export type BrainDecision = (
   /** `ownerChose`: the owner named `worker` (counted only where the owner's own words are in the task). */
   | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string; fullEnvironment?: boolean; session?: string; continueWork?: string; ownerChose?: boolean }
   /** Ask the owner on a card to let this task read another watched conversation, named as the brain knows it. */
-  | { kind: 'request_read'; conversation: string; reason: string; summary: string }
+  | { kind: 'request_read'; conversation: string; platform?: 'lark' | 'slack'; reason: string; summary: string }
 ) & {
   ticket?: TicketUpdate;
   /** Suggested changes to the learned playbook; from a colleague round they are only proposals for the owner's card. */
@@ -476,10 +492,12 @@ export interface OwnerTaskInput {
   /** Earlier messages of the owner's chat with the bot, both sides. */
   history: ContextMessage[];
   requests: ContextMessage[];
-  /** The watched conversations the owner can ask about, by name; `handedOffUntil` (local time) while another agent minds one. */
-  conversations: { name: string; kind: ConversationKind; handedOffUntil?: string }[];
+  /** The watched conversations the owner can ask about, by name and platform; `handedOffUntil` (local time) while another agent minds one. */
+  conversations: { name: string; kind: ConversationKind; platform?: 'lark' | 'slack'; handedOffUntil?: string }[];
   /** Reports from workers this task delegated to (untrusted data). */
   workerReports: { worker: string; brief: string; report: string }[];
+  /** Revision notes the owner gave on a proposed reply card for this task. */
+  ownerNotes?: { question: string; answer: string }[];
   /** Files those workers delivered for this task, by label; a reply may carry them (DESIGN-FILES.md). Untrusted. */
   files?: BrainFile[];
   workers: { name: string; description: string }[];
@@ -511,15 +529,27 @@ export interface OwnerTaskInput {
   signal: AbortSignal;
   /** The owner's recent delegations from the bot chat, newest first; a follow-up may continue one. */
   recentWork?: { id: string; brief: string; worker: string; at: string }[];
+  /** Delegations currently running in the background so parallel owner turns avoid duplicating work. */
+  runningWork?: { worker: string; brief: string; startedAt: string }[];
 }
 
+/** Composable owner-mode actions that can be bundled into one `respond` turn and executed sequentially by the kernel. */
+export type OwnerAction =
+  | { kind: 'add_follow_up'; what: string; dueAt: string; summary: string }
+  | { kind: 'cancel_follow_up'; followUpId: string; summary: string }
+  | { kind: 'handoff_conversation'; conversations: string[]; platform?: 'lark' | 'slack'; hours?: number; summary: string }
+  | { kind: 'resume_conversation'; conversations: string[]; platform?: 'lark' | 'slack'; summary: string }
+  | { kind: 'close_ticket'; ticketId: string; how: 'end' | 'stop'; summary: string }
+  | { kind: 'rename_topic'; topicId: string; name: string; summary: string }
+  | { kind: 'edit_playbook'; edits: PlaybookEdit[]; summary: string };
+
 export type OwnerDecision =
-  /** `attachments`: labels of `files` to send the owner with it. */
-  | { kind: 'respond'; text: string; summary: string; attachments?: string[] }
+  /** `attachments`: labels of `files` to send the owner with it. `actions`: composable owner actions executed before replying. */
+  | { kind: 'respond'; text: string; summary: string; attachments?: string[]; actions?: OwnerAction[] }
   /** Renew the channel's user login: a card with the official authorization page. */
   | { kind: 'renew_login'; summary: string }
   /** A message for a watched conversation, sent as the owner only after the owner approves the card. */
-  | { kind: 'propose_message'; conversation: string; text: string; summary: string; attachments?: string[] }
+  | { kind: 'propose_message'; conversation: string; platform?: 'lark' | 'slack'; text: string; summary: string; attachments?: string[] }
   /** `continueWork`: one of `recentWork`'s IDs, to carry on in that work's directory and worker session. */
   | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string; session?: string; continueWork?: string; ownerChose?: boolean }
   /** `dueAt`: ISO 8601 with offset, as the brain wrote it; the kernel validates it. */
@@ -528,21 +558,21 @@ export type OwnerDecision =
   /** `end`: done, a later message may resume it; `stop`: it takes nothing more. */
   | { kind: 'close_ticket'; ticketId: string; how: 'end' | 'stop'; summary: string }
   /** Subscribes a ticket to a watched conversation; in a group, to one person there. */
-  | { kind: 'attach_thread'; ticketId: string; conversation: string; person?: string; summary: string }
+  | { kind: 'attach_thread'; ticketId: string; conversation: string; platform?: 'lark' | 'slack'; person?: string; summary: string }
   | { kind: 'rename_topic'; topicId: string; name: string; summary: string }
   /** A proactive rule (7.3); the kernel checks the trigger and asks the owner on a card before adding it. */
   | { kind: 'add_rule'; text: string; trigger: RuleTrigger; summary: string }
   /** Raising a rule's mode waits for the owner's card; lowering applies at once. */
   | { kind: 'set_rule_mode'; ruleId: string; mode: RuleMode; summary: string }
   | { kind: 'delete_rule'; ruleId: string; summary: string }
-  /** Watch a group chat found by name; the owner picks it on a card before the config file changes. */
-  | { kind: 'watch_group'; query: string; summary: string }
+  /** Watch a group chat found by name (optionally on one platform); the owner picks it on a card before the config file changes. */
+  | { kind: 'watch_group'; query: string; platform?: 'lark' | 'slack'; summary: string }
   /** Stop watching a listed conversation, after the owner confirms on a card. */
-  | { kind: 'unwatch_conversation'; conversation: string; summary: string }
+  | { kind: 'unwatch_conversation'; conversation: string; platform?: 'lark' | 'slack'; summary: string }
   /** Another agent minds watched conversations for a while (托管): kept as history, no brain; absent hours: the configured default. */
-  | { kind: 'handoff_conversation'; conversations: string[]; hours?: number; summary: string }
+  | { kind: 'handoff_conversation'; conversations: string[]; platform?: 'lark' | 'slack'; hours?: number; summary: string }
   /** Jarvis takes handed-off conversations back before their window ends. */
-  | { kind: 'resume_conversation'; conversations: string[]; summary: string }
+  | { kind: 'resume_conversation'; conversations: string[]; platform?: 'lark' | 'slack'; summary: string }
   /** Learned playbook edits: applied at once when the round is the owner's own words, else proposed on a card. */
   | { kind: 'edit_playbook'; edits: PlaybookEdit[]; summary: string }
   | { kind: 'ignore'; summary: string };

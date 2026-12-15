@@ -1,4 +1,4 @@
-import { decideCapability } from '@im-jarvis/kernel';
+import { CapabilityUserError, decideCapability, redact } from '@im-jarvis/kernel';
 import type {
   Capability,
   CapabilityContext,
@@ -53,6 +53,7 @@ export class Hub implements CapabilityHub {
       name: capability.name,
       description: capability.description,
       parameters: capability.parameters,
+      ...(capability.readOnly === true ? { readOnly: true } : {}),
     }));
     return {
       capabilities,
@@ -86,7 +87,7 @@ export class Hub implements CapabilityHub {
       return { status: 'denied', reason: 'forbidden' };
     }
     try {
-      const data = sanitize(await capability.execute(args, ctx), this.#options.maxResultChars ?? 20_000);
+      const data = sanitize(await capability.execute(args, ctx), this.#options.maxResultChars ?? 20_000, capability.returnsImage === true);
       this.#options.audit('capability.executed', ctx.taskId, { ...base, level, targets });
       return { status: 'ok', data };
     } catch (error) {
@@ -123,6 +124,11 @@ export class Hub implements CapabilityHub {
     }
     const decision = decideCapability({ mode: this.#options.mode(ctx), level });
     const record = { ...base, level, targets, decision };
+    if (capability.readOnly === true && (level !== 0 || decision !== 'allow')) {
+      // Defense in depth: a capability marked readOnly (eligible for parallel execution) must always be L0 and allowed.
+      this.#options.audit('capability.denied', ctx.taskId, { ...record, reason: 'readonly_violation' });
+      return { status: 'denied', reason: 'readonly_violation' };
+    }
     if (decision === 'deny') {
       this.#options.audit('capability.denied', ctx.taskId, { ...record, reason: 'forbidden' });
       return { status: 'denied', reason: 'forbidden' };
@@ -143,18 +149,52 @@ export class Hub implements CapabilityHub {
       }
     }
     try {
-      const data = sanitize(await capability.execute(args, ctx), this.#options.maxResultChars ?? 20_000);
+      const data = sanitize(await capability.execute(args, ctx), this.#options.maxResultChars ?? 20_000, capability.returnsImage === true);
       this.#options.audit('capability.executed', ctx.taskId, record);
       return { status: 'ok', data };
     } catch (error) {
       this.#options.audit('capability.failed', ctx.taskId, { ...record, error: String(error) });
+      if (error instanceof CapabilityUserError) {
+        const safe = String(redact(error.message));
+        const clipped = [...safe].slice(0, 400).join('');
+        return { status: 'error', reason: clipped.length > 0 ? clipped : 'execution_failed' };
+      }
       return { status: 'error', reason: 'execution_failed' };
     }
   }
 }
 
+const allowedImageMimeTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const maxImageDataChars = 7_000_000;
+const base64Pattern = /^[A-Za-z0-9+/]+={0,2}$/u;
+
 /** Forces results into bounded plain JSON so nothing live leaks to an agent. */
-function sanitize(value: unknown, maxChars: number): unknown {
+function sanitize(value: unknown, maxChars: number, allowImage = false): unknown {
+  if (allowImage && typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    const image = record.$image;
+    if (
+      typeof image === 'object' && image !== null && !Array.isArray(image)
+      && typeof (image as Record<string, unknown>).mimeType === 'string'
+      && typeof (image as Record<string, unknown>).data === 'string'
+      && allowedImageMimeTypes.has((image as Record<string, unknown>).mimeType as string)
+      && ((image as Record<string, unknown>).data as string).length <= maxImageDataChars
+      && base64Pattern.test((image as Record<string, unknown>).data as string)
+    ) {
+      const rest = Object.fromEntries(Object.entries(record).filter(([key]) => key !== '$image'));
+      const restJson = JSON.stringify(rest);
+      const safeRest = restJson.length <= maxChars
+        ? JSON.parse(restJson) as Record<string, unknown>
+        : { truncated: true, preview: restJson.slice(0, maxChars) };
+      return {
+        ...safeRest,
+        $image: {
+          mimeType: (image as Record<string, unknown>).mimeType as string,
+          data: (image as Record<string, unknown>).data as string,
+        },
+      };
+    }
+  }
   const json = JSON.stringify(value ?? null);
   if (json.length <= maxChars) return JSON.parse(json) as unknown;
   return { truncated: true, preview: json.slice(0, maxChars) };
