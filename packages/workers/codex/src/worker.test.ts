@@ -504,6 +504,20 @@ describe('CodexWorker', () => {
       expect(t.servers[1]?.sent.find((m) => m.method === 'thread/resume')?.params).toMatchObject({ threadId: 'th', approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' });
     });
 
+    it('in the full environment, makes the delivery directory writable and says how to hand over files', async () => {
+      const t = worker({ fullEnvironment, workdirRoot: join(dir, 'workdirs') });
+      const deliverDir = join(dir, 'deliver', 'run-1');
+      await t.instance.run({ taskId: 't', ticketId: 'k1', ownerTrusted: true, environment: 'full', mode: 'fix', brief: '修复并导出表', repo: 'example/app', deliverDir, signal: new AbortController().signal });
+      expect(t.launches[0]?.args).toContain(`sandbox_workspace_write.writable_roots=["/Volumes/code/app/.git","${deliverDir}"]`);
+      expect(JSON.stringify(t.servers[0]?.sent.find((m) => m.method === 'turn/start'))).toContain(deliverDir);
+    });
+
+    it('in its own sandbox, gives no delivery directory (the sandbox stays as it is)', async () => {
+      const t = worker();
+      await t.instance.run({ taskId: 't1', ownerTrusted: false, mode: 'investigate', brief: '查', repo: 'example/app', deliverDir: '/tmp/deliver/run-1', signal: new AbortController().signal });
+      expect(JSON.stringify(t.servers[0]?.sent.find((m) => m.method === 'turn/start'))).not.toContain('/tmp/deliver/run-1');
+    });
+
     it('refuses to run in the full environment when it is not enabled', async () => {
       const off = worker();
       await expect(off.instance.run({ taskId: 't1', ownerTrusted: true, environment: 'full', mode: 'investigate', brief: 'b', repo: null, signal: new AbortController().signal }))

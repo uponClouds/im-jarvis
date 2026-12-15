@@ -24,6 +24,16 @@ export const attachmentTypes: Readonly<Record<string, Readable>> = {
 /** At most this many files per run. */
 export const maxAttachmentsPerRun = 10;
 
+/** What a worker is told about its delivery directory (one paragraph of its prompt). */
+export function deliverNote(dir: string): string {
+  return [
+    `需要交给对方文件（表格、文档、图片等）时，把成品直接放进目录 ${dir}（只放第一层，不建子目录）；这个目录在排查时也可以写，其他地方照旧。`,
+    '只放最终要发出去的文件，不放中间文件；不要放密钥、令牌、密码或无关的个人数据。',
+    `支持的类型：${Object.keys(attachmentTypes).join('、')}；不支持 xls、doc，表格存 xlsx，文档存 docx。`,
+    `最多 ${maxAttachmentsPerRun} 个文件。报告里写明放了哪些文件、各是什么。不需要文件就不要往里放东西。`,
+  ].join('');
+}
+
 /** `clean`: read, nothing found; `secret`: looks like it carries a credential; `unscanned`: could not be read. */
 export type AttachmentVerdict = 'clean' | 'secret' | 'unscanned';
 

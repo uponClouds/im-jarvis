@@ -48,7 +48,8 @@
   - Codex：加进 `writable_roots`；只读排查时也只开放这一个目录。
   - Claude：`--add-dir <deliverDir>`。
   - Antigravity：`--add-dir`，若 plan 模式写不进，排查时改用 auto 模式并在简报里限制只写交付目录（实测后定）。
-- 沙箱里的 Codex 照 R5：交付目录映射进沙箱，宿主机其他位置仍不可写。
+- 沙箱里的 Codex：**第一版不给交付目录**。它的排查跑在 Codex 自己的只读模式加 Seatbelt 配置里，要开一个可写目录就得改沙箱（R5），
+  留到以后单独设计。完整环境里的 Codex 照上面做；只读排查时写交付目录由 Codex 自己的自动审查决定。
 
 ### 4.2 收文件（Kernel，确定性代码）
 
@@ -148,7 +149,8 @@
 每步先写会失败的测试，再实现，`pnpm check` 通过后提交。
 
 - [x] 1. Kernel：`attachments` 表与存档；收文件（类型、大小、数量、符号链接、文件名清洗）；交付目录的创建与清空；清理随工单。
-- [ ] 2. 三个助手：`deliverDir` 在各模式下可写（Codex `writable_roots`、Claude / agy `--add-dir`），实测 agy plan 模式。
+- [x] 2. 三个助手：`deliverDir` 在各模式下可写（Codex `writable_roots`、Claude / agy `--add-dir`）。沙箱里的 Codex 暂不给（见 §4.1）；
+  agy plan 模式能否写，留到第 8 步试用时看。
 - [x] 3. 扫描与预览：文本类；zip 小解包器与 xlsx / docx / pptx 文本提取；凭据扫描接入。
 - [ ] 4. 大脑：`<files>` 段、`attachments` 参数（`reply`、`respond_to_owner`、`propose_message`），编号校验。
 - [ ] 5. 定级与审批：附件上调等级、`replyHash` 绑定、卡片展示、发送前 sha256 校验。

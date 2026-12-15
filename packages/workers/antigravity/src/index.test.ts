@@ -66,6 +66,17 @@ describe('AntigravityWorker', () => {
     expect(prompt).toContain('只读');
   });
 
+  it('adds the delivery directory to the workspace and says how to hand over files, only when there is one', async () => {
+    const t = worker();
+    const deliverDir = join(root, 'deliver', 'run-1');
+    await t.instance.run(task({ deliverDir }));
+    const args = agyRuns(t.runs)[0]?.args ?? [];
+    expect(args[args.indexOf('--add-dir') + 1]).toBe(deliverDir);
+    expect(args[args.indexOf('-p') + 1]).toContain(deliverDir);
+    await t.instance.run(task({ ticketId: 'k2' }));
+    expect(agyRuns(t.runs)[1]?.args).not.toContain('--add-dir');
+  });
+
   it('fixes and acts in auto mode with twice the time, passing the configured model and effort', async () => {
     const t = worker(undefined, { model: 'gemini-4-hydrogen-high', effort: 'high' });
     await t.instance.run(task({ mode: 'act' }));

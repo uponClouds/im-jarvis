@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { deliverNote } from '@im-jarvis/kernel';
 import type { ProposedChange, Worker, WorkerTask } from '@im-jarvis/kernel';
 
 /**
@@ -102,6 +103,7 @@ function prompt(task: WorkerTask): string {
       : task.mode === 'act'
         ? '这是执行：以主人的身份把事情办成（例如打 release、跑发布步骤）。先确认前提再动手；被拒绝的操作就停下说明，不要换个写法绕过。'
         : '这是排查：只读，不改任何文件。',
+    ...(task.deliverDir === undefined ? [] : [deliverNote(task.deliverDir)]),
     '你用的是主人自己的 Claude Code 配置（他的 MCP、插件和工具都可用）。超出权限规则的操作由 Claude Code 的自动审查决定，被拒绝就换别的办法，不要重试同一个操作。',
     '命令都在前台跑完再继续，不要放到后台；耗时太久的就缩小范围。',
     '不要读取、打印或转述任何密钥、令牌、密码、cookie、环境变量。',
@@ -276,6 +278,8 @@ export class ClaudeWorker implements Worker {
         // Carry on in the kept fork; else fork the owner's session, or start a new one (saved only when there is a place to keep it).
         ...(carryOn !== null ? ['--resume', carryOn] : session !== null ? ['--resume', session.id, '--fork-session'] : []),
         ...(keep === null ? ['--no-session-persistence'] : []),
+        // The kernel's delivery directory, writable whatever the mode (DESIGN-FILES.md).
+        ...(task.deliverDir === undefined ? [] : ['--add-dir', task.deliverDir]),
         '--output-format', 'json',
         // The owner's own settings, MCP servers and plugins; past its permission rules, Claude Code's automatic reviewer decides.
         '--permission-mode', 'auto',

@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { deliverNote } from '@im-jarvis/kernel';
 import type { ProposedChange, Worker, WorkerMode, WorkerTask } from '@im-jarvis/kernel';
 import {
   ConnectProxy,
@@ -471,6 +472,8 @@ export class CodexWorker implements Worker {
         cwd = join(base, 'scratch');
         await mkdir(cwd, { recursive: true });
       }
+      // The kernel's delivery directory (DESIGN-FILES.md); in a read-only run, writing it goes to Codex's own review.
+      if (task.deliverDir !== undefined) writableRoots.push(task.deliverDir);
       const args = buildFullEnvironmentArgs({ writableRoots });
       const launch = { command: o.codexBinary, args, cwd, env: ownerEnvironment(o.environment ?? process.env) };
       // This ticket's own fork if it has one; else the owner's session, forked; else a new thread.
@@ -482,7 +485,9 @@ export class CodexWorker implements Worker {
       const ownDirectory = cwd.startsWith(base);
       const sandboxMode = task.mode === 'fix' || (task.mode === 'act' && ownDirectory) ? 'workspace-write' : 'read-only';
       try {
-        const output = await this.#turn(launch, buildFullEnvironmentPrompt({ brief: task.brief, repo: task.repo, cwd, mode: task.mode }), task.signal, sandboxMode, thread, {
+        const brief = buildFullEnvironmentPrompt({ brief: task.brief, repo: task.repo, cwd, mode: task.mode })
+          + (task.deliverDir === undefined ? '' : `\n\n${deliverNote(task.deliverDir)}`);
+        const output = await this.#turn(launch, brief, task.signal, sandboxMode, thread, {
           strict: false,
           approvalPolicy: 'on-request',
           approvalsReviewer: 'auto_review',

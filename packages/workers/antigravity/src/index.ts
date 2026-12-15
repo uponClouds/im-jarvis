@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { mkdir, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { deliverNote } from '@im-jarvis/kernel';
 import type { ProposedChange, Worker, WorkerTask } from '@im-jarvis/kernel';
 
 /**
@@ -152,6 +153,7 @@ function prompt(task: WorkerTask, background: { title: string | null; turns: str
       : task.mode === 'act'
         ? '这是执行：以主人的身份把事情办成（例如打 release、跑发布步骤）。先确认前提再动手；被拒绝的操作就停下说明，不要换个写法绕过。'
         : '这是排查：只读，不改任何文件。',
+    ...(task.deliverDir === undefined ? [] : [deliverNote(task.deliverDir)]),
     '你用的是主人自己的 Antigravity 配置。被拒绝的操作就换别的办法，不要重试同一个操作。',
     '命令都在前台跑完再继续，不要放到后台；耗时太久的就缩小范围。',
     '不要读取、打印或转述任何密钥、令牌、密码、cookie、环境变量。',
@@ -324,6 +326,8 @@ export class AntigravityWorker implements Worker {
       '-p', prompt(task, background),
       '--output-format', 'json',
       '--mode', task.mode === 'investigate' ? 'plan' : 'auto',
+      // The kernel's delivery directory joins the workspace (DESIGN-FILES.md).
+      ...(task.deliverDir === undefined ? [] : ['--add-dir', task.deliverDir]),
       // agy ends the turn itself a little before Jarvis gives up on it.
       '--print-timeout', `${Math.max(30, Math.floor(timeoutMs / 1000) - 30)}s`,
       ...(carryOn === null ? [] : ['--conversation', carryOn]),

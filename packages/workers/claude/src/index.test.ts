@@ -67,6 +67,18 @@ describe('ClaudeWorker', () => {
     expect(Object.keys(run?.env ?? {}).sort()).toEqual(['CLAUDE_CODE_DISABLE_BACKGROUND_TASKS', 'HOME', 'LANG', 'LOGNAME', 'PATH', 'SHELL', 'TMPDIR', 'USER']);
   });
 
+  it('opens the delivery directory to Claude and says how to hand over files, only when there is one', async () => {
+    const t = worker();
+    const deliverDir = join(root, 'deliver', 'run-1');
+    await t.instance.run(task({ deliverDir }));
+    const args = t.runs[0]?.args ?? [];
+    expect(args[args.indexOf('--add-dir') + 1]).toBe(deliverDir);
+    expect(args[args.indexOf('-p') + 1]).toContain(deliverDir);
+    await t.instance.run(task());
+    expect(t.runs[1]?.args).not.toContain('--add-dir');
+    expect(t.runs[1]?.args[(t.runs[1].args.indexOf('-p')) + 1]).not.toContain('交给对方文件');
+  });
+
   it('keeps every command in the foreground, so the run ends on its conclusion rather than a background task\'s aftermath', async () => {
     const t = worker(undefined, { environment: { HOME: '/home/o', CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '0' } });
     await t.instance.run(task());
