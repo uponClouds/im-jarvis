@@ -415,6 +415,10 @@ export interface BrainInput {
   learned?: PlaybookNote[];
   /** Other conversations the owner allowed this task to read, by name. */
   readable?: string[];
+  /** Available owner-configured workflows (`workflows/*.yaml`); absent when none are configured. */
+  workflows?: { id: string; name: string; description: string; suggestWhen?: string }[];
+  /** Active workflow execution on this ticket, when one is running or waiting. */
+  activeWorkflow?: { id: string; name: string; repo: string; state: string; stage: string; step: string; changeUrl?: string | null };
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;
@@ -449,6 +453,8 @@ export type BrainDecision = (
   | { kind: 'delegate'; worker: string; mode: WorkerMode; brief: string; repo: string | null; summary: string; fullEnvironment?: boolean; session?: string; continueWork?: string; ownerChose?: boolean }
   /** Ask the owner on a card to let this task read another watched conversation, named as the brain knows it. */
   | { kind: 'request_read'; conversation: string; platform?: 'lark' | 'slack'; reason: string; summary: string }
+  /** Start a configured multi-stage workflow on this ticket (DESIGN-FORGE-WORKFLOW.md §5). */
+  | { kind: 'start_workflow'; workflow: string; repo: string; summary: string }
 ) & {
   ticket?: TicketUpdate;
   /** Suggested changes to the learned playbook; from a colleague round they are only proposals for the owner's card. */
@@ -531,6 +537,8 @@ export interface OwnerTaskInput {
   recentWork?: { id: string; brief: string; worker: string; at: string }[];
   /** Delegations currently running in the background so parallel owner turns avoid duplicating work. */
   runningWork?: { worker: string; brief: string; startedAt: string }[];
+  /** Available owner-configured workflows (`workflows/*.yaml`); absent when none are configured. */
+  workflows?: { id: string; name: string; description: string; suggestWhen?: string }[];
 }
 
 /** Composable owner-mode actions that can be bundled into one `respond` turn and executed sequentially by the kernel. */
@@ -575,6 +583,8 @@ export type OwnerDecision =
   | { kind: 'resume_conversation'; conversations: string[]; platform?: 'lark' | 'slack'; summary: string }
   /** Learned playbook edits: applied at once when the round is the owner's own words, else proposed on a card. */
   | { kind: 'edit_playbook'; edits: PlaybookEdit[]; summary: string }
+  /** Start a configured multi-stage workflow for the owner (DESIGN-FORGE-WORKFLOW.md §5). */
+  | { kind: 'start_workflow'; workflow: string; repo: string; summary: string }
   | { kind: 'ignore'; summary: string };
 
 /** What the router sees: the new request and the open tickets it might belong to. */

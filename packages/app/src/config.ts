@@ -116,6 +116,8 @@ export interface JarvisConfig {
   forges: ForgeConfig[];
   /** Local checkouts independent of any specific code forge (`local_repos` / `workers.local_repos`). */
   localRepos: Record<string, string>;
+  /** Optional directory containing declarative `workflows/*.yaml`; null defaults to `<configDir>/workflows`. */
+  workflowsDir: string | null;
 }
 
 export class ConfigError extends Error {
@@ -324,6 +326,8 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
   const log = r.section(raw, 'log');
   const logDir = log.dir;
   if (logDir !== undefined && (typeof logDir !== 'string' || !logDir.startsWith('/'))) r.errors.push('log.dir 必须是绝对路径');
+  const workflowsDirRaw = raw.workflows_dir;
+  if (workflowsDirRaw !== undefined && (typeof workflowsDirRaw !== 'string' || !workflowsDirRaw.startsWith('/'))) r.errors.push('workflows_dir 必须是绝对路径');
 
   const slackSection = r.section(raw, 'slack');
   const slackEnabled = r.boolean(slackSection, 'enabled', 'slack.enabled', false);
@@ -511,6 +515,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
     },
     forges: [],
     localRepos,
+    workflowsDir: typeof workflowsDirRaw === 'string' && workflowsDirRaw.startsWith('/') ? workflowsDirRaw : null,
   };
   const knownGithub = { has: (repo: string) => matchRepo(config.github.repos, repo) !== null };
   if (config.github.watchMs > 0 && config.github.watchMs < 2 * minute) r.errors.push('github.watch_minutes 至少为 2（0 表示不监视）');

@@ -1,0 +1,52 @@
+# 示例模板 1：GitHub 线上 Bug 排查 → 修复 → Draft PR → 等 CI（失败自动回修）→ 审批合并
+# 用法：复制到 ~/.config/im-jarvis/workflows/bugfix-pr.yaml，并按你的仓库修改 repo_overrides。
+
+id: bugfix-pr
+name: 线上 Bug 修复与 PR 合并
+description: 排查根因 → 编写修复与回归测试 → 创建 Draft PR → 等待 CI（失败自动回修）→ 主人审批合并
+suggest_when: 同事或主人提出需要代码修复并提交 PR 的线上问题
+
+stages:
+  - id: investigate
+    name: 排查根因
+    kind: delegate
+    mode: investigate
+    approval: auto
+    prompt: |
+      定位问题根因、涉及的文件与调用链，说明复现条件与最小修复方案。
+
+  - id: fix
+    name: 编写修复与单测
+    kind: delegate
+    mode: fix
+    approval: ask
+    prompt: |
+      按排查结论最小化修复问题，并补充修复前会失败的回归测试，确保本地单测全部通过。
+
+  - id: create_draft
+    name: 创建 Draft PR
+    kind: forge_action
+    action: create_draft
+    approval: auto
+
+  - id: wait_ci
+    name: 等待 CI 检查
+    kind: wait
+    wait: checks_done
+    timeout_hours: 2
+    approval: auto
+    on_failure:
+      goto: fix
+      max_retries: 2
+
+  - id: merge
+    name: 合并 PR
+    kind: forge_action
+    action: merge
+    method: squash
+    approval: ask
+
+repo_overrides:
+  my-org/web-app:
+    merge:
+      method: squash

@@ -1,0 +1,49 @@
+# 示例模板 3：零 Forge 依赖 / 挂载本机全局 Skill 发版
+# 适用于：使用公司专属发版流程（全局 Skill / CLI / MCP），或使用 Gerrit / 内部 Git 等未接 Forge 插件的仓库。
+# 只需在 config.yaml 的 local_repos 里配好本地路径即可使用。
+
+id: custom-skill-release
+name: 排查修复并走团队发版 Skill
+description: 排查根因 → 编写修复 → 经主人确认后调用本机发版 Skill 完成提审/测试/发布 → 健康检查
+suggest_when: 需要修复 bug 并按团队专属发版流程上线
+
+stages:
+  - id: investigate
+    name: 排查根因
+    kind: delegate
+    mode: investigate
+    approval: auto
+    prompt: 在本地仓库排查问题根因并给出修复方案。
+
+  - id: fix
+    name: 编写修复与回归测试
+    kind: delegate
+    mode: fix
+    approval: ask
+    prompt: 编写修复代码与回归测试，在本地跑通 lint、typecheck 和测试。
+
+  - id: release
+    name: 按团队 Skill 发版
+    kind: delegate
+    worker: claude
+    mode: act
+    environment: full
+    skill: team-release
+    approval: ask
+    prompt: |
+      调用本机已安装的 team-release Skill 完成提交、测试与发布步骤，最后汇报发布版本与验证结论。
+
+  - id: verify_health
+    name: 线上健康检查
+    kind: wait
+    wait: http_ok
+    url: "{{repo.health_url}}"
+    timeout_hours: 1
+    skip_if_empty: url
+    approval: auto
+
+repo_overrides:
+  my-org/web-app:
+    health_url: https://staging.example.com/health
+    release:
+      skill: web-ship

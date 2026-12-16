@@ -34,6 +34,7 @@ import type {
   ToolDeps,
   UpdatableTool,
   Worker,
+  WorkflowSpec,
 } from '@im-jarvis/kernel';
 import { GhCli, GitHubForge } from '@im-jarvis/provider-github';
 import { antigravitySessions, claudeSessions, codexSessions, combineSessions, recentTurns, workSearchCapability } from '@im-jarvis/provider-work';
@@ -48,6 +49,7 @@ import { fileConfigEditor } from './configEdit.ts';
 import { localGitSnapshot } from './git.ts';
 import { learnedPlaybookFile, playbookReader } from './playbook.ts';
 import { ConfigReloader } from './reload.ts';
+import { loadWorkflowsFromDir } from './workflows.ts';
 
 /** Platform-neutral forge capabilities; granted only when at least one forge repo is configured. */
 const forgeReadCapabilities = ['forge.issue.read', 'forge.branches.list', 'forge.change.list', 'forge.change.checks'];
@@ -152,7 +154,7 @@ export function ownerGrant(config: JarvisConfig): string[] {
   ];
 }
 
-export function engineConfig(config: JarvisConfig): EngineConfig {
+export function engineConfig(config: JarvisConfig, workflows: readonly WorkflowSpec[] = []): EngineConfig {
   return {
     owner: { id: config.owner.openId, name: config.owner.name, aliases: config.owner.aliases },
     mode: config.mode,
@@ -200,6 +202,7 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     workerTimeoutMs: config.codex.timeoutMs,
     workerTimeoutsMs: { claude: config.claude.timeoutMs, ...(config.antigravity.enabled ? { antigravity: config.antigravity.timeoutMs } : {}) },
     ...(config.updateCheck && updatableTools(config).length > 0 ? { toolUpdateCheck: true } : {}),
+    ...(workflows.length === 0 ? {} : { workflows }),
   };
 }
 
@@ -224,6 +227,8 @@ export interface Components {
   workdirRoot?: string;
   /** Where files workers deliver are taken in and archived (DESIGN-FILES.md); no delivery directory when absent. */
   attachmentRoot?: string;
+  /** Loaded declarative workflows (`workflows/*.yaml`), empty when none are configured. */
+  workflows?: readonly WorkflowSpec[];
 }
 
 /** Wires the kernel to its plugins. The only place that knows every package. */
@@ -327,7 +332,7 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
     ...(components.playbook === undefined ? {} : { playbook: components.playbook }),
     ...(components.learnedPlaybook === undefined ? {} : { learnedPlaybook: components.learnedPlaybook }),
     ...(config.probes.httpUrls.length === 0 ? {} : { http: { status: async (url: string, signal: AbortSignal) => await httpStatus(url, signal) } }),
-    config: engineConfig(config),
+    config: engineConfig(config, components.workflows ?? []),
     now,
     newId: components.newId ?? randomUUID,
     log,
@@ -646,6 +651,14 @@ export async function runJarvis(input: {
     if (store.topicByName(seed.name) === null) store.upsertTopic({ id: randomUUID(), ...seed }, Date.now());
   }
   let current = input.config;
+  const loadWorkflows = (cfg: JarvisConfig): WorkflowSpec[] => {
+    const dir = cfg.workflowsDir ?? (input.configFile === undefined ? null : join(dirname(input.configFile), 'workflows'));
+    if (dir === null) return [];
+    const loaded = loadWorkflowsFromDir(dir);
+    for (const warning of loaded.warnings) log.warn('workflow.config_warning', { message: warning });
+    for (const error of loaded.errors) log.error('workflow.config_error', { message: error });
+    return loaded.workflows;
+  };
   const playbookFile = input.configFile === undefined ? null : input.config.owner.playbookFile ?? join(dirname(input.configFile), 'playbook.md');
   const engine = createEngine(input.config, {
     store,
@@ -653,6 +666,7 @@ export async function runJarvis(input: {
     brain: input.brain,
     log,
     workers,
+    workflows: loadWorkflows(input.config),
     ...(input.workdirRoot === undefined ? {} : { workdirRoot: input.workdirRoot }),
     ...(input.attachmentRoot === undefined ? {} : { attachmentRoot: input.attachmentRoot }),
     currentConfig: () => current,
@@ -669,7 +683,7 @@ export async function runJarvis(input: {
     running: () => current,
     apply: (next) => {
       current = next;
-      engine.reconfigure(engineConfig(next));
+      engine.reconfigure(engineConfig(next, loadWorkflows(next)));
       reload.reconfigureChannel?.(next);
     },
     notify: async (title, lines, tone) => await engine.notice(title, lines, tone),

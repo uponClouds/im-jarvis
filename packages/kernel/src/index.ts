@@ -17,6 +17,7 @@ export * from './github.ts';
 export * from './threads.ts';
 export * from './channels.ts';
 export * from './waits.ts';
+export * from './workflow.ts';
 export * from './rules.ts';
 export * from './playbook.ts';
 export * from './attachments.ts';

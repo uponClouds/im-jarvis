@@ -46,7 +46,15 @@ import type { ConversationDirectory, NamedConversation } from './conversations.t
 import { assessReply, decideReply, looksLikeCredential, maxRisk, sanitizeDraft } from './policy.ts';
 import { KeyedRunner } from './queue.ts';
 import { redact } from './redact.ts';
-import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, FollowUpRecord, ReadPayload, ReplyAttachment, ReplyPayload, Store, TaskRecord, TicketRecord } from './store.ts';
+import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, FollowUpRecord, ReadPayload, ReplyAttachment, ReplyPayload, Store, TaskRecord, TicketRecord, WaitRecord, WorkflowApprovalPayload, WorkflowRunRecord } from './store.ts';
+import {
+  buildStageBrief,
+  buildWorkflowStageCard,
+  isAlwaysL2Stage,
+  resolveWorkflowForRepo,
+  workflowStageHash,
+} from './workflow.ts';
+import type { WorkflowSpec, WorkflowStageSpec } from './workflow.ts';
 import {
   DeliveryRejectedError,
   OwnerCardExpiredError,
@@ -180,6 +188,8 @@ export interface EngineConfig {
   workerTimeoutsMs?: Readonly<Record<string, number>>;
   /** Largest file a worker may deliver with a reply (default 50 MB; DESIGN-FILES.md). */
   attachmentMaxBytes?: number;
+  /** Owner-configured multi-stage workflows (DESIGN-FORGE-WORKFLOW.md §5); empty by default. */
+  workflows?: readonly WorkflowSpec[];
 }
 
 /** Default largest delivered file (owner, 2026-12-14). */
@@ -463,6 +473,10 @@ export function pause(store: Store, now: number): number {
     let cancelled = 0;
     for (const approval of store.pendingApprovals()) {
       if (store.resolveApproval(approval.id, 'cancelled', now)) cancelled += 1;
+      if (approval.kind === 'workflow') {
+        const wp = approval.payload as WorkflowApprovalPayload | null;
+        if (wp !== null) store.updateWorkflowRun(wp.runId, { state: 'cancelled' }, now);
+      }
       store.updateTask(approval.taskId, { state: 'done', outcome: 'cancelled_by_pause' }, now);
     }
     store.audit('jarvis.paused', null, { cancelled }, now);
@@ -597,6 +611,26 @@ export class Engine {
       // A brain run has no external side effects, so re-thinking is safe.
       store.updateTask(task.id, { state: 'open' }, now);
     }
+    for (const wf of store.openWorkflowRuns()) {
+      if (wf.state !== 'running') continue;
+      const stage = wf.spec.stages.find((s) => s.id === wf.currentStageId);
+      const hasSideEffect = stage === undefined || stage.kind === 'forge_action' || (stage.kind === 'delegate' && stage.mode !== 'investigate');
+      if (hasSideEffect) {
+        store.updateWorkflowRun(wf.id, { state: 'uncertain' }, now);
+        store.audit('workflow.uncertain', wf.taskId, { runId: wf.id, stage: wf.currentStageId, reason: 'interrupted' }, now);
+        await this.#notify(`工作流状态不明 · ${wf.spec.name}`, [
+          { label: '仓库与阶段', text: `${wf.repo} · ${stage?.name ?? wf.currentStageId}` },
+          { text: 'Jarvis 在该阶段执行中途重启，无法确认外部副作用是否已完成。Jarvis 不会自动重试，请人工确认状态。' },
+        ], 'danger');
+      } else {
+        store.updateWorkflowRun(wf.id, { state: 'failed' }, now);
+        store.audit('workflow.interrupted', wf.taskId, { runId: wf.id, stage: wf.currentStageId }, now);
+        await this.#notify(`工作流中断 · ${wf.spec.name}`, [
+          { label: '仓库与阶段', text: `${wf.repo} · ${stage.name}` },
+          { text: 'Jarvis 重启时该只读阶段尚未完成，工作流已停止，如需继续请重新发起。' },
+        ], 'warning');
+      }
+    }
   }
 
   /**
@@ -687,6 +721,11 @@ export class Engine {
           await this.#reviseReply(quoted, note, 'quote', this.#d.now());
           return;
         }
+        if (quoted.kind === 'workflow') {
+          this.#d.store.upsertMessage(event.message, this.#d.now(), false);
+          await this.#handleWorkflowQuote(quoted, note, this.#d.now());
+          return;
+        }
       }
       this.#ingestOwner(event.message);
       return;
@@ -719,7 +758,13 @@ export class Engine {
       if (now < approval.expiresAt) continue;
       if (store.resolveApproval(approval.id, 'expired', now)) {
         store.audit('approval.expired', approval.taskId, { kind: approval.kind }, now);
-        if (approval.kind !== 'action') {
+        if (approval.kind === 'workflow') {
+          const wp = approval.payload as WorkflowApprovalPayload | null;
+          if (wp !== null) {
+            store.updateWorkflowRun(wp.runId, { state: 'cancelled' }, now);
+            store.audit('workflow.expired', approval.taskId, { runId: wp.runId, stage: wp.stageId }, now);
+          }
+        } else if (approval.kind !== 'action') {
           store.updateTask(approval.taskId, { state: 'done', outcome: 'approval_expired' }, now);
         } else {
           this.#actionDecided(approval, `[未批准] 主人没有在有效期内批准：${(approval.payload as ActionPayload | null)?.description ?? '操作'}`);
@@ -1469,6 +1514,7 @@ export class Engine {
         ...await this.#imagesOf(requests, context.refs),
         ...this.#playbookInput(),
         ...this.#learnedInput(),
+        ...this.#workflowListInput(),
         contextIncomplete: context.contextIncomplete,
         capabilities,
         signal,
@@ -1669,6 +1715,9 @@ export class Engine {
       }
       case 'delegate':
         await this.#delegate(task, { kind: 'p2p', name: label.name }, label, decision);
+        return;
+      case 'start_workflow':
+        await this.#startWorkflow(task, { kind: 'p2p', name: label.name }, label, decision, true);
         return;
       case 'propose_message':
         await this.#proposeForOwner(task, requests, decision);
@@ -2584,6 +2633,7 @@ export class Engine {
         ...await this.#imagesOf(requests, context.refs),
         ...this.#playbookInput(),
         ...this.#learnedInput(),
+        ...this.#workflowListInput(task.ticketId),
         ...(readable.length === 0 ? {} : { readable: readable.map((entry) => entry.name) }),
         record: (entry: string) => {
           const log = [...entry.trim()].slice(0, 3_000).join('');
@@ -2693,6 +2743,10 @@ export class Engine {
     switch (decision.kind) {
       case 'delegate': {
         await this.#delegate(task, conversation, label, decision);
+        return;
+      }
+      case 'start_workflow': {
+        await this.#startWorkflow(task, conversation, label, decision, false);
         return;
       }
       case 'request_read': {
@@ -3649,6 +3703,10 @@ export class Engine {
       await this.#decideRead(approval, verdict.verb === 'approve', now);
       return;
     }
+    if (approval.kind === 'workflow') {
+      await this.#decideWorkflow(approval, verdict.verb, now);
+      return;
+    }
     switch (verdict.verb) {
       case 'approve': {
         const payload = approval.payload as ReplyPayload | null;
@@ -3853,6 +3911,7 @@ export class Engine {
       const change = typeof changeId === 'string' ? store.getChange(changeId) : null;
       const repo = (change?.payload as { repo?: unknown } | undefined)?.repo;
       if (typeof repo === 'string') this.#followPull(task, repo, result.data);
+      await this.#onWorkflowDraftApproved(task, result.data);
     }
     this.#actionDecided(approval, `[已批准操作] ${payload.description}：${outcome}`);
   }
@@ -4079,7 +4138,9 @@ export class Engine {
           ? buildClarifyCard(approval, approval.payload as ClarifyPayload, label)
           : approval.kind === 'read'
             ? buildReadCard(approval, approval.payload as ReadPayload, label)
-            : buildActionApprovalCard(approval, approval.payload as ActionPayload, label);
+            : approval.kind === 'workflow'
+              ? this.#workflowCardForApproval(approval)
+              : buildActionApprovalCard(approval, approval.payload as ActionPayload, label);
     try {
       await this.#d.channel.updateOwnerCard({
         messageId: approval.cardMessageId,
@@ -4391,7 +4452,11 @@ export class Engine {
       if (now >= wait.deadlineAt) {
         if (!store.resolveWait(wait.id, 'expired', now)) continue;
         store.audit('wait.expired', null, { ticket: ticket.id, kind: wait.spec.kind }, now);
-        await this.#ticketEvent(ticket, `等待超时：${describeWait(wait.spec)}（等了 ${wait.spec.hours} 小时）`, url, false);
+        if (wait.workflowRunId !== null) {
+          await this.#onWorkflowWaitResolved(wait, 'expired', `等待超时：${describeWait(wait.spec)}（等了 ${wait.spec.hours} 小时）`);
+        } else {
+          await this.#ticketEvent(ticket, `等待超时：${describeWait(wait.spec)}（等了 ${wait.spec.hours} 小时）`, url, false);
+        }
         continue;
       }
       if (wait.checkedAt !== null && now - wait.checkedAt < every) continue;
@@ -4399,7 +4464,11 @@ export class Engine {
       const met = await this.#probe(wait.spec);
       if (met === null || !store.resolveWait(wait.id, 'met', now)) continue;
       store.audit('wait.met', null, { ticket: ticket.id, kind: wait.spec.kind }, now);
-      await this.#ticketEvent(ticket, `条件满足：${met}`, url, false);
+      if (wait.workflowRunId !== null) {
+        await this.#onWorkflowWaitResolved(wait, 'met', met);
+      } else {
+        await this.#ticketEvent(ticket, `条件满足：${met}`, url, false);
+      }
     }
   }
 
@@ -4744,4 +4813,762 @@ export class Engine {
       { label: '理由', text: summary },
     ], 'neutral');
   }
+
+  // -- generic multi-stage workflows (DESIGN-FORGE-WORKFLOW.md §5) -----------
+
+  #workflowListInput(ticketId?: string | null): {
+    workflows?: { id: string; name: string; description: string; suggestWhen?: string }[];
+    activeWorkflow?: { id: string; name: string; repo: string; state: string; stage: string; step: string; changeUrl?: string | null };
+  } {
+    const specs = this.#d.config.workflows ?? [];
+    const workflows = specs.length === 0 ? undefined : specs.map((spec) => ({
+      id: spec.id,
+      name: spec.name,
+      description: spec.description,
+      ...(spec.suggestWhen === undefined ? {} : { suggestWhen: spec.suggestWhen }),
+    }));
+    const active = ticketId === undefined || ticketId === null ? null : this.#d.store.activeWorkflowRunForTicket(ticketId);
+    let activeWorkflow: { id: string; name: string; repo: string; state: string; stage: string; step: string; changeUrl?: string | null } | undefined;
+    if (active !== null) {
+      const idx = Math.max(0, active.spec.stages.findIndex((s) => s.id === active.currentStageId));
+      const stage = active.spec.stages[idx];
+      activeWorkflow = {
+        id: active.workflowId,
+        name: active.spec.name,
+        repo: active.repo,
+        state: active.state,
+        stage: stage?.name ?? active.currentStageId,
+        step: `${idx + 1}/${active.spec.stages.length}`,
+        ...(active.context.changeUrl ? { changeUrl: active.context.changeUrl } : {}),
+      };
+    }
+    return {
+      ...(workflows === undefined ? {} : { workflows }),
+      ...(activeWorkflow === undefined ? {} : { activeWorkflow }),
+    };
+  }
+
+  #workflowCardForApproval(approval: ApprovalRecord): OwnerCard {
+    const payload = approval.payload as WorkflowApprovalPayload | null;
+    if (payload === null) return buildNoticeCard('工作流确认', [{ text: '（内容已过保留期）' }]);
+    const run = this.#d.store.getWorkflowRun(payload.runId);
+    const idx = run === null ? 0 : Math.max(0, run.spec.stages.findIndex((s) => s.id === payload.stageId));
+    const stage: WorkflowStageSpec = run?.spec.stages[idx] ?? {
+      id: payload.stageId,
+      name: payload.stageName,
+      kind: payload.stageKind,
+      approval: 'ask',
+    };
+    return buildWorkflowStageCard({
+      workflowName: payload.workflowName,
+      stageIndex: idx,
+      totalStages: run?.spec.stages.length ?? 1,
+      stage,
+      repo: payload.repo,
+      context: run?.context ?? { summary: payload.summary },
+      nonce: approval.nonce,
+    });
+  }
+
+  async #startWorkflow(
+    task: TaskRecord,
+    conversation: WatchedConversation,
+    label: ConversationLabel,
+    decision: { workflow: string; repo: string; summary: string },
+    ownerInitiated: boolean,
+  ): Promise<void> {
+    const { store, config } = this.#d;
+    const now = this.#d.now();
+    const spec = (config.workflows ?? []).find((candidate) => candidate.id === decision.workflow);
+    const repo = this.#resolveAllowedRepo(decision.repo);
+    const refusal = spec === undefined ? `没有名为 ${decision.workflow} 的工作流`
+      : repo === null ? `仓库 ${decision.repo} 不在白名单内`
+        : task.ticketId !== null && store.activeWorkflowRunForTicket(task.ticketId) !== null ? '该工单已有正在执行的工作流'
+          : null;
+    if (spec === undefined || repo === null || refusal !== null) {
+      store.updateTask(task.id, { state: 'done', outcome: 'delegate_refused' }, now);
+      store.audit('workflow.refused', task.id, { workflow: decision.workflow, reason: refusal }, now);
+      if (ownerInitiated) {
+        await this.#answerOwner(task, store.taskMessages(task.id), `没有启动工作流：${refusal ?? '参数无效'}。`, 'workflow_refused');
+      } else {
+        await this.#notify(`无法启动工作流 · ${conversation.name}`, [
+          { label: `${label.requester} 的请求`, text: label.requestPreview },
+          { text: `Jarvis 想启动工作流「${decision.workflow}」，但${refusal ?? '参数无效'}。` },
+        ], 'warning');
+      }
+      return;
+    }
+
+    let ticketId = task.ticketId;
+    if (ticketId === null) {
+      ticketId = this.#d.newId();
+      store.createTicket({
+        id: ticketId,
+        title: clipTitle(`${spec.name} · ${repo}`),
+        topicId: null,
+        basis: { source: 'owner', thread: `owner:workflow:${ticketId}`, requesterId: config.owner.id, strength: 'explicit', requestedAt: now },
+        createdAt: now,
+      });
+    }
+
+    const resolved = resolveWorkflowForRepo(spec, repo);
+    const firstStage = resolved.stages[0];
+    if (firstStage === undefined) return;
+    const runId = this.#d.newId();
+    store.insertWorkflowRun({
+      id: runId,
+      ticketId,
+      taskId: task.id,
+      conversationId: task.conversationId,
+      workflowId: spec.id,
+      repo,
+      state: 'running',
+      currentStageId: firstStage.id,
+      stageAttempts: {},
+      context: { summary: decision.summary, ownerInitiated, completedStages: [] },
+      spec: resolved,
+      createdAt: now,
+    });
+    store.updateTask(task.id, { state: 'done', outcome: 'workflow_started', summary: `启动工作流 ${spec.name}` }, now);
+    await this.#unack(task.id);
+    store.audit('workflow.started', task.id, { runId, workflow: spec.id, repo, ownerInitiated }, now);
+    if (ownerInitiated) {
+      await this.#answerOwner(task, store.taskMessages(task.id), `已启动工作流「${spec.name}」（目标仓库：${repo}）。`, 'workflow_started');
+    }
+
+    // Colleague start policy (owner confirmed 2026-12-15):
+    // Only a read-only sandbox investigate stage with `approval: auto` may auto-start;
+    // any write / full-env stage 1 asks the owner on a card first.
+    const forceFirstAsk = !ownerInitiated && !(
+      firstStage.kind === 'delegate'
+      && (firstStage.mode ?? 'investigate') === 'investigate'
+      && (firstStage.environment ?? 'sandbox') !== 'full'
+      && firstStage.approval === 'auto'
+    );
+    await this.#advanceWorkflow(runId, { forceAsk: forceFirstAsk });
+  }
+
+  async #advanceWorkflow(
+    runId: string,
+    opts: { approved?: boolean; forceAsk?: boolean; ownerExtraInstruction?: string } = {},
+  ): Promise<void> {
+    const { store } = this.#d;
+    if (isPaused(store)) return;
+    const run = store.getWorkflowRun(runId);
+    if (run === null || (run.state !== 'running' && run.state !== 'waiting_approval' && run.state !== 'waiting_condition')) return;
+    const stageIndex = run.spec.stages.findIndex((s) => s.id === run.currentStageId);
+    const stage = stageIndex >= 0 ? run.spec.stages[stageIndex] : undefined;
+    if (stage === undefined) {
+      await this.#completeWorkflow(run);
+      return;
+    }
+
+    if (stage.kind === 'wait' && stage.skipIfEmpty === 'url' && (stage.url === undefined || stage.url.trim() === '')) {
+      store.audit('workflow.stage_skipped', run.taskId, { runId: run.id, stage: stage.id, reason: 'empty_url' }, this.#d.now());
+      await this.#moveToNextWorkflowStage(run, stageIndex);
+      return;
+    }
+
+    const needsApproval = opts.approved !== true && (
+      opts.forceAsk === true
+      || isAlwaysL2Stage(stage)
+      || stage.approval === 'ask'
+      || stage.approval === 'stop'
+      || (stage.kind === 'delegate' && stage.environment === 'full' && run.context.ownerInitiated !== true)
+    );
+    if (needsApproval) {
+      await this.#requestWorkflowStageApproval(run, stageIndex, stage);
+      return;
+    }
+
+    await this.#runWorkflowStage(run, stageIndex, stage, opts.ownerExtraInstruction);
+  }
+
+  async #moveToNextWorkflowStage(run: WorkflowRunRecord, currentIndex: number): Promise<void> {
+    const { store } = this.#d;
+    const now = this.#d.now();
+    const nextStage = run.spec.stages[currentIndex + 1];
+    if (nextStage === undefined) {
+      await this.#completeWorkflow(run);
+      return;
+    }
+    store.updateWorkflowRun(run.id, { state: 'running', currentStageId: nextStage.id }, now);
+    await this.#advanceWorkflow(run.id);
+  }
+
+  async #requestWorkflowStageApproval(run: WorkflowRunRecord, stageIndex: number, stage: WorkflowStageSpec): Promise<void> {
+    const { store, config } = this.#d;
+    const now = this.#d.now();
+    const attempt = (run.stageAttempts[stage.id] ?? 0) + 1;
+    const hash = workflowStageHash({
+      runId: run.id,
+      stageId: stage.id,
+      attempt,
+      repo: run.repo,
+      action: stage.action,
+      changeNumber: run.context.changeNumber,
+      headSha: run.context.headSha,
+      method: stage.method,
+      skill: stage.skill,
+      prompt: stage.prompt,
+    });
+    const payload: WorkflowApprovalPayload = {
+      runId: run.id,
+      workflowId: run.workflowId,
+      workflowName: run.spec.name,
+      stageId: stage.id,
+      stageName: stage.name,
+      stageKind: stage.kind,
+      attempt,
+      repo: run.repo,
+      ...(run.context.changeNumber != null ? { changeNumber: run.context.changeNumber } : {}),
+      ...(run.context.headSha != null ? { headSha: run.context.headSha } : {}),
+      ...(stage.method === undefined ? {} : { method: stage.method }),
+      summary: run.context.summary,
+    };
+    const approval: Omit<ApprovalRecord, 'cardMessageId' | 'cardSynced' | 'decidedAt' | 'status'> = {
+      id: this.#d.newId(),
+      taskId: run.taskId,
+      kind: 'workflow',
+      hash,
+      nonce: this.#d.newId(),
+      payload,
+      createdAt: now,
+      expiresAt: now + config.approvalTtlMs,
+    };
+    store.transaction(() => {
+      store.insertApproval(approval);
+      store.updateWorkflowRun(run.id, { state: 'waiting_approval' }, now);
+    });
+    store.audit('workflow.stage_approval_requested', run.taskId, { runId: run.id, stage: stage.id, attempt }, now);
+    const card = buildWorkflowStageCard({
+      workflowName: run.spec.name,
+      stageIndex,
+      totalStages: run.spec.stages.length,
+      stage,
+      repo: run.repo,
+      context: run.context,
+      nonce: approval.nonce,
+    });
+    try {
+      const sent = await this.#d.channel.sendOwnerCard({ card, idempotencyKey: approval.id, signal: this.#abort.signal });
+      store.setApprovalCard(approval.id, sent.messageId);
+    } catch (error) {
+      this.#d.log.error('workflow.card_failed', { runId: run.id, error: String(error) });
+      const failedAt = this.#d.now();
+      store.resolveApproval(approval.id, 'cancelled', failedAt);
+      store.markApprovalSynced(approval.id);
+      store.updateWorkflowRun(run.id, { state: 'failed' }, failedAt);
+    }
+  }
+
+  async #runWorkflowStage(
+    run: WorkflowRunRecord,
+    stageIndex: number,
+    stage: WorkflowStageSpec,
+    ownerExtraInstruction?: string,
+  ): Promise<void> {
+    const { store } = this.#d;
+    const now = this.#d.now();
+    const attempts = { ...run.stageAttempts, [stage.id]: (run.stageAttempts[stage.id] ?? 0) + 1 };
+    store.updateWorkflowRun(run.id, { state: 'running', stageAttempts: attempts }, now);
+    const updated = store.getWorkflowRun(run.id) ?? run;
+    store.audit('workflow.stage_started', run.taskId, { runId: run.id, stage: stage.id, kind: stage.kind, attempt: attempts[stage.id] }, now);
+
+    if (stage.kind === 'delegate') {
+      await this.#runWorkflowDelegate(updated, stageIndex, stage, ownerExtraInstruction);
+      return;
+    }
+    if (stage.kind === 'forge_action') {
+      await this.#runWorkflowForgeAction(updated, stageIndex, stage);
+      return;
+    }
+    // stage.kind === 'wait'
+    const hours = stage.timeoutHours ?? 2;
+    const waitKind = stage.wait ?? 'checks_done';
+    let requested: WaitSpec;
+    if (waitKind === 'http_ok') {
+      requested = { kind: 'http_ok', url: stage.url ?? '', hours };
+    } else {
+      const changeNumber = updated.context.changeNumber;
+      if (typeof changeNumber !== 'number' || changeNumber <= 0) {
+        await this.#failWorkflow(updated, stage, '没有可等待的 PR / MR 编号（前置阶段未创建或未记录 PR/MR）');
+        return;
+      }
+      requested = {
+        kind: waitKind,
+        repo: updated.repo,
+        number: changeNumber,
+        hours,
+        ...(updated.context.forgeId ? { forgeId: updated.context.forgeId } : {}),
+      };
+    }
+    const checked = normalizeWait(requested, this.#d.config.repos, this.#d.config.probeUrls ?? []);
+    const probe = requested.kind === 'http_ok' ? this.#d.http : this.#forge();
+    if (!checked.ok || probe === undefined) {
+      await this.#failWorkflow(updated, stage, `无法挂起等待：${!checked.ok ? checked.reason : '未配置检查器'}`);
+      return;
+    }
+    store.addWait({
+      id: this.#d.newId(),
+      ticketId: updated.ticketId,
+      workflowRunId: updated.id,
+      spec: checked.spec,
+      createdAt: now,
+      deadlineAt: now + checked.spec.hours * 3_600_000,
+    });
+    store.updateWorkflowRun(updated.id, { state: 'waiting_condition' }, now);
+    store.audit('workflow.waiting', updated.taskId, { runId: updated.id, stage: stage.id, kind: checked.spec.kind }, now);
+  }
+
+  async #runWorkflowDelegate(
+    run: WorkflowRunRecord,
+    stageIndex: number,
+    stage: WorkflowStageSpec,
+    ownerExtraInstruction?: string,
+  ): Promise<void> {
+    const { store, config } = this.#d;
+    const workers = this.#d.workers ?? [];
+    const wanted = stage.worker ?? config.defaultWorker ?? 'codex';
+    const worker = workers.find((w) => w.name === wanted) ?? workers[0];
+    if (worker === undefined) {
+      await this.#failWorkflow(run, stage, `没有可用的助手（${wanted}）`);
+      return;
+    }
+    const mode: WorkerMode = stage.mode ?? 'investigate';
+    const environment = stage.environment === 'full' ? 'full' : 'sandbox';
+    if (environment === 'full' && worker.name === 'codex' && config.fullEnvironment !== true) {
+      await this.#failWorkflow(run, stage, '阶段要求完整环境，但未开启 workers.codex.full_environment');
+      return;
+    }
+    const brief = buildStageBrief({
+      workflowName: run.spec.name,
+      stage,
+      repo: run.repo,
+      context: run.context,
+      ...(ownerExtraInstruction === undefined ? {} : { ownerExtraInstruction }),
+    });
+    const workerRunId = this.#d.newId();
+    const now = this.#d.now();
+    store.insertWorkerRun({ id: workerRunId, taskId: run.taskId, worker: worker.name, repo: run.repo, brief, createdAt: now });
+    const cancelNonce = this.#d.newId();
+    const progressCard: OwnerCard = {
+      title: `工作流执行中 · ${run.spec.name}（${stageIndex + 1}/${run.spec.stages.length}：${stage.name}）`,
+      tone: 'info',
+      sections: [
+        { label: '目标仓库', text: run.repo },
+        { label: '助手', text: `${worker.name}（${mode} / ${environment}${stage.skill ? ` / Skill: ${stage.skill}` : ''}）` },
+      ],
+      buttons: [{ label: '中止任务', style: 'danger', value: { verb: 'cancel_worker', nonce: cancelNonce } }],
+    };
+    let cardMessageId: string | null = null;
+    try {
+      const sent = await this.#d.channel.sendOwnerCard({ card: progressCard, idempotencyKey: `wf-${workerRunId}`, signal: this.#abort.signal });
+      cardMessageId = sent.messageId;
+    } catch {
+      // Progress card failure never blocks stage execution.
+    }
+
+    const controller = new AbortController();
+    const onStop = () => controller.abort();
+    this.#abort.signal.addEventListener('abort', onStop, { once: true });
+    const timeoutMs = config.workerTimeoutsMs?.[worker.name] ?? config.workerTimeoutMs;
+    const entry = {
+      controller,
+      done: Promise.resolve(),
+      taskId: run.taskId,
+      mode,
+      workerName: worker.name,
+      brief: `${run.spec.name} · ${stage.name}`,
+      nonce: cancelNonce,
+      startedAt: now,
+      cardMessageId,
+      card: progressCard,
+      cancelledByOwner: false,
+    };
+
+    const execute = async (): Promise<void> => {
+      let cancelledPath = false;
+      let outcomeNote = '阶段完成';
+      let outcomeTone: OwnerCard['tone'] = 'success';
+      try {
+        const result = await worker.run({
+          taskId: run.taskId,
+          mode,
+          brief,
+          repo: run.repo,
+          ownerTrusted: run.context.ownerInitiated === true,
+          ticketId: run.ticketId,
+          environment,
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]),
+        });
+        const finishedAt = this.#d.now();
+        store.finishWorkerRun(workerRunId, { status: 'succeeded', report: result.report }, finishedAt);
+        const latest = store.getWorkflowRun(run.id) ?? run;
+        const nextContext = {
+          ...latest.context,
+          lastReport: result.report,
+          lastCiFailure: null,
+          completedStages: [...(latest.context.completedStages ?? []), stage.id],
+        };
+        if (result.change !== undefined) {
+          const changeId = this.#d.newId();
+          const contentHash = hashOf(result.change);
+          store.insertChange(changeId, run.taskId, contentHash, result.change, finishedAt);
+          store.audit('change.proposed', run.taskId, { repo: result.change.repo, branch: result.change.branch, files: result.change.files.length, flags: result.change.flags }, finishedAt);
+          nextContext.lastChangeId = changeId;
+          nextContext.lastChangeHash = contentHash;
+          nextContext.branch = result.change.branch;
+        }
+        store.updateWorkflowRun(run.id, { context: nextContext }, finishedAt);
+        store.audit('workflow.stage_done', run.taskId, { runId: run.id, stage: stage.id }, finishedAt);
+        if (mode === 'act' && environment === 'full') {
+          await this.#notify(`已代你执行 · ${run.spec.name} · ${stage.name}`, [
+            { label: '目标仓库', text: run.repo },
+            { label: '结果', text: clipNote(result.report, 500) },
+          ], 'info');
+        }
+        await this.#moveToNextWorkflowStage(store.getWorkflowRun(run.id) ?? latest, stageIndex);
+      } catch (error) {
+        const finishedAt = this.#d.now();
+        store.finishWorkerRun(workerRunId, { status: 'failed', error: String(error) }, finishedAt);
+        if (entry.cancelledByOwner) {
+          cancelledPath = true;
+          outcomeTone = 'neutral';
+          const risky = mode !== 'investigate';
+          store.updateWorkflowRun(run.id, { state: risky ? 'uncertain' : 'cancelled' }, finishedAt);
+          store.audit('workflow.cancelled', run.taskId, { runId: run.id, stage: stage.id, uncertain: risky }, finishedAt);
+          outcomeNote = risky ? '已中止（可能已产生部分副作用，请人工确认）' : '已由你中止';
+          return;
+        }
+        if (this.#abort.signal.aborted) return;
+        outcomeTone = 'danger';
+        outcomeNote = '执行失败';
+        const latest = store.getWorkflowRun(run.id) ?? run;
+        if (stage.onFailure !== undefined && (latest.stageAttempts[stage.id] ?? 0) <= stage.onFailure.maxRetries) {
+          store.updateWorkflowRun(run.id, {
+            state: 'running',
+            currentStageId: stage.onFailure.goto,
+            context: { ...latest.context, lastReport: `阶段 ${stage.name} 失败：${String(redact(String(error)))}` },
+          }, finishedAt);
+          store.audit('workflow.loop_back', run.taskId, { runId: run.id, from: stage.id, to: stage.onFailure.goto }, finishedAt);
+          await this.#advanceWorkflow(run.id);
+          return;
+        }
+        await this.#failWorkflow(latest, stage, String(redact(String(error))));
+      } finally {
+        this.#abort.signal.removeEventListener('abort', onStop);
+        this.#workerRuns.delete(workerRunId);
+        if (cardMessageId !== null && !this.#abort.signal.aborted) {
+          await this.#d.channel.updateOwnerCard({
+            messageId: cardMessageId,
+            card: { ...progressCard, buttons: [], tone: outcomeTone, footnote: cancelledPath ? outcomeNote : outcomeNote },
+            signal: this.#abort.signal,
+          }).catch(() => undefined);
+        }
+      }
+    };
+
+    entry.done = execute();
+    this.#workerRuns.set(workerRunId, entry);
+  }
+
+  async #runWorkflowForgeAction(run: WorkflowRunRecord, stageIndex: number, stage: WorkflowStageSpec): Promise<void> {
+    const { store } = this.#d;
+    const now = this.#d.now();
+    const task = store.getTask(run.taskId);
+    if (task === null) {
+      await this.#failWorkflow(run, stage, '找不到对应任务');
+      return;
+    }
+
+    if (stage.action === 'create_draft') {
+      const changeId = run.context.lastChangeId;
+      const contentHash = run.context.lastChangeHash;
+      if (!changeId || !contentHash) {
+        await this.#failWorkflow(run, stage, '前置修复阶段未产出可提交的代码变更');
+        return;
+      }
+      const draftCap = this.#draftChangeCapability(task);
+      const session = this.#d.hub.session(
+        {
+          taskId: task.id,
+          conversationId: task.conversationId,
+          caller: 'kernel',
+          signal: this.#abort.signal,
+          requestApproval: async (intent) => await this.#requestActionApproval(task.id, intent, false),
+        },
+        [draftCap],
+      );
+      const result = await session.invoke(draftCap, { change_id: changeId, content_hash: contentHash });
+      if (result.status === 'pending_approval') {
+        store.updateWorkflowRun(run.id, { state: 'waiting_approval' }, now);
+        return;
+      }
+      if (result.status !== 'ok') {
+        await this.#failWorkflow(run, stage, `创建 Draft PR / MR 失败：${result.reason}`);
+        return;
+      }
+      this.#followPull(task, run.repo, result.data);
+      const updated = this.#recordDraftResult(run, result.data, stage.id, now);
+      store.audit('workflow.stage_done', run.taskId, { runId: run.id, stage: stage.id }, now);
+      await this.#moveToNextWorkflowStage(updated, stageIndex);
+      return;
+    }
+
+    if (stage.action === 'mark_ready') {
+      const changeNumber = run.context.changeNumber;
+      if (typeof changeNumber !== 'number' || changeNumber <= 0) {
+        await this.#failWorkflow(run, stage, '没有可转为 Ready 的 PR / MR 编号');
+        return;
+      }
+      const result = await this.#d.hub.executeApproved(
+        { taskId: task.id, conversationId: task.conversationId, caller: 'kernel', signal: this.#abort.signal },
+        'forge.change.ready',
+        { repo: run.repo, number: changeNumber },
+      );
+      if (result.status !== 'ok') {
+        store.updateWorkflowRun(run.id, { state: 'uncertain' }, now);
+        store.audit('workflow.uncertain', run.taskId, { runId: run.id, stage: stage.id, reason: result.reason }, now);
+        await this.#notify(`工作流状态不明 · ${run.spec.name}`, [
+          { label: '阶段', text: `${stage.name}（${run.repo}#${changeNumber}）` },
+          { text: `执行未确认成功（${result.reason}），Jarvis 不会自动重试，请到代码托管平台确认。` },
+        ], 'danger');
+        return;
+      }
+      store.audit('workflow.stage_done', run.taskId, { runId: run.id, stage: stage.id }, now);
+      await this.#moveToNextWorkflowStage(run, stageIndex);
+      return;
+    }
+
+    if (stage.action === 'merge') {
+      const changeNumber = run.context.changeNumber;
+      const headSha = run.context.headSha;
+      if (typeof changeNumber !== 'number' || changeNumber <= 0 || !headSha) {
+        await this.#failWorkflow(run, stage, '缺少 PR / MR 编号或 head_sha，拒绝合并（R4）');
+        return;
+      }
+      const result = await this.#d.hub.executeApproved(
+        { taskId: task.id, conversationId: task.conversationId, caller: 'kernel', signal: this.#abort.signal },
+        'forge.change.merge',
+        { repo: run.repo, number: changeNumber, head_sha: headSha, method: stage.method ?? 'squash' },
+      );
+      if (result.status !== 'ok') {
+        store.updateWorkflowRun(run.id, { state: 'uncertain' }, now);
+        store.audit('workflow.uncertain', run.taskId, { runId: run.id, stage: stage.id, reason: result.reason }, now);
+        await this.#notify(`工作流状态不明 · ${run.spec.name}`, [
+          { label: '阶段', text: `合并 ${run.repo}#${changeNumber}` },
+          { text: `合并未确认成功（${result.reason}），Jarvis 不会自动重试，请到代码托管平台确认。` },
+        ], 'danger');
+        return;
+      }
+      store.audit('workflow.stage_done', run.taskId, { runId: run.id, stage: stage.id }, now);
+      await this.#moveToNextWorkflowStage(run, stageIndex);
+    }
+  }
+
+  #recordDraftResult(run: WorkflowRunRecord, data: unknown, stageId: string, now: number): WorkflowRunRecord {
+    const rec = typeof data === 'object' && data !== null ? (data as { number?: unknown; url?: unknown; branch?: unknown; headSha?: unknown; forgeId?: unknown }) : {};
+    const nextContext = {
+      ...run.context,
+      ...(typeof rec.forgeId === 'string' ? { forgeId: rec.forgeId } : {}),
+      ...(typeof rec.number === 'number' ? { changeNumber: rec.number } : {}),
+      ...(typeof rec.url === 'string' ? { changeUrl: rec.url } : {}),
+      ...(typeof rec.branch === 'string' ? { branch: rec.branch } : {}),
+      ...(typeof rec.headSha === 'string' ? { headSha: rec.headSha } : {}),
+      completedStages: [...(run.context.completedStages ?? []), stageId],
+    };
+    this.#d.store.updateWorkflowRun(run.id, { context: nextContext }, now);
+    return this.#d.store.getWorkflowRun(run.id) ?? { ...run, context: nextContext };
+  }
+
+  async #onWorkflowDraftApproved(task: TaskRecord, data: unknown): Promise<void> {
+    if (task.ticketId === null) return;
+    const run = this.#d.store.activeWorkflowRunForTicket(task.ticketId);
+    if (run === null || run.state !== 'waiting_approval') return;
+    const idx = run.spec.stages.findIndex((s) => s.id === run.currentStageId);
+    const stage = idx >= 0 ? run.spec.stages[idx] : undefined;
+    if (stage?.kind !== 'forge_action' || stage.action !== 'create_draft') return;
+    const now = this.#d.now();
+    const updated = this.#recordDraftResult(run, data, stage.id, now);
+    this.#d.store.audit('workflow.stage_done', run.taskId, { runId: run.id, stage: stage.id }, now);
+    await this.#moveToNextWorkflowStage(updated, idx);
+  }
+
+  async #onWorkflowWaitResolved(wait: WaitRecord, status: 'met' | 'expired', detail: string): Promise<void> {
+    const { store } = this.#d;
+    if (wait.workflowRunId === null) return;
+    const run = store.getWorkflowRun(wait.workflowRunId);
+    if (run === null || run.state !== 'waiting_condition') return;
+    const idx = run.spec.stages.findIndex((s) => s.id === run.currentStageId);
+    const stage = idx >= 0 ? run.spec.stages[idx] : undefined;
+    if (stage === undefined) return;
+    const now = this.#d.now();
+
+    const ciFailed = status === 'met' && wait.spec.kind === 'checks_done' && detail.includes('CI 失败');
+    const closedWithoutMerge = status === 'met' && wait.spec.kind === 'pr_merged' && detail.includes('未合并');
+
+    if (ciFailed) {
+      let failureDetail = detail;
+      if (wait.spec.kind === 'checks_done') {
+        const items = await this.#forge()?.checks(wait.spec.repo, wait.spec.number, this.#abort.signal, wait.spec.forgeId).catch(() => []) ?? [];
+        const failed = items.filter((item) => item.state === 'failure');
+        if (failed.length > 0) {
+          failureDetail = failed.map((item) => `${item.name}${item.summary ? `: ${item.summary}` : ''}${item.url ? ` (${item.url})` : ''}`).join('\n');
+        }
+      }
+      const retriesUsed = run.stageAttempts[`retry:${stage.id}`] ?? 0;
+      if (stage.onFailure !== undefined && retriesUsed < stage.onFailure.maxRetries) {
+        const attempts = { ...run.stageAttempts, [`retry:${stage.id}`]: retriesUsed + 1 };
+        store.updateWorkflowRun(run.id, {
+          state: 'running',
+          currentStageId: stage.onFailure.goto,
+          stageAttempts: attempts,
+          context: { ...run.context, lastCiFailure: failureDetail },
+        }, now);
+        store.audit('workflow.loop_back', run.taskId, { runId: run.id, from: stage.id, to: stage.onFailure.goto, retry: retriesUsed + 1 }, now);
+        await this.#advanceWorkflow(run.id);
+        return;
+      }
+      await this.#failWorkflow(run, stage, `CI 失败（已达重试上限）：\n${failureDetail}`);
+      return;
+    }
+
+    if (status === 'expired' || closedWithoutMerge) {
+      await this.#failWorkflow(run, stage, detail);
+      return;
+    }
+
+    // Condition met cleanly — refresh latest headSha from forge if available before L2 merge!
+    let nextContext = { ...run.context, lastCiFailure: null, completedStages: [...(run.context.completedStages ?? []), stage.id] };
+    if (wait.spec.kind === 'checks_done' || wait.spec.kind === 'pr_merged') {
+      const latestState = await this.#forge()?.change(wait.spec.repo, wait.spec.number, this.#abort.signal, wait.spec.forgeId).catch(() => null) ?? null;
+      if (latestState?.headSha) nextContext = { ...nextContext, headSha: latestState.headSha };
+    }
+    store.updateWorkflowRun(run.id, { context: nextContext }, now);
+    store.audit('workflow.stage_done', run.taskId, { runId: run.id, stage: stage.id }, now);
+    await this.#moveToNextWorkflowStage(store.getWorkflowRun(run.id) ?? run, idx);
+  }
+
+  async #decideWorkflow(approval: ApprovalRecord, verb: string, now: number): Promise<void> {
+    const { store } = this.#d;
+    const payload = approval.payload as WorkflowApprovalPayload | null;
+    if (payload === null) return;
+    const run = store.getWorkflowRun(payload.runId);
+    if (run === null) return;
+    const idx = run.spec.stages.findIndex((s) => s.id === payload.stageId);
+    const stage = idx >= 0 ? run.spec.stages[idx] : undefined;
+    if (stage === undefined) return;
+
+    const expectedHash = workflowStageHash({
+      runId: payload.runId,
+      stageId: payload.stageId,
+      attempt: payload.attempt,
+      repo: payload.repo,
+      action: stage.action,
+      changeNumber: payload.changeNumber,
+      headSha: payload.headSha,
+      method: payload.method,
+      skill: stage.skill,
+      prompt: stage.prompt,
+    });
+    if (expectedHash !== approval.hash) {
+      store.audit('card.rejected', approval.taskId, { reason: 'payload_mismatch', kind: 'workflow' }, now);
+      return;
+    }
+
+    if (verb === 'cancel') {
+      if (!store.resolveApproval(approval.id, 'rejected', now)) return;
+      store.updateWorkflowRun(run.id, { state: 'cancelled' }, now);
+      store.audit('workflow.cancelled', approval.taskId, { runId: run.id, stage: stage.id }, now);
+      await this.#syncCard(store.getApproval(approval.id) ?? approval, '已结束流程');
+      return;
+    }
+    if (verb === 'skip') {
+      if (!store.resolveApproval(approval.id, 'approved', now)) return;
+      store.audit('workflow.stage_skipped', approval.taskId, { runId: run.id, stage: stage.id, by: 'owner' }, now);
+      await this.#syncCard(store.getApproval(approval.id) ?? approval, '已跳过本步');
+      await this.#moveToNextWorkflowStage(run, idx);
+      return;
+    }
+    if (!store.resolveApproval(approval.id, 'approved', now)) return;
+    store.audit('approval.approved', approval.taskId, { kind: 'workflow', runId: run.id, stage: stage.id }, now);
+    await this.#syncCard(store.getApproval(approval.id) ?? approval, '继续执行');
+    await this.#advanceWorkflow(run.id, { approved: true });
+  }
+
+  /**
+   * Owner quote-replying a pending workflow stage card (owner confirmed 2026-12-15):
+   * - For `delegate` stages: validates owner/pause/expiry/secret filter, approves,
+   *   appends the owner's note, and starts the stage immediately.
+   * - For L2 `forge_action` stages: never bypasses the card button (R4).
+   */
+  async #handleWorkflowQuote(approval: ApprovalRecord, note: string, now: number): Promise<void> {
+    const { store } = this.#d;
+    const payload = approval.payload as WorkflowApprovalPayload | null;
+    if (payload === null || approval.status !== 'pending') return;
+    if (isPaused(store)) {
+      store.audit('card.rejected', approval.taskId, { reason: 'paused', kind: 'workflow' }, now);
+      await this.#notify('补充指令未生效', [{ text: 'Jarvis 当前已暂停，请恢复后再继续工作流。' }], 'warning');
+      return;
+    }
+    if (now >= approval.expiresAt) {
+      store.audit('card.rejected', approval.taskId, { reason: 'expired', kind: 'workflow' }, now);
+      if (store.resolveApproval(approval.id, 'expired', now)) {
+        store.updateWorkflowRun(payload.runId, { state: 'cancelled' }, now);
+        await this.#syncCard(store.getApproval(approval.id) ?? approval);
+      }
+      await this.#notify('补充指令未生效', [{ text: '这张工作流确认卡已经过期。' }], 'warning');
+      return;
+    }
+    if (payload.stageKind !== 'delegate') {
+      store.audit('card.rejected', approval.taskId, { reason: 'l2_requires_button', kind: 'workflow' }, now);
+      await this.#notify('请点击卡片按钮确认', [{ text: `阶段「${payload.stageName}」涉及 L2 外部变更（如合并或转 Ready），必须点击原卡片上的确认按钮执行。` }], 'warning');
+      return;
+    }
+    if (looksLikeCredential(note)) {
+      store.audit('workflow.revision_secret_refused', approval.taskId, { runId: payload.runId, stage: payload.stageId }, now);
+      await this.#notify('未采用这条补充指令', [{ text: '内容里包含疑似密钥或令牌，Jarvis 不会把凭据放进工作流指令。请改写后再回复。' }], 'warning');
+      return;
+    }
+    if (!store.resolveApproval(approval.id, 'approved', now)) return;
+    store.audit('workflow.quote_approved', approval.taskId, { runId: payload.runId, stage: payload.stageId }, now);
+    await this.#syncCard(store.getApproval(approval.id) ?? approval, '已附入你的补充要求，直接开始执行');
+    await this.#advanceWorkflow(payload.runId, { approved: true, ownerExtraInstruction: note });
+  }
+
+  async #completeWorkflow(run: WorkflowRunRecord): Promise<void> {
+    const { store } = this.#d;
+    const now = this.#d.now();
+    store.updateWorkflowRun(run.id, { state: 'done' }, now);
+    store.audit('workflow.completed', run.taskId, { runId: run.id, workflow: run.workflowId }, now);
+    const sections: OwnerCard['sections'] = [
+      { label: '目标仓库', text: run.repo },
+      ...(run.context.changeUrl ? [{ label: '关联 PR / MR', text: run.context.changeUrl }] : []),
+      ...(run.context.lastReport ? [{ label: '最终阶段报告', text: clipNote(run.context.lastReport, 500) }] : []),
+    ];
+    await this.#notify(`工作流完成 · ${run.spec.name}`, sections, 'success');
+    const ticket = store.getTicket(run.ticketId);
+    if (ticket !== null && (ticket.basis.source === 'lark' || ticket.basis.source === 'slack')) {
+      const summary = `工作流「${run.spec.name}」已完成（仓库 ${run.repo}${run.context.changeUrl ? `，PR/MR：${run.context.changeUrl}` : ''}）。最终结论：${clipNote(run.context.lastReport ?? '全部阶段已完成', 400)}`;
+      await this.#ticketEvent(ticket, summary, run.context.changeUrl ?? '', false, '工作流');
+    }
+  }
+
+  async #failWorkflow(run: WorkflowRunRecord, stage: WorkflowStageSpec, reason: string): Promise<void> {
+    const { store } = this.#d;
+    const now = this.#d.now();
+    const safeReason = String(redact(reason));
+    store.updateWorkflowRun(run.id, { state: 'failed' }, now);
+    store.audit('workflow.failed', run.taskId, { runId: run.id, stage: stage.id, reason: safeReason }, now);
+    await this.#notify(`工作流失败 · ${run.spec.name}`, [
+      { label: '仓库与阶段', text: `${run.repo} · ${stage.name}` },
+      { label: '原因', text: clipNote(safeReason, 500) },
+    ], 'danger');
+  }
+}
+
+function clipNote(text: string, max: number): string {
+  const chars = [...text.trim()];
+  return chars.length > max ? `${chars.slice(0, max).join('')}…` : chars.join('');
 }
