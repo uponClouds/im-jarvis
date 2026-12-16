@@ -192,6 +192,7 @@ describe('Workflow v1 in Engine', () => {
         historyWindowMs: 86_400_000,
         retentionMs: 7 * 86_400_000,
         maxClarifyRounds: 3,
+        ackEmoji: 'Get',
         replyMark: 'Agent Reply',
         brainGrant: ['im.history.read'],
         concurrency: 2,
@@ -210,6 +211,8 @@ describe('Workflow v1 in Engine', () => {
     await engine.idle();
 
     expect(workerCalls.map((w) => w.mode)).toEqual(['investigate', 'fix']);
+    // Ack emoji stays on the colleague's message while the workflow is running (never unacked early!).
+    expect(channel.reactions).toEqual([{ op: 'add', messageId: 'm1', emoji: 'Get' }]);
     expect(channel.cards.filter((c) => c.card.title.startsWith('工作流「'))).toHaveLength(0);
     // Single live progress card reused across investigate + fix (not 2 separate cards!).
     expect(channel.cards.filter((c) => c.card.title.startsWith('工作流执行中'))).toHaveLength(1);
@@ -273,6 +276,7 @@ describe('Workflow v1 in Engine', () => {
     expect(channel.cards.filter((c) => c.card.title.startsWith('工作流「'))).toHaveLength(2);
     expect(channel.cards.some((c) => c.card.title.startsWith('已代你执行'))).toBe(true);
     expect(store.openWorkflowRuns()).toHaveLength(0);
+    expect(channel.reactions.some((r) => r.op === 'remove' && r.messageId === 'm1')).toBe(true);
     expect(channel.replies.some((m) => m.text.includes('已修复并发布 v1.2.3'))).toBe(true);
   });
 
@@ -313,6 +317,7 @@ describe('Workflow v1 in Engine', () => {
         historyWindowMs: 86_400_000,
         retentionMs: 7 * 86_400_000,
         maxClarifyRounds: 3,
+        ackEmoji: 'Get',
         replyMark: 'Agent Reply',
         brainGrant: ['im.history.read'],
         concurrency: 2,
@@ -402,6 +407,7 @@ describe('Workflow v1 in Engine', () => {
         historyWindowMs: 86_400_000,
         retentionMs: 7 * 86_400_000,
         maxClarifyRounds: 3,
+        ackEmoji: 'Get',
         replyMark: 'Agent Reply',
         brainGrant: [],
         concurrency: 2,

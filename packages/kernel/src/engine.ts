@@ -619,6 +619,7 @@ export class Engine {
       if (hasSideEffect) {
         store.updateWorkflowRun(wf.id, { state: 'uncertain' }, now);
         store.audit('workflow.uncertain', wf.taskId, { runId: wf.id, stage: wf.currentStageId, reason: 'interrupted' }, now);
+        await this.#unack(wf.taskId);
         await this.#notify(`工作流状态不明 · ${wf.spec.name}`, [
           { label: '仓库与阶段', text: `${wf.repo} · ${stage?.name ?? wf.currentStageId}` },
           { text: 'Jarvis 在该阶段执行中途重启，无法确认外部副作用是否已完成。Jarvis 不会自动重试，请人工确认状态。' },
@@ -626,6 +627,7 @@ export class Engine {
       } else {
         store.updateWorkflowRun(wf.id, { state: 'failed' }, now);
         store.audit('workflow.interrupted', wf.taskId, { runId: wf.id, stage: wf.currentStageId }, now);
+        await this.#unack(wf.taskId);
         await this.#notify(`工作流中断 · ${wf.spec.name}`, [
           { label: '仓库与阶段', text: `${wf.repo} · ${stage.name}` },
           { text: 'Jarvis 重启时该只读阶段尚未完成，工作流已停止，如需继续请重新发起。' },
@@ -764,6 +766,7 @@ export class Engine {
           if (wp !== null) {
             store.updateWorkflowRun(wp.runId, { state: 'cancelled' }, now);
             store.audit('workflow.expired', approval.taskId, { runId: wp.runId, stage: wp.stageId }, now);
+            await this.#unack(approval.taskId);
           }
         } else if (approval.kind !== 'action') {
           store.updateTask(approval.taskId, { state: 'done', outcome: 'approval_expired' }, now);
@@ -4893,6 +4896,7 @@ export class Engine {
     if (spec === undefined || repo === null || refusal !== null) {
       store.updateTask(task.id, { state: 'done', outcome: 'delegate_refused' }, now);
       store.audit('workflow.refused', task.id, { workflow: decision.workflow, reason: refusal }, now);
+      await this.#unack(task.id);
       if (ownerInitiated) {
         await this.#answerOwner(task, store.taskMessages(task.id), `没有启动工作流：${refusal ?? '参数无效'}。`, 'workflow_refused');
       } else {
@@ -4935,9 +4939,9 @@ export class Engine {
       createdAt: now,
     });
     store.updateTask(task.id, { state: 'done', outcome: 'workflow_started', summary: `启动工作流 ${spec.name}` }, now);
-    await this.#unack(task.id);
     store.audit('workflow.started', task.id, { runId, workflow: spec.id, repo, ownerInitiated }, now);
     if (ownerInitiated) {
+      await this.#unack(task.id);
       await this.#answerOwner(task, store.taskMessages(task.id), `已启动工作流「${spec.name}」（目标仓库：${repo}）。`, 'workflow_started');
     }
 
@@ -5072,6 +5076,7 @@ export class Engine {
       store.resolveApproval(approval.id, 'cancelled', failedAt);
       store.markApprovalSynced(approval.id);
       store.updateWorkflowRun(run.id, { state: 'failed' }, failedAt);
+      await this.#unack(run.taskId);
     }
   }
 
@@ -5256,6 +5261,7 @@ export class Engine {
           const risky = mode !== 'investigate';
           store.updateWorkflowRun(run.id, { state: risky ? 'uncertain' : 'cancelled' }, finishedAt);
           store.audit('workflow.cancelled', run.taskId, { runId: run.id, stage: stage.id, uncertain: risky }, finishedAt);
+          await this.#unack(run.taskId);
           outcomeNote = risky ? '已中止（可能已产生部分副作用，请人工确认）' : '已由你中止';
           return;
         }
@@ -5348,6 +5354,7 @@ export class Engine {
       if (result.status !== 'ok') {
         store.updateWorkflowRun(run.id, { state: 'uncertain' }, now);
         store.audit('workflow.uncertain', run.taskId, { runId: run.id, stage: stage.id, reason: result.reason }, now);
+        await this.#unack(run.taskId);
         await this.#notify(`工作流状态不明 · ${run.spec.name}`, [
           { label: '阶段', text: `${stage.name}（${run.repo}#${changeNumber}）` },
           { text: `执行未确认成功（${result.reason}），Jarvis 不会自动重试，请到代码托管平台确认。` },
@@ -5374,6 +5381,7 @@ export class Engine {
       if (result.status !== 'ok') {
         store.updateWorkflowRun(run.id, { state: 'uncertain' }, now);
         store.audit('workflow.uncertain', run.taskId, { runId: run.id, stage: stage.id, reason: result.reason }, now);
+        await this.#unack(run.taskId);
         await this.#notify(`工作流状态不明 · ${run.spec.name}`, [
           { label: '阶段', text: `合并 ${run.repo}#${changeNumber}` },
           { text: `合并未确认成功（${result.reason}），Jarvis 不会自动重试，请到代码托管平台确认。` },
@@ -5501,6 +5509,7 @@ export class Engine {
       if (!store.resolveApproval(approval.id, 'rejected', now)) return;
       store.updateWorkflowRun(run.id, { state: 'cancelled' }, now);
       store.audit('workflow.cancelled', approval.taskId, { runId: run.id, stage: stage.id }, now);
+      await this.#unack(run.taskId);
       await this.#syncCard(store.getApproval(approval.id) ?? approval, '已结束流程');
       return;
     }
@@ -5546,6 +5555,7 @@ export class Engine {
       store.audit('card.rejected', approval.taskId, { reason: 'expired', kind: 'workflow' }, now);
       if (store.resolveApproval(approval.id, 'expired', now)) {
         store.updateWorkflowRun(payload.runId, { state: 'cancelled' }, now);
+        await this.#unack(approval.taskId);
         await this.#syncCard(store.getApproval(approval.id) ?? approval);
       }
       await this.#notify('补充指令未生效', [{ text: '这张工作流确认卡已经过期。' }], 'warning');
@@ -5589,6 +5599,7 @@ export class Engine {
     const now = this.#d.now();
     store.updateWorkflowRun(run.id, { state: 'done' }, now);
     store.audit('workflow.completed', run.taskId, { runId: run.id, workflow: run.workflowId }, now);
+    await this.#unack(run.taskId);
     const sections: OwnerCard['sections'] = [
       { label: '目标仓库', text: run.repo },
       ...(run.context.changeUrl ? [{ label: '关联 PR / MR', text: run.context.changeUrl }] : []),
@@ -5608,6 +5619,7 @@ export class Engine {
     const safeReason = String(redact(reason));
     store.updateWorkflowRun(run.id, { state: 'failed' }, now);
     store.audit('workflow.failed', run.taskId, { runId: run.id, stage: stage.id, reason: safeReason }, now);
+    await this.#unack(run.taskId);
     await this.#notify(`工作流失败 · ${run.spec.name}`, [
       { label: '仓库与阶段', text: `${run.repo} · ${stage.name}` },
       { label: '原因', text: clipNote(safeReason, 500) },
