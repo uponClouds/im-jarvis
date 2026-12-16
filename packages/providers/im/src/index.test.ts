@@ -78,6 +78,42 @@ describe('im.conversation.read', () => {
     await read.execute({ conversation: '飞书 · release', days: 1, limit: 5 }, ctx);
     expect(source).toHaveBeenLastCalledWith('oc_test_rel', 0, 5);
   });
+
+  it('falls back to remote channel history (up to 30 days) when local cache is empty or incomplete, dedupes, and caches fetched rows', async () => {
+    const now = 20 * 86_400_000;
+    const local = vi.fn(() => [] as ReturnType<typeof makeMessage>[]);
+    const fetched: ReturnType<typeof makeMessage>[] = [];
+    const remote = vi.fn(async () => [
+      makeMessage({ id: 'om_old', conversationId: 'oc_test_group', senderName: '财务甲', text: '发票抬头需修改', createdAt: now - 10 * 86_400_000 }),
+      makeMessage({ id: 'om_new', conversationId: 'oc_test_group', senderName: '财务乙', text: '补一下单据', createdAt: now - 2 * 86_400_000 }),
+    ]);
+    const read = imConversationReadCapability({
+      conversations: directory,
+      source: local,
+      remote,
+      onFetched: (msgs) => fetched.push(...msgs),
+      ownerId: 'ou_test_owner',
+      now: () => now,
+    });
+    expect(Check(read.parameters, { conversation: '后端', days: 14, limit: 50 })).toBe(true);
+    expect(Check(read.parameters, { conversation: '后端', days: 30, limit: 50 })).toBe(true);
+    expect(Check(read.parameters, { conversation: '后端', days: 31, limit: 50 })).toBe(false);
+
+    const entries = await read.execute({ conversation: '后端', days: 14, limit: 10 }, ctx) as { sender: string; text: string }[];
+    expect(remote).toHaveBeenCalledWith({ conversationId: 'oc_test_group', sinceMs: now - 14 * 86_400_000, signal: ctx.signal });
+    expect(entries.map((e) => `${e.sender}:${e.text}`)).toEqual(['财务甲:发票抬头需修改', '财务乙:补一下单据']);
+    expect(fetched.map((m) => m.id)).toEqual(['om_old', 'om_new']);
+
+    // When remote fails and local is empty, surface a clear CapabilityUserError instead of returning a silent [].
+    const failing = imConversationReadCapability({
+      conversations: directory,
+      source: () => [],
+      remote: async () => { throw new Error('lark api 99991672: no permission'); },
+      ownerId: 'ou_test_owner',
+      now: () => now,
+    });
+    await expect(failing.execute({ conversation: '后端', days: 7, limit: 10 }, ctx)).rejects.toThrow(CapabilityUserError);
+  });
 });
 
 describe('im.granted.read', () => {

@@ -52,7 +52,7 @@ describe('AntigravityWorker', () => {
     expect(run?.cwd).toBe(ownerCwd);
     expect(run?.args).toContain('--output-format');
     expect(run?.args[run.args.indexOf('--output-format') + 1]).toBe('json');
-    expect(run?.args[run.args.indexOf('--mode') + 1]).toBe('plan');
+    expect(run?.args[run.args.indexOf('--mode') + 1]).toBe('auto');
     // Never continues the owner's own conversation (agy has no fork): a new conversation in that directory.
     expect(run?.args).not.toContain(sessionId);
     expect(run?.args).not.toContain('--conversation');
@@ -148,7 +148,7 @@ describe('AntigravityWorker', () => {
   it('cleans up its conversation at once when there is no work item to keep it under', async () => {
     const t = worker();
     await t.instance.run(task({ ticketId: null }));
-    expect(t.runs.at(-1)?.args).toEqual(['conversations', 'clean', convo(1), '--yes']);
+    expect(t.runs.at(-1)?.args).toEqual(['conversations', 'clean', '--yes', convo(1)]);
   });
 
   it('fixes in a git worktree of the session\'s repository, never in the owner\'s checkout', async () => {
@@ -174,8 +174,9 @@ describe('AntigravityWorker', () => {
     await expect(t.instance.run(task({ session: null, mode: 'fix', ticketId: 'k4' }))).rejects.toThrow('修复需要指定仓库');
   });
 
-  it('reports agy\'s error, unparsable output and an empty answer as failures, and keeps nothing for a failed first run', async () => {
+  it('reports agy\'s error, denied_actions, unparsable output and an empty answer as failures, and keeps nothing for a failed first run', async () => {
     await expect(worker({ status: 'ERROR', error: 'quota exhausted' }).instance.run(task())).rejects.toThrow('Antigravity 报错：quota exhausted');
+    await expect(worker({ status: 'SUCCESS', response: '', denied_actions: [{ action: 'command', display_name: 'Bash' }] }).instance.run(task())).rejects.toThrow(/权限.*Bash/u);
     await expect(worker('not json').instance.run(task())).rejects.toThrow('Antigravity 的输出无法解析');
     await expect(worker({ status: 'SUCCESS', response: '  ' }).instance.run(task())).rejects.toThrow('Antigravity 没有给出结论');
     expect(existsSync(join(root, 'workdirs', 'k1', 'antigravity', 'state.json'))).toBe(false);
@@ -236,7 +237,7 @@ describe('AntigravityWorker', () => {
       await t.instance.run(task({ ticketId: 'over', mode: 'fix' }));
       mkdirSync(join(root, 'workdirs', 'over', 'claude'), { recursive: true });
       await t.instance.prune((id) => id === 'live');
-      expect(t.runs.filter((run) => run.args[0] === 'conversations').map((run) => run.args)).toEqual([['conversations', 'clean', convo(2), '--yes']]);
+      expect(t.runs.filter((run) => run.args[0] === 'conversations').map((run) => run.args)).toEqual([['conversations', 'clean', '--yes', convo(2)]]);
       expect(existsSync(join(root, 'workdirs', 'over', 'antigravity'))).toBe(false);
       expect(existsSync(join(root, 'workdirs', 'over', 'antigravity-work'))).toBe(false);
       expect(existsSync(join(root, 'workdirs', 'over', 'claude'))).toBe(true);

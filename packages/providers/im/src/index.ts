@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { CapabilityUserError, findConversation } from '@im-jarvis/kernel';
+import { CapabilityUserError, findConversation, redact } from '@im-jarvis/kernel';
 import type { Capability, Message, NamedConversation } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 
 export type HistorySource = (conversationId: string, sinceMs: number, limit: number) => Message[];
+export type RemoteHistorySource = (input: { conversationId: string; sinceMs: number; signal: AbortSignal }) => Promise<Message[]>;
 
 function formatTime(ms: number, timeZone?: string): string {
   if (timeZone === undefined) return new Date(ms).toISOString();
@@ -67,11 +68,46 @@ const conversationReadParameters = Type.Object(
   {
     conversation: Type.String({ minLength: 1, maxLength: 100, description: '会话名称；可写名称中能唯一确定会话的一部分，或带渠道前缀如 Slack · 名称' }),
     platform: platformParameter,
-    days: Type.Integer({ minimum: 1, maximum: 7, description: '向前读取的天数（1–7）' }),
+    days: Type.Integer({ minimum: 1, maximum: 30, description: '向前读取的天数（1–30）' }),
     limit: Type.Integer({ minimum: 1, maximum: 100, description: '最多返回的消息条数（1–100）' }),
   },
   { additionalProperties: false },
 );
+
+async function readWithFallback(options: {
+  conversationId: string;
+  sinceMs: number;
+  limit: number;
+  signal: AbortSignal;
+  source: HistorySource;
+  remote?: RemoteHistorySource;
+  onFetched?: (messages: readonly Message[]) => void;
+}): Promise<Message[]> {
+  const local = options.source(options.conversationId, options.sinceMs, options.limit);
+  const oldestLocal = local.reduce((min, m) => Math.min(min, m.createdAt), Number.POSITIVE_INFINITY);
+  const needsRemote = options.remote !== undefined
+    && (local.length === 0 || (local.length < options.limit && oldestLocal > options.sinceMs + 3_600_000));
+  if (!needsRemote || options.remote === undefined) return local;
+
+  let fetched: Message[];
+  try {
+    fetched = await options.remote({ conversationId: options.conversationId, sinceMs: options.sinceMs, signal: options.signal });
+  } catch (error) {
+    if (local.length > 0) return local;
+    const reason = [...String(redact(error instanceof Error ? error.message : String(error)))].slice(0, 200).join('');
+    throw new CapabilityUserError(`拉取远端聊天记录失败：${reason}`);
+  }
+  const localIds = new Set(local.map((m) => m.id));
+  const fresh = fetched.filter((m) => !localIds.has(m.id));
+  if (fresh.length > 0) options.onFetched?.(fresh);
+  const merged = new Map<string, Message>();
+  for (const m of fetched) merged.set(m.id, m);
+  for (const m of local) merged.set(m.id, m);
+  return [...merged.values()]
+    .filter((m) => m.createdAt >= options.sinceMs)
+    .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .slice(-options.limit);
+}
 
 /**
  * `im.conversation.read`: recent messages of any watched conversation, picked
@@ -80,6 +116,8 @@ const conversationReadParameters = Type.Object(
 export function imConversationReadCapability(options: {
   conversations: () => ConversationEntry[];
   source: HistorySource;
+  remote?: RemoteHistorySource;
+  onFetched?: (messages: readonly Message[]) => void;
   ownerId: string;
   now: () => number;
   maxCharsPerMessage?: number;
@@ -94,16 +132,25 @@ export function imConversationReadCapability(options: {
   };
   return {
     name: 'im.conversation.read',
-    description: '按会话名称（可选限定渠道）读取任一监听会话最近的聊天记录（只读）。',
+    description: '按会话名称（可选限定渠道）读取任一监听会话最近 1–30 天的聊天记录（只读，本地没有时自动向飞书/Slack 补拉）。',
     parameters: conversationReadParameters,
     readOnly: true,
     taints: true,
     risk: () => 0,
     targets: (args) => [args.platform === undefined ? `conversation:${args.conversation}` : `conversation:${args.platform}:${args.conversation}`],
-    async execute(args) {
+    async execute(args, ctx) {
       const entry = resolve(args.conversation, args.platform);
       const since = options.now() - args.days * 86_400_000;
-      return toEntries(options.source(entry.id, since, args.limit), options.ownerId, maxChars, tz());
+      const messages = await readWithFallback({
+        conversationId: entry.id,
+        sinceMs: since,
+        limit: args.limit,
+        signal: ctx.signal,
+        source: options.source,
+        ...(options.remote === undefined ? {} : { remote: options.remote }),
+        ...(options.onFetched === undefined ? {} : { onFetched: options.onFetched }),
+      });
+      return toEntries(messages, options.ownerId, maxChars, tz());
     },
   };
 }
@@ -144,6 +191,8 @@ export function imHistoryCapability(options: {
 export function imGrantedReadCapability(options: {
   conversations: () => ConversationEntry[];
   source: HistorySource;
+  remote?: RemoteHistorySource;
+  onFetched?: (messages: readonly Message[]) => void;
   ownerId: string;
   now: () => number;
   maxCharsPerMessage?: number;
@@ -153,7 +202,7 @@ export function imGrantedReadCapability(options: {
   const tz = () => (typeof options.timeZone === 'function' ? options.timeZone() : options.timeZone);
   return {
     name: 'im.granted.read',
-    description: '读取主人已允许这件事读取的会话（见 <readable>）最近的聊天记录（只读）。',
+    description: '读取主人已允许这件事读取的会话（见 <readable>）最近 1–30 天的聊天记录（只读）。',
     parameters: conversationReadParameters,
     readOnly: true,
     taints: true,
@@ -164,7 +213,16 @@ export function imGrantedReadCapability(options: {
       const found = findConversation(options.conversations().filter((entry) => allowed.has(entry.id)), args.conversation, args.platform);
       if (!found.ok) throw new CapabilityUserError(`主人没有允许这件事读取「${args.conversation.trim()}」`);
       const since = options.now() - args.days * 86_400_000;
-      return toEntries(options.source(found.entry.id, since, args.limit), options.ownerId, maxChars, tz());
+      const messages = await readWithFallback({
+        conversationId: found.entry.id,
+        sinceMs: since,
+        limit: args.limit,
+        signal: ctx.signal,
+        source: options.source,
+        ...(options.remote === undefined ? {} : { remote: options.remote }),
+        ...(options.onFetched === undefined ? {} : { onFetched: options.onFetched }),
+      });
+      return toEntries(messages, options.ownerId, maxChars, tz());
     },
   };
 }

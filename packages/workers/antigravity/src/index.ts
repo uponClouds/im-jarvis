@@ -179,7 +179,7 @@ export class AntigravityWorker implements Worker {
   }
 
   async #clean(conversation: string, cwd: string): Promise<boolean> {
-    const result = await (this.#o.exec ?? nodeExec)(this.#o.binary, ['conversations', 'clean', conversation, '--yes'], { cwd, env: this.#env(), signal: AbortSignal.timeout(60_000), timeoutMs: 60_000 });
+    const result = await (this.#o.exec ?? nodeExec)(this.#o.binary, ['conversations', 'clean', '--yes', conversation], { cwd, env: this.#env(), signal: AbortSignal.timeout(60_000), timeoutMs: 60_000 });
     return !result.failed;
   }
 
@@ -327,7 +327,9 @@ export class AntigravityWorker implements Worker {
     const args = [
       '-p', prompt(task, background),
       '--output-format', 'json',
-      '--mode', task.mode === 'investigate' ? 'plan' : 'auto',
+      // In headless `-p` mode, `--mode plan` auto-denies every shell command (Bash) with an empty response;
+      // use `auto` and enforce read-only investigation discipline via the prompt.
+      '--mode', 'auto',
       // The kernel's delivery directory joins the workspace (DESIGN-FILES.md).
       ...(task.deliverDir === undefined ? [] : ['--add-dir', task.deliverDir]),
       // agy ends the turn itself a little before Jarvis gives up on it.
@@ -341,9 +343,19 @@ export class AntigravityWorker implements Worker {
     if (output === null) throw new Error(result.failed ? 'Antigravity 运行失败' : 'Antigravity 的输出无法解析');
     const conversation = typeof output.conversation_id === 'string' && idPattern.test(output.conversation_id) ? output.conversation_id : null;
     const report = typeof output.response === 'string' ? output.response.trim() : '';
+    const denied = Array.isArray(output.denied_actions)
+      ? output.denied_actions
+        .filter(isRecord)
+        .map((item) => (typeof item.display_name === 'string' && item.display_name.trim() !== ''
+          ? item.display_name.trim()
+          : typeof item.action === 'string' ? item.action.trim() : ''))
+        .filter((name) => name !== '')
+      : [];
     const failure = output.status === 'ERROR'
       ? `Antigravity 报错：${cut(typeof output.error === 'string' ? output.error : report, 300)}`
-      : report === '' ? 'Antigravity 没有给出结论' : null;
+      : report === ''
+        ? (denied.length > 0 ? `Antigravity 操作被权限策略拒绝（${[...new Set(denied)].join('、')}）` : 'Antigravity 没有给出结论')
+        : null;
 
     if (conversation !== null) {
       if (keep === null) {

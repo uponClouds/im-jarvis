@@ -316,11 +316,21 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
   }));
   // Weekly update offers (granted to the kernel's check only; the update itself is L2).
   if (config.updateCheck && updatableTools(config).length > 0) capabilities.push(...toolCapabilities(updatableTools(config), toolDeps()).map((capability) => eraseCapability(capability)));
+  const remoteHistory = async (input: { conversationId: string; sinceMs: number; signal: AbortSignal }) =>
+    await components.channel.history(input);
+  const cacheHistory = (messages: readonly { id: string }[]) => {
+    const receivedAt = now();
+    for (const message of messages) {
+      if (store.getMessage(message.id) === null) store.upsertMessage(message as Parameters<Store['upsertMessage']>[0], receivedAt, false);
+    }
+  };
   capabilities.push(
     eraseCapability(imConversationsCapability({ conversations: directory })),
     eraseCapability(imConversationReadCapability({
       conversations: directory,
       source: (conversationId, sinceMs, limit) => store.recentMessages(conversationId, sinceMs, limit),
+      remote: remoteHistory,
+      onFetched: cacheHistory,
       ownerId: config.owner.openId,
       now,
       timeZone,
@@ -335,6 +345,8 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
     eraseCapability(imGrantedReadCapability({
       conversations: directory,
       source: (conversationId, sinceMs, limit) => store.recentMessages(conversationId, sinceMs, limit),
+      remote: remoteHistory,
+      onFetched: cacheHistory,
       ownerId: config.owner.openId,
       now,
       timeZone,
