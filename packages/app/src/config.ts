@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { parse } from 'yaml';
 import { isValidForgeId, isValidRepoName, isValidRepoPattern, matchRepo, WatchedConversations } from '@im-jarvis/kernel';
 import type { AllP2pRule, ForgeKind, Mode, WatchedConversation } from '@im-jarvis/kernel';
+import type { ExternalMcpServerConfig, ExternalMcpToolPolicy } from '@im-jarvis/hub';
 
 /** One configured code hosting instance (`forges:` or migrated from legacy `github:`). */
 export interface ForgeConfig {
@@ -118,6 +119,8 @@ export interface JarvisConfig {
   localRepos: Record<string, string>;
   /** Optional directory containing declarative `workflows/*.yaml`; null defaults to `<configDir>/workflows`. */
   workflowsDir: string | null;
+  /** External allowlisted MCP servers mounted into Capability Hub (default empty). */
+  mcpServers: ExternalMcpServerConfig[];
 }
 
 export class ConfigError extends Error {
@@ -516,6 +519,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
     forges: [],
     localRepos,
     workflowsDir: typeof workflowsDirRaw === 'string' && workflowsDirRaw.startsWith('/') ? workflowsDirRaw : null,
+    mcpServers: [],
   };
   const knownGithub = { has: (repo: string) => matchRepo(config.github.repos, repo) !== null };
   if (config.github.watchMs > 0 && config.github.watchMs < 2 * minute) r.errors.push('github.watch_minutes 至少为 2（0 表示不监视）');
@@ -615,6 +619,113 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       allowMergeRepos: config.github.allowMergeRepos,
       watchMs: config.github.watchMs,
     });
+  }
+
+  // Parse external allowlisted MCP servers mounted into Capability Hub (default empty, Rule 10).
+  const mcpRaw = raw.mcp_servers;
+  if (mcpRaw !== undefined) {
+    if (!Array.isArray(mcpRaw)) {
+      r.errors.push('mcp_servers 必须是列表');
+    } else {
+      const seenMcpIds = new Set<string>();
+      const envNameRule = /^[A-Z_][A-Z0-9_]{0,63}$/u;
+      const toolNameRule = /^[A-Za-z0-9_.-]{1,64}$/u;
+      mcpRaw.forEach((item: unknown, index: number) => {
+        const path = `mcp_servers[${index}]`;
+        if (!isRecord(item)) {
+          r.errors.push(`${path} 必须是对象`);
+          return;
+        }
+        const id = r.string(item, 'id', `${path}.id`);
+        if (id !== '' && !isValidForgeId(id)) r.errors.push(`${path}.id 只能包含小写字母、数字、-、_（1–32 字）`);
+        if (seenMcpIds.has(id)) r.errors.push(`${path}.id 重复：${id}`);
+        seenMcpIds.add(id);
+
+        const transportType = item.transport ?? (item.url !== undefined ? 'http' : 'stdio');
+        let transport: ExternalMcpServerConfig['transport'] | null = null;
+        if (transportType === 'stdio') {
+          const command = r.string(item, 'command', `${path}.command`);
+          const argsRaw = item.args ?? [];
+          if (!Array.isArray(argsRaw) || !argsRaw.every((a) => typeof a === 'string')) {
+            r.errors.push(`${path}.args 必须是字符串列表`);
+          }
+          const envKeys = stringList(item.env_keys, `${path}.env_keys`, envNameRule, '环境变量名');
+          transport = {
+            transport: 'stdio',
+            command,
+            args: Array.isArray(argsRaw) ? argsRaw.filter((a): a is string => typeof a === 'string') : [],
+            envKeys,
+          };
+        } else if (transportType === 'http') {
+          const url = r.string(item, 'url', `${path}.url`);
+          try {
+            const parsed = new URL(url);
+            if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username !== '' || parsed.password !== '') {
+              r.errors.push(`${path}.url 必须是 http(s) 地址且不含账号密码`);
+            }
+          } catch {
+            r.errors.push(`${path}.url 必须是有效的 http(s) 地址`);
+          }
+          const headersEnv: Record<string, string> = {};
+          if (item.headers_env !== undefined) {
+            if (!isRecord(item.headers_env)) {
+              r.errors.push(`${path}.headers_env 必须是「Header 名: 环境变量名」的映射`);
+            } else {
+              for (const [header, envVar] of Object.entries(item.headers_env)) {
+                if (!/^[A-Za-z0-9-]{1,64}$/u.test(header) || typeof envVar !== 'string' || !envNameRule.test(envVar)) {
+                  r.errors.push(`${path}.headers_env.${header} 必须是合法环境变量名`);
+                } else {
+                  headersEnv[header] = envVar;
+                }
+              }
+            }
+          }
+          transport = { transport: 'http', url, headersEnv };
+        } else {
+          r.errors.push(`${path}.transport 只能是 stdio 或 http`);
+        }
+
+        const tools: Record<string, ExternalMcpToolPolicy> = {};
+        if (!isRecord(item.tools) || Object.keys(item.tools).length === 0) {
+          r.errors.push(`${path}.tools 必须显式列出至少一个允许暴露的工具及风险等级（未声明不暴露）`);
+        } else {
+          for (const [toolName, policyRaw] of Object.entries(item.tools)) {
+            if (!toolNameRule.test(toolName)) {
+              r.errors.push(`${path}.tools.${toolName} 不是合法工具名`);
+              continue;
+            }
+            if (!isRecord(policyRaw)) {
+              r.errors.push(`${path}.tools.${toolName} 必须是对象（需声明 risk: 0 | 1 | 2）`);
+              continue;
+            }
+            const risk = policyRaw.risk;
+            if (risk !== 0 && risk !== 1 && risk !== 2) {
+              r.errors.push(`${path}.tools.${toolName}.risk 必须显式声明为 0、1 或 2（不允许 L3 或省略）`);
+              continue;
+            }
+            const scopeRaw = policyRaw.scope ?? 'owner';
+            if (scopeRaw !== 'owner' && scopeRaw !== 'all') {
+              r.errors.push(`${path}.tools.${toolName}.scope 只能是 owner 或 all`);
+              continue;
+            }
+            const taints = policyRaw.taints === undefined ? undefined : Boolean(policyRaw.taints);
+            const description = typeof policyRaw.description === 'string' && policyRaw.description.trim() !== ''
+              ? policyRaw.description.trim()
+              : undefined;
+            tools[toolName] = {
+              risk,
+              scope: scopeRaw,
+              ...(taints === undefined ? {} : { taints }),
+              ...(description === undefined ? {} : { description }),
+            };
+          }
+        }
+        const timeoutMs = r.number(item, 'timeout_seconds', `${path}.timeout_seconds`, 30, 1, 120) * 1_000;
+        if (transport !== null && id !== '') {
+          config.mcpServers.push({ id, transport, tools, timeoutMs });
+        }
+      });
+    }
   }
   if (r.errors.length > 0) throw new ConfigError(`配置有误：\n- ${r.errors.join('\n- ')}`);
   return config;

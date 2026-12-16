@@ -203,6 +203,8 @@ export interface Capability<S extends TSchema = TSchema> {
   parameters: S;
   /** Safe to invoke concurrently with other read-only capabilities in a single brain turn. */
   readOnly?: boolean;
+  /** True when reading from this capability brings untrusted external data into the turn (taint tracking). */
+  taints?: boolean;
   /** Allowed to return a `$image` payload that bypasses the hub's text truncation limit. */
   returnsImage?: boolean;
   /** Deterministic risk of this concrete call. */

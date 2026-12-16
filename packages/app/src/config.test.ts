@@ -423,4 +423,41 @@ local_repos:
     expect(config.localRepos).toEqual({ 'group/sub/internal-app': '/srv/internal-app' });
     expect(config.codex.ownerTrusted.localRepos).toEqual({ 'group/sub/internal-app': '/srv/internal-app' });
   });
+
+  it('parses allowlisted mcp_servers (stdio & http) with mandatory explicit risk levels and safe owner default scope', () => {
+    expect(parseConfig(minimal).mcpServers).toEqual([]);
+    const parsed = parseConfig(`${minimal}
+mcp_servers:
+  - id: lark-office
+    transport: stdio
+    command: /usr/local/bin/lark-office-mcp
+    args: [--readonly]
+    env_keys: [LARK_OFFICE_TOKEN]
+    tools:
+      approval_get: { risk: 0 }
+      approval_approve: { risk: 2, scope: owner }
+  - id: docs-http
+    transport: http
+    url: https://mcp.example.internal/v1
+    headers_env: { Authorization: DOCS_MCP_AUTH }
+    timeout_seconds: 15
+    tools:
+      doc_read: { risk: 0, scope: all, taints: true }
+`);
+    expect(parsed.mcpServers).toHaveLength(2);
+    expect(parsed.mcpServers[0]).toMatchObject({
+      id: 'lark-office',
+      timeoutMs: 30_000,
+      tools: {
+        approval_get: { risk: 0, scope: 'owner' },
+        approval_approve: { risk: 2, scope: 'owner' },
+      },
+    });
+    expect(parsed.mcpServers[1]).toMatchObject({ id: 'docs-http', timeoutMs: 15_000 });
+
+    // Missing tools allowlist or missing/L3 risk must be refused.
+    expect(() => parseConfig(`${minimal}\nmcp_servers:\n  - { id: s1, command: /bin/true, tools: {} }\n`)).toThrow(/tools/u);
+    expect(() => parseConfig(`${minimal}\nmcp_servers:\n  - { id: s1, command: /bin/true, tools: { a: { risk: 3 } } }\n`)).toThrow(/risk/u);
+    expect(() => parseConfig(`${minimal}\nmcp_servers:\n  - { id: s1, transport: http, url: 'https://user:pass@example.com/mcp', tools: { a: { risk: 0 } } }\n`)).toThrow(/账号密码/u);
+  });
 });

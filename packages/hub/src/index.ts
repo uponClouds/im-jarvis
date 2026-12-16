@@ -11,6 +11,16 @@ import type {
 import { Check } from 'typebox/value';
 
 export { HubMcpServer } from './mcp.ts';
+export { createMcpTransport, externalMcpCapabilities, HttpMcpClient, StdioMcpClient } from './externalMcp.ts';
+export type {
+  ExternalMcpServerConfig,
+  ExternalMcpToolPolicy,
+  ExternalMcpTransportConfig,
+  LoadedExternalMcp,
+  McpToolCallResult,
+  McpToolDefinition,
+  McpToolTransport,
+} from './externalMcp.ts';
 
 /** Absolute path of the in-sandbox MCP bridge script, for staging. */
 export const mcpBridgePath = new URL('./mcp-bridge.ts', import.meta.url).pathname;
