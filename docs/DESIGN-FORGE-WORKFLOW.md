@@ -445,3 +445,6 @@ CREATE TABLE workflow_runs (
 2. **同事触发工作流的起点策略**：第 1 阶段是只读 `investigate` 且 YAML 配了 `approval: auto` 时直接开始排查并推送进度卡，进入写阶段前再发审批卡；第 1 阶段本身就是写操作或 `full` 环境时，启动前先发确认卡。
 3. **引用「工作流阶段审批卡」回复补充意见**：对 `delegate` 阶段（`fix` / `release` / `act` 等），主人引用阶段审批卡回复补充意见时，经 R2 身份核验与凭据过滤后直接附进该阶段指令并立即开始执行（L2 的 `forge_action` 如 `merge` 仍须点卡按钮确认，不因引用文本绕过）。
 4. **实施节奏与分支**：在独立分支 `feat/forge-workflow` 上分批推进：**Phase 1（`CodeForge` 抽象 + GitHub `checks`/`merge` + `local_repos` 解耦）→ Phase 3（Workflow v1）**，每批过 `pnpm check`。
+5. **降噪原则（方案 1：前期全自动 + 唯一边界打包确认卡）**：
+   - 安全准备阶段（沙箱排查 → 沙箱修复 → 开 Draft PR/MR → 等 CI + 失败自动回修）默认 `approval: auto`、**0 张确认卡**，进度复用同一张实时进度卡原地更新，不刷屏。
+   - 到达真正不可逆的发布边界（如 `merge` + 后续 `release` Skill + `verify_health`）时，打包成**唯一 1 张待放行确认卡**，卡片列出全部后续动作与精确 `head_sha` 并共同绑定进审批哈希（完全守住 R4）；主人点 **[一键合并并继续后续]** 即可一路跑完，也可点 **[只合并，不继续]** 或直接引用该卡回复修改意见（不合并，自动打回 `fix` 重修并重跑 CI，绿了再推新卡）。

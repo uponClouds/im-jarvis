@@ -18,7 +18,7 @@ stages:
     name: 修复代码并自测
     kind: delegate
     mode: fix
-    approval: ask
+    approval: auto
     prompt: 实施修复并补充单元测试。
 
   - id: create_draft

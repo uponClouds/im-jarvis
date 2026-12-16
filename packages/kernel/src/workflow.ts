@@ -77,6 +77,10 @@ export interface WorkflowRunContext {
   lastReport?: string | null;
   lastCiFailure?: string | null;
   completedStages?: string[];
+  /** Single live progress card reused across silent prep stages to avoid chat spam. */
+  progressCardMessageId?: string | null;
+  /** Stage IDs pre-approved together via a bundled gate card (`approve_all`), cleared on loop-back or SHA change. */
+  approvedStages?: string[];
 }
 
 export type WorkflowValidationResult =
@@ -380,7 +384,56 @@ export function buildStageBrief(input: {
   ].join('\n');
 }
 
-/** Deterministic approval hash binding a workflow stage decision to its exact target & SHA (R4). */
+/** Stages that produce or modify code/PRs cannot be bundled with downstream L2 ship actions (code & SHA are not known yet). */
+function isPrepMutationStage(stage: WorkflowStageSpec): boolean {
+  return (stage.kind === 'delegate' && (stage.mode === 'investigate' || stage.mode === 'fix'))
+    || (stage.kind === 'forge_action' && stage.action === 'create_draft')
+    || (stage.kind === 'wait' && stage.wait === 'checks_done');
+}
+
+/**
+ * Collects the current ship-boundary gated stage plus trailing ship stages
+ * (e.g. `mark_ready → merge → release → verify_health`, stopping before any
+ * `approval: 'stop'` or code-mutating stage) when at least one downstream stage
+ * would otherwise ask for a second card. Lets the owner approve the entire ship
+ * sequence in ONE bundled Gate Card while keeping R4 hash & SHA binding intact.
+ */
+export function collectBundledStages(stages: readonly WorkflowStageSpec[], startIndex: number): WorkflowStageSpec[] {
+  const current = stages[startIndex];
+  if (current === undefined || current.approval === 'stop' || isPrepMutationStage(current)) {
+    return current === undefined ? [] : [current];
+  }
+  const tail: WorkflowStageSpec[] = [current];
+  let hasExtraGate = false;
+  for (let i = startIndex + 1; i < stages.length; i += 1) {
+    const next = stages[i]!;
+    if (next.approval === 'stop' || isPrepMutationStage(next)) break;
+    if (next.approval === 'ask' || isAlwaysL2Stage(next) || (next.kind === 'delegate' && next.environment === 'full')) {
+      hasExtraGate = true;
+    }
+    tail.push(next);
+  }
+  return hasExtraGate ? tail : [current];
+}
+
+function describeStageLine(stage: WorkflowStageSpec, context: WorkflowRunContext): string {
+  if (stage.kind === 'forge_action') {
+    if (stage.action === 'merge') {
+      return `合并 #${context.changeNumber ?? '?'}（${stage.method ?? 'squash'}，SHA ${context.headSha ? context.headSha.slice(0, 12) : '未知'}）`;
+    }
+    if (stage.action === 'mark_ready') return `将 Draft #${context.changeNumber ?? '?'} 转为 Ready`;
+    return '提交代码并创建 Draft PR / MR';
+  }
+  if (stage.kind === 'delegate') {
+    const env = stage.environment === 'full' ? '完整环境' : '沙箱';
+    const modeLabel = stage.mode === 'fix' ? '修复代码' : stage.mode === 'act' ? '执行操作' : '排查只读';
+    const skillPart = stage.skill ? ` · Skill: ${stage.skill}` : '';
+    return `${stage.name}（${stage.worker ?? '默认助手'} / ${modeLabel} / ${env}${skillPart}）`;
+  }
+  return `${stage.name}（等待 ${stage.wait === 'http_ok' ? (stage.url || '健康检查') : stage.wait}）`;
+}
+
+/** Deterministic approval hash binding a workflow stage (and any bundled downstream stages) to exact targets & SHA (R4). */
 export function workflowStageHash(input: {
   runId: string;
   stageId: string;
@@ -392,7 +445,22 @@ export function workflowStageHash(input: {
   method?: string | undefined;
   skill?: string | undefined;
   prompt?: string | undefined;
+  bundledStages?: readonly WorkflowStageSpec[] | undefined;
 }): string {
+  const bundle = input.bundledStages && input.bundledStages.length > 1
+    ? input.bundledStages.map((s) => ({
+      id: s.id,
+      kind: s.kind,
+      action: s.action ?? null,
+      method: s.method ?? null,
+      mode: s.mode ?? null,
+      environment: s.environment ?? null,
+      skill: s.skill ?? null,
+      prompt: s.prompt ?? null,
+      wait: s.wait ?? null,
+      url: s.url ?? null,
+    }))
+    : undefined;
   return hashOf({
     kind: 'workflow_stage',
     runId: input.runId,
@@ -405,20 +473,24 @@ export function workflowStageHash(input: {
     method: input.method ?? null,
     skill: input.skill ?? null,
     prompt: input.prompt ?? null,
+    ...(bundle === undefined ? {} : { bundle }),
   });
 }
 
-/** Owner card requesting confirmation before entering a workflow stage. */
+/** Owner card requesting confirmation at a workflow gate (supports bundled 1-tap ship approval). */
 export function buildWorkflowStageCard(input: {
   workflowName: string;
   stageIndex: number;
   totalStages: number;
   stage: WorkflowStageSpec;
+  bundledStages?: readonly WorkflowStageSpec[];
+  canReworkOnQuote?: boolean;
   repo: string;
   context: WorkflowRunContext;
   nonce: string;
 }): OwnerCard {
   const { stage, repo, context } = input;
+  const bundle = input.bundledStages && input.bundledStages.length > 1 ? input.bundledStages : null;
   const sections: { label?: string; text: string }[] = [
     { label: '目标仓库', text: repo },
   ];
@@ -428,29 +500,47 @@ export function buildWorkflowStageCard(input: {
       text: `${context.changeUrl}${context.headSha ? `（HEAD: ${context.headSha.slice(0, 12)}）` : ''}`,
     });
   }
-  if (stage.kind === 'delegate') {
-    const env = stage.environment === 'full' ? '完整环境' : '沙箱';
-    const modeLabel = stage.mode === 'fix' ? '修复代码' : stage.mode === 'act' ? '执行操作' : '排查只读';
-    const skillPart = stage.skill ? ` · Skill: ${stage.skill}` : '';
-    sections.push({ label: '即将执行', text: `${stage.worker ?? '默认助手'}（${modeLabel} / ${env}${skillPart}）` });
+  if (bundle !== null) {
+    sections.push({
+      label: '批准后将连续执行',
+      text: bundle.map((step, i) => `${i + 1}. ${describeStageLine(step, context)}`).join('\n'),
+    });
+  } else if (stage.kind === 'delegate') {
+    sections.push({ label: '即将执行', text: describeStageLine(stage, context) });
     if (stage.prompt) sections.push({ label: '阶段说明', text: clipText(stage.prompt, 400) });
   } else if (stage.kind === 'forge_action') {
-    const actionText = stage.action === 'merge'
-      ? `合并 #${context.changeNumber ?? '?'}（方式：${stage.method ?? 'squash'}，绑定 SHA：${context.headSha ? context.headSha.slice(0, 12) : '未知'}）`
-      : stage.action === 'mark_ready'
-        ? `将 Draft #${context.changeNumber ?? '?'} 转为 Ready for review`
-        : '提交代码修改并创建 Draft PR / MR';
-    sections.push({ label: '即将执行（L2 审批）', text: actionText });
+    sections.push({ label: '即将执行（L2 审批）', text: describeStageLine(stage, context) });
   } else {
-    sections.push({ label: '等待条件', text: stage.wait === 'http_ok' ? `等待 ${stage.url ?? '(空)'} 返回 2xx` : `等待 ${stage.wait}` });
+    sections.push({ label: '等待条件', text: describeStageLine(stage, context) });
   }
 
   if (context.lastCiFailure) sections.push({ label: '上次 CI 失败', text: clipText(context.lastCiFailure, 400) });
-  else if (context.lastReport) sections.push({ label: '上一步结论', text: clipText(context.lastReport, 400) });
+  else if (context.lastReport) sections.push({ label: '阶段结论', text: clipText(context.lastReport, 400) });
   else if (context.summary) sections.push({ label: '任务摘要', text: clipText(context.summary, 300) });
 
   if (stage.kind === 'delegate') {
     sections.push({ text: '💡 也可直接引用本卡片回复补充要求，将附入本步指令并直接开跑。' });
+  } else if (stage.kind === 'forge_action' && stage.action === 'merge' && input.canReworkOnQuote === true) {
+    sections.push({ text: '💡 如需调整代码，直接引用本卡片回复修改意见即可（不会合并，将自动打回修复并重跑 CI 后再发新卡）。' });
+  }
+
+  if (bundle !== null) {
+    const primaryLabel = stage.kind === 'forge_action' && stage.action === 'merge'
+      ? '一键合并并继续后续'
+      : `一键执行剩余 ${bundle.length} 步`;
+    const singleLabel = stage.kind === 'forge_action' && stage.action === 'merge'
+      ? '只合并，不继续'
+      : '只执行这一步';
+    return {
+      title: `工作流「${input.workflowName}」· 待放行（第 ${input.stageIndex + 1}/${input.totalStages} 步起）`,
+      tone: 'warning',
+      sections,
+      buttons: [
+        { label: primaryLabel, style: 'primary', value: { verb: 'approve_all', nonce: input.nonce } },
+        { label: singleLabel, style: 'default', value: { verb: 'approve', nonce: input.nonce } },
+        { label: '结束流程', style: 'danger', value: { verb: 'cancel', nonce: input.nonce } },
+      ],
+    };
   }
 
   const yesLabel = stage.kind === 'forge_action' && stage.action === 'merge' ? '确认合并' : '继续执行';

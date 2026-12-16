@@ -108,6 +108,8 @@ export interface WorkflowApprovalPayload {
   changeNumber?: number | null;
   headSha?: string | null;
   method?: MergeMethod;
+  /** All stage IDs bundled into this single Gate Card (`approve_all` approves all of them). */
+  bundledStageIds?: string[];
   summary: string;
 }
 

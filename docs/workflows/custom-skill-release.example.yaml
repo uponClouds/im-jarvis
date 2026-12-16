@@ -19,7 +19,7 @@ stages:
     name: 编写修复与回归测试
     kind: delegate
     mode: fix
-    approval: ask
+    approval: auto
     prompt: 编写修复代码与回归测试，在本地跑通 lint、typecheck 和测试。
 
   - id: release

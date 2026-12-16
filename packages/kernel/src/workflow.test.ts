@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildStageBrief,
   buildWorkflowStageCard,
+  collectBundledStages,
   resolveWorkflowForRepo,
   validateWorkflowSpec,
   workflowStageHash,
@@ -147,5 +148,34 @@ describe('buildStageBrief & stage approval card', () => {
     });
     expect(mergeCard.sections.some((s) => s.text.includes('abcdef123456'))).toBe(true);
     expect(mergeCard.sections.some((s) => s.text.includes('引用本卡片'))).toBe(false);
+
+    // Bundled ship gate card: merges `merge + release + verify` into ONE confirmation card, never bundles across prep mutations.
+    const parsed = validateWorkflowSpec(sampleRaw);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const stages = parsed.spec.stages;
+    expect(collectBundledStages(stages, 1).map((s) => s.id)).toEqual(['fix']); // prep mutation never bundles with merge
+    const shipBundle = collectBundledStages(stages, 4);
+    expect(shipBundle.map((s) => s.id)).toEqual(['merge', 'release', 'verify']);
+
+    const bh1 = workflowStageHash({ runId: 'r1', stageId: 'merge', attempt: 1, repo: 'my-org/app', action: 'merge', headSha: 'aaa1111', method: 'squash', bundledStages: shipBundle });
+    const alteredBundle = shipBundle.map((s) => (s.id === 'release' ? { ...s, skill: 'other-skill' } : s));
+    const bh2 = workflowStageHash({ runId: 'r1', stageId: 'merge', attempt: 1, repo: 'my-org/app', action: 'merge', headSha: 'aaa1111', method: 'squash', bundledStages: alteredBundle });
+    expect(bh1).not.toBe(bh2);
+
+    const bundledCard = buildWorkflowStageCard({
+      workflowName: '线上 Bug 修复与发布',
+      stageIndex: 4,
+      totalStages: 7,
+      stage: stages[4]!,
+      bundledStages: shipBundle,
+      canReworkOnQuote: true,
+      repo: 'my-org/app',
+      context: { summary: '登录 500', changeNumber: 42, changeUrl: 'https://github.com/my-org/app/pull/42', headSha: 'abcdef1234567890' },
+      nonce: 'n3',
+    });
+    expect(bundledCard.buttons.map((b) => b.value.verb)).toEqual(['approve_all', 'approve', 'cancel']);
+    expect(bundledCard.sections.some((s) => s.label === '批准后将连续执行' && s.text.includes('team-release'))).toBe(true);
+    expect(bundledCard.sections.some((s) => s.text.includes('自动打回修复'))).toBe(true);
   });
 });

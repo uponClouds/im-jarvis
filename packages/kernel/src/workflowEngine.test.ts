@@ -106,10 +106,10 @@ describe('Workflow v1 in Engine', () => {
   const fullSpec = makeSpec({
     id: 'bugfix-release',
     name: '线上 Bug 修复与发布',
-    description: '排查 → 修复 → Draft → CI（失败回修）→ 审批合并 → Skill 发版',
+    description: '前期全自动（排查 → 修复 → Draft → CI 失败自动回修）→ 唯一边界打包确认卡（合并 + Skill 发版）',
     stages: [
       { id: 'investigate', name: '排查根因', kind: 'delegate', mode: 'investigate', approval: 'auto', prompt: '定位根因' },
-      { id: 'fix', name: '编写修复', kind: 'delegate', mode: 'fix', approval: 'ask', prompt: '最小化修复' },
+      { id: 'fix', name: '编写修复', kind: 'delegate', mode: 'fix', approval: 'auto', prompt: '最小化修复' },
       { id: 'create_draft', name: '开 Draft PR', kind: 'forge_action', action: 'create_draft', approval: 'auto' },
       { id: 'wait_ci', name: '等待 CI', kind: 'wait', wait: 'checks_done', timeout_hours: 2, approval: 'auto', on_failure: { goto: 'fix', max_retries: 2 } },
       { id: 'merge', name: '合并 PR', kind: 'forge_action', action: 'merge', method: 'squash', approval: 'ask' },
@@ -118,7 +118,7 @@ describe('Workflow v1 in Engine', () => {
     ],
   });
 
-  it('runs full bugfix workflow: auto investigate, quote-reply fix, draft PR, CI failure loop-back, L2 merge, full-env skill release, skip empty wait', async () => {
+  it('runs zero-card autonomous prep (including CI fail auto-retry), rework via quote on merge card, and 1-tap bundled ship (merge + full-env skill)', async () => {
     let clock = 10_000;
     let ids = 0;
     const store = Store.open(':memory:');
@@ -205,103 +205,92 @@ describe('Workflow v1 in Engine', () => {
       },
     });
 
-    // 1. Colleague reports bug -> stage 1 (read-only investigate, auto) starts immediately, then stops at stage 2 (fix, ask).
+    // 1. Colleague reports bug -> investigate + fix + create_draft + wait_ci ALL run autonomously with ZERO approval cards!
     await engine.handle({ type: 'message', message: makeMessage({ id: 'm1', conversationId: dm, senderId: 'ou_colleague', text: '线上登录 500 了，麻烦排查修复一下' }) });
     await engine.idle();
 
-    expect(workerCalls).toHaveLength(1);
-    expect(workerCalls[0]?.mode).toBe('investigate');
-    const fixCard = channel.cards.find((c) => c.card.title.includes('编写修复'));
-    expect(fixCard).toBeDefined();
-
-    // 2. Owner quote-replies the fix approval card -> directly starts fix with extra instruction!
-    await engine.handle({
-      type: 'owner_message',
-      message: makeMessage({ id: 'om_q1', conversationId: ownerChat, senderId: owner, parentId: fixCard!.messageId, text: '顺便加个 10s 超时检查' }),
-    });
-    await engine.idle();
-
-    expect(workerCalls).toHaveLength(2);
-    expect(workerCalls[1]?.mode).toBe('fix');
-    expect(workerCalls[1]?.brief).toContain('顺便加个 10s 超时检查');
-    // Stage 3 (create_draft, auto on autoDraftRepos) ran automatically, Stage 4 (wait_ci) is now open!
+    expect(workerCalls.map((w) => w.mode)).toEqual(['investigate', 'fix']);
+    expect(channel.cards.filter((c) => c.card.title.startsWith('工作流「'))).toHaveLength(0);
+    // Single live progress card reused across investigate + fix (not 2 separate cards!).
+    expect(channel.cards.filter((c) => c.card.title.startsWith('工作流执行中'))).toHaveLength(1);
     expect(store.openWaits()).toHaveLength(1);
 
-    // 3. First CI poll fails -> fetches checks detail and loops back to `fix` stage with CI failure summary!
+    // 2. First CI fails -> automatically fetches failure details, retries fix + creates PR #43 + waits CI again with ZERO approval cards!
     clock += 2_000;
     await engine.tick();
     await engine.idle();
-    const fixRetryCards = channel.cards.filter((c) => c.card.title.startsWith('工作流「') && c.card.title.includes('编写修复'));
-    expect(fixRetryCards).toHaveLength(2);
-    const retryCard = fixRetryCards[1]!;
-    expect(retryCard.card.sections.some((s) => s.text.includes('unit-tests'))).toBe(true);
-
-    // Approve retry fix via button -> creates PR #43 -> waits CI again.
-    await engine.handle({
-      type: 'card_action',
-      action: { eventId: 'ev-retry', operatorId: owner, cardMessageId: retryCard.messageId, value: retryCard.card.buttons[0]!.value, formValue: {} },
-    });
-    await engine.idle();
     expect(workerCalls).toHaveLength(3);
     expect(workerCalls[2]?.brief).toContain('Timeout in auth.test.ts');
+    expect(channel.cards.filter((c) => c.card.title.startsWith('工作流「'))).toHaveLength(0);
 
-    // 4. Second CI poll succeeds -> advances to L2 merge stage approval card!
+    // 3. Second CI passes -> sends the ONE bundled Ship Gate Card (`merge + release + verify`)!
     checksRef.state = { ...checksRef.state, checks: 'success', headSha: 'sha0000000043' };
     clock += 2_000;
     await engine.tick();
     await engine.idle();
 
-    const mergeCard = channel.cards.find((c) => c.card.title.includes('合并 PR'));
-    expect(mergeCard).toBeDefined();
+    const gateCards1 = channel.cards.filter((c) => c.card.title.includes('待放行'));
+    expect(gateCards1).toHaveLength(1);
+    const gateCard1 = gateCards1[0]!;
+    expect(gateCard1.card.buttons.map((b) => b.value.verb)).toEqual(['approve_all', 'approve', 'cancel']);
+    expect(gateCard1.card.sections.some((s) => s.label === '批准后将连续执行' && s.text.includes('web-ship'))).toBe(true);
 
-    // Quote-replying L2 merge card MUST NOT bypass button confirmation (R4)!
+    // 4. Owner quote-replies the merge Gate Card with review feedback -> NEVER merges (R4!),
+    // instead automatically re-fixes with the note, opens PR #44, waits CI, and pushes a FRESH Gate Card bound to the NEW headSha!
     await engine.handle({
       type: 'owner_message',
-      message: makeMessage({ id: 'om_q_merge', conversationId: ownerChat, senderId: owner, parentId: mergeCard!.messageId, text: '合了吧' }),
+      message: makeMessage({ id: 'om_q_rework', conversationId: ownerChat, senderId: owner, parentId: gateCard1.messageId, text: '顺便加个 10s 超时检查' }),
     });
     await engine.idle();
     expect(mergedCalls).toHaveLength(0);
-
-    // Clicking button executes merge with exact bound headSha!
-    await engine.handle({
-      type: 'card_action',
-      action: { eventId: 'ev-merge', operatorId: owner, cardMessageId: mergeCard!.messageId, value: mergeCard!.card.buttons[0]!.value, formValue: {} },
-    });
-    await engine.idle();
-    expect(mergedCalls).toEqual([{ repo: 'my-org/web-app', number: 43, headSha: 'sha0000000043', method: 'squash' }]);
-
-    // 5. Stage 6 (release, full env + local Skill `web-ship`, ask) -> approve via button -> runs full env worker, skips empty verify stage, completes workflow & replies to colleague!
-    const releaseCard = channel.cards.find((c) => c.card.title.includes('执行发版'));
-    expect(releaseCard).toBeDefined();
-    await engine.handle({
-      type: 'card_action',
-      action: { eventId: 'ev-rel', operatorId: owner, cardMessageId: releaseCard!.messageId, value: releaseCard!.card.buttons[0]!.value, formValue: {} },
-    });
-    await engine.idle();
-
     expect(workerCalls).toHaveLength(4);
-    expect(workerCalls[3]?.environment).toBe('full');
-    expect(workerCalls[3]?.brief).toContain('本地 Skill `web-ship`');
+    expect(workerCalls[3]?.mode).toBe('fix');
+    expect(workerCalls[3]?.brief).toContain('顺便加个 10s 超时检查');
+
+    // CI passes on PR #44 -> fresh Gate Card arrives bound to sha0000000044.
+    checksRef.state = { ...checksRef.state, checks: 'success', headSha: 'sha0000000044' };
+    clock += 2_000;
+    await engine.tick();
+    await engine.idle();
+
+    const gateCards2 = channel.cards.filter((c) => c.card.title.includes('待放行'));
+    expect(gateCards2).toHaveLength(2);
+    const gateCard2 = gateCards2[1]!;
+
+    // 5. Owner clicks `[一键合并并继续后续]` (`approve_all`) ONCE -> merges PR #44 @ sha0000000044,
+    // immediately runs full-env `release` Skill `web-ship` with ZERO second card, skips empty verify, completes & replies!
+    await engine.handle({
+      type: 'card_action',
+      action: { eventId: 'ev-ship-all', operatorId: owner, cardMessageId: gateCard2.messageId, value: gateCard2.card.buttons[0]!.value, formValue: {} },
+    });
+    await engine.idle();
+
+    expect(mergedCalls).toEqual([{ repo: 'my-org/web-app', number: 44, headSha: 'sha0000000044', method: 'squash' }]);
+    expect(workerCalls).toHaveLength(5);
+    expect(workerCalls[4]?.environment).toBe('full');
+    expect(workerCalls[4]?.brief).toContain('本地 Skill `web-ship`');
+    // Still ONLY the 2 gate cards (the first superseded by rework + the final one); ZERO extra card before release!
+    expect(channel.cards.filter((c) => c.card.title.startsWith('工作流「'))).toHaveLength(2);
     expect(channel.cards.some((c) => c.card.title.startsWith('已代你执行'))).toBe(true);
     expect(store.openWorkflowRuns()).toHaveLength(0);
     expect(channel.replies.some((m) => m.text.includes('已修复并发布 v1.2.3'))).toBe(true);
   });
 
-  it('forces card confirmation before stage 1 when colleague triggers a non-readonly stage 1, and blocks credential-like quote replies', async () => {
+  it('forces card confirmation before stage 1 when colleague triggers a full-env/act stage 1, and blocks credential-like quote replies', async () => {
     let ids = 0;
     const store = Store.open(':memory:');
     store.setSetting('lark.owner_chat', ownerChat);
     const channel = new FakeChannel();
-    const writeFirstSpec = makeSpec({
-      id: 'quick-fix',
-      name: '直接修复',
-      description: '直接写代码',
-      stages: [{ id: 'fix', name: '写代码', kind: 'delegate', mode: 'fix', approval: 'auto', prompt: '修复' }],
+    const actFirstSpec = makeSpec({
+      id: 'direct-release',
+      name: '直接发布',
+      description: '直接在完整环境执行发布',
+      stages: [{ id: 'release', name: '直接发版', kind: 'delegate', mode: 'act', environment: 'full', skill: 'team-release', approval: 'auto', prompt: '发版' }],
     });
     const runSpy = vi.fn(async () => ({ report: 'ok' }));
     const brain: Brain = {
       async run() {
-        return { kind: 'start_workflow', workflow: 'quick-fix', repo: 'group/sub/internal-app', summary: '修个问题' };
+        return { kind: 'start_workflow', workflow: 'direct-release', repo: 'group/sub/internal-app', summary: '发布服务' };
       },
     };
     const engine = new Engine({
@@ -329,18 +318,19 @@ describe('Workflow v1 in Engine', () => {
         concurrency: 2,
         loopBreaker: { maxReplies: 4, windowMs: 600_000, pauseMs: 1_800_000 },
         repos: ['group/sub/internal-app'],
+        fullEnvironment: true,
         maxDelegations: 2,
         workerTimeoutMs: 60_000,
-        workflows: [writeFirstSpec],
+        workflows: [actFirstSpec],
       },
     });
 
     // Works with ZERO forge plugin configured (standalone local repo)!
-    await engine.handle({ type: 'message', message: makeMessage({ id: 'm1', conversationId: dm, senderId: 'ou_colleague', text: '帮忙修一下' }) });
+    await engine.handle({ type: 'message', message: makeMessage({ id: 'm1', conversationId: dm, senderId: 'ou_colleague', text: '帮忙发一版' }) });
     await engine.idle();
-    // Did NOT auto-run because colleague triggered a write stage!
+    // Did NOT auto-run because colleague triggered a full-env act stage!
     expect(runSpy).not.toHaveBeenCalled();
-    const stageCard = channel.cards.find((c) => c.card.title.includes('写代码'));
+    const stageCard = channel.cards.find((c) => c.card.title.includes('直接发版'));
     expect(stageCard).toBeDefined();
 
     // Secret-like quote reply is refused and audited.

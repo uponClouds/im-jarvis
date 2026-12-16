@@ -50,6 +50,7 @@ import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, Fol
 import {
   buildStageBrief,
   buildWorkflowStageCard,
+  collectBundledStages,
   isAlwaysL2Stage,
   resolveWorkflowForRepo,
   workflowStageHash,
@@ -4859,11 +4860,15 @@ export class Engine {
       kind: payload.stageKind,
       approval: 'ask',
     };
+    const bundledStages = run === null ? undefined : collectBundledStages(run.spec.stages, idx);
+    const canReworkOnQuote = run !== null && run.spec.stages.slice(0, idx).some((s) => s.kind === 'delegate' && s.mode === 'fix');
     return buildWorkflowStageCard({
       workflowName: payload.workflowName,
       stageIndex: idx,
       totalStages: run?.spec.stages.length ?? 1,
       stage,
+      ...(bundledStages === undefined ? {} : { bundledStages }),
+      canReworkOnQuote,
       repo: payload.repo,
       context: run?.context ?? { summary: payload.summary },
       nonce: approval.nonce,
@@ -4937,11 +4942,11 @@ export class Engine {
     }
 
     // Colleague start policy (owner confirmed 2026-12-15):
-    // Only a read-only sandbox investigate stage with `approval: auto` may auto-start;
-    // any write / full-env stage 1 asks the owner on a card first.
+    // Safe prep stages (sandbox investigate or sandbox fix with `approval: auto`)
+    // start without interrupting the owner; act / full-env / L2 stage 1 asks first.
     const forceFirstAsk = !ownerInitiated && !(
       firstStage.kind === 'delegate'
-      && (firstStage.mode ?? 'investigate') === 'investigate'
+      && ((firstStage.mode ?? 'investigate') === 'investigate' || firstStage.mode === 'fix')
       && (firstStage.environment ?? 'sandbox') !== 'full'
       && firstStage.approval === 'auto'
     );
@@ -4969,7 +4974,8 @@ export class Engine {
       return;
     }
 
-    const needsApproval = opts.approved !== true && (
+    const preApproved = run.context.approvedStages?.includes(stage.id) === true;
+    const needsApproval = opts.approved !== true && !preApproved && (
       opts.forceAsk === true
       || isAlwaysL2Stage(stage)
       || stage.approval === 'ask'
@@ -5000,6 +5006,8 @@ export class Engine {
     const { store, config } = this.#d;
     const now = this.#d.now();
     const attempt = (run.stageAttempts[stage.id] ?? 0) + 1;
+    const bundledStages = collectBundledStages(run.spec.stages, stageIndex);
+    const bundledStageIds = bundledStages.length > 1 ? bundledStages.map((s) => s.id) : undefined;
     const hash = workflowStageHash({
       runId: run.id,
       stageId: stage.id,
@@ -5011,6 +5019,7 @@ export class Engine {
       method: stage.method,
       skill: stage.skill,
       prompt: stage.prompt,
+      bundledStages,
     });
     const payload: WorkflowApprovalPayload = {
       runId: run.id,
@@ -5024,6 +5033,7 @@ export class Engine {
       ...(run.context.changeNumber != null ? { changeNumber: run.context.changeNumber } : {}),
       ...(run.context.headSha != null ? { headSha: run.context.headSha } : {}),
       ...(stage.method === undefined ? {} : { method: stage.method }),
+      ...(bundledStageIds === undefined ? {} : { bundledStageIds }),
       summary: run.context.summary,
     };
     const approval: Omit<ApprovalRecord, 'cardMessageId' | 'cardSynced' | 'decidedAt' | 'status'> = {
@@ -5040,12 +5050,15 @@ export class Engine {
       store.insertApproval(approval);
       store.updateWorkflowRun(run.id, { state: 'waiting_approval' }, now);
     });
-    store.audit('workflow.stage_approval_requested', run.taskId, { runId: run.id, stage: stage.id, attempt }, now);
+    store.audit('workflow.stage_approval_requested', run.taskId, { runId: run.id, stage: stage.id, attempt, bundled: bundledStageIds?.length ?? 1 }, now);
+    const canReworkOnQuote = run.spec.stages.slice(0, stageIndex).some((s) => s.kind === 'delegate' && s.mode === 'fix');
     const card = buildWorkflowStageCard({
       workflowName: run.spec.name,
       stageIndex,
       totalStages: run.spec.stages.length,
       stage,
+      bundledStages,
+      canReworkOnQuote,
       repo: run.repo,
       context: run.context,
       nonce: approval.nonce,
@@ -5161,10 +5174,15 @@ export class Engine {
       ],
       buttons: [{ label: '中止任务', style: 'danger', value: { verb: 'cancel_worker', nonce: cancelNonce } }],
     };
-    let cardMessageId: string | null = null;
+    let cardMessageId: string | null = run.context.progressCardMessageId ?? null;
     try {
-      const sent = await this.#d.channel.sendOwnerCard({ card: progressCard, idempotencyKey: `wf-${workerRunId}`, signal: this.#abort.signal });
-      cardMessageId = sent.messageId;
+      if (cardMessageId !== null) {
+        await this.#d.channel.updateOwnerCard({ messageId: cardMessageId, card: progressCard, signal: this.#abort.signal });
+      } else {
+        const sent = await this.#d.channel.sendOwnerCard({ card: progressCard, idempotencyKey: `wf-${run.id}`, signal: this.#abort.signal });
+        cardMessageId = sent.messageId;
+        store.updateWorkflowRun(run.id, { context: { ...run.context, progressCardMessageId: cardMessageId } }, now);
+      }
     } catch {
       // Progress card failure never blocks stage execution.
     }
@@ -5249,7 +5267,7 @@ export class Engine {
           store.updateWorkflowRun(run.id, {
             state: 'running',
             currentStageId: stage.onFailure.goto,
-            context: { ...latest.context, lastReport: `阶段 ${stage.name} 失败：${String(redact(String(error)))}` },
+            context: { ...latest.context, lastReport: `阶段 ${stage.name} 失败：${String(redact(String(error)))}`, approvedStages: [] },
           }, finishedAt);
           store.audit('workflow.loop_back', run.taskId, { runId: run.id, from: stage.id, to: stage.onFailure.goto }, finishedAt);
           await this.#advanceWorkflow(run.id);
@@ -5424,7 +5442,7 @@ export class Engine {
           state: 'running',
           currentStageId: stage.onFailure.goto,
           stageAttempts: attempts,
-          context: { ...run.context, lastCiFailure: failureDetail },
+          context: { ...run.context, lastCiFailure: failureDetail, approvedStages: [] },
         }, now);
         store.audit('workflow.loop_back', run.taskId, { runId: run.id, from: stage.id, to: stage.onFailure.goto, retry: retriesUsed + 1 }, now);
         await this.#advanceWorkflow(run.id);
@@ -5460,6 +5478,7 @@ export class Engine {
     const stage = idx >= 0 ? run.spec.stages[idx] : undefined;
     if (stage === undefined) return;
 
+    const bundledStages = collectBundledStages(run.spec.stages, idx);
     const expectedHash = workflowStageHash({
       runId: payload.runId,
       stageId: payload.stageId,
@@ -5471,6 +5490,7 @@ export class Engine {
       method: payload.method,
       skill: stage.skill,
       prompt: stage.prompt,
+      bundledStages,
     });
     if (expectedHash !== approval.hash) {
       store.audit('card.rejected', approval.taskId, { reason: 'payload_mismatch', kind: 'workflow' }, now);
@@ -5492,6 +5512,13 @@ export class Engine {
       return;
     }
     if (!store.resolveApproval(approval.id, 'approved', now)) return;
+    if (verb === 'approve_all' && payload.bundledStageIds && payload.bundledStageIds.length > 1) {
+      store.updateWorkflowRun(run.id, { context: { ...run.context, approvedStages: payload.bundledStageIds } }, now);
+      store.audit('approval.approved', approval.taskId, { kind: 'workflow', runId: run.id, stage: stage.id, bundled: payload.bundledStageIds.length }, now);
+      await this.#syncCard(store.getApproval(approval.id) ?? approval, `已放行，连续执行剩余 ${payload.bundledStageIds.length} 步`);
+      await this.#advanceWorkflow(run.id, { approved: true });
+      return;
+    }
     store.audit('approval.approved', approval.taskId, { kind: 'workflow', runId: run.id, stage: stage.id }, now);
     await this.#syncCard(store.getApproval(approval.id) ?? approval, '继续执行');
     await this.#advanceWorkflow(run.id, { approved: true });
@@ -5501,7 +5528,10 @@ export class Engine {
    * Owner quote-replying a pending workflow stage card (owner confirmed 2026-12-15):
    * - For `delegate` stages: validates owner/pause/expiry/secret filter, approves,
    *   appends the owner's note, and starts the stage immediately.
-   * - For L2 `forge_action` stages: never bypasses the card button (R4).
+   * - For L2 `merge` cards when an earlier `fix` stage exists: NEVER merges (R4),
+   *   instead supersedes the card and loops back to `fix` with the owner's note
+   *   so it re-fixes, re-runs CI, and pushes a fresh Gate Card with the new SHA.
+   * - Otherwise for L2 `forge_action`: refuses quote bypass and asks for card button.
    */
   async #handleWorkflowQuote(approval: ApprovalRecord, note: string, now: number): Promise<void> {
     const { store } = this.#d;
@@ -5521,14 +5551,31 @@ export class Engine {
       await this.#notify('补充指令未生效', [{ text: '这张工作流确认卡已经过期。' }], 'warning');
       return;
     }
-    if (payload.stageKind !== 'delegate') {
-      store.audit('card.rejected', approval.taskId, { reason: 'l2_requires_button', kind: 'workflow' }, now);
-      await this.#notify('请点击卡片按钮确认', [{ text: `阶段「${payload.stageName}」涉及 L2 外部变更（如合并或转 Ready），必须点击原卡片上的确认按钮执行。` }], 'warning');
-      return;
-    }
     if (looksLikeCredential(note)) {
       store.audit('workflow.revision_secret_refused', approval.taskId, { runId: payload.runId, stage: payload.stageId }, now);
       await this.#notify('未采用这条补充指令', [{ text: '内容里包含疑似密钥或令牌，Jarvis 不会把凭据放进工作流指令。请改写后再回复。' }], 'warning');
+      return;
+    }
+    if (payload.stageKind !== 'delegate') {
+      const run = store.getWorkflowRun(payload.runId);
+      const idx = run === null ? -1 : run.spec.stages.findIndex((s) => s.id === payload.stageId);
+      const fixStage = run !== null && idx > 0
+        ? [...run.spec.stages.slice(0, idx)].reverse().find((s) => s.kind === 'delegate' && s.mode === 'fix')
+        : undefined;
+      if (run !== null && fixStage !== undefined) {
+        if (!store.resolveApproval(approval.id, 'superseded', now)) return;
+        store.updateWorkflowRun(run.id, {
+          state: 'running',
+          currentStageId: fixStage.id,
+          context: { ...run.context, approvedStages: [] },
+        }, now);
+        store.audit('workflow.quote_rework', approval.taskId, { runId: run.id, from: payload.stageId, to: fixStage.id }, now);
+        await this.#syncCard(store.getApproval(approval.id) ?? approval, '已按你的意见打回修复，CI 通过后再推新卡');
+        await this.#advanceWorkflow(run.id, { approved: true, ownerExtraInstruction: note });
+        return;
+      }
+      store.audit('card.rejected', approval.taskId, { reason: 'l2_requires_button', kind: 'workflow' }, now);
+      await this.#notify('请点击卡片按钮确认', [{ text: `阶段「${payload.stageName}」涉及 L2 外部变更（如合并或转 Ready），必须点击原卡片上的确认按钮执行。` }], 'warning');
       return;
     }
     if (!store.resolveApproval(approval.id, 'approved', now)) return;

@@ -19,7 +19,7 @@ stages:
     name: 编写修复与单测
     kind: delegate
     mode: fix
-    approval: ask
+    approval: auto
     prompt: |
       按排查结论最小化修复问题，并补充修复前会失败的回归测试，确保本地单测全部通过。
 
