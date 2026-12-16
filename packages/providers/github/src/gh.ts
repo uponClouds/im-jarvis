@@ -39,13 +39,14 @@ export class GhCli {
   readonly #exec: GhExec;
   readonly #env: NodeJS.ProcessEnv;
 
-  constructor(options: { path?: string; gitPath?: string; exec?: GhExec; env?: NodeJS.ProcessEnv } = {}) {
+  constructor(options: { path?: string; gitPath?: string; host?: string; exec?: GhExec; env?: NodeJS.ProcessEnv } = {}) {
     this.#path = options.path ?? 'gh';
     this.#gitPath = options.gitPath ?? 'git';
     this.#exec = options.exec ?? nodeGhExec;
     const source = options.env ?? process.env;
     this.#env = { GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', GIT_TERMINAL_PROMPT: '0' };
     for (const key of passthroughEnv) if (source[key] !== undefined) this.#env[key] = source[key];
+    if (options.host !== undefined && options.host !== 'github.com') this.#env.GH_HOST = options.host;
   }
 
   async gh(args: readonly string[], options: { signal?: AbortSignal; timeoutMs?: number; input?: string } = {}): Promise<string> {
@@ -72,7 +73,7 @@ export class GhCli {
   }
 
   /** `gh api` with a JSON body on stdin; returns the parsed response. */
-  async api(method: 'GET' | 'POST' | 'PATCH', path: string, body?: unknown, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  async api(method: 'GET' | 'POST' | 'PATCH' | 'PUT', path: string, body?: unknown, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const stdout = await this.gh(
       ['api', '-X', method, path, ...(body === undefined ? [] : ['--input', '-'])],
       { ...(signal === undefined ? {} : { signal }), ...(body === undefined ? {} : { input: JSON.stringify(body) }) },
@@ -83,9 +84,9 @@ export class GhCli {
   }
 
   /** True when gh has a usable login. Output (which may name the account) is discarded. */
-  async authenticated(): Promise<boolean> {
+  async authenticated(host = 'github.com'): Promise<boolean> {
     try {
-      await this.gh(['auth', 'status', '--hostname', 'github.com'], { timeoutMs: 15_000 });
+      await this.gh(['auth', 'status', '--hostname', host], { timeoutMs: 15_000 });
       return true;
     } catch {
       return false;

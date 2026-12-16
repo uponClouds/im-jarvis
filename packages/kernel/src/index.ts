@@ -12,6 +12,7 @@ export * from './status.ts';
 export * from './tools.ts';
 export * from './followups.ts';
 export * from './tickets.ts';
+export * from './forge.ts';
 export * from './github.ts';
 export * from './threads.ts';
 export * from './channels.ts';

@@ -1,8 +1,22 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'yaml';
-import { matchRepo, WatchedConversations } from '@im-jarvis/kernel';
-import type { AllP2pRule, Mode, WatchedConversation } from '@im-jarvis/kernel';
+import { isValidForgeId, isValidRepoName, isValidRepoPattern, matchRepo, WatchedConversations } from '@im-jarvis/kernel';
+import type { AllP2pRule, ForgeKind, Mode, WatchedConversation } from '@im-jarvis/kernel';
+
+/** One configured code hosting instance (`forges:` or migrated from legacy `github:`). */
+export interface ForgeConfig {
+  id: string;
+  type: ForgeKind;
+  label: string;
+  host: string;
+  ghPath?: string;
+  tokenEnv?: string;
+  repos: string[];
+  autoDraftRepos: string[];
+  allowMergeRepos: string[];
+  watchMs: number;
+}
 
 export interface JarvisConfig {
   /** `timeZone`: IANA name for follow-up times; null means this machine's zone. */
@@ -96,8 +110,12 @@ export interface JarvisConfig {
     enabled: boolean; binary: string; timeoutMs: number; model: string | null; reasoningEffort: string | null; dailyLimit: number;
     autoApprove: boolean;
   };
-  /** `watchMs`: how often GitHub is polled as a source (M7); 0 is off. */
-  github: { ghPath: string; repos: string[]; autoDraftRepos: string[]; watchMs: number };
+  /** `watchMs`: how often GitHub is polled as a source (M7); 0 is off. Legacy shortcut mirrored into `forges`. */
+  github: { ghPath: string; repos: string[]; autoDraftRepos: string[]; allowMergeRepos: string[]; watchMs: number };
+  /** All configured code hosting instances (from `forges:` or migrated from legacy `github:`). */
+  forges: ForgeConfig[];
+  /** Local checkouts independent of any specific code forge (`local_repos` / `workers.local_repos`). */
+  localRepos: Record<string, string>;
 }
 
 export class ConfigError extends Error {
@@ -218,16 +236,23 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
     }
   }
   const trustedEgress = stringList(trustedRaw.egress_hosts, 'workers.codex.owner_trusted.egress_hosts', domain, '域名');
-  // Local checkouts serve both workers: `workers.local_repos`, still read from the old place under Codex.
+  // Local checkouts serve all workers and do not require any forge config:
+  // top-level `local_repos` > `workers.local_repos` > legacy `workers.codex.owner_trusted.local_repos`.
   const localRepos: Record<string, string> = {};
+  const topLocalRepos = raw.local_repos;
   const sharedRepos = r.section(raw, 'workers').local_repos;
-  const [reposRaw, reposPath] = sharedRepos !== undefined ? [sharedRepos, 'workers.local_repos'] : [trustedRaw.local_repos, 'workers.codex.owner_trusted.local_repos'];
+  const [reposRaw, reposPath] = topLocalRepos !== undefined
+    ? [topLocalRepos, 'local_repos']
+    : sharedRepos !== undefined
+      ? [sharedRepos, 'workers.local_repos']
+      : [trustedRaw.local_repos, 'workers.codex.owner_trusted.local_repos'];
   if (reposRaw !== undefined) {
     if (!isRecord(reposRaw)) {
-      r.errors.push(`${reposPath} 必须是「owner/repo: 绝对路径」的映射`);
+      r.errors.push(`${reposPath} 必须是「仓库路径: 绝对路径」的映射`);
     } else {
       for (const [repo, path] of Object.entries(reposRaw)) {
-        if (typeof path !== 'string' || !path.startsWith('/')) r.errors.push(`${reposPath}.${repo} 必须是绝对路径`);
+        if (!isValidRepoName(repo)) r.errors.push(`${reposPath}.${repo} 不是有效的仓库路径（如 owner/repo 或 group/sub/repo）`);
+        else if (typeof path !== 'string' || !path.startsWith('/')) r.errors.push(`${reposPath}.${repo} 必须是绝对路径`);
         else localRepos[repo] = path;
       }
     }
@@ -481,17 +506,110 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       ghPath: r.string(github, 'gh_path', 'github.gh_path', 'gh'),
       repos: stringList(github.repos, 'github.repos', /^[A-Za-z0-9_.-]{1,100}\/(?:[A-Za-z0-9_.-]{1,100}|\*)$/u, ' owner/repo 或 owner/* '),
       autoDraftRepos: stringList(github.auto_draft_repos, 'github.auto_draft_repos', /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/u, ' owner/repo '),
+      allowMergeRepos: stringList(github.allow_merge_repos, 'github.allow_merge_repos', /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/u, ' owner/repo '),
       watchMs: r.number(github, 'watch_minutes', 'github.watch_minutes', 0, 0, 24 * 60) * minute,
     },
+    forges: [],
+    localRepos,
   };
-  const known = { has: (repo: string) => matchRepo(config.github.repos, repo) !== null };
-  for (const repo of Object.keys(config.codex.ownerTrusted.localRepos)) {
-    if (!known.has(repo)) r.errors.push(`${reposPath} 中的 ${repo} 不在 github.repos 里`);
-  }
+  const knownGithub = { has: (repo: string) => matchRepo(config.github.repos, repo) !== null };
   if (config.github.watchMs > 0 && config.github.watchMs < 2 * minute) r.errors.push('github.watch_minutes 至少为 2（0 表示不监视）');
   if (config.github.watchMs > 0 && config.github.repos.length === 0) r.errors.push('github.watch_minutes 需要先在 github.repos 里列出仓库');
   for (const repo of config.github.autoDraftRepos) {
-    if (!known.has(repo)) r.errors.push(`github.auto_draft_repos 中的 ${repo} 不在 github.repos 里`);
+    if (!knownGithub.has(repo)) r.errors.push(`github.auto_draft_repos 中的 ${repo} 不在 github.repos 里`);
+  }
+  for (const repo of config.github.allowMergeRepos) {
+    if (!knownGithub.has(repo)) r.errors.push(`github.allow_merge_repos 中的 ${repo} 不在 github.repos 里`);
+  }
+
+  // Parse platform-neutral `forges:` array, or synthesize one from legacy `github:` when absent.
+  const forgesRaw = raw.forges;
+  if (forgesRaw !== undefined) {
+    if (!Array.isArray(forgesRaw)) {
+      r.errors.push('forges 必须是列表');
+    } else {
+      const seenIds = new Set<string>();
+      forgesRaw.forEach((item: unknown, index: number) => {
+        const path = `forges[${index}]`;
+        if (!isRecord(item)) {
+          r.errors.push(`${path} 必须是对象`);
+          return;
+        }
+        const id = r.string(item, 'id', `${path}.id`);
+        if (id !== '' && !isValidForgeId(id)) r.errors.push(`${path}.id 只能包含小写字母、数字、-、_（1–32 字）`);
+        if (seenIds.has(id)) r.errors.push(`${path}.id 重复：${id}`);
+        seenIds.add(id);
+        const typeRaw = item.type;
+        if (typeRaw !== 'github' && typeRaw !== 'gitlab') {
+          r.errors.push(`${path}.type 只能是 github 或 gitlab`);
+          return;
+        }
+        const defaultHost = typeRaw === 'gitlab' ? 'gitlab.com' : 'github.com';
+        const host = r.string(item, 'host', `${path}.host`, defaultHost);
+        if (host !== '' && !/^[a-z0-9.-]+\.[a-z]{2,}(?::\d{1,5})?$/iu.test(host)) r.errors.push(`${path}.host 必须是有效域名`);
+        const label = r.string(item, 'label', `${path}.label`, typeRaw === 'gitlab' ? 'GitLab' : 'GitHub');
+        const checkList = (value: unknown, fieldPath: string, validator: (v: string) => boolean, hint: string): string[] => {
+          if (value === undefined) return [];
+          if (!Array.isArray(value) || !value.every((entry) => typeof entry === 'string' && validator(entry))) {
+            r.errors.push(`${fieldPath} 必须是${hint}列表`);
+            return [];
+          }
+          return (value as string[]).map((entry) => entry.trim());
+        };
+        const repos = checkList(item.repos, `${path}.repos`, isValidRepoPattern, '仓库路径或通配（如 owner/repo、org/*、group/**）');
+        const autoDraftRepos = checkList(item.auto_draft_repos, `${path}.auto_draft_repos`, isValidRepoName, '仓库路径');
+        const allowMergeRepos = checkList(item.allow_merge_repos, `${path}.allow_merge_repos`, isValidRepoName, '仓库路径');
+        const watchMs = r.number(item, 'watch_minutes', `${path}.watch_minutes`, 0, 0, 24 * 60) * minute;
+        if (watchMs > 0 && watchMs < 2 * minute) r.errors.push(`${path}.watch_minutes 至少为 2（0 表示不监视）`);
+        if (watchMs > 0 && repos.length === 0) r.errors.push(`${path}.watch_minutes 需要先在 ${path}.repos 里列出仓库`);
+        for (const repo of autoDraftRepos) {
+          if (matchRepo(repos, repo) === null) r.errors.push(`${path}.auto_draft_repos 中的 ${repo} 不在 ${path}.repos 里`);
+        }
+        for (const repo of allowMergeRepos) {
+          if (matchRepo(repos, repo) === null) r.errors.push(`${path}.allow_merge_repos 中的 ${repo} 不在 ${path}.repos 里`);
+        }
+        const entry: ForgeConfig = {
+          id,
+          type: typeRaw,
+          label,
+          host,
+          ...(typeRaw === 'github' ? { ghPath: r.string(item, 'gh_path', `${path}.gh_path`, 'gh') } : {}),
+          ...(typeRaw === 'gitlab' ? { tokenEnv: r.string(item, 'token_env', `${path}.token_env`, 'GITLAB_TOKEN') } : {}),
+          repos,
+          autoDraftRepos,
+          allowMergeRepos,
+          watchMs,
+        };
+        config.forges.push(entry);
+      });
+    }
+    if (config.github.repos.length > 0 && config.forges.some((f) => f.id === 'github')) {
+      r.errors.push('不要同时配置 github.repos 和 id 为 github 的 forges 条目，请只保留一处');
+    } else if (config.github.repos.length > 0) {
+      config.forges.push({
+        id: 'github',
+        type: 'github',
+        label: 'GitHub',
+        host: 'github.com',
+        ghPath: config.github.ghPath,
+        repos: config.github.repos,
+        autoDraftRepos: config.github.autoDraftRepos,
+        allowMergeRepos: config.github.allowMergeRepos,
+        watchMs: config.github.watchMs,
+      });
+    }
+  } else if (config.github.repos.length > 0) {
+    config.forges.push({
+      id: 'github',
+      type: 'github',
+      label: 'GitHub',
+      host: 'github.com',
+      ghPath: config.github.ghPath,
+      repos: config.github.repos,
+      autoDraftRepos: config.github.autoDraftRepos,
+      allowMergeRepos: config.github.allowMergeRepos,
+      watchMs: config.github.watchMs,
+    });
   }
   if (r.errors.length > 0) throw new ConfigError(`配置有误：\n- ${r.errors.join('\n- ')}`);
   return config;

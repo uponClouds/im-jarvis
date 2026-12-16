@@ -82,7 +82,11 @@ export function ticketReport(store: Store, ticketId: string, exceptTaskId?: stri
   if (wait !== undefined) return report('waiting', `等条件：${describeWait(wait.spec)}`);
 
   const latest: TaskRecord | undefined = tasks.at(-1);
-  if (latest === undefined) return ticket.basis.source === 'github' ? report('waiting', '在 GitHub 上等你处理', true) : report('progress', '刚建立，尚未处理');
+  if (latest === undefined) {
+    if (ticket.basis.source === 'github') return report('waiting', '在 GitHub 上等你处理', true);
+    if (ticket.basis.source === 'forge') return report('waiting', '在代码托管平台上等你处理', true);
+    return report('progress', '刚建立，尚未处理');
+  }
   const outcome = latest.outcome ?? '';
   if (latest.state === 'failed') return report('failed', failedOutcomes[outcome] ?? '上一轮失败');
   const failed = failedOutcomes[outcome];

@@ -20,11 +20,22 @@ import { addressees, buildContext } from './context.ts';
 import { findConversation, formatConversationName, parseConversationQuery, pickWatchCandidates, platformLabel } from './conversations.ts';
 import { buildFollowUpCard, formatLocalTime, localNow, parseDueAt, snoozeMs } from './followups.ts';
 import { describeTicketReport, ticketReport } from './tickets.ts';
-import { githubKey, matchRepo, noticeLabels, parseGithubKey, pullChangeKinds, pullChanges, pullLinks } from './github.ts';
+import {
+  changeEventKinds,
+  changeEvents,
+  forgeEventLabels,
+  forgeKey,
+  githubWatchToForge,
+  matchRepo,
+  parseForgeKey,
+  parseScopedRepo,
+  RoutedForge,
+} from './forge.ts';
+import type { ChangeState, ForgeEventKind, ForgeNotice } from './forge.ts';
+import { pullLinks } from './github.ts';
 import { conversationOfKey, parseThreadKey, threadKey } from './threads.ts';
 import type { ChatPlatform } from './threads.ts';
-import type { GitHubEventKind } from './github.ts';
-import type { GitHubNotice, GitHubWatch, PullState } from './github.ts';
+import type { GitHubWatch } from './github.ts';
 import { describeWait, normalizeWait } from './waits.ts';
 import { checkPlaybookEdits, describePlaybookEdit, playbookLimits } from './playbook.ts';
 import type { LearnedPlaybook, PlaybookEdit, PlaybookNote } from './playbook.ts';
@@ -120,7 +131,9 @@ export interface EngineConfig {
   ticketResumeMs?: number;
   /** Open tickets with no activity this long end on their own (default 3 days). */
   ticketIdleMs?: number;
-  /** How often GitHub is polled (notifications and followed pull requests); absent: never (M7). */
+  /** How often code forges are polled (notifications and followed PR/MRs); absent: never (M7). */
+  forgePollMs?: number;
+  /** Legacy alias for `forgePollMs`. */
   githubPollMs?: number;
   /**
    * Codex may run in the owner's full environment (R5 exception): the owner's own
@@ -208,7 +221,9 @@ export interface EngineDeps {
   /** The owner's own assistant sessions (from the owner's desktop apps), to check a session a delegation names. */
   /** The owner's Codex / Claude sessions; `title` is shown to the owner when one is continued (never sent to anyone). */
   workSessions?: { find(id: string): { source: string; cwd: string | null; title?: string | null } | null };
-  /** Read-only GitHub source; used only when `config.githubPollMs` is set. */
+  /** Platform-neutral routed code forge source (preferred over legacy `github`). */
+  forge?: RoutedForge;
+  /** Legacy read-only GitHub source; wrapped into a `RoutedForge` when `forge` is absent. */
   github?: GitHubWatch;
   /** HTTP checks for condition waits on allowlisted URLs. */
   http?: HttpProbe;
@@ -723,7 +738,7 @@ export class Engine {
     if (!isPaused(store)) await this.#checkToolUpdates(now);
     if (!isPaused(store)) await this.#remindOwedAnswers(now);
     if (!isPaused(store)) await this.#digest(now);
-    if (!isPaused(store)) await this.#pollGitHub(now);
+    if (!isPaused(store)) await this.#pollForges(now);
     this.#expireWorkerApprovals(now);
     await this.#checkLogin(now);
     if (!isPaused(store)) await this.#checkWaits(now);
@@ -1041,8 +1056,17 @@ export class Engine {
     const ids = messages.map((message) => message.id);
     for (const message of messages) {
       store.subscribe(ticket.id, this.#threadKeyOf(message, kind), now);
-      // A pull request named in the conversation is followed by the ticket (M7).
-      for (const link of pullLinks(message.text ?? '', config.repos)) store.subscribe(ticket.id, githubKey(link.repo, link.number), now);
+      // A pull request / merge request named in the conversation is followed by the ticket (M7).
+      const forge = this.#forge();
+      if (forge !== undefined) {
+        for (const link of forge.extractChangeLinks(message.text ?? '')) {
+          store.subscribe(ticket.id, forgeKey(link.repo, link.number, link.forgeId), now);
+        }
+      } else {
+        for (const link of pullLinks(message.text ?? '', config.repos)) {
+          store.subscribe(ticket.id, forgeKey(link.repo, link.number, 'github'), now);
+        }
+      }
     }
     store.updateTicket(ticket.id, {}, now);
     this.#noteAsks(ticket.id, messages, group.asks, now);
@@ -2095,10 +2119,16 @@ export class Engine {
     }
   }
 
-  #githubRules(repo: string, kinds: readonly GitHubEventKind[], event: string): void {
+  #forgeRules(forgeId: string, repo: string, kinds: readonly ForgeEventKind[], event: string): void {
     for (const rule of this.#d.store.rules()) {
       const trigger = rule.trigger;
-      if (trigger.kind !== 'github') continue;
+      if (trigger.kind === 'github') {
+        if (forgeId !== 'github') continue;
+      } else if (trigger.kind === 'forge') {
+        if (trigger.forgeId !== undefined && trigger.forgeId !== forgeId) continue;
+      } else {
+        continue;
+      }
       if (trigger.repo !== null && trigger.repo.toLowerCase() !== repo.toLowerCase()) continue;
       if (kinds.some((kind) => trigger.events.includes(kind))) this.#fireRule(rule.id, event);
     }
@@ -2525,7 +2555,7 @@ export class Engine {
         const result = await opened.invoke(name, args);
         if (result.status === 'ok' && guarded.has(name)) store.setSetting(`${privateUseKey}${task.id}`, name);
         // A repository Jarvis may not read: a delegation for this task should run where the owner can.
-        if (result.status === 'denied' && name.startsWith('github.')) store.setSetting(`${repoDeniedKey}${task.id}`, '1');
+        if (result.status === 'denied' && (name.startsWith('forge.') || name.startsWith('github.'))) store.setSetting(`${repoDeniedKey}${task.id}`, '1');
         return result;
       },
     };
@@ -2859,7 +2889,7 @@ export class Engine {
       // The session's worker says up front whether it can take this one, so a doomed run is not a delegation spent.
       if (reason === null && found !== null && owner?.check !== undefined) {
         // The repository too: a session opened outside one can still fix in the task's local checkout.
-        const checkRepo = decision.repo === null ? null : matchRepo(config.repos, decision.repo) ?? null;
+        const checkRepo = decision.repo === null ? null : this.#resolveAllowedRepo(decision.repo);
         const unfit = await owner.check({ mode: decision.mode, session: { id: decision.session, cwd: found.cwd }, repo: checkRepo }).catch(() => '检查失败');
         if (unfit !== null) reason = 'unfit';
       }
@@ -2882,7 +2912,7 @@ export class Engine {
         return;
       }
     }
-    const repo = decision.repo === null ? null : matchRepo(config.repos, decision.repo) ?? undefined;
+    const repo = decision.repo === null ? null : this.#resolveAllowedRepo(decision.repo) ?? undefined;
     const used = store.workerRuns(task.id).length;
     const refusal = worker === undefined ? `没有名为 ${decision.worker} 的助手`
       : repo === undefined ? `仓库 ${decision.repo ?? ''} 不在白名单内`
@@ -3387,6 +3417,7 @@ export class Engine {
     const contentHash = hashOf(change);
     store.insertChange(changeId, task.id, contentHash, change, now);
     store.audit('change.proposed', task.id, { repo: change.repo, branch: change.branch, files: change.files.length, flags: change.flags }, now);
+    const draftCap = this.#draftChangeCapability(task);
     const session = this.#d.hub.session(
       {
         taskId: task.id,
@@ -3395,9 +3426,9 @@ export class Engine {
         signal: this.#abort.signal,
         requestApproval: async (intent) => await this.#requestActionApproval(task.id, intent, true),
       },
-      ['github.draft_pr.create'],
+      [draftCap],
     );
-    const result = await session.invoke('github.draft_pr.create', { change_id: changeId, content_hash: contentHash });
+    const result = await session.invoke(draftCap, { change_id: changeId, content_hash: contentHash });
     if (result.status === 'pending_approval') return true;
     store.appendWorkerReport(task.id, result.status === 'ok'
       ? `[Draft PR 已创建] ${JSON.stringify(result.data)}`
@@ -3406,11 +3437,22 @@ export class Engine {
     return false;
   }
 
-  /** The ticket follows a pull request Jarvis opened for it, so its merge or CI result comes back (M7). */
+  #draftChangeCapability(task: TaskRecord): 'forge.draft_change.create' | 'github.draft_pr.create' {
+    const probe = this.#d.hub.session(
+      { taskId: task.id, conversationId: task.conversationId, caller: 'kernel', signal: this.#abort.signal },
+      ['forge.draft_change.create'],
+    );
+    return probe.capabilities.some((cap) => cap.name === 'forge.draft_change.create') ? 'forge.draft_change.create' : 'github.draft_pr.create';
+  }
+
+  /** The ticket follows a pull/merge request Jarvis opened for it, so its merge or CI result comes back (M7). */
   #followPull(task: TaskRecord, repo: string, data: unknown): void {
-    const number = typeof data === 'object' && data !== null ? (data as { number?: unknown }).number : undefined;
+    const record = typeof data === 'object' && data !== null ? (data as { number?: unknown; forgeId?: unknown; repo?: unknown }) : undefined;
+    const number = record?.number;
+    const forgeId = typeof record?.forgeId === 'string' && record.forgeId !== '' ? record.forgeId : 'github';
+    const canonicalRepo = typeof record?.repo === 'string' && record.repo !== '' ? record.repo : parseScopedRepo(repo).repo;
     if (task.ticketId === null || typeof number !== 'number' || !Number.isInteger(number) || number <= 0) return;
-    this.#d.store.subscribe(task.ticketId, githubKey(repo, number), this.#d.now());
+    this.#d.store.subscribe(task.ticketId, forgeKey(canonicalRepo, number, forgeId), this.#d.now());
   }
 
   /** Registers an L2 capability call as an owner approval; deduplicated by its hash. */
@@ -3806,7 +3848,7 @@ export class Engine {
       // No automatic retry (R6): the owner checks and decides.
       : `执行失败（${result.reason}），Jarvis 不会自动重试，请到目标系统确认`;
     await this.#syncCard(store.getApproval(approval.id) ?? approval, outcome);
-    if (result.status === 'ok' && payload.capability === 'github.draft_pr.create') {
+    if (result.status === 'ok' && (payload.capability === 'forge.draft_change.create' || payload.capability === 'github.draft_pr.create')) {
       const changeId = (payload.args as { change_id?: unknown } | null)?.change_id;
       const change = typeof changeId === 'string' ? store.getChange(changeId) : null;
       const repo = (change?.payload as { repo?: unknown } | undefined)?.repo;
@@ -4300,12 +4342,29 @@ export class Engine {
     return images.length === 0 ? {} : { images };
   }
 
+  #forge(): RoutedForge | undefined {
+    if (this.#d.forge !== undefined) return this.#d.forge;
+    if (this.#d.github !== undefined) return new RoutedForge([githubWatchToForge(this.#d.github, this.#d.config.repos)]);
+    return undefined;
+  }
+
+  #resolveAllowedRepo(input: string): string | null {
+    const parsed = parseScopedRepo(input);
+    const forge = this.#forge();
+    if (forge !== undefined) {
+      const resolved = forge.resolveRepo(input);
+      if (resolved.status === 'ok') return resolved.repo;
+    }
+    const plainRepos = this.#d.config.repos.map((entry) => parseScopedRepo(entry).repo);
+    return matchRepo(plainRepos, parsed.repo);
+  }
+
   /** Records a condition the brain wants to wait for, if it can be checked and its target is allowed. */
   #addWait(ticketId: string, taskId: string, requested: WaitSpec): void {
     const { store, config } = this.#d;
     const now = this.#d.now();
     const checked = normalizeWait(requested, config.repos, config.probeUrls ?? []);
-    const probe = requested.kind === 'http_ok' ? this.#d.http : this.#d.github;
+    const probe = requested.kind === 'http_ok' ? this.#d.http : this.#forge();
     const reason = !checked.ok ? checked.reason : probe === undefined ? 'no_probe' : store.openWaits(ticketId).length >= 3 ? 'too_many' : null;
     if (!checked.ok || reason !== null) {
       store.audit('wait.refused', taskId, { ticket: ticketId, kind: requested.kind, reason }, now);
@@ -4319,13 +4378,16 @@ export class Engine {
   async #checkWaits(now: number): Promise<void> {
     const { store, config } = this.#d;
     const every = config.probeIntervalMs ?? 2 * 60_000;
+    const forge = this.#forge();
     for (const wait of store.openWaits()) {
       const ticket = store.getTicket(wait.ticketId);
       if (ticket === null || ticket.state !== 'open') {
         store.resolveWait(wait.id, 'cancelled', now);
         continue;
       }
-      const url = wait.spec.kind === 'http_ok' ? wait.spec.url : `https://github.com/${wait.spec.repo}/pull/${wait.spec.number}`;
+      const url = wait.spec.kind === 'http_ok'
+        ? wait.spec.url
+        : forge?.changeUrl(wait.spec.repo, wait.spec.number, wait.spec.forgeId) ?? `https://github.com/${wait.spec.repo}/pull/${wait.spec.number}`;
       if (now >= wait.deadlineAt) {
         if (!store.resolveWait(wait.id, 'expired', now)) continue;
         store.audit('wait.expired', null, { ticket: ticket.id, kind: wait.spec.kind }, now);
@@ -4349,7 +4411,7 @@ export class Engine {
         const status = await this.#d.http?.status(spec.url, signal) ?? null;
         return status !== null && status >= 200 && status < 300 ? `${spec.url} 已返回 ${status}` : null;
       }
-      const pull = await this.#d.github?.pull(spec.repo, spec.number, signal) ?? null;
+      const pull = await this.#forge()?.change(spec.repo, spec.number, signal, spec.forgeId) ?? null;
       if (pull === null) return null;
       const name = `${spec.repo}#${spec.number}`;
       if (spec.kind === 'pr_merged') {
@@ -4365,37 +4427,37 @@ export class Engine {
   }
 
   /**
-   * GitHub as a source (M7), at most once per `githubPollMs`: the owner's
-   * notifications on allowlisted repositories, then the pull requests open
-   * tickets follow. Read-only; nothing is sent to GitHub.
+   * Code forges as a source (M7 / CodeForge), at most once per `forgePollMs`:
+   * owner notifications on allowlisted repositories, then the PRs/MRs open
+   * tickets follow. Read-only; nothing is written to any forge.
    */
-  async #pollGitHub(now: number): Promise<void> {
+  async #pollForges(now: number): Promise<void> {
     const { store, config, log } = this.#d;
-    const watch = this.#d.github;
-    const every = config.githubPollMs;
-    if (watch === undefined || every === undefined || every <= 0) return;
+    const forge = this.#forge();
+    const every = config.forgePollMs ?? config.githubPollMs;
+    if (forge === undefined || every === undefined || every <= 0) return;
     const saved = store.getSetting('github.polled_at');
     const last = saved === null || saved === '' ? null : Number(saved);
     if (last !== null && now - last < every) return;
     store.setSetting('github.polled_at', String(now));
     const signal = this.#abort.signal;
     try {
-      for (const notice of await watch.notifications(last ?? now - every, signal)) await this.#onNotice(notice, now);
+      for (const notice of await forge.notifications(last ?? now - every, signal)) await this.#onNotice(notice, forge, now);
     } catch (error) {
       log.warn('github.notifications_failed', { error: String(error) });
     }
     const followed = new Set<string>();
     for (const ticket of store.openTickets()) {
-      for (const key of store.ticketSubscriptions(ticket.id)) if (parseGithubKey(key) !== null) followed.add(key);
+      for (const key of store.ticketSubscriptions(ticket.id)) if (parseForgeKey(key) !== null) followed.add(key);
     }
     for (const key of [...followed].slice(0, 30)) {
-      const ref = parseGithubKey(key);
+      const ref = parseForgeKey(key);
       if (ref === null) continue;
-      let state: PullState | null;
+      let state: ChangeState | null;
       try {
-        state = await watch.pull(ref.repo, ref.number, signal);
+        state = await forge.change(ref.repo, ref.number, signal, ref.forgeId);
       } catch (error) {
-        log.warn('github.pull_failed', { error: String(error) });
+        log.warn('github.pull_failed', { forge: ref.forgeId, error: String(error) });
         continue;
       }
       if (state === null) continue;
@@ -4404,53 +4466,56 @@ export class Engine {
       store.setSetting(seenKey, JSON.stringify(state));
       // The first look is only a baseline.
       if (before === null || before === '') continue;
-      const changes = pullChanges(JSON.parse(before) as PullState, state);
+      const prev = JSON.parse(before) as ChangeState;
+      const changes = changeEvents(prev, state);
       if (changes.length === 0) continue;
-      const text = `GitHub ${ref.repo}#${ref.number}「${clipTitle(state.title)}」：${changes.join('、')}`;
-      store.audit('github.changed', null, { thread: key, changes }, now);
-      this.#githubRules(ref.repo, pullChangeKinds(JSON.parse(before) as PullState, state), `${text}\n${state.url}`);
+      const label = forge.labelOf(ref.forgeId);
+      const text = `${label} ${ref.repo}#${ref.number}「${clipTitle(state.title)}」：${changes.join('、')}`;
+      store.audit('github.changed', null, { forge: ref.forgeId, thread: key, changes }, now);
+      this.#forgeRules(ref.forgeId, ref.repo, changeEventKinds(prev, state), `${text}\n${state.url}`);
       for (const ticket of store.ticketsForThread(key).filter((candidate) => candidate.state === 'open')) {
-        await this.#ticketEvent(ticket, text, state.url, state.state !== 'open');
+        await this.#ticketEvent(ticket, text, state.url, state.state !== 'open', label);
       }
     }
   }
 
-  async #onNotice(notice: GitHubNotice, now: number): Promise<void> {
+  async #onNotice(notice: ForgeNotice, forge: RoutedForge, now: number): Promise<void> {
     const { store } = this.#d;
-    const seen = `github.notice.${notice.id}`;
+    const seen = notice.forgeId === 'github' ? `github.notice.${notice.id}` : `forge.notice.${notice.forgeId}.${notice.id}`;
     if (store.getSetting(seen) === String(notice.updatedAt)) return;
     store.setSetting(seen, String(notice.updatedAt));
-    const key = githubKey(notice.repo, notice.number);
-    const url = `https://github.com/${notice.repo}/${notice.kind === 'pull' ? 'pull' : 'issues'}/${notice.number}`;
+    const key = forgeKey(notice.repo, notice.number, notice.forgeId);
+    const label = forge.labelOf(notice.forgeId);
     const following = store.ticketsForThread(key).filter((ticket) => ticket.state === 'open');
-    const text = `GitHub ${notice.repo}#${notice.number}「${clipTitle(notice.title)}」：${noticeLabels[notice.reason]}`;
-    this.#githubRules(notice.repo, [notice.reason], `${text}\n${url}`);
+    const text = `${label} ${notice.repo}#${notice.number}「${clipTitle(notice.title)}」：${forgeEventLabels[notice.reason]}`;
+    this.#forgeRules(notice.forgeId, notice.repo, [notice.reason], `${text}\n${notice.url}`);
     if (following.length > 0) {
-      for (const ticket of following) await this.#ticketEvent(ticket, text, url, false);
+      for (const ticket of following) await this.#ticketEvent(ticket, text, notice.url, false, label);
       return;
     }
-    // A notification is a request to the owner on GitHub: it opens a ticket of its own (6.1).
+    const source = notice.forgeId === 'github' ? 'github' : 'forge';
     const ticket = store.createTicket({
       id: this.#d.newId(),
       title: clipTitle(notice.title),
       topicId: null,
-      basis: { source: 'github', thread: key, requesterId: '', strength: 'explicit', requestedAt: notice.updatedAt },
+      basis: { source, thread: key, requesterId: '', strength: 'explicit', requestedAt: notice.updatedAt },
       createdAt: now,
     });
     store.subscribe(ticket.id, key, now);
-    store.audit('ticket.opened', null, { ticket: ticket.id, source: 'github', reason: notice.reason }, now);
-    await this.#reportOnTicket(ticket.id, `GitHub · ${noticeLabels[notice.reason]} · ${notice.repo}#${notice.number}`, [
-      { label: notice.kind === 'pull' ? 'Pull request' : 'Issue', text: notice.title },
-      { text: url },
+    store.audit('ticket.opened', null, { ticket: ticket.id, source, forge: notice.forgeId, reason: notice.reason }, now);
+    await this.#reportOnTicket(ticket.id, `${label} · ${forgeEventLabels[notice.reason]} · ${notice.repo}#${notice.number}`, [
+      { label: notice.kind === 'change' ? 'PR / MR' : 'Issue', text: notice.title },
+      { text: notice.url },
     ]);
   }
 
   /**
-   * Something happened on GitHub that a ticket follows. A ticket from a watched
-   * conversation gets a new round there (background work); others are reported
-   * to the owner on the ticket's card, and a GitHub ticket ends with its PR.
+   * Something happened on a code forge that a ticket follows. A ticket from a
+   * watched conversation gets a new round there (background work); others are
+   * reported to the owner on the ticket's card, and a forge ticket ends with
+   * its PR/MR.
    */
-  async #ticketEvent(ticket: TicketRecord, text: string, url: string, finished: boolean): Promise<void> {
+  async #ticketEvent(ticket: TicketRecord, text: string, url: string, finished: boolean, sourceLabel = 'GitHub'): Promise<void> {
     const { store, config } = this.#d;
     const now = this.#d.now();
     const chat = conversationOfKey(ticket.basis.thread);
@@ -4463,7 +4528,7 @@ export class Engine {
       } else if (active.ticketId === ticket.id) {
         store.updateTask(active.id, { events: [...active.events, text].slice(-10) }, now);
       } else {
-        await this.#reportOnTicket(ticket.id, `GitHub 更新 · ${ticket.title}`, [{ text }, { text: url }]);
+        await this.#reportOnTicket(ticket.id, `${sourceLabel} 更新 · ${ticket.title}`, [{ text }, { text: url }]);
         return;
       }
       store.updateTicket(ticket.id, {}, now);
@@ -4471,8 +4536,8 @@ export class Engine {
       return;
     }
     store.updateTicket(ticket.id, {}, now);
-    await this.#reportOnTicket(ticket.id, `GitHub 更新 · ${ticket.title}`, [{ text }, { text: url }]);
-    if (finished && ticket.basis.source === 'github') this.#endTicket(ticket.id, 'github_finished');
+    await this.#reportOnTicket(ticket.id, `${sourceLabel} 更新 · ${ticket.title}`, [{ text }, { text: url }]);
+    if (finished && (ticket.basis.source === 'github' || ticket.basis.source === 'forge')) this.#endTicket(ticket.id, 'github_finished');
   }
 
   /**

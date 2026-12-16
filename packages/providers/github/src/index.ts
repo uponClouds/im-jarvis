@@ -292,3 +292,5 @@ export async function localRepoSnapshot(input: {
 export { githubDraftPrCapability, githubPrReadyCapability, normalizeBranchName } from './pr.ts';
 export type { ChangeSource } from './pr.ts';
 export { GhWatch } from './watch.ts';
+export { GitHubForge } from './forge.ts';
+export type { GitHubForgeOptions } from './forge.ts';

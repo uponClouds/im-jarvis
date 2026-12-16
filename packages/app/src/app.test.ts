@@ -148,16 +148,27 @@ describe('commands', () => {
 });
 
 describe('wiring', () => {
-  it('grants GitHub read tools to the brain only, and only when repositories are configured', () => {
+  it('grants platform-neutral forge tools to the brain only when repositories are configured, and forge.change.merge only with allow_merge_repos', () => {
     expect(brainGrant(config)).toEqual(['im.history.read']);
     const withRepos = parseConfig(`
 owner: { open_id: ou_test_owner, name: 主人 }
 github: { repos: [example/app] }
 workers: { codex: { enabled: true } }
 `);
-    const github = ['github.issue.read', 'github.branches.list', 'github.pr.list'];
-    expect(brainGrant(withRepos)).toEqual(['im.history.read', ...github, 'github.pr.ready']);
+    const forgeRead = ['forge.issue.read', 'forge.branches.list', 'forge.change.list', 'forge.change.checks'];
+    expect(brainGrant(withRepos)).toEqual(['im.history.read', ...forgeRead, 'forge.change.ready']);
     expect(engineConfig(withRepos)).toMatchObject({ repos: ['example/app'], maxDelegations: 2 });
+    const withMerge = parseConfig(`
+owner: { open_id: ou_test_owner, name: 主人 }
+github: { repos: [example/app], allow_merge_repos: [example/app] }
+`);
+    expect(brainGrant(withMerge)).toEqual(['im.history.read', ...forgeRead, 'forge.change.ready', 'forge.change.merge']);
+    const standaloneLocal = parseConfig(`
+owner: { open_id: ou_test_owner, name: 主人 }
+local_repos: { group/sub/app: /srv/app }
+`);
+    expect(brainGrant(standaloneLocal)).toEqual(['im.history.read']);
+    expect(engineConfig(standaloneLocal).repos).toEqual(['group/sub/app']);
     // Workers get nothing from the hub: it is the brain's (owner's decision, 2026-11-25).
     expect(engineConfig(withRepos)).not.toHaveProperty('workerGrants');
     expect(engineConfig(config)).not.toHaveProperty('autoLocalDailyLimit');

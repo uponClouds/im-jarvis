@@ -215,12 +215,13 @@ const ownerDecisionTools = {
     text: Type.String({ minLength: 1, maxLength: 500, description: '规则原文：触发后要做什么，用主人的话写清楚' }),
     trigger: Type.Union([
       Type.Object({
-        kind: Type.Literal('github'),
+        kind: Type.Union([Type.Literal('github'), Type.Literal('forge')]),
         events: Type.Array(Type.Union([
           Type.Literal('ci_failed'), Type.Literal('ci_recovered'), Type.Literal('merged'), Type.Literal('closed'), Type.Literal('reopened'),
           Type.Literal('approved'), Type.Literal('changes_requested'), Type.Literal('review_requested'), Type.Literal('mention'), Type.Literal('assign'),
-        ]), { minItems: 1, maxItems: 10, description: 'GitHub 事件：CI 失败 / 恢复、合并、关闭、重新打开、评审通过 / 要求修改、请你评审、@ 你、指派给你' }),
-        repo: Type.Optional(Type.String({ maxLength: 201, description: '限定仓库 owner/repo（须在白名单里）；不限定就不写' })),
+        ]), { minItems: 1, maxItems: 10, description: '代码托管事件：CI 失败 / 恢复、合并、关闭、重新打开、评审通过 / 要求修改、请你评审、@ 你、指派给你' }),
+        repo: Type.Optional(Type.String({ maxLength: 201, description: '限定仓库路径（须在白名单里）；不限定就不写' })),
+        forge_id: Type.Optional(Type.String({ maxLength: 32, description: '多托管实例时可选指定托管 ID（如 github / gitlab）' })),
       }, { additionalProperties: false }),
       Type.Object({ kind: Type.Literal('daily'), at: Type.String({ maxLength: 5, description: '每天几点，HH:MM，主人本地时间' }) }, { additionalProperties: false }),
       Type.Object({ kind: Type.Literal('topic'), topic: Type.String({ maxLength: 40, description: '<topics> 里的主题名' }) }, { additionalProperties: false }),
@@ -765,9 +766,16 @@ export class PiBrain implements Brain {
       tool('add_rule', (args) => decide({
         kind: 'add_rule',
         text: args.text,
-        trigger: args.trigger.kind === 'github'
-          ? { kind: 'github', events: args.trigger.events, repo: args.trigger.repo === undefined || args.trigger.repo.trim() === '' ? null : args.trigger.repo.trim() }
-          : args.trigger,
+        trigger: args.trigger.kind === 'daily' || args.trigger.kind === 'topic'
+          ? args.trigger
+          : args.trigger.kind === 'github'
+            ? { kind: 'github', events: args.trigger.events, repo: args.trigger.repo === undefined || args.trigger.repo.trim() === '' ? null : args.trigger.repo.trim() }
+            : {
+              kind: 'forge',
+              events: args.trigger.events,
+              repo: args.trigger.repo === undefined || args.trigger.repo.trim() === '' ? null : args.trigger.repo.trim(),
+              ...(args.trigger.forge_id !== undefined && args.trigger.forge_id.trim() !== '' ? { forgeId: args.trigger.forge_id.trim() } : {}),
+            },
         summary: args.summary,
       })),
       tool('set_rule_mode', (args) => decide({ kind: 'set_rule_mode', ruleId: args.rule_id, mode: args.mode, summary: args.summary })),

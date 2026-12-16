@@ -589,8 +589,8 @@ export type TicketState = 'open' | 'ended' | 'stopped';
 
 /** Why a ticket may exist: where the request came from and how strongly it was made. */
 export interface TicketBasis {
-  /** `github`: one of the owner's GitHub notifications (M7). */
-  source: 'lark' | 'slack' | 'owner' | 'github';
+  /** `github` / `forge`: one of the owner's code-hosting notifications (M7 / CodeForge). */
+  source: 'lark' | 'slack' | 'owner' | 'github' | 'forge';
   /** The thread the request arrived on, e.g. `lark:<chat>` or `lark:<chat>#<thread>`. */
   thread: string;
   requesterId: string;
