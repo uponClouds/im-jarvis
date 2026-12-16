@@ -1,9 +1,11 @@
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
+import type { MergeMethod } from './forge.ts';
 import { redact } from './redact.ts';
 import type { FollowAction, Message } from './types.ts';
 import type { RuleMode, RuleTrigger } from './rules.ts';
 import type { WaitSpec } from './waits.ts';
+import type { ResolvedWorkflowSpec, WorkflowRunContext, WorkflowRunState, WorkflowStageKind } from './workflow.ts';
 
 export type TaskState = 'open' | 'working' | 'waiting_owner' | 'done' | 'failed' | 'uncertain';
 
@@ -26,7 +28,7 @@ export interface TaskRecord {
   events: string[];
 }
 
-export type ApprovalKind = 'reply' | 'clarify' | 'action' | 'read';
+export type ApprovalKind = 'reply' | 'clarify' | 'action' | 'read' | 'workflow';
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled' | 'superseded';
 
 export interface ReplyPayload {
@@ -94,6 +96,23 @@ export interface ActionPayload {
   display?: { title: string; sections: { label: string; text: string }[]; yes: string; no: string };
 }
 
+export interface WorkflowApprovalPayload {
+  runId: string;
+  workflowId: string;
+  workflowName: string;
+  stageId: string;
+  stageName: string;
+  stageKind: WorkflowStageKind;
+  attempt: number;
+  repo: string;
+  changeNumber?: number | null;
+  headSha?: string | null;
+  method?: MergeMethod;
+  /** All stage IDs bundled into this single Gate Card (`approve_all` approves all of them). */
+  bundledStageIds?: string[];
+  summary: string;
+}
+
 export interface ApprovalRecord {
   id: string;
   taskId: string;
@@ -102,7 +121,7 @@ export interface ApprovalRecord {
   hash: string;
   nonce: string;
   /** Null once purged by retention. */
-  payload: ReplyPayload | ClarifyPayload | ActionPayload | ReadPayload | null;
+  payload: ReplyPayload | ClarifyPayload | ActionPayload | ReadPayload | WorkflowApprovalPayload | null;
   cardMessageId: string | null;
   cardSynced: boolean;
   createdAt: number;
@@ -401,6 +420,27 @@ const migrations: readonly string[] = [
   CREATE INDEX attachments_task ON attachments (task_id);
   CREATE INDEX attachments_sha ON attachments (sha256);
   `,
+  `
+  -- Generic multi-stage Workflow v1 runs (DESIGN-FORGE-WORKFLOW.md §5).
+  CREATE TABLE workflow_runs (
+    id TEXT PRIMARY KEY,
+    ticket_id TEXT NOT NULL REFERENCES tickets (id),
+    task_id TEXT NOT NULL REFERENCES tasks (id),
+    conversation_id TEXT NOT NULL,
+    workflow_id TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    state TEXT NOT NULL,
+    current_stage_id TEXT NOT NULL,
+    stage_attempts TEXT NOT NULL,
+    context_json TEXT NOT NULL,
+    spec_snapshot TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX workflow_runs_ticket ON workflow_runs (ticket_id, state);
+  CREATE INDEX workflow_runs_state ON workflow_runs (state, updated_at);
+  ALTER TABLE waits ADD COLUMN workflow_run_id TEXT;
+  `,
 ];
 
 /** A file a worker delivered for a task; `label` (f1, f2…) is how the brain names it. */
@@ -543,6 +583,7 @@ function toRuleRun(row: Row): RuleRunRecord {
 export interface WaitRecord {
   id: string;
   ticketId: string;
+  workflowRunId: string | null;
   spec: WaitSpec;
   state: 'open' | 'met' | 'expired' | 'cancelled';
   createdAt: number;
@@ -554,11 +595,47 @@ function toWait(row: Row): WaitRecord {
   return {
     id: str(row, 'id'),
     ticketId: str(row, 'ticket_id'),
+    workflowRunId: strOrNull(row, 'workflow_run_id'),
     spec: JSON.parse(str(row, 'spec')) as WaitSpec,
     state: str(row, 'state') as WaitRecord['state'],
     createdAt: num(row, 'created_at'),
     deadlineAt: num(row, 'deadline_at'),
     checkedAt: numOrNull(row, 'checked_at'),
+  };
+}
+
+/** One persisted multi-stage workflow execution (DESIGN-FORGE-WORKFLOW.md §5.4). */
+export interface WorkflowRunRecord {
+  id: string;
+  ticketId: string;
+  taskId: string;
+  conversationId: string;
+  workflowId: string;
+  repo: string;
+  state: WorkflowRunState;
+  currentStageId: string;
+  stageAttempts: Record<string, number>;
+  context: WorkflowRunContext;
+  spec: ResolvedWorkflowSpec;
+  createdAt: number;
+  updatedAt: number;
+}
+
+function toWorkflowRun(row: Row): WorkflowRunRecord {
+  return {
+    id: str(row, 'id'),
+    ticketId: str(row, 'ticket_id'),
+    taskId: str(row, 'task_id'),
+    conversationId: str(row, 'conversation_id'),
+    workflowId: str(row, 'workflow_id'),
+    repo: str(row, 'repo'),
+    state: str(row, 'state') as WorkflowRunState,
+    currentStageId: str(row, 'current_stage_id'),
+    stageAttempts: JSON.parse(str(row, 'stage_attempts')) as Record<string, number>,
+    context: JSON.parse(str(row, 'context_json')) as WorkflowRunContext,
+    spec: JSON.parse(str(row, 'spec_snapshot')) as ResolvedWorkflowSpec,
+    createdAt: num(row, 'created_at'),
+    updatedAt: num(row, 'updated_at'),
   };
 }
 
@@ -589,8 +666,8 @@ export type TicketState = 'open' | 'ended' | 'stopped';
 
 /** Why a ticket may exist: where the request came from and how strongly it was made. */
 export interface TicketBasis {
-  /** `github`: one of the owner's GitHub notifications (M7). */
-  source: 'lark' | 'slack' | 'owner' | 'github';
+  /** `github` / `forge`: one of the owner's code-hosting notifications (M7 / CodeForge). */
+  source: 'lark' | 'slack' | 'owner' | 'github' | 'forge';
   /** The thread the request arrived on, e.g. `lark:<chat>` or `lark:<chat>#<thread>`. */
   thread: string;
   requesterId: string;
@@ -1281,10 +1358,70 @@ export class Store {
 
   // -- condition waits ------------------------------------------------------
 
-  addWait(record: { id: string; ticketId: string; spec: WaitSpec; createdAt: number; deadlineAt: number }): void {
+  addWait(record: { id: string; ticketId: string; workflowRunId?: string | null; spec: WaitSpec; createdAt: number; deadlineAt: number }): void {
     this.#run(
-      "INSERT INTO waits (id, ticket_id, spec, state, created_at, deadline_at) VALUES (?, ?, ?, 'open', ?, ?)",
-      record.id, record.ticketId, JSON.stringify(record.spec), record.createdAt, record.deadlineAt,
+      "INSERT INTO waits (id, ticket_id, workflow_run_id, spec, state, created_at, deadline_at) VALUES (?, ?, ?, ?, 'open', ?, ?)",
+      record.id, record.ticketId, record.workflowRunId ?? null, JSON.stringify(record.spec), record.createdAt, record.deadlineAt,
+    );
+  }
+
+  // -- workflow runs ---------------------------------------------------------
+
+  insertWorkflowRun(record: Omit<WorkflowRunRecord, 'updatedAt'>): void {
+    this.#run(
+      `INSERT INTO workflow_runs (id, ticket_id, task_id, conversation_id, workflow_id, repo, state, current_stage_id, stage_attempts, context_json, spec_snapshot, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      record.id,
+      record.ticketId,
+      record.taskId,
+      record.conversationId,
+      record.workflowId,
+      record.repo,
+      record.state,
+      record.currentStageId,
+      JSON.stringify(record.stageAttempts),
+      JSON.stringify(record.context),
+      JSON.stringify(record.spec),
+      record.createdAt,
+      record.createdAt,
+    );
+  }
+
+  getWorkflowRun(id: string): WorkflowRunRecord | null {
+    const row = this.#get('SELECT * FROM workflow_runs WHERE id = ?', id);
+    return row === undefined ? null : toWorkflowRun(row);
+  }
+
+  activeWorkflowRunForTicket(ticketId: string): WorkflowRunRecord | null {
+    const row = this.#get(
+      "SELECT * FROM workflow_runs WHERE ticket_id = ? AND state IN ('running', 'waiting_approval', 'waiting_condition') ORDER BY created_at DESC LIMIT 1",
+      ticketId,
+    );
+    return row === undefined ? null : toWorkflowRun(row);
+  }
+
+  openWorkflowRuns(): WorkflowRunRecord[] {
+    return this.#all(
+      "SELECT * FROM workflow_runs WHERE state IN ('running', 'waiting_approval', 'waiting_condition') ORDER BY created_at ASC, id ASC",
+    ).map(toWorkflowRun);
+  }
+
+  updateWorkflowRun(
+    id: string,
+    patch: Partial<Pick<WorkflowRunRecord, 'state' | 'currentStageId' | 'stageAttempts' | 'context'>>,
+    now: number,
+  ): void {
+    const current = this.getWorkflowRun(id);
+    if (current === null) throw new Error('unknown workflow run');
+    const next = { ...current, ...patch };
+    this.#run(
+      'UPDATE workflow_runs SET state = ?, current_stage_id = ?, stage_attempts = ?, context_json = ?, updated_at = ? WHERE id = ?',
+      next.state,
+      next.currentStageId,
+      JSON.stringify(next.stageAttempts),
+      JSON.stringify(next.context),
+      now,
+      id,
     );
   }
 

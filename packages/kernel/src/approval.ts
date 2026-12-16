@@ -2,13 +2,14 @@ import { hashOf } from './canonical.ts';
 import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, ReadPayload, ReplyAttachment, ReplyPayload } from './store.ts';
 import type { CardAction, FollowAction, OwnerCard, RiskLevel } from './types.ts';
 
-export type CardVerb = 'approve' | 'reject' | 'answer' | 'cancel' | 'revise';
+export type CardVerb = 'approve' | 'approve_all' | 'reject' | 'answer' | 'cancel' | 'revise' | 'skip';
 
 const verbsByKind: Record<ApprovalRecord['kind'], readonly CardVerb[]> = {
   reply: ['approve', 'reject', 'revise'],
   clarify: ['answer', 'cancel'],
   action: ['approve', 'reject'],
   read: ['approve', 'reject'],
+  workflow: ['approve', 'approve_all', 'skip', 'cancel'],
 };
 
 export const clarifyInputName = 'owner_answer';

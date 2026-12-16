@@ -255,7 +255,7 @@ workers:
     expect(bad('{ tool_paths: [/Users/example/.nvm] }')).toThrow(/owner_trusted.tool_paths.*家目录/u);
     expect(bad('{ tool_paths: [relative] }')).toThrow(/owner_trusted.tool_paths/u);
     expect(bad('{ egress_hosts: ["*.example.com"] }')).toThrow(/owner_trusted.egress_hosts/u);
-    expect(bad('{ local_repos: { example/other: /Volumes/code/other } }')).toThrow(/不在 github.repos/u);
+    expect(bad('{ local_repos: { not-a-repo: /Volumes/code/other } }')).toThrow(/owner_trusted.local_repos/u);
     expect(bad('{ local_repos: { example/app: relative } }')).toThrow(/owner_trusted.local_repos/u);
   });
 
@@ -362,5 +362,65 @@ reply: { approval_ttl_minutes: 0 }
   it('rejects non-objects and invalid YAML', () => {
     expect(() => parseConfig('- a')).toThrow(ConfigError);
     expect(() => parseConfig('owner: [')).toThrow(ConfigError);
+  });
+
+  it('parses forges config (multi-instance, self-hosted, multi-segment subgroups, allow_merge_repos) and migrates legacy github', () => {
+    const legacy = parseConfig(`${minimal}
+github:
+  repos: [example/app]
+  auto_draft_repos: [example/app]
+  allow_merge_repos: [example/app]
+  watch_minutes: 5
+`);
+    expect(legacy.forges).toEqual([{
+      id: 'github',
+      type: 'github',
+      label: 'GitHub',
+      host: 'github.com',
+      ghPath: 'gh',
+      repos: ['example/app'],
+      autoDraftRepos: ['example/app'],
+      allowMergeRepos: ['example/app'],
+      watchMs: 5 * 60_000,
+    }]);
+
+    const multi = parseConfig(`${minimal}
+forges:
+  - id: github
+    type: github
+    host: ghe.example.internal
+    repos: [my-org/*]
+    allow_merge_repos: [my-org/web]
+    watch_minutes: 5
+  - id: gitlab
+    type: gitlab
+    host: gitlab.example.internal
+    token_env: GITLAB_CORP_TOKEN
+    repos: [group/platform/**]
+    auto_draft_repos: [group/platform/payments/api]
+local_repos:
+  internal/legacy-service: /srv/legacy
+  group/platform/payments/api: /srv/api
+`);
+    expect(multi.forges).toHaveLength(2);
+    expect(multi.forges[0]).toMatchObject({ id: 'github', host: 'ghe.example.internal', allowMergeRepos: ['my-org/web'] });
+    expect(multi.forges[1]).toMatchObject({ id: 'gitlab', type: 'gitlab', host: 'gitlab.example.internal', tokenEnv: 'GITLAB_CORP_TOKEN', repos: ['group/platform/**'] });
+    expect(multi.localRepos).toEqual({
+      'internal/legacy-service': '/srv/legacy',
+      'group/platform/payments/api': '/srv/api',
+    });
+
+    expect(() => parseConfig(`${minimal}\nforges:\n  - { id: gh, type: github, repos: [my-org/a], allow_merge_repos: [my-org/b] }\n`)).toThrow(/allow_merge_repos/u);
+    expect(() => parseConfig(`${minimal}\nforges:\n  - { id: gh, type: github, repos: [my-org/a] }\n  - { id: gh, type: github, repos: [my-org/b] }\n`)).toThrow(/重复/u);
+  });
+
+  it('allows standalone local_repos without configuring any forge', () => {
+    const config = parseConfig(`${minimal}
+local_repos:
+  group/sub/internal-app: /srv/internal-app
+`);
+    expect(config.forges).toEqual([]);
+    expect(config.localRepos).toEqual({ 'group/sub/internal-app': '/srv/internal-app' });
+    expect(config.codex.ownerTrusted.localRepos).toEqual({ 'group/sub/internal-app': '/srv/internal-app' });
   });
 });

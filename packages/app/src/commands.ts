@@ -168,8 +168,17 @@ export async function doctorCommand(paths: Paths, output: Output): Promise<numbe
       for (const problem of problems) check(false, 'Codex 出站', describeEgressRefusal(problem));
       output.out('  提示：启用前请运行 jarvis selftest 检查沙箱');
     }
-    if (config.github.repos.length > 0) {
-      check(await new GhCli({ path: config.github.ghPath }).authenticated(), `gh 已登录（仓库白名单 ${config.github.repos.length} 个）`, '先运行 gh auth login');
+    for (const forge of config.forges) {
+      if (forge.repos.length === 0) continue;
+      if (forge.type === 'github') {
+        check(
+          await new GhCli({ path: forge.ghPath ?? 'gh', host: forge.host }).authenticated(forge.host),
+          `${forge.label}（${forge.host}）gh 已登录（仓库白名单 ${forge.repos.length} 个）`,
+          `先运行 gh auth login --hostname ${forge.host}`,
+        );
+      } else {
+        output.out(`! ${forge.label}（${forge.id}，type: ${forge.type}）：插件暂未安装，已预留配置接口`);
+      }
     }
   }
   try {

@@ -1,0 +1,60 @@
+# 示例模板 2：自建代码托管（如多级子群组仓库）+ CI 回环 + 健康检查验证
+# 用法：复制到 ~/.config/im-jarvis/workflows/gitlab-ci-merge.yaml 按需调整。
+
+id: gitlab-ci-merge
+name: 多级仓库修复与验证
+description: 排查 → 修复 → Draft MR → 等待流水线（失败回环）→ 审批合并 → 健康检查
+suggest_when: 业务服务出现异常需要修复并验证流水线与健康状态
+
+stages:
+  - id: investigate
+    name: 排查服务异常
+    kind: delegate
+    mode: investigate
+    approval: auto
+    prompt: 排查异常日志与相关服务代码，明确根因。
+
+  - id: fix
+    name: 修复代码并自测
+    kind: delegate
+    mode: fix
+    approval: auto
+    prompt: 实施修复并补充单元测试。
+
+  - id: create_draft
+    name: 创建 Draft MR
+    kind: forge_action
+    action: create_draft
+    approval: auto
+
+  - id: wait_ci
+    name: 等待流水线
+    kind: wait
+    wait: checks_done
+    timeout_hours: 2
+    approval: auto
+    on_failure:
+      goto: fix
+      max_retries: 2
+
+  - id: merge
+    name: 审批合并
+    kind: forge_action
+    action: merge
+    method: rebase
+    approval: ask
+
+  - id: verify_health
+    name: 服务健康检查
+    kind: wait
+    wait: http_ok
+    url: "{{repo.health_url}}"
+    timeout_hours: 1
+    skip_if_empty: url
+    approval: auto
+
+repo_overrides:
+  group/platform/**:
+    health_url: https://staging.example.com/health
+    merge:
+      method: rebase

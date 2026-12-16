@@ -8,20 +8,35 @@ import { LarkChannel, LarkCli } from '@im-jarvis/channel-lark';
 import type { LarkChannelSettings } from '@im-jarvis/channel-lark';
 import { SlackApi, SlackChannel, SocketMode } from '@im-jarvis/channel-slack';
 import { Hub } from '@im-jarvis/hub';
-import { AttachmentArchive, eraseCapability, Engine,jarvisStatusCapability, RoutedChannel, toolCapabilities } from '@im-jarvis/kernel';
-import type { Brain, Capability, Channel, ConfigEditor, EngineConfig, LearnedPlaybook, Logger, ProposedChange, Store, ToolDeps, UpdatableTool, Worker } from '@im-jarvis/kernel';
 import {
-  GhCli,
-  GhWatch,
-  githubBranchesCapability,
-  githubDraftPrCapability,
-  githubIssueCapability,
-  githubPrCapability,
-  githubPrReadyCapability,
-  localRepoSnapshot,
-  RepoAllowlist,
-  snapshotRepo,
-} from '@im-jarvis/provider-github';
+  AttachmentArchive,
+  eraseCapability,
+  Engine,
+  forgeCapabilities,
+  jarvisStatusCapability,
+  matchRepo,
+  RoutedChannel,
+  RoutedForge,
+  toolCapabilities,
+} from '@im-jarvis/kernel';
+import type {
+  Brain,
+  Capability,
+  Channel,
+  ConfigEditor,
+  EngineConfig,
+  ForgePlugin,
+  LearnedPlaybook,
+  Logger,
+  ProposedChange,
+  RepoSnapshot,
+  Store,
+  ToolDeps,
+  UpdatableTool,
+  Worker,
+  WorkflowSpec,
+} from '@im-jarvis/kernel';
+import { GhCli, GitHubForge } from '@im-jarvis/provider-github';
 import { antigravitySessions, claudeSessions, codexSessions, combineSessions, recentTurns, workSearchCapability } from '@im-jarvis/provider-work';
 import type { WorkSession } from '@im-jarvis/provider-work';
 import { AntigravityWorker, jarvisConversations } from '@im-jarvis/worker-antigravity';
@@ -31,15 +46,84 @@ import { codexEgressHosts, probeWorkerPath } from '@im-jarvis/sandbox';
 import { codexModelSettings, CodexLogin, CodexWorker } from '@im-jarvis/worker-codex';
 import type { JarvisConfig } from './config.ts';
 import { fileConfigEditor } from './configEdit.ts';
+import { localGitSnapshot } from './git.ts';
 import { learnedPlaybookFile, playbookReader } from './playbook.ts';
 import { ConfigReloader } from './reload.ts';
+import { loadWorkflowsFromDir } from './workflows.ts';
 
-/** Capabilities the brain may use; github only when repositories are configured. */
-const githubReadCapabilities = ['github.issue.read', 'github.branches.list', 'github.pr.list'];
+/** Platform-neutral forge capabilities; granted only when at least one forge repo is configured. */
+const forgeReadCapabilities = ['forge.issue.read', 'forge.branches.list', 'forge.change.list', 'forge.change.checks'];
 
-/** The brain may also ask for `github.pr.ready`, which is always L2 (owner approval). */
+function hasForgeRepos(config: JarvisConfig): boolean {
+  return config.forges.some((forge) => forge.repos.length > 0);
+}
+
+function hasMergeRepos(config: JarvisConfig): boolean {
+  return config.forges.some((forge) => forge.allowMergeRepos.length > 0);
+}
+
+function configuredRepos(config: JarvisConfig): string[] {
+  const counts = new Map<string, number>();
+  for (const forge of config.forges) {
+    for (const repo of forge.repos) {
+      const key = repo.toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+  }
+  const out: string[] = [];
+  const plainPatterns: string[] = [];
+  for (const forge of config.forges) {
+    for (const repo of forge.repos) {
+      plainPatterns.push(repo);
+      out.push((counts.get(repo.toLowerCase()) ?? 0) > 1 ? `${forge.id}:${repo}` : repo);
+    }
+  }
+  for (const localRepo of Object.keys(config.localRepos)) {
+    if (matchRepo(plainPatterns, localRepo) === null) out.push(localRepo);
+  }
+  return out;
+}
+
+function forgePollIntervalMs(config: JarvisConfig): number {
+  const intervals = config.forges.map((forge) => forge.watchMs).filter((ms) => ms > 0);
+  return intervals.length === 0 ? 0 : Math.min(...intervals);
+}
+
+/** Builds a `RoutedForge` from configured forges (`github` active; `gitlab` reserved). */
+export function createForgeRegistry(config: JarvisConfig, options: { gh?: GhCli; log?: Logger } = {}): RoutedForge<ForgePlugin> | undefined {
+  const plugins: ForgePlugin[] = [];
+  for (const entry of config.forges) {
+    if (entry.repos.length === 0) continue;
+    if (entry.type === 'github') {
+      const gh = entry.id === 'github' && options.gh !== undefined
+        ? options.gh
+        : new GhCli({ path: entry.ghPath ?? 'gh', host: entry.host });
+      plugins.push(new GitHubForge({
+        id: entry.id,
+        label: entry.label,
+        host: entry.host,
+        gh,
+        repos: entry.repos,
+        autoDraftRepos: entry.autoDraftRepos,
+        allowMergeRepos: entry.allowMergeRepos,
+      }));
+    } else {
+      options.log?.warn('forge.plugin_not_installed', { id: entry.id, type: entry.type });
+    }
+  }
+  if (plugins.length === 0) return undefined;
+  return new RoutedForge(plugins, {
+    ...(options.log === undefined ? {} : { onError: (id, error) => options.log?.warn('forge.notifications_failed', { forge: id, error: String(error) }) }),
+  });
+}
+
+/** The brain may also ask for `forge.change.ready` (and `forge.change.merge` when allow_merge_repos is set), both always L2. */
 export function brainGrant(config: JarvisConfig): string[] {
-  return ['im.history.read', ...(config.github.repos.length > 0 ? [...githubReadCapabilities, 'github.pr.ready'] : []), ...workGrant(config)];
+  return [
+    'im.history.read',
+    ...(hasForgeRepos(config) ? [...forgeReadCapabilities, 'forge.change.ready', ...(hasMergeRepos(config) ? ['forge.change.merge'] : [])] : []),
+    ...workGrant(config),
+  ];
 }
 
 /** The owner's Claude Code sessions, only when the owner enabled them. */
@@ -63,10 +147,14 @@ export function findExecutable(command: string, env: NodeJS.ProcessEnv = process
 const ownerReadCapabilities = ['im.conversations.list', 'im.conversation.read', 'im.conversation.image', 'jarvis.status'];
 
 export function ownerGrant(config: JarvisConfig): string[] {
-  return [...ownerReadCapabilities, ...(config.github.repos.length > 0 ? githubReadCapabilities : []), ...workGrant(config)];
+  return [
+    ...ownerReadCapabilities,
+    ...(hasForgeRepos(config) ? [...forgeReadCapabilities, 'forge.change.ready', ...(hasMergeRepos(config) ? ['forge.change.merge'] : [])] : []),
+    ...workGrant(config),
+  ];
 }
 
-export function engineConfig(config: JarvisConfig): EngineConfig {
+export function engineConfig(config: JarvisConfig, workflows: readonly WorkflowSpec[] = []): EngineConfig {
   return {
     owner: { id: config.owner.openId, name: config.owner.name, aliases: config.owner.aliases },
     mode: config.mode,
@@ -99,8 +187,8 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
       ...(config.claude.enabled ? { claude: config.claude.dailyLimit } : {}),
       ...(config.antigravity.enabled ? { antigravity: config.antigravity.dailyLimit } : {}),
     },
-    repos: config.github.repos,
-    ...(config.github.watchMs > 0 ? { githubPollMs: config.github.watchMs } : {}),
+    repos: configuredRepos(config),
+    ...(forgePollIntervalMs(config) > 0 ? { forgePollMs: forgePollIntervalMs(config), githubPollMs: forgePollIntervalMs(config) } : {}),
     ...(config.codex.enabled && config.codex.fullEnvironment ? { fullEnvironment: true } : {}),
     // Per assistant: the brain approves harmless local actions only where the owner switched it on.
     autoLocal: [
@@ -114,6 +202,7 @@ export function engineConfig(config: JarvisConfig): EngineConfig {
     workerTimeoutMs: config.codex.timeoutMs,
     workerTimeoutsMs: { claude: config.claude.timeoutMs, ...(config.antigravity.enabled ? { antigravity: config.antigravity.timeoutMs } : {}) },
     ...(config.updateCheck && updatableTools(config).length > 0 ? { toolUpdateCheck: true } : {}),
+    ...(workflows.length === 0 ? {} : { workflows }),
   };
 }
 
@@ -138,6 +227,8 @@ export interface Components {
   workdirRoot?: string;
   /** Where files workers deliver are taken in and archived (DESIGN-FILES.md); no delivery directory when absent. */
   attachmentRoot?: string;
+  /** Loaded declarative workflows (`workflows/*.yaml`), empty when none are configured. */
+  workflows?: readonly WorkflowSpec[];
 }
 
 /** Wires the kernel to its plugins. The only place that knows every package. */
@@ -206,27 +297,15 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
       now,
     })),
   );
-  let github: GhWatch | undefined;
-  if (config.github.repos.length > 0) {
-    const gh = components.gh ?? new GhCli({ path: config.github.ghPath });
-    const repos = new RepoAllowlist(config.github.repos);
-    // Read-only GitHub reads (M7): polled as a source only with github.watch_minutes; condition waits use it too.
-    github = new GhWatch({ gh, repos });
-    capabilities.push(
-      eraseCapability(githubIssueCapability({ gh, repos })),
-      eraseCapability(githubBranchesCapability({ gh, repos })),
-      eraseCapability(githubPrCapability({ gh, repos })),
-      eraseCapability(githubDraftPrCapability({
-        gh,
-        repos,
-        autoDraftRepos: config.github.autoDraftRepos,
-        changes: (id) => {
-          const stored = store.getChange(id);
-          return stored === null ? null : { contentHash: stored.contentHash, change: stored.payload as ProposedChange };
-        },
-      })),
-      eraseCapability(githubPrReadyCapability({ gh, repos })),
-    );
+  const forge = createForgeRegistry(config, { ...(components.gh === undefined ? {} : { gh: components.gh }), log });
+  if (forge !== undefined) {
+    capabilities.push(...forgeCapabilities({
+      forge,
+      changes: (id) => {
+        const stored = store.getChange(id);
+        return stored === null ? null : { contentHash: stored.contentHash, change: stored.payload as ProposedChange };
+      },
+    }));
   }
   const hub = new Hub({
     capabilities,
@@ -247,13 +326,13 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
         },
       },
     } : {}),
-    ...(github === undefined ? {} : { github }),
+    ...(forge === undefined ? {} : { forge }),
     ...(components.attachmentRoot === undefined ? {} : { attachments: new AttachmentArchive(components.attachmentRoot) }),
     ...(components.configEditor === undefined ? {} : { configEditor: components.configEditor }),
     ...(components.playbook === undefined ? {} : { playbook: components.playbook }),
     ...(components.learnedPlaybook === undefined ? {} : { learnedPlaybook: components.learnedPlaybook }),
     ...(config.probes.httpUrls.length === 0 ? {} : { http: { status: async (url: string, signal: AbortSignal) => await httpStatus(url, signal) } }),
-    config: engineConfig(config),
+    config: engineConfig(config, components.workflows ?? []),
     now,
     newId: components.newId ?? randomUUID,
     log,
@@ -429,10 +508,19 @@ export function antigravityBackground(sessions: (sinceMs: number) => WorkSession
   };
 }
 
+function snapshotViaForge(forge: RoutedForge<ForgePlugin>): (repo: string, dir: string, signal: AbortSignal) => Promise<RepoSnapshot> {
+  return async (repo, dir, signal) => {
+    const resolved = forge.resolveRepo(repo);
+    if (resolved.status !== 'ok') throw new Error(`repository not allowed: ${repo}`);
+    return await resolved.forge.snapshotRepo({ repo: resolved.repo, dir, signal });
+  };
+}
+
 /** agy with the owner's own setup and login (the CLI's own, never read here); the owner's conversations are only read. */
 export function createAntigravityWorker(config: JarvisConfig, workdirRoot?: string): AntigravityWorker {
   const binary = findExecutable(config.antigravity.binary, { ...process.env, PATH: `${process.env.PATH ?? ''}:${join(process.env.HOME ?? homedir(), '.local', 'bin')}` });
   if (binary === null) throw new Error(`找不到 agy（${config.antigravity.binary}）`);
+  const forge = createForgeRegistry(config);
   return new AntigravityWorker({
     binary,
     timeoutMs: config.antigravity.timeoutMs,
@@ -440,12 +528,8 @@ export function createAntigravityWorker(config: JarvisConfig, workdirRoot?: stri
     ...(config.antigravity.reasoningEffort === null ? {} : { effort: config.antigravity.reasoningEffort }),
     ...(workdirRoot === undefined ? {} : { workdirRoot }),
     background: antigravityBackground(antigravitySessionSource(workdirRoot)),
-    localRepos: config.codex.ownerTrusted.localRepos,
-    ...(config.github.repos.length === 0 ? {} : {
-      snapshot: async (repo: string, dir: string, signal: AbortSignal) => {
-        await snapshotRepo({ gh: new GhCli({ path: config.github.ghPath }), repos: new RepoAllowlist(config.github.repos), repo, dir, signal });
-      },
-    }),
+    localRepos: config.localRepos,
+    ...(forge === undefined ? {} : { snapshot: async (repo: string, dir: string, signal: AbortSignal) => { await snapshotViaForge(forge)(repo, dir, signal); } }),
   });
 }
 
@@ -453,6 +537,7 @@ export function createAntigravityWorker(config: JarvisConfig, workdirRoot?: stri
 export function createClaudeWorker(config: JarvisConfig, workdirRoot?: string): ClaudeWorker {
   const binary = findExecutable(config.claude.binary, { ...process.env, PATH: `${process.env.PATH ?? ''}:${join(process.env.HOME ?? homedir(), '.local', 'bin')}` });
   if (binary === null) throw new Error(`找不到 claude（${config.claude.binary}）`);
+  const forge = createForgeRegistry(config);
   return new ClaudeWorker({
     claudeBinary: binary,
     projectsDir: config.workContext.projectsDir,
@@ -470,12 +555,8 @@ export function createClaudeWorker(config: JarvisConfig, workdirRoot?: string): 
     },
     ...(workdirRoot === undefined ? {} : { workdirRoot }),
     // Fresh work: the owner's local checkout first, else a clone of an allowlisted repository.
-    localRepos: config.codex.ownerTrusted.localRepos,
-    ...(config.github.repos.length === 0 ? {} : {
-      snapshot: async (repo: string, dir: string, signal: AbortSignal) => {
-        await snapshotRepo({ gh: new GhCli({ path: config.github.ghPath }), repos: new RepoAllowlist(config.github.repos), repo, dir, signal });
-      },
-    }),
+    localRepos: config.localRepos,
+    ...(forge === undefined ? {} : { snapshot: async (repo: string, dir: string, signal: AbortSignal) => { await snapshotViaForge(forge)(repo, dir, signal); } }),
   });
 }
 
@@ -484,8 +565,7 @@ export function createCodexWorker(config: JarvisConfig, log: Logger, store: Stor
   const binary = findExecutable(config.codex.binary);
   if (binary === null) throw new Error(`找不到 codex（${config.codex.binary}）`);
   const home = process.env.HOME ?? homedir();
-  const gh = new GhCli({ path: config.github.ghPath });
-  const repos = new RepoAllowlist(config.github.repos);
+  const forge = createForgeRegistry(config, { log });
   const authFile = config.codex.authFile ?? join(home, '.codex', 'auth.json');
   // The owner's own Codex client settings sit next to its login; only model and effort are read.
   const localCodexConfig = join(dirname(authFile), 'config.toml');
@@ -503,10 +583,12 @@ export function createCodexWorker(config: JarvisConfig, log: Logger, store: Stor
     allowFakeIp: config.codex.allowFakeIp,
     ownerHome: home,
     probeScript: probeWorkerPath,
-    snapshot: async (repo, dir, signal) => await snapshotRepo({ gh, repos, repo, dir, signal }),
+    snapshot: forge !== undefined
+      ? snapshotViaForge(forge)
+      : async (repo) => { throw new Error(`未配置任何代码托管平台，无法远程克隆 ${repo}（可在 local_repos 配置本地路径）`); },
     // Only for tasks the owner gives in the bot chat; empty unless configured.
     ownerTrusted: config.codex.ownerTrusted,
-    localSnapshot: async (repo, source, dir, signal) => await localRepoSnapshot({ gh, repos, repo, source, dir, signal }),
+    localSnapshot: async (repo, source, dir, signal) => await localGitSnapshot({ repo, source, dir, signal }),
     timeoutMs: config.codex.timeoutMs,
     ...(config.codex.model === null ? {} : { model: config.codex.model }),
     ...(config.codex.reasoningEffort === null ? {} : { reasoningEffort: config.codex.reasoningEffort }),
@@ -514,7 +596,7 @@ export function createCodexWorker(config: JarvisConfig, log: Logger, store: Stor
     // Each ticket's clone and Codex thread, kept between delegations (M5.4).
     ...(workdirRoot === undefined ? {} : { workdirRoot }),
     // R5 exception (M8): the owner's own Codex setup, for runs the owner gave or approved.
-    ...(config.codex.fullEnvironment ? { fullEnvironment: { localRepos: config.codex.ownerTrusted.localRepos } } : {}),
+    ...(config.codex.fullEnvironment ? { fullEnvironment: { localRepos: config.localRepos } } : {}),
     warn: (event, data) => log.warn(event, data),
     onSelfTest: (report) => {
       store.audit('sandbox.selftest', null, { passed: report.passed, failed: report.checks.filter((c) => !c.ok).map((c) => c.id) }, Date.now());
@@ -569,6 +651,14 @@ export async function runJarvis(input: {
     if (store.topicByName(seed.name) === null) store.upsertTopic({ id: randomUUID(), ...seed }, Date.now());
   }
   let current = input.config;
+  const loadWorkflows = (cfg: JarvisConfig): WorkflowSpec[] => {
+    const dir = cfg.workflowsDir ?? (input.configFile === undefined ? null : join(dirname(input.configFile), 'workflows'));
+    if (dir === null) return [];
+    const loaded = loadWorkflowsFromDir(dir);
+    for (const warning of loaded.warnings) log.warn('workflow.config_warning', { message: warning });
+    for (const error of loaded.errors) log.error('workflow.config_error', { message: error });
+    return loaded.workflows;
+  };
   const playbookFile = input.configFile === undefined ? null : input.config.owner.playbookFile ?? join(dirname(input.configFile), 'playbook.md');
   const engine = createEngine(input.config, {
     store,
@@ -576,6 +666,7 @@ export async function runJarvis(input: {
     brain: input.brain,
     log,
     workers,
+    workflows: loadWorkflows(input.config),
     ...(input.workdirRoot === undefined ? {} : { workdirRoot: input.workdirRoot }),
     ...(input.attachmentRoot === undefined ? {} : { attachmentRoot: input.attachmentRoot }),
     currentConfig: () => current,
@@ -592,7 +683,7 @@ export async function runJarvis(input: {
     running: () => current,
     apply: (next) => {
       current = next;
-      engine.reconfigure(engineConfig(next));
+      engine.reconfigure(engineConfig(next, loadWorkflows(next)));
       reload.reconfigureChannel?.(next);
     },
     notify: async (title, lines, tone) => await engine.notice(title, lines, tone),

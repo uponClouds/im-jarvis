@@ -66,7 +66,17 @@ export function ticketReport(store: Store, ticketId: string, exceptTaskId?: stri
   const pending = tasks.flatMap((task) => store.pendingApprovals(task.id));
   if (pending.some((approval) => approval.kind === 'reply')) return report('ready', '草稿待你审批');
   if (pending.some((approval) => approval.kind === 'action')) return report('ready', '操作待你批准');
+  if (pending.some((approval) => approval.kind === 'workflow')) return report('ready', '工作流阶段待你确认');
   if (pending.some((approval) => approval.kind === 'read')) return report('waiting', '等你允许读取另一个会话');
+  const workflow = store.activeWorkflowRunForTicket(ticketId);
+  if (workflow !== null) {
+    const idx = Math.max(0, workflow.spec.stages.findIndex((s) => s.id === workflow.currentStageId));
+    const stageName = workflow.spec.stages[idx]?.name ?? workflow.currentStageId;
+    const label = `工作流「${workflow.spec.name}」${idx + 1}/${workflow.spec.stages.length}：${stageName}`;
+    if (workflow.state === 'waiting_approval') return report('ready', label);
+    if (workflow.state === 'waiting_condition') return report('waiting', label);
+    return report('progress', label);
+  }
   const question = pending.find((approval) => approval.kind === 'clarify');
   if (question !== undefined) {
     return report('waiting', `等你回答：${clip((question.payload as ClarifyPayload | null)?.question ?? '', 40)}`);
@@ -82,7 +92,11 @@ export function ticketReport(store: Store, ticketId: string, exceptTaskId?: stri
   if (wait !== undefined) return report('waiting', `等条件：${describeWait(wait.spec)}`);
 
   const latest: TaskRecord | undefined = tasks.at(-1);
-  if (latest === undefined) return ticket.basis.source === 'github' ? report('waiting', '在 GitHub 上等你处理', true) : report('progress', '刚建立，尚未处理');
+  if (latest === undefined) {
+    if (ticket.basis.source === 'github') return report('waiting', '在 GitHub 上等你处理', true);
+    if (ticket.basis.source === 'forge') return report('waiting', '在代码托管平台上等你处理', true);
+    return report('progress', '刚建立，尚未处理');
+  }
   const outcome = latest.outcome ?? '';
   if (latest.state === 'failed') return report('failed', failedOutcomes[outcome] ?? '上一轮失败');
   const failed = failedOutcomes[outcome];

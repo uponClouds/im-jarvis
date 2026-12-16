@@ -7,6 +7,8 @@ import { describe, expect, it } from 'vitest';
 import { clarifyInputName } from './approval.ts';
 import { WatchedConversations } from './conversations.ts';
 import { Engine, isNewerVersion, isPaused, isTransientModelError, pause, requestControlCard, resume, workerTimeoutMs } from './engine.ts';
+import { forgeKey, matchRepo, RoutedForge } from './forge.ts';
+import type { ChangeState, ForgeNotice, ForgeWatch } from './forge.ts';
 import { githubKey } from './github.ts';
 import type { GitHubNotice, GitHubWatch, PullState } from './github.ts';
 import type { HttpProbe } from './waits.ts';
@@ -4256,5 +4258,81 @@ describe('Engine Batch 2 smoothness & intelligence', () => {
     await t2.engine.idle();
     expect(t2.channel.cards.some((c) => c.card.title === '修改意见未生效' && c.card.sections[0]?.text.includes('过期'))).toBe(true);
     expect(t2.store.pendingApprovals()).toHaveLength(0);
+  });
+
+  it('follows non-GitHub forge MR links, polls status changes, and handles forge notices via RoutedForge', async () => {
+    let mrState: ChangeState = {
+      state: 'open',
+      title: 'Fix payment retry',
+      url: 'https://gitlab.example.internal/group/sub/api/-/merge_requests/19',
+      checks: 'pending',
+      review: 'review_required',
+    };
+    const notices: ForgeNotice[] = [{
+      forgeId: 'gitlab',
+      id: 'todo-99',
+      repo: 'group/sub/api',
+      number: 25,
+      kind: 'change',
+      reason: 'review_requested',
+      title: 'Add health check',
+      url: 'https://gitlab.example.internal/group/sub/api/-/merge_requests/25',
+      updatedAt: 9_000,
+    }];
+    const gitlab: ForgeWatch = {
+      id: 'gitlab',
+      kind: 'gitlab',
+      label: 'GitLab',
+      host: 'gitlab.example.internal',
+      repos: ['group/sub/**'],
+      matchRepo: (repo) => matchRepo(['group/sub/**'], repo),
+      extractChangeLinks: (text) => {
+        const out: { repo: string; number: number }[] = [];
+        for (const m of text.matchAll(/gitlab\.example\.internal\/([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+){1,9})\/-\/merge_requests\/([1-9][0-9]{0,9})/gu)) {
+          const r = matchRepo(['group/sub/**'], m[1] ?? '');
+          if (r !== null) out.push({ repo: r, number: Number(m[2]) });
+        }
+        return out;
+      },
+      changeUrl: (repo, num) => `https://gitlab.example.internal/${repo}/-/merge_requests/${num}`,
+      issueUrl: (repo, num) => `https://gitlab.example.internal/${repo}/-/issues/${num}`,
+      notifications: async () => notices,
+      change: async (_repo, num) => (num === 19 ? mrState : {
+        state: 'merged',
+        title: 'Add health check',
+        url: 'https://gitlab.example.internal/group/sub/api/-/merge_requests/25',
+        checks: 'success',
+        review: 'approved',
+      }),
+    };
+    const forge = new RoutedForge([gitlab]);
+    const t = setup(
+      [reply('收到，我关注一下这个 MR'), reply('这个 MR 已经合了')],
+      { mode: 'auto', repos: ['group/sub/**'], forgePollMs: 60_000 },
+      [],
+      emptyHub,
+      undefined,
+      undefined,
+      undefined,
+      { forge },
+    );
+
+    await t.receive('om_mr', { text: '看一下 https://gitlab.example.internal/group/sub/api/-/merge_requests/19' });
+    const ticket = t.store.openTickets()[0];
+    expect(ticket).toBeDefined();
+    expect(t.store.ticketSubscriptions(ticket!.id)).toContain(forgeKey('group/sub/api', 19, 'gitlab'));
+
+    // First poll: establishes baseline for MR #19 and opens a forge ticket for TODO MR #25.
+    await t.engine.tick();
+    expect(t.channel.cards.some((c) => c.card.title.includes('GitLab · 请你评审 · group/sub/api#25'))).toBe(true);
+    const noticeTicket = t.store.openTickets().find((cand) => cand.basis.source === 'forge');
+    expect(noticeTicket).toBeDefined();
+
+    // Second poll after MR #19 merges: wakes the DM ticket with the GitLab event.
+    mrState = { ...mrState, state: 'merged', checks: 'success', review: 'approved' };
+    t.advance(60_001);
+    await t.engine.tick();
+    await t.engine.idle();
+    expect(t.brain.inputs.at(-1)?.events?.some((ev) => ev.includes('GitLab group/sub/api#19') && ev.includes('已合并'))).toBe(true);
   });
 });

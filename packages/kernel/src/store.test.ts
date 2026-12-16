@@ -270,8 +270,8 @@ describe('Store asks (who waits on the owner for what)', () => {
       store.close();
       const raw = new DatabaseSync(path);
       const version = (raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-      raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events; DROP TABLE attachments;');
-      raw.exec(`PRAGMA user_version = ${version - 4}`);
+      raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events; DROP TABLE attachments; DROP TABLE workflow_runs; ALTER TABLE waits DROP COLUMN workflow_run_id;');
+      raw.exec(`PRAGMA user_version = ${version - 5}`);
       raw.close();
       const upgraded = Store.open(path);
       expect(upgraded.openAsks('k1')).toMatchObject([{ askerId: 'ou_test_a', summary: '事情 k1', messageIds: [] }]);
@@ -295,8 +295,8 @@ describe('Store asks (who waits on the owner for what)', () => {
       store.close();
       const raw = new DatabaseSync(path);
       const version = (raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-      raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events; DROP TABLE attachments;');
-      raw.exec(`PRAGMA user_version = ${version - 4}`);
+      raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events; DROP TABLE attachments; DROP TABLE workflow_runs; ALTER TABLE waits DROP COLUMN workflow_run_id;');
+      raw.exec(`PRAGMA user_version = ${version - 5}`);
       raw.close();
       const upgraded = Store.open(path);
       expect(['k1', 'k2', 'k3', 'k4'].map((id) => upgraded.asks(id).map((ask) => ask.status))).toEqual([['answered'], ['withdrawn'], ['open'], ['answered']]);
@@ -411,5 +411,54 @@ describe('Store for the read-only panel', () => {
     store.purgeAttachment('a3', 40);
     expect(store.attachmentInUse('a'.repeat(64))).toBe(false);
     expect(store.attachmentsBefore(100).map((record) => record.name)).toEqual(['b.csv', 'd.csv']);
+  });
+
+  it('persists workflow runs across updates and links condition waits by workflowRunId', () => {
+    const store = Store.open(':memory:');
+    store.createTicket({
+      id: 'tk1',
+      title: 'Fix login 500',
+      topicId: null,
+      basis: { source: 'owner', thread: 'owner:w1', requesterId: 'ou_owner', strength: 'explicit', requestedAt: 1 },
+      createdAt: 1,
+    });
+    const task = store.createTask('t1', 'oc_owner', 1, 'tk1');
+    store.insertWorkflowRun({
+      id: 'wf1',
+      ticketId: 'tk1',
+      taskId: task.id,
+      conversationId: 'oc_owner',
+      workflowId: 'bugfix-release',
+      repo: 'my-org/web-app',
+      state: 'running',
+      currentStageId: 'investigate',
+      stageAttempts: {},
+      context: { summary: 'Login 500', ownerInitiated: true },
+      spec: {
+        id: 'bugfix-release',
+        name: 'Bugfix',
+        description: 'Fix and ship',
+        stages: [{ id: 'investigate', name: 'Investigate', kind: 'delegate', mode: 'investigate', approval: 'auto' }],
+      },
+      createdAt: 10,
+    });
+    expect(store.activeWorkflowRunForTicket('tk1')?.id).toBe('wf1');
+    store.updateWorkflowRun('wf1', { state: 'waiting_condition', stageAttempts: { investigate: 1 } }, 20);
+    expect(store.getWorkflowRun('wf1')).toMatchObject({ state: 'waiting_condition', stageAttempts: { investigate: 1 }, updatedAt: 20 });
+
+    store.addWait({
+      id: 'w1',
+      ticketId: 'tk1',
+      workflowRunId: 'wf1',
+      spec: { kind: 'checks_done', repo: 'my-org/web-app', number: 42, hours: 2 },
+      createdAt: 20,
+      deadlineAt: 7_220_000,
+    });
+    expect(store.openWaits('tk1')[0]?.workflowRunId).toBe('wf1');
+    expect(store.openWorkflowRuns().map((r) => r.id)).toEqual(['wf1']);
+
+    store.updateWorkflowRun('wf1', { state: 'done' }, 30);
+    expect(store.activeWorkflowRunForTicket('tk1')).toBeNull();
+    expect(store.openWorkflowRuns()).toEqual([]);
   });
 });

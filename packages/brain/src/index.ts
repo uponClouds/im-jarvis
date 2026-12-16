@@ -160,6 +160,11 @@ const decisionTools = {
     full_environment: Type.Optional(Type.Boolean({ description: '这件事必须在主人电脑上的完整环境里才能做（本机仓库、本机工具链、登录态）时为 true；会先请主人批准，否则在沙箱里运行' })),
     summary,
   }, { additionalProperties: false }),
+  start_workflow: Type.Object({
+    workflow: Type.String({ minLength: 1, maxLength: 48, description: '<workflows> 里的工作流 id' }),
+    repo: Type.String({ minLength: 1, maxLength: 200, description: '目标仓库路径（必须在可读仓库白名单内）' }),
+    summary,
+  }, { additionalProperties: false }),
 };
 
 const closeAskTool = Type.Object({
@@ -184,6 +189,7 @@ const ownerDecisionTools = {
     attachments,
   }, { additionalProperties: false }),
   delegate: decisionTools.delegate,
+  start_workflow: decisionTools.start_workflow,
   add_follow_up: Type.Object({
     what: Type.String({ minLength: 1, maxLength: 500, description: '要提醒主人的事，写清楚对象和要做什么' }),
     due_at: Type.String({ minLength: 16, maxLength: 40, description: '提醒时间，ISO 8601 并带时区偏移，例如 2026-11-04T15:00:00+08:00' }),
@@ -215,12 +221,13 @@ const ownerDecisionTools = {
     text: Type.String({ minLength: 1, maxLength: 500, description: '规则原文：触发后要做什么，用主人的话写清楚' }),
     trigger: Type.Union([
       Type.Object({
-        kind: Type.Literal('github'),
+        kind: Type.Union([Type.Literal('github'), Type.Literal('forge')]),
         events: Type.Array(Type.Union([
           Type.Literal('ci_failed'), Type.Literal('ci_recovered'), Type.Literal('merged'), Type.Literal('closed'), Type.Literal('reopened'),
           Type.Literal('approved'), Type.Literal('changes_requested'), Type.Literal('review_requested'), Type.Literal('mention'), Type.Literal('assign'),
-        ]), { minItems: 1, maxItems: 10, description: 'GitHub 事件：CI 失败 / 恢复、合并、关闭、重新打开、评审通过 / 要求修改、请你评审、@ 你、指派给你' }),
-        repo: Type.Optional(Type.String({ maxLength: 201, description: '限定仓库 owner/repo（须在白名单里）；不限定就不写' })),
+        ]), { minItems: 1, maxItems: 10, description: '代码托管事件：CI 失败 / 恢复、合并、关闭、重新打开、评审通过 / 要求修改、请你评审、@ 你、指派给你' }),
+        repo: Type.Optional(Type.String({ maxLength: 201, description: '限定仓库路径（须在白名单里）；不限定就不写' })),
+        forge_id: Type.Optional(Type.String({ maxLength: 32, description: '多托管实例时可选指定托管 ID（如 github / gitlab）' })),
       }, { additionalProperties: false }),
       Type.Object({ kind: Type.Literal('daily'), at: Type.String({ maxLength: 5, description: '每天几点，HH:MM，主人本地时间' }) }, { additionalProperties: false }),
       Type.Object({ kind: Type.Literal('topic'), topic: Type.String({ maxLength: 40, description: '<topics> 里的主题名' }) }, { additionalProperties: false }),
@@ -282,6 +289,7 @@ const ownerDecisionDescriptions: Record<keyof typeof ownerDecisionTools, string>
   respond_to_owner: '在你与主人的私聊里答复主人。',
   propose_message: '替主人起草一条发到某个监听会话的消息；一定会先发审批卡片，主人同意后才以主人身份发送。',
   delegate: '把需要看代码或深入排查的任务委派给专业助手。助手完成后你会带着报告被再次唤醒，再答复主人。',
+  start_workflow: '启动一条 <workflows> 里定义的多阶段工作流（如排查→修复→开 PR→等 CI→审批合并→发版），由内核按阶段推进与卡点审批。',
   add_follow_up: '记下一条到时提醒主人的待办；系统会按存下的时间向主人确认。',
   renew_lark_login: '主人要重新登录或授权飞书时：系统发一张带官方授权链接的卡片，主人点了确认即可。',
   cancel_follow_up: '取消一条还没完成的待办。',
@@ -306,6 +314,7 @@ const decisionDescriptions: Record<keyof typeof decisionTools, string> = {
   notify_owner: '只告诉主人一声，不回复对方；消息带着要办的事时不要只通知，去办（delegate act 或 reply+then）。',
   ignore: '与主人无关，不处理。',
   delegate: '交给助手去查（investigate）、修（fix）或办（act）。助手完成后你会收到它的报告，再决定如何回复。',
+  start_workflow: '启动一条 <workflows> 里定义的多阶段工作流（由内核按阶段推进并在写操作前请主人审批）。',
 };
 
 export { capabilityToolName as toolName } from '@im-jarvis/kernel';
@@ -617,6 +626,14 @@ export class PiBrain implements Brain {
           ...(args.owner_chose === true ? { ownerChose: true } : {}),
         }))]
         : []),
+      ...(input.workflows !== undefined && input.workflows.length > 0 && input.activeWorkflow === undefined
+        ? [this.#decisionTool('start_workflow', async (args) => decide({
+          kind: 'start_workflow',
+          workflow: args.workflow.trim(),
+          repo: args.repo.trim(),
+          summary: args.summary,
+        }))]
+        : []),
       ...closeAsk,
       ...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities, this.#canSeeImages)),
     ];
@@ -749,6 +766,14 @@ export class PiBrain implements Brain {
           ...(args.owner_chose === true ? { ownerChose: true } : {}),
         }))]
         : []),
+      ...(input.workflows !== undefined && input.workflows.length > 0
+        ? [tool('start_workflow', (args) => decide({
+          kind: 'start_workflow',
+          workflow: args.workflow.trim(),
+          repo: args.repo.trim(),
+          summary: args.summary,
+        }))]
+        : []),
       tool('add_follow_up', (args) => composable({ kind: 'add_follow_up', what: args.what, dueAt: args.due_at, summary: args.summary })),
       tool('renew_lark_login', (args) => decide({ kind: 'renew_login', summary: args.summary })),
       tool('cancel_follow_up', (args) => composable({ kind: 'cancel_follow_up', followUpId: args.follow_up_id, summary: args.summary })),
@@ -765,9 +790,16 @@ export class PiBrain implements Brain {
       tool('add_rule', (args) => decide({
         kind: 'add_rule',
         text: args.text,
-        trigger: args.trigger.kind === 'github'
-          ? { kind: 'github', events: args.trigger.events, repo: args.trigger.repo === undefined || args.trigger.repo.trim() === '' ? null : args.trigger.repo.trim() }
-          : args.trigger,
+        trigger: args.trigger.kind === 'daily' || args.trigger.kind === 'topic'
+          ? args.trigger
+          : args.trigger.kind === 'github'
+            ? { kind: 'github', events: args.trigger.events, repo: args.trigger.repo === undefined || args.trigger.repo.trim() === '' ? null : args.trigger.repo.trim() }
+            : {
+              kind: 'forge',
+              events: args.trigger.events,
+              repo: args.trigger.repo === undefined || args.trigger.repo.trim() === '' ? null : args.trigger.repo.trim(),
+              ...(args.trigger.forge_id !== undefined && args.trigger.forge_id.trim() !== '' ? { forgeId: args.trigger.forge_id.trim() } : {}),
+            },
         summary: args.summary,
       })),
       tool('set_rule_mode', (args) => decide({ kind: 'set_rule_mode', ruleId: args.rule_id, mode: args.mode, summary: args.summary })),

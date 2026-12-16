@@ -165,7 +165,8 @@ describe('applySettingEdits', () => {
     const refused = (path: string, value: unknown) => expect(() => applySettingEdits(config, [{ path, value }])).toThrow(PanelEditError);
     refused('brain.unknown', 'other');
     refused('conversations', []);
-    refused('workers.local_repos', { 'example/other': '/srv/x' });
+    refused('workers.local_repos', { 'not-a-repo': '/srv/x' });
+    refused('workers.local_repos', { 'example/other': 'relative/x' });
     refused('workers.local_repos', ['x']);
     refused('workers.codex.reasoning_effort', 'turbo');
     refused('topics', 'name: [');

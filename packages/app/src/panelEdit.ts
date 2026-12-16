@@ -157,6 +157,7 @@ export const editableSettings: readonly EditableSetting[] = [
 
   { path: 'github.repos', group: 'GitHub', label: '可读的仓库', hint: 'owner/repo，owner/* 表示整个组织；多个用逗号分隔', type: list, fallback: [], optional: true, applies: restart, sensitive: '决定 Jarvis 能读哪些仓库' },
   { path: 'github.auto_draft_repos', group: 'GitHub', label: '可自动开 Draft PR 的仓库', type: list, fallback: [], optional: true, applies: restart, sensitive: '决定 Jarvis 能在哪些仓库开 Draft PR' },
+  { path: 'github.allow_merge_repos', group: 'GitHub', label: '允许审批后合并的仓库', hint: '默认空；仅列出的仓库允许在主人点卡批准后按 head_sha 合并 PR', type: list, fallback: [], optional: true, applies: restart, sensitive: '决定 Jarvis 经你批准后能合并哪些仓库的 PR' },
   { path: 'github.watch_minutes', group: 'GitHub', label: 'GitHub 通知轮询间隔', hint: '单位分钟：把 GitHub 通知当消息来源；0 为关闭', type: num(0, 1440), fallback: 0, optional: true, applies: restart },
   { path: 'github.gh_path', group: 'GitHub', label: 'gh 程序', advanced: true, type: str, fallback: 'gh', optional: true, applies: restart, sensitive: programWarning },
 

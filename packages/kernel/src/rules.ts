@@ -1,6 +1,5 @@
-import { matchRepo } from './github.ts';
-import type { GitHubEventKind } from './github.ts';
-import { githubEventLabels } from './github.ts';
+import { forgeEventLabels, matchRepo, parseScopedRepo } from './forge.ts';
+import type { ForgeEventKind } from './forge.ts';
 import type { OwnerDecision } from './types.ts';
 
 /**
@@ -13,7 +12,8 @@ import type { OwnerDecision } from './types.ts';
 export type RuleMode = 'shadow' | 'confirm' | 'auto';
 
 export type RuleTrigger =
-  | { kind: 'github'; events: GitHubEventKind[]; repo: string | null }
+  | { kind: 'github'; events: ForgeEventKind[]; repo: string | null }
+  | { kind: 'forge'; events: ForgeEventKind[]; repo: string | null; forgeId?: string }
   | { kind: 'daily'; at: string }
   | { kind: 'topic'; topic: string };
 
@@ -36,12 +36,24 @@ export type TriggerCheck = { ok: true; trigger: RuleTrigger } | { ok: false; rea
 /** The trigger as the brain wrote it, checked against the allowlists and the owner's topics. */
 export function normalizeTrigger(trigger: RuleTrigger, repos: readonly string[], topics: readonly string[]): TriggerCheck {
   switch (trigger.kind) {
-    case 'github': {
-      const events = [...new Set(trigger.events.filter((event) => event in githubEventLabels))];
-      if (events.length === 0) return { ok: false, reason: '没有可用的 GitHub 事件' };
-      if (trigger.repo === null || trigger.repo.trim() === '') return { ok: true, trigger: { kind: 'github', events, repo: null } };
-      const repo = matchRepo(repos, trigger.repo ?? '');
-      return repo === null ? { ok: false, reason: `仓库 ${trigger.repo} 不在 github.repos 白名单里` } : { ok: true, trigger: { kind: 'github', events, repo } };
+    case 'github':
+    case 'forge': {
+      const events = [...new Set(trigger.events.filter((event) => event in forgeEventLabels))];
+      if (events.length === 0) return { ok: false, reason: '没有可用的代码托管事件' };
+      if (trigger.repo === null || trigger.repo.trim() === '') {
+        return trigger.kind === 'forge'
+          ? { ok: true, trigger: { kind: 'forge', events, repo: null, ...(trigger.forgeId === undefined ? {} : { forgeId: trigger.forgeId }) } }
+          : { ok: true, trigger: { kind: 'github', events, repo: null } };
+      }
+      const parsed = parseScopedRepo(trigger.repo);
+      const plainRepos = repos.map((entry) => parseScopedRepo(entry).repo);
+      const repo = matchRepo(plainRepos, parsed.repo);
+      if (repo === null) return { ok: false, reason: `仓库 ${trigger.repo} 不在仓库白名单里` };
+      if (trigger.kind === 'forge') {
+        const forgeId = trigger.forgeId ?? parsed.forgeId ?? undefined;
+        return { ok: true, trigger: { kind: 'forge', events, repo, ...(forgeId === undefined ? {} : { forgeId }) } };
+      }
+      return { ok: true, trigger: { kind: 'github', events, repo } };
     }
     case 'daily': {
       const match = /^([01]?[0-9]|2[0-3]):([0-5][0-9])$/u.exec(trigger.at.trim());
@@ -58,7 +70,11 @@ export function normalizeTrigger(trigger: RuleTrigger, repos: readonly string[],
 export function describeTrigger(trigger: RuleTrigger): string {
   switch (trigger.kind) {
     case 'github':
-      return `GitHub${trigger.repo === null ? '' : ` ${trigger.repo}`}：${trigger.events.map((event) => githubEventLabels[event]).join(' / ')}`;
+      return `GitHub${trigger.repo === null ? '' : ` ${trigger.repo}`}：${trigger.events.map((event) => forgeEventLabels[event]).join(' / ')}`;
+    case 'forge': {
+      const label = trigger.forgeId ?? '代码托管';
+      return `${label}${trigger.repo === null ? '' : ` ${trigger.repo}`}：${trigger.events.map((event) => forgeEventLabels[event]).join(' / ')}`;
+    }
     case 'daily':
       return `每天 ${trigger.at}`;
     case 'topic':
