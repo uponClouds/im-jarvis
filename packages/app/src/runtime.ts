@@ -47,6 +47,7 @@ import { codexEgressHosts, probeWorkerPath } from '@im-jarvis/sandbox';
 import { codexModelSettings, CodexLogin, CodexWorker } from '@im-jarvis/worker-codex';
 import type { JarvisConfig } from './config.ts';
 import { fileConfigEditor } from './configEdit.ts';
+import { cachedWorkerCapabilities } from './capabilitiesCatalog.ts';
 import { localGitSnapshot } from './git.ts';
 import { learnedPlaybookFile, playbookReader } from './playbook.ts';
 import { ConfigReloader } from './reload.ts';
@@ -388,6 +389,15 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
     ...(components.configEditor === undefined ? {} : { configEditor: components.configEditor }),
     ...(components.playbook === undefined ? {} : { playbook: components.playbook }),
     ...(components.learnedPlaybook === undefined ? {} : { learnedPlaybook: components.learnedPlaybook }),
+    workerCapabilities: cachedWorkerCapabilities(() => {
+      const cfg = current();
+      return {
+        home: process.env.HOME ?? homedir(),
+        claudeEnabled: cfg.claude.enabled,
+        codexFullEnv: cfg.codex.enabled && cfg.codex.fullEnvironment,
+        antigravityEnabled: cfg.antigravity.enabled,
+      };
+    }, now),
     ...(config.probes.httpUrls.length === 0 ? {} : { http: { status: async (url: string, signal: AbortSignal) => await httpStatus(url, signal) } }),
     config: engineConfig(
       config,

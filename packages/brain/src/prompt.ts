@@ -251,6 +251,24 @@ export function userPrompt(input: BrainInput): string {
     }
     parts.push('</workers>');
   }
+  if (input.workerCapabilities !== undefined && (input.workerCapabilities.skills.length > 0 || input.workerCapabilities.mcpServers.length > 0)) {
+    parts.push('', '<worker_capabilities>（本机完整环境助手已安装的 Skill 与 MCP 能力目录；遇到这些领域的查询或操作，若你手头没有直接的 Hub 工具，应委派给对应助手或启动工作流，不要直接说做不到）');
+    if (input.workerCapabilities.skills.length > 0) {
+      parts.push('本地 Skill：');
+      for (const s of input.workerCapabilities.skills) parts.push(`- ${s.name}（${s.source}）：${s.description}`);
+    }
+    if (input.workerCapabilities.mcpServers.length > 0) {
+      const grouped = new Map<string, string[]>();
+      for (const m of input.workerCapabilities.mcpServers) {
+        const list = grouped.get(m.worker) ?? [];
+        list.push(m.name);
+        grouped.set(m.worker, list);
+      }
+      parts.push('助手已配 MCP：');
+      for (const [worker, names] of grouped) parts.push(`- ${worker}：${names.join('、')}`);
+    }
+    parts.push('</worker_capabilities>');
+  }
   if (input.workflows !== undefined && input.workflows.length > 0 && input.activeWorkflow === undefined) {
     parts.push('', '<workflows>（主人配置的多阶段工作流；明显匹配时可调用 `start_workflow` 启动，不要强行套用）');
     for (const wf of input.workflows) {
@@ -431,6 +449,24 @@ export function ownerUserPrompt(input: OwnerTaskInput): string {
     parts.push('', '<workers>（可委派的助手）');
     for (const worker of input.workers) parts.push(`- ${worker.name}：${worker.description}`);
     parts.push(`可读仓库：${input.repos.length === 0 ? '（无）' : input.repos.join('、')}`, '</workers>');
+  }
+  if (input.workerCapabilities !== undefined && (input.workerCapabilities.skills.length > 0 || input.workerCapabilities.mcpServers.length > 0)) {
+    parts.push('', '<worker_capabilities>（本机完整环境助手已安装的 Skill 与 MCP 能力目录；遇到这些领域的查询或操作，若你手头没有直接的 Hub 工具，应委派给对应助手或启动工作流，不要直接说做不到）');
+    if (input.workerCapabilities.skills.length > 0) {
+      parts.push('本地 Skill：');
+      for (const s of input.workerCapabilities.skills) parts.push(`- ${s.name}（${s.source}）：${s.description}`);
+    }
+    if (input.workerCapabilities.mcpServers.length > 0) {
+      const grouped = new Map<string, string[]>();
+      for (const m of input.workerCapabilities.mcpServers) {
+        const list = grouped.get(m.worker) ?? [];
+        list.push(m.name);
+        grouped.set(m.worker, list);
+      }
+      parts.push('助手已配 MCP：');
+      for (const [worker, names] of grouped) parts.push(`- ${worker}：${names.join('、')}`);
+    }
+    parts.push('</worker_capabilities>');
   }
   if (input.workflows !== undefined && input.workflows.length > 0) {
     parts.push('', '<workflows>（主人配置的多阶段工作流；主人要求按流程修复/发版时调用 `start_workflow` 启动）');

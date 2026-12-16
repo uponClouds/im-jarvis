@@ -79,6 +79,7 @@ import type {
   RouteDecision,
   TicketContext,
   Worker,
+  WorkerCapabilityCatalog,
   WorkerMode,
   LocalActionCheck,
   CapabilitySession,
@@ -244,6 +245,8 @@ export interface EngineDeps {
   playbook?: () => string | null;
   /** Notes Jarvis learned (a file next to the playbook); absent: no learning. */
   learnedPlaybook?: LearnedPlaybook;
+  /** Safe non-sensitive catalog of local skills & MCP servers installed for full-env workers. */
+  workerCapabilities?: () => WorkerCapabilityCatalog | null;
   config: EngineConfig;
   /** Where delivered files are taken in and kept; absent: workers cannot deliver files. */
   attachments?: AttachmentArchive;
@@ -1533,6 +1536,7 @@ export class Engine {
         ...this.#playbookInput(),
         ...this.#learnedInput(),
         ...this.#workflowListInput(),
+        ...this.#workerCapabilitiesInput(),
         contextIncomplete: context.contextIncomplete,
         capabilities,
         signal,
@@ -2653,6 +2657,7 @@ export class Engine {
         ...this.#playbookInput(),
         ...this.#learnedInput(),
         ...this.#workflowListInput(task.ticketId),
+        ...this.#workerCapabilitiesInput(),
         ...(readable.length === 0 ? {} : { readable: readable.map((entry) => entry.name) }),
         record: (entry: string) => {
           const log = [...entry.trim()].slice(0, 3_000).join('');
@@ -4834,6 +4839,15 @@ export class Engine {
   }
 
   // -- generic multi-stage workflows (DESIGN-FORGE-WORKFLOW.md §5) -----------
+
+  #workerCapabilitiesInput(): { workerCapabilities?: WorkerCapabilityCatalog } {
+    try {
+      const catalog = this.#d.workerCapabilities?.() ?? null;
+      return catalog === null ? {} : { workerCapabilities: catalog };
+    } catch {
+      return {};
+    }
+  }
 
   #workflowListInput(ticketId?: string | null): {
     workflows?: { id: string; name: string; description: string; suggestWhen?: string }[];

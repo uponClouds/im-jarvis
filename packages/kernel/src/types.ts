@@ -388,6 +388,12 @@ export interface BrainImage {
   data: string;
 }
 
+/** Safe, non-sensitive summary of local skills and MCP servers installed for full-env workers. */
+export interface WorkerCapabilityCatalog {
+  skills: { name: string; description: string; source: string }[];
+  mcpServers: { name: string; worker: string }[];
+}
+
 export interface BrainInput {
   taskId: string;
   conversation: { kind: ConversationKind; name: string };
@@ -430,6 +436,8 @@ export interface BrainInput {
   workflows?: { id: string; name: string; description: string; suggestWhen?: string }[];
   /** Active workflow execution on this ticket, when one is running or waiting. */
   activeWorkflow?: { id: string; name: string; repo: string; state: string; stage: string; step: string; changeUrl?: string | null };
+  /** Safe metadata catalog of local skills & MCP servers installed for full-env workers. */
+  workerCapabilities?: WorkerCapabilityCatalog;
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;
@@ -550,6 +558,8 @@ export interface OwnerTaskInput {
   runningWork?: { worker: string; brief: string; startedAt: string }[];
   /** Available owner-configured workflows (`workflows/*.yaml`); absent when none are configured. */
   workflows?: { id: string; name: string; description: string; suggestWhen?: string }[];
+  /** Safe metadata catalog of local skills & MCP servers installed for full-env workers. */
+  workerCapabilities?: WorkerCapabilityCatalog;
 }
 
 /** Composable owner-mode actions that can be bundled into one `respond` turn and executed sequentially by the kernel. */
