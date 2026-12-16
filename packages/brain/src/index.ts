@@ -6,8 +6,10 @@ import type { AskClosure, Brain, BrainDecision, BrainFile, BrainInput, Capabilit
 import { Type } from 'typebox';
 import type { Static } from 'typebox';
 import { imagesNote, judgeSystemPrompt, judgeUserPrompt, ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
+import { CORE_OWNER_TOOL_NAMES, ENABLE_JARVIS_ADMIN_TOOL, enableJarvisAdminDescription, enableJarvisAdminParameters, JARVIS_ADMIN_CAPABILITY_NAMES, needsJarvisAdmin } from './ownerTools.ts';
 
 export { ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
+export { CORE_OWNER_TOOL_NAMES, ENABLE_JARVIS_ADMIN_TOOL, JARVIS_ADMIN_CAPABILITY_NAMES, JARVIS_ADMIN_TOOL_NAMES, needsJarvisAdmin } from './ownerTools.ts';
 
 export interface PiBrainOptions {
   model: Model<Api>;
@@ -724,7 +726,7 @@ export class PiBrain implements Brain {
       executionMode: 'sequential',
       execute: async (_id, params) => execute(params as Static<(typeof ownerDecisionTools)[K]>),
     });
-    const tools: AgentTool[] = [
+    const allDecisionTools: AgentTool[] = [
       tool('respond_to_owner', (args) => {
         const files = pickFiles(args.attachments, input.files);
         if (typeof files === 'string') return { ...text(files), terminate: false };
@@ -831,31 +833,94 @@ export class PiBrain implements Brain {
       })),
       tool('edit_playbook', (args) => composable({ kind: 'edit_playbook', edits: playbookEdits(args.edits), summary: args.summary })),
       tool('ignore', (args) => decide({ kind: 'ignore', summary: args.summary })),
-    ].filter((candidate) => input.rule === undefined || ruleTools.has(candidate.name));
-    tools.push(...input.capabilities.capabilities.map((descriptor) => capabilityTool(descriptor, input.capabilities, this.#canSeeImages)));
-    const canSee = this.#canSeeImages;
-    await this.#runAgent(
-      input.taskId,
-      ownerSystemPrompt(input.owner, this.#options.ownerProfile ?? ''),
-      `${ownerUserPrompt(input)}${imagesNote(input.images, canSee)}`,
-      tools,
-      input.signal,
-      () => decision !== null,
-      new Set(Object.keys(ownerDecisionTools)),
-      canSee ? input.images ?? [] : [],
-      {
-        onBeforeCall: (laterToolNames) => {
-          remainingComposableInBatch = laterToolNames.filter((name) => composableOwnerTools.has(name)).length;
-        },
-        onTurnFinish: (noTools, budgetExhausted) => {
-          if (!noTools && !budgetExhausted) return false;
-          const flushed = flushQueued();
-          if (flushed === null) return false;
-          decision = flushed;
-          return true;
-        },
+    ];
+
+    let adminRequested = false;
+    const enableAdminTool: AgentTool = {
+      name: ENABLE_JARVIS_ADMIN_TOOL,
+      label: ENABLE_JARVIS_ADMIN_TOOL,
+      description: enableJarvisAdminDescription,
+      parameters: enableJarvisAdminParameters,
+      executionMode: 'sequential',
+      execute: async () => {
+        adminRequested = true;
+        return { ...text('已加载 Jarvis 运维管理工具'), terminate: true };
       },
+    };
+
+    const buildTools = (adminEnabled: boolean): AgentTool[] => {
+      const decisionList = input.rule !== undefined
+        ? allDecisionTools.filter((candidate) => ruleTools.has(candidate.name))
+        : adminEnabled
+          ? allDecisionTools
+          : [...allDecisionTools.filter((candidate) => CORE_OWNER_TOOL_NAMES.has(candidate.name)), enableAdminTool];
+      const capabilityList = input.capabilities.capabilities
+        .filter((descriptor) => input.rule !== undefined || adminEnabled || !JARVIS_ADMIN_CAPABILITY_NAMES.has(descriptor.name))
+        .map((descriptor) => capabilityTool(descriptor, input.capabilities, this.#canSeeImages));
+      return [...decisionList, ...capabilityList];
+    };
+
+    const hooks = {
+      onBeforeCall: (laterToolNames: string[]) => {
+        remainingComposableInBatch = laterToolNames.filter((name) => composableOwnerTools.has(name)).length;
+      },
+      onTurnFinish: (noTools: boolean, budgetExhausted: boolean) => {
+        if (!noTools && !budgetExhausted) return false;
+        const flushed = flushQueued();
+        if (flushed === null) return false;
+        decision = flushed;
+        return true;
+      },
+    };
+
+    const canSee = this.#canSeeImages;
+    const basePrompt = `${ownerUserPrompt(input)}${imagesNote(input.images, canSee)}`;
+    const images = canSee ? input.images ?? [] : [];
+    const initialAdmin = needsJarvisAdmin(input);
+    const pass1DecisionNames = new Set([
+      ...Object.keys(ownerDecisionTools),
+      ...(input.rule === undefined && !initialAdmin ? [ENABLE_JARVIS_ADMIN_TOOL] : []),
+    ]);
+
+    const pass1Transcript = await this.#runAgent(
+      input.taskId,
+      ownerSystemPrompt(input.owner, this.#options.ownerProfile ?? '', { adminEnabled: initialAdmin }),
+      basePrompt,
+      buildTools(initialAdmin),
+      input.signal,
+      () => decision !== null || adminRequested,
+      pass1DecisionNames,
+      images,
+      hooks,
     );
+
+    if (decision === null && adminRequested && input.rule === undefined) {
+      const priorLookups = workingLog(pass1Transcript, pass1DecisionNames, '').trim();
+      const continuation: string[] = [];
+      if (priorLookups.length > 0) {
+        continuation.push('<previous_lookups>（刚已查过的结果，无需重复查询）', priorLookups, '</previous_lookups>');
+      }
+      if (queuedActions.length > 0) {
+        continuation.push(
+          '<already_queued>（本轮已入队的动作，勿重复调用）',
+          ...queuedActions.map((action) => `- ${action.kind}：${action.summary}`),
+          '</already_queued>',
+        );
+      }
+      continuation.push('Jarvis 运维管理工具已加载，请继续完成主人的请求。');
+      await this.#runAgent(
+        `${input.taskId}-admin`,
+        ownerSystemPrompt(input.owner, this.#options.ownerProfile ?? '', { adminEnabled: true }),
+        `${basePrompt}\n\n${continuation.join('\n')}`,
+        buildTools(true),
+        input.signal,
+        () => decision !== null,
+        new Set(Object.keys(ownerDecisionTools)),
+        images,
+        hooks,
+      );
+    }
+
     if (decision === null) throw new Error('brain made no decision');
     return decision;
   }
