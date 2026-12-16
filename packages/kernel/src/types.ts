@@ -186,6 +186,13 @@ export interface CapabilityIntent {
   description: string;
 }
 
+/** Deterministic per-turn taint tracker (Lethal Trifecta defense: untrusted read escalates subsequent L1 writes to L2). */
+export interface TaintTracker {
+  isTainted(): boolean;
+  markTainted(source: string): void;
+  sources(): readonly string[];
+}
+
 export interface CapabilityContext {
   taskId: string;
   conversationId: string;
@@ -195,6 +202,8 @@ export interface CapabilityContext {
   readable?: readonly string[];
   /** Registers an L2 call for owner approval; returns the approval ID. Absent: L2 calls are just refused. */
   requestApproval?: (intent: CapabilityIntent) => Promise<string>;
+  /** Per-turn taint tracker managed by the kernel; external reads taint it and escalate L1 writes to L2. */
+  taint?: TaintTracker;
 }
 
 export interface Capability<S extends TSchema = TSchema> {

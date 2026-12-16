@@ -122,18 +122,21 @@ export class Hub implements CapabilityHub {
       this.#options.audit('capability.denied', ctx.taskId, { ...base, reason: 'invalid_arguments' });
       return { status: 'denied', reason: 'invalid_arguments' };
     }
-    let level;
+    let baseLevel;
     let targets: string[];
     try {
-      level = capability.risk(args, ctx);
+      baseLevel = capability.risk(args, ctx);
       targets = capability.targets(args, ctx);
     } catch {
       // Cannot classify → treat as forbidden (R4: unknown is higher).
       this.#options.audit('capability.denied', ctx.taskId, { ...base, reason: 'unclassifiable' });
       return { status: 'denied', reason: 'unclassifiable' };
     }
+    const tainted = baseLevel === 1 && ctx.taint?.isTainted() === true;
+    const taintSources = tainted ? [...(ctx.taint?.sources() ?? [])] : [];
+    const level = tainted ? 2 : baseLevel;
     const decision = decideCapability({ mode: this.#options.mode(ctx), level });
-    const record = { ...base, level, targets, decision };
+    const record = { ...base, level, targets, decision, ...(tainted ? { tainted: true, taintSources } : {}) };
     if (capability.readOnly === true && (level !== 0 || decision !== 'allow')) {
       // Defense in depth: a capability marked readOnly (eligible for parallel execution) must always be L0 and allowed.
       this.#options.audit('capability.denied', ctx.taskId, { ...record, reason: 'readonly_violation' });
@@ -148,7 +151,10 @@ export class Hub implements CapabilityHub {
         this.#options.audit('capability.denied', ctx.taskId, { ...record, reason: 'approval_unavailable' });
         return { status: 'denied', reason: 'owner_approval_required' };
       }
-      const description = capability.describe?.(args) ?? `${capability.name}：${targets.join('、')}`;
+      const rawDescription = capability.describe?.(args) ?? `${capability.name}：${targets.join('、')}`;
+      const description = tainted
+        ? `⚠ 本轮已读取外部不可信内容（${taintSources.join('、')}），已自动升级为 L2 审批：\n${rawDescription}`
+        : rawDescription;
       try {
         const approvalId = await ctx.requestApproval({ capability: capability.name, args, targets, level, description });
         this.#options.audit('capability.pending', ctx.taskId, record);
@@ -160,6 +166,7 @@ export class Hub implements CapabilityHub {
     }
     try {
       const data = sanitize(await capability.execute(args, ctx), this.#options.maxResultChars ?? 20_000, capability.returnsImage === true);
+      if (capability.taints === true) ctx.taint?.markTainted(capability.name);
       this.#options.audit('capability.executed', ctx.taskId, record);
       return { status: 'ok', data };
     } catch (error) {

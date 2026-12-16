@@ -43,7 +43,7 @@ import { describeOwnerDecision, describeTrigger, isUpgrade, localClock, minutesO
 import type { RuleMode, RuleTrigger } from './rules.ts';
 import type { HttpProbe, WaitSpec } from './waits.ts';
 import type { ConversationDirectory, NamedConversation } from './conversations.ts';
-import { assessReply, decideReply, looksLikeCredential, maxRisk, sanitizeDraft } from './policy.ts';
+import { assessReply, createTaintTracker, decideReply, looksLikeCredential, maxRisk, sanitizeDraft } from './policy.ts';
 import { KeyedRunner } from './queue.ts';
 import { redact } from './redact.ts';
 import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, FollowUpRecord, ReadPayload, ReplyAttachment, ReplyPayload, Store, TaskRecord, TicketRecord, WaitRecord, WorkflowApprovalPayload, WorkflowRunRecord } from './store.ts';
@@ -1453,9 +1453,23 @@ export class Engine {
       ownerId: config.owner.id,
     });
     const signal = this.#abort.signal;
-    // No approval hook: in this phase owner tasks only read, so L2 calls are refused.
-    const capabilities = this.#d.hub.session({ taskId: task.id, conversationId: chatId, caller: 'brain', signal }, config.ownerGrant ?? []);
     const runs = store.workerRuns(task.id);
+    const initialTaints: string[] = [];
+    if (runs.length > 0) initialTaints.push('worker_reports');
+    if (ruleRun !== null) initialTaints.push('rule_event');
+    if (requests.some((m) => (m.images ?? []).length > 0)) initialTaints.push('images');
+    const taint = createTaintTracker(initialTaints);
+    const capabilities = this.#d.hub.session(
+      {
+        taskId: task.id,
+        conversationId: chatId,
+        caller: 'brain',
+        signal,
+        taint,
+        requestApproval: async (intent) => await this.#requestActionApproval(task.id, intent, false),
+      },
+      config.ownerGrant ?? [],
+    );
     let decision: OwnerDecision;
     try {
       const runOwnerTask = brain.runOwnerTask;
@@ -1542,13 +1556,13 @@ export class Engine {
     }
     store.audit('owner_task.decision', task.id, { kind: decision.kind, contextIncomplete: context.contextIncomplete }, this.#d.now());
     if (ruleRun !== null) await this.#ruleDecided(task, ruleRun.id, decision);
-    else await this.#applyOwnerDecision(task, requests, decision);
+    else await this.#applyOwnerDecision(task, requests, decision, taint.isTainted());
     this.#startRuleRuns();
     if (followUpNeeded && !isPaused(store)) this.#runner.request(chatId);
   }
 
   /** Executes one composable owner action sequentially in the kernel (R1) and returns its status line and outcome. */
-  async #executeOwnerAction(task: TaskRecord, requests: readonly Message[], action: OwnerAction): Promise<{ text: string; outcome: string }> {
+  async #executeOwnerAction(task: TaskRecord, requests: readonly Message[], action: OwnerAction, tainted = false): Promise<{ text: string; outcome: string }> {
     const { store, config } = this.#d;
     switch (action.kind) {
       case 'add_follow_up': {
@@ -1662,10 +1676,10 @@ export class Engine {
         if (checked.edits.length === 0) {
           return { text: `没有更新手册：${checked.refused.join('；') || '没有要改的内容'}。`, outcome: 'playbook_refused' };
         }
-        // R2: only the owner's own words go in directly; a worker report or an image in the round is data.
-        const ownWords = store.workerRuns(task.id).length === 0 && requests.every((message) => (message.images ?? []).length === 0);
+        // R2 + taint tracking: only clean owner words go in directly; reading external data / worker reports / images routes to confirmation card.
+        const ownWords = !tainted && store.workerRuns(task.id).length === 0 && requests.every((message) => (message.images ?? []).length === 0);
         if (!ownWords) {
-          const queued = await this.#proposePlaybook(task.id, checked.edits, '你在私聊里交代的整理（含助手报告或图片）');
+          const queued = await this.#proposePlaybook(task.id, checked.edits, tainted ? '你在私聊里交代的整理（本轮读取过外部内容，按污点规则需确认）' : '你在私聊里交代的整理（含助手报告或图片）');
           return {
             text: queued > 0
               ? `整理出 ${queued} 条手册条目，放在「手册提议」卡片上，请确认后采纳。${refused}`
@@ -1688,7 +1702,7 @@ export class Engine {
     }
   }
 
-  async #applyOwnerDecision(task: TaskRecord, requests: readonly Message[], decision: OwnerDecision): Promise<void> {
+  async #applyOwnerDecision(task: TaskRecord, requests: readonly Message[], decision: OwnerDecision, tainted = false): Promise<void> {
     const { store, config } = this.#d;
     const label = this.#labelFor(task, requests);
     switch (decision.kind) {
@@ -1699,7 +1713,7 @@ export class Engine {
       case 'respond': {
         const actionLines: string[] = [];
         for (const action of decision.actions ?? []) {
-          const result = await this.#executeOwnerAction(task, requests, action);
+          const result = await this.#executeOwnerAction(task, requests, action, tainted);
           actionLines.push(result.text);
         }
         const parts = [...actionLines, decision.text.trim()].filter((part) => part.length > 0);
@@ -1733,7 +1747,7 @@ export class Engine {
       case 'handoff_conversation':
       case 'resume_conversation':
       case 'edit_playbook': {
-        const result = await this.#executeOwnerAction(task, requests, decision);
+        const result = await this.#executeOwnerAction(task, requests, decision, tainted);
         await this.#answerOwner(task, requests, result.text, result.outcome);
         return;
       }
@@ -2596,6 +2610,7 @@ export class Engine {
         conversationId: task.conversationId,
         caller: 'brain',
         signal,
+        taint: createTaintTracker(['colleague_message']),
         ...(readable.length === 0 ? {} : { readable: readable.map((entry) => entry.id) }),
         requestApproval: async (intent) => await this.#requestActionApproval(task.id, intent, false),
       },

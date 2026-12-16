@@ -4335,4 +4335,68 @@ describe('Engine Batch 2 smoothness & intelligence', () => {
     await t.engine.idle();
     expect(t.brain.inputs.at(-1)?.events?.some((ev) => ev.includes('GitLab group/sub/api#19') && ev.includes('已合并'))).toBe(true);
   });
+
+  it('routes owner edit_playbook to a proposal card when the turn became tainted by an external read', async () => {
+    const learned = new MemoryLearnedPlaybook();
+    const taintHub: CapabilityHub = {
+      session(ctx) {
+        return {
+          capabilities: [],
+          async invoke(name) {
+            if (name === 'ext.read') ctx.taint?.markTainted('ext.read');
+            return { status: 'ok', data: { ok: true } };
+          },
+        };
+      },
+      async executeApproved() { return { status: 'ok', data: {} }; },
+    };
+    const store = Store.open(':memory:');
+    const channel = new FakeChannel();
+    const brain: Brain = {
+      async run() { return ignoreDecision(); },
+      async runOwnerTask(input) {
+        await input.capabilities.invoke('ext.read', {});
+        return { kind: 'edit_playbook', edits: [{ id: null, text: '外部群里提到的规则' }], summary: '记手册' };
+      },
+    };
+    const engine = new Engine({
+      store,
+      channel,
+      brain,
+      hub: taintHub,
+      learnedPlaybook: learned,
+      now: () => 10_000,
+      newId: (() => { let n = 0; return () => `taint-${(n += 1)}`; })(),
+      log: { info() {}, warn() {}, error() {} },
+      config: {
+        owner: { id: owner, name: '主人', aliases: [] },
+        mode: 'ask',
+        conversations: new WatchedConversations(new Map()),
+        reportAllDecisions: false,
+        approvalTtlMs: 60_000,
+        autoConfidenceThreshold: 0.8,
+        ownerActiveWindowMs: 5_000,
+        historyWindowMs: 86_400_000,
+        retentionMs: 7 * 86_400_000,
+        maxClarifyRounds: 3,
+        replyMark: 'Agent Reply',
+        brainGrant: [],
+        ownerGrant: ['ext.read'],
+        concurrency: 2,
+        loopBreaker: { maxReplies: 4, windowMs: 600_000, pauseMs: 1_800_000 },
+        repos: [],
+        maxDelegations: 2,
+        workerTimeoutMs: 60_000,
+      },
+    });
+
+    await engine.handle({
+      type: 'owner_message',
+      message: makeMessage({ id: 'om_taint_pb', conversationId: ownerChat, senderId: owner, text: '帮我查一下并记下来' }),
+    });
+    await engine.idle();
+    // Because ext.read tainted the turn, learned playbook was NOT mutated directly — proposed on a card instead!
+    expect(learned.notes()).toEqual([]);
+    expect(channel.cards.some((c) => c.card.title.startsWith('手册提议'))).toBe(true);
+  });
 });

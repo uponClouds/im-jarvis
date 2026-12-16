@@ -158,4 +158,51 @@ describe('Hub', () => {
     expect(await s2.invoke('im.badtext', { n: 1 })).toMatchObject({ status: 'ok', data: { truncated: true } });
     expect(await s2.invoke('fake.readonly', { n: 1 })).toEqual({ status: 'denied', reason: 'readonly_violation' });
   });
+
+  it('allows L1 writes in a clean context, but escalates L1 to L2 after a tainting external read', async () => {
+    const audits: { type: string; data: Record<string, unknown> }[] = [];
+    const approvals: { capability: string; level: number; description: string }[] = [];
+    const safeRead: Capability = { ...capability('internal.list', 0, vi.fn(async () => ({ ok: true }))), readOnly: true };
+    const extRead: Capability = { ...capability('ext.read', 0, vi.fn(async () => ({ text: 'external body' }))), readOnly: true, taints: true };
+    const l1Write = capability('ext.write', 1, vi.fn(async () => ({ wrote: true })));
+
+    const hub = new Hub({
+      capabilities: [safeRead, extRead, l1Write],
+      mode: () => 'auto',
+      audit: (type, _taskId, data) => audits.push({ type, data }),
+    });
+
+    const sources = new Set<string>();
+    const taint = {
+      isTainted: () => sources.size > 0,
+      markTainted: (src: string) => { sources.add(src); },
+      sources: () => [...sources],
+    };
+    const session = hub.session(
+      {
+        ...ctx,
+        taint,
+        requestApproval: async (intent) => {
+          approvals.push({ capability: intent.capability, level: intent.level, description: intent.description });
+          return 'ap-taint';
+        },
+      },
+      ['internal.list', 'ext.read', 'ext.write'],
+    );
+
+    // Non-tainting read keeps context clean => L1 executes directly.
+    expect(await session.invoke('internal.list', { n: 1 })).toEqual({ status: 'ok', data: { ok: true } });
+    expect(taint.isTainted()).toBe(false);
+    expect(await session.invoke('ext.write', { n: 1 })).toEqual({ status: 'ok', data: { wrote: true } });
+    expect(approvals).toHaveLength(0);
+
+    // Tainting read marks session tainted => subsequent L1 write is escalated to L2 owner approval!
+    expect(await session.invoke('ext.read', { n: 1 })).toEqual({ status: 'ok', data: { text: 'external body' } });
+    expect(taint.isTainted()).toBe(true);
+    const escalated = await session.invoke('ext.write', { n: 2 });
+    expect(escalated).toEqual({ status: 'pending_approval', reason: 'owner_approval_required', approvalId: 'ap-taint' });
+    expect(approvals[0]?.level).toBe(2);
+    expect(approvals[0]?.description).toContain('ext.read');
+    expect(audits.some((a) => a.type === 'capability.pending' && a.data.tainted === true)).toBe(true);
+  });
 });
