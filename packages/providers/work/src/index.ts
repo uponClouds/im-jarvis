@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -53,10 +53,12 @@ function clean(text: string): string {
   return text.split('\n').map((line) => (looksLikeCredential(line) ? hidden : line)).join('\n');
 }
 
-function parse(id: string, project: string, raw: string): WorkSession {
-  const session: WorkSession = { source: 'claude', id, project, title: null, cwd: null, branch: null, lastAt: 0, texts: [] };
+function parseClaudeChunk(session: WorkSession, raw: string): WorkSession {
   for (const line of raw.split('\n')) {
     if (line.trim() === '') continue;
+    // Fast pre-filter before JSON.parse: skips progress/snapshot/system lines and giant tool_result payloads.
+    if (!line.includes('"user"') && !line.includes('"assistant"') && !line.includes('"custom-title"')) continue;
+    if (session.cwd !== null && line.includes('"tool_result"') && !line.includes('"text"')) continue;
     let entry: unknown;
     try {
       entry = JSON.parse(line) as unknown;
@@ -71,7 +73,7 @@ function parse(id: string, project: string, raw: string): WorkSession {
     if (!Number.isFinite(at)) continue;
     // Claude Code files a session under the directory it started in, and resumes it only from there:
     // keep the directory matching this file's folder (else the first one), not wherever it moved later.
-    if (typeof entry.cwd === 'string' && (session.cwd === null || (entry.cwd.replace(/[^A-Za-z0-9]/gu, '-') === project && session.cwd.replace(/[^A-Za-z0-9]/gu, '-') !== project))) session.cwd = entry.cwd;
+    if (typeof entry.cwd === 'string' && (session.cwd === null || (entry.cwd.replace(/[^A-Za-z0-9]/gu, '-') === session.project && session.cwd.replace(/[^A-Za-z0-9]/gu, '-') !== session.project))) session.cwd = entry.cwd;
     if (typeof entry.gitBranch === 'string' && entry.gitBranch !== '') session.branch = entry.gitBranch;
     const text = textOf(isRecord(entry.message) ? entry.message.content : undefined)?.trim();
     if (text === undefined || text === '' || text.startsWith('<')) continue;
@@ -82,18 +84,86 @@ function parse(id: string, project: string, raw: string): WorkSession {
   return session;
 }
 
-const maxCachedSessions = 200;
+function parse(id: string, project: string, raw: string): WorkSession {
+  return parseClaudeChunk({ source: 'claude', id, project, title: null, cwd: null, branch: null, lastAt: 0, texts: [] }, raw);
+}
 
-/** Parses each file once per change (by size and modification time), keeping the cache bounded. */
-function cachedReader(parseFile: (path: string) => WorkSession | null): (path: string, sinceMs: number) => WorkSession | null {
-  const cache = new Map<string, { mtimeMs: number; size: number; session: WorkSession | null }>();
+/** Reads bytes `[start, end)` of an append-only JSONL file. */
+function readRange(path: string, start: number, end: number): Buffer {
+  const length = Math.max(0, end - start);
+  const buffer = Buffer.allocUnsafe(length);
+  const fd = openSync(path, 'r');
+  try {
+    let offset = 0;
+    while (offset < length) {
+      const bytes = readSync(fd, buffer, offset, length - offset, start + offset);
+      if (bytes <= 0) break;
+      offset += bytes;
+    }
+    return offset === length ? buffer : buffer.subarray(0, offset);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+const maxCachedSessions = 2_000;
+
+interface CachedEntry {
+  mtimeMs: number;
+  size: number;
+  /** Byte offset cleanly ending on a newline; matches `size` when incremental append is safe. */
+  cleanOffset: number;
+  ignored: boolean;
+  session: WorkSession | null;
+}
+
+/**
+ * Parses each JSONL file once per change, reading only appended bytes when a
+ * live session grows, and keeps an LRU cache large enough not to thrash on
+ * busy workspaces.
+ */
+function cachedReader(
+  parseFull: (path: string, raw: string) => WorkSession | null | 'ignored',
+  parseAppend: (existing: WorkSession, raw: string) => WorkSession | 'ignored',
+): (path: string, sinceMs: number) => WorkSession | null {
+  const cache = new Map<string, CachedEntry>();
   return (path, sinceMs) => {
     try {
       const info = statSync(path);
       if (!info.isFile() || info.mtimeMs < sinceMs) return null;
       let cached = cache.get(path);
-      if (cached === undefined || cached.mtimeMs !== info.mtimeMs || cached.size !== info.size) {
-        cached = { mtimeMs: info.mtimeMs, size: info.size, session: parseFile(path) };
+      if (cached !== undefined && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+        // Refresh recency for LRU eviction.
+        cache.delete(path);
+        cache.set(path, cached);
+      } else if (cached !== undefined && info.size > cached.size && cached.ignored) {
+        cached = { ...cached, mtimeMs: info.mtimeMs, size: info.size, cleanOffset: info.size };
+        cache.delete(path);
+        cache.set(path, cached);
+      } else if (cached !== undefined && info.size > cached.size && cached.cleanOffset === cached.size && cached.session !== null) {
+        const delta = readRange(path, cached.cleanOffset, info.size);
+        const endsWithNewline = delta.length > 0 && delta[delta.length - 1] === 0x0a;
+        const updated = parseAppend(cached.session, delta.toString('utf8'));
+        cached = {
+          mtimeMs: info.mtimeMs,
+          size: info.size,
+          cleanOffset: endsWithNewline ? info.size : cached.cleanOffset,
+          ignored: updated === 'ignored',
+          session: updated === 'ignored' ? null : updated,
+        };
+        cache.delete(path);
+        cache.set(path, cached);
+      } else {
+        const rawBuf = readFileSync(path);
+        const endsWithNewline = rawBuf.length > 0 && rawBuf[rawBuf.length - 1] === 0x0a;
+        const parsed = parseFull(path, rawBuf.toString('utf8'));
+        cached = {
+          mtimeMs: info.mtimeMs,
+          size: info.size,
+          cleanOffset: endsWithNewline ? info.size : -1,
+          ignored: parsed === 'ignored',
+          session: parsed === 'ignored' ? null : parsed,
+        };
         cache.delete(path);
         cache.set(path, cached);
         while (cache.size > maxCachedSessions) {
@@ -101,10 +171,6 @@ function cachedReader(parseFile: (path: string) => WorkSession | null): (path: s
           if (oldest === undefined) break;
           cache.delete(oldest);
         }
-      } else {
-        // Refresh recency for LRU eviction.
-        cache.delete(path);
-        cache.set(path, cached);
       }
       const session = cached.session;
       return session !== null && session.texts.length > 0 && session.lastAt >= sinceMs ? session : null;
@@ -124,7 +190,10 @@ const list = (dir: string): string[] => {
 
 /** Sessions under a Claude Code projects directory (`<project>/<session>.jsonl`) touched since a time. */
 export function claudeSessions(projectsDir: string): (sinceMs: number) => WorkSession[] {
-  const read = cachedReader((path) => parse(basename(path, '.jsonl'), basename(join(path, '..')), readFileSync(path, 'utf8')));
+  const read = cachedReader(
+    (path, raw) => parse(basename(path, '.jsonl'), basename(join(path, '..')), raw),
+    (existing, raw) => parseClaudeChunk(existing, raw),
+  );
   return (sinceMs) => list(projectsDir).flatMap((project) =>
     list(join(projectsDir, project)).filter((name) => name.endsWith('.jsonl')).flatMap((file) => {
       const session = read(join(projectsDir, project, file), sinceMs);
@@ -139,10 +208,12 @@ function codexText(content: unknown): string | null {
 }
 
 /** One Codex rollout: the owner's own threads only (sub-agents and reviews are skipped). */
-function parseCodex(raw: string): WorkSession | null {
-  let session: WorkSession | null = null;
+function parseCodexChunk(existing: WorkSession | null, raw: string): WorkSession | null | 'ignored' {
+  let session = existing;
   for (const line of raw.split('\n')) {
     if (line.trim() === '') continue;
+    if (!line.includes('"session_meta"') && !line.includes('"response_item"')) continue;
+    if (session !== null && line.includes('"function_call_output"')) continue;
     let entry: unknown;
     try {
       entry = JSON.parse(line) as unknown;
@@ -152,7 +223,7 @@ function parseCodex(raw: string): WorkSession | null {
     if (!isRecord(entry) || !isRecord(entry.payload)) continue;
     const payload = entry.payload;
     if (entry.type === 'session_meta') {
-      if (typeof payload.id !== 'string' || typeof payload.source !== 'string') return null;
+      if (typeof payload.id !== 'string' || typeof payload.source !== 'string') return 'ignored';
       const git = isRecord(payload.git) ? payload.git : {};
       session = {
         source: 'codex',
@@ -182,7 +253,13 @@ function parseCodex(raw: string): WorkSession | null {
 
 /** The owner's Codex threads under its sessions directory (`YYYY/MM/DD/rollout-*.jsonl`) touched since a time. */
 export function codexSessions(sessionsDir: string): (sinceMs: number) => WorkSession[] {
-  const read = cachedReader((path) => parseCodex(readFileSync(path, 'utf8')));
+  const read = cachedReader(
+    (_path, raw) => parseCodexChunk(null, raw),
+    (existing, raw) => {
+      const updated = parseCodexChunk(existing, raw);
+      return updated === null ? existing : updated;
+    },
+  );
   return (sinceMs) => {
     const found: WorkSession[] = [];
     const walk = (dir: string, depth: number) => {
@@ -285,18 +362,45 @@ function readAgyIndex(path: string, sinceMs: number, excluded: ReadonlySet<strin
   }
 }
 
+function agyDbStamp(path: string): string | null {
+  try {
+    const main = statSync(path);
+    if (!main.isFile()) return null;
+    let walStamp = '0:0';
+    try {
+      const wal = statSync(`${path}-wal`);
+      if (wal.isFile()) walStamp = `${wal.mtimeMs}:${wal.size}`;
+    } catch { /* no wal */ }
+    return `${main.mtimeMs}:${main.size}|${walStamp}`;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The owner's Antigravity conversations, from the indexes of agy's desktop app
  * and CLI (read-only; a conversation listed in both is read once, from where
  * it has more), leaving out the ones Jarvis itself keeps for its work.
  */
 export function antigravitySessions(options: { databases: readonly string[]; exclude: () => ReadonlySet<string> }): (sinceMs: number) => WorkSession[] {
+  const cache = new Map<string, { stamp: string; sinceMs: number; excludedKey: string; sessions: WorkSession[] }>();
   return (sinceMs) => {
     const excluded = options.exclude();
+    const excludedKey = [...excluded].sort().join('\u0000');
     const found = new Map<string, WorkSession>();
     for (const path of options.databases) {
-      for (const session of readAgyIndex(path, sinceMs, excluded)) {
-        if (session.texts.length === 0) continue;
+      const stamp = agyDbStamp(path);
+      if (stamp === null) {
+        cache.delete(path);
+        continue;
+      }
+      let cached = cache.get(path);
+      if (cached === undefined || cached.stamp !== stamp || cached.excludedKey !== excludedKey || sinceMs < cached.sinceMs) {
+        cached = { stamp, sinceMs, excludedKey, sessions: readAgyIndex(path, sinceMs, excluded) };
+        cache.set(path, cached);
+      }
+      for (const session of cached.sessions) {
+        if (session.texts.length === 0 || session.lastAt < sinceMs) continue;
         const known = found.get(session.id);
         if (known === undefined || session.texts.length > known.texts.length) found.set(session.id, session);
       }

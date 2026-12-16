@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -87,6 +87,43 @@ describe('claude sessions', () => {
     const local = await zoned.execute({ query: 'CSV' }, { taskId: 't', conversationId: 'c', caller: 'brain', signal: new AbortController().signal }) as { lastActive: string; matches: { at: string }[] }[];
     expect(local[0]?.lastActive).toBe('2026-11-10 17:00');
     expect(local[0]?.matches[0]?.at).toBe('2026-11-10 17:00');
+  });
+
+  it('keeps >200 active sessions cached without thrashing and handles incremental appends and rewrites', () => {
+    const manyDir = mkdtempSync(join(tmpdir(), 'jarvis-work-many-'));
+    const proj = join(manyDir, '-work-big');
+    mkdirSync(proj);
+    const firstFile = join(proj, 's000.jsonl');
+    const growingFile = join(proj, 's001.jsonl');
+    try {
+      for (let i = 0; i < 250; i += 1) {
+        writeFileSync(
+          join(proj, `s${String(i).padStart(3, '0')}.jsonl`),
+          user(`第 ${i} 个会话内容`, '2026-11-10T09:00:00Z', { cwd: '/work/big' }) + '\n',
+        );
+      }
+      const read = claudeSessions(manyDir);
+      expect(read(now - 14 * day)).toHaveLength(250);
+
+      // s000 must still be in cache (not evicted by s200..s249), so a second read does not re-open it.
+      chmodSync(firstFile, 0o000);
+      expect(read(now - 14 * day)).toHaveLength(250);
+      chmodSync(firstFile, 0o600);
+
+      // Appending a new turn to a cached session merges cleanly without losing earlier turns.
+      appendFileSync(growingFile, `${assistant('这是追加的第二条回复', '2026-11-10T09:05:00Z')}\n`);
+      const afterAppend = read(now - 14 * day).find((s) => s.id === 's001');
+      expect(afterAppend?.texts.map((t) => t.text)).toEqual(['第 1 个会话内容', '这是追加的第二条回复']);
+      expect(afterAppend?.lastAt).toBe(Date.parse('2026-11-10T09:05:00Z'));
+
+      // Replacing a file with shorter content re-parses from scratch.
+      writeFileSync(growingFile, `${user('重写', '2026-11-10T09:10:00Z', { cwd: '/work/big' })}\n`);
+      const afterRewrite = read(now - 14 * day).find((s) => s.id === 's001');
+      expect(afterRewrite?.texts.map((t) => t.text)).toEqual(['重写']);
+    } finally {
+      chmodSync(firstFile, 0o600);
+      rmSync(manyDir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -277,5 +314,15 @@ describe('antigravity sessions', () => {
     const sessions = antigravitySessions({ databases: [filteredDbPath], exclude: () => new Set([jarvisId]) })(now - 7 * day);
     expect(sessions.map((s) => s.id)).toEqual([desktopId]);
     expect(sessions[0]?.texts[0]?.text).toBe('看下最新的日志');
+
+    // Unchanged database hits the cache without re-opening SQLite.
+    const cachedRead = antigravitySessions({ databases: [filteredDbPath], exclude: () => new Set([jarvisId]) });
+    expect(cachedRead(now - 7 * day).map((s) => s.id)).toEqual([desktopId]);
+    chmodSync(filteredDbPath, 0o000);
+    try {
+      expect(cachedRead(now - 7 * day).map((s) => s.id)).toEqual([desktopId]);
+    } finally {
+      chmodSync(filteredDbPath, 0o600);
+    }
   });
 });
