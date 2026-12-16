@@ -43,7 +43,7 @@ import { describeOwnerDecision, describeTrigger, isUpgrade, localClock, minutesO
 import type { RuleMode, RuleTrigger } from './rules.ts';
 import type { HttpProbe, WaitSpec } from './waits.ts';
 import type { ConversationDirectory, NamedConversation } from './conversations.ts';
-import { assessReply, decideReply, looksLikeCredential, maxRisk, sanitizeDraft } from './policy.ts';
+import { assessReply, createTaintTracker, decideReply, looksLikeCredential, maxRisk, sanitizeDraft } from './policy.ts';
 import { KeyedRunner } from './queue.ts';
 import { redact } from './redact.ts';
 import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, FollowUpRecord, ReadPayload, ReplyAttachment, ReplyPayload, Store, TaskRecord, TicketRecord, WaitRecord, WorkflowApprovalPayload, WorkflowRunRecord } from './store.ts';
@@ -79,6 +79,7 @@ import type {
   RouteDecision,
   TicketContext,
   Worker,
+  WorkerCapabilityCatalog,
   WorkerMode,
   LocalActionCheck,
   CapabilitySession,
@@ -244,6 +245,8 @@ export interface EngineDeps {
   playbook?: () => string | null;
   /** Notes Jarvis learned (a file next to the playbook); absent: no learning. */
   learnedPlaybook?: LearnedPlaybook;
+  /** Safe non-sensitive catalog of local skills & MCP servers installed for full-env workers. */
+  workerCapabilities?: () => WorkerCapabilityCatalog | null;
   config: EngineConfig;
   /** Where delivered files are taken in and kept; absent: workers cannot deliver files. */
   attachments?: AttachmentArchive;
@@ -1453,9 +1456,26 @@ export class Engine {
       ownerId: config.owner.id,
     });
     const signal = this.#abort.signal;
-    // No approval hook: in this phase owner tasks only read, so L2 calls are refused.
-    const capabilities = this.#d.hub.session({ taskId: task.id, conversationId: chatId, caller: 'brain', signal }, config.ownerGrant ?? []);
     const runs = store.workerRuns(task.id);
+    const initialTaints: string[] = [];
+    if (runs.length > 0) initialTaints.push('worker_reports');
+    if (ruleRun !== null) initialTaints.push('rule_event');
+    if (requests.some((m) => (m.images ?? []).length > 0)) initialTaints.push('images');
+    if (context.requests.some((m) => /\[合并转发\]/u.test(m.text) || (m.quote !== undefined && m.quote.from !== config.owner.name && m.quote.from !== 'Jarvis'))) {
+      initialTaints.push('forwarded_or_quoted');
+    }
+    const taint = createTaintTracker(initialTaints);
+    const capabilities = this.#d.hub.session(
+      {
+        taskId: task.id,
+        conversationId: chatId,
+        caller: 'brain',
+        signal,
+        taint,
+        requestApproval: async (intent) => await this.#requestActionApproval(task.id, intent, false),
+      },
+      config.ownerGrant ?? [],
+    );
     let decision: OwnerDecision;
     try {
       const runOwnerTask = brain.runOwnerTask;
@@ -1519,6 +1539,7 @@ export class Engine {
         ...this.#playbookInput(),
         ...this.#learnedInput(),
         ...this.#workflowListInput(),
+        ...this.#workerCapabilitiesInput(),
         contextIncomplete: context.contextIncomplete,
         capabilities,
         signal,
@@ -1542,13 +1563,13 @@ export class Engine {
     }
     store.audit('owner_task.decision', task.id, { kind: decision.kind, contextIncomplete: context.contextIncomplete }, this.#d.now());
     if (ruleRun !== null) await this.#ruleDecided(task, ruleRun.id, decision);
-    else await this.#applyOwnerDecision(task, requests, decision);
+    else await this.#applyOwnerDecision(task, requests, decision, taint.isTainted());
     this.#startRuleRuns();
     if (followUpNeeded && !isPaused(store)) this.#runner.request(chatId);
   }
 
   /** Executes one composable owner action sequentially in the kernel (R1) and returns its status line and outcome. */
-  async #executeOwnerAction(task: TaskRecord, requests: readonly Message[], action: OwnerAction): Promise<{ text: string; outcome: string }> {
+  async #executeOwnerAction(task: TaskRecord, requests: readonly Message[], action: OwnerAction, tainted = false): Promise<{ text: string; outcome: string }> {
     const { store, config } = this.#d;
     switch (action.kind) {
       case 'add_follow_up': {
@@ -1662,10 +1683,10 @@ export class Engine {
         if (checked.edits.length === 0) {
           return { text: `没有更新手册：${checked.refused.join('；') || '没有要改的内容'}。`, outcome: 'playbook_refused' };
         }
-        // R2: only the owner's own words go in directly; a worker report or an image in the round is data.
-        const ownWords = store.workerRuns(task.id).length === 0 && requests.every((message) => (message.images ?? []).length === 0);
+        // R2 + taint tracking: only clean owner words go in directly; reading external data / worker reports / images routes to confirmation card.
+        const ownWords = !tainted && store.workerRuns(task.id).length === 0 && requests.every((message) => (message.images ?? []).length === 0);
         if (!ownWords) {
-          const queued = await this.#proposePlaybook(task.id, checked.edits, '你在私聊里交代的整理（含助手报告或图片）');
+          const queued = await this.#proposePlaybook(task.id, checked.edits, tainted ? '你在私聊里交代的整理（本轮读取过外部内容，按污点规则需确认）' : '你在私聊里交代的整理（含助手报告或图片）');
           return {
             text: queued > 0
               ? `整理出 ${queued} 条手册条目，放在「手册提议」卡片上，请确认后采纳。${refused}`
@@ -1688,7 +1709,7 @@ export class Engine {
     }
   }
 
-  async #applyOwnerDecision(task: TaskRecord, requests: readonly Message[], decision: OwnerDecision): Promise<void> {
+  async #applyOwnerDecision(task: TaskRecord, requests: readonly Message[], decision: OwnerDecision, tainted = false): Promise<void> {
     const { store, config } = this.#d;
     const label = this.#labelFor(task, requests);
     switch (decision.kind) {
@@ -1699,7 +1720,7 @@ export class Engine {
       case 'respond': {
         const actionLines: string[] = [];
         for (const action of decision.actions ?? []) {
-          const result = await this.#executeOwnerAction(task, requests, action);
+          const result = await this.#executeOwnerAction(task, requests, action, tainted);
           actionLines.push(result.text);
         }
         const parts = [...actionLines, decision.text.trim()].filter((part) => part.length > 0);
@@ -1718,10 +1739,10 @@ export class Engine {
         return;
       }
       case 'delegate':
-        await this.#delegate(task, { kind: 'p2p', name: label.name }, label, decision);
+        await this.#delegate(task, { kind: 'p2p', name: label.name }, label, decision, tainted);
         return;
       case 'start_workflow':
-        await this.#startWorkflow(task, { kind: 'p2p', name: label.name }, label, decision, true);
+        await this.#startWorkflow(task, { kind: 'p2p', name: label.name }, label, decision, true, tainted);
         return;
       case 'propose_message':
         await this.#proposeForOwner(task, requests, decision);
@@ -1733,7 +1754,7 @@ export class Engine {
       case 'handoff_conversation':
       case 'resume_conversation':
       case 'edit_playbook': {
-        const result = await this.#executeOwnerAction(task, requests, decision);
+        const result = await this.#executeOwnerAction(task, requests, decision, tainted);
         await this.#answerOwner(task, requests, result.text, result.outcome);
         return;
       }
@@ -2596,6 +2617,7 @@ export class Engine {
         conversationId: task.conversationId,
         caller: 'brain',
         signal,
+        taint: createTaintTracker(['colleague_message']),
         ...(readable.length === 0 ? {} : { readable: readable.map((entry) => entry.id) }),
         requestApproval: async (intent) => await this.#requestActionApproval(task.id, intent, false),
       },
@@ -2920,6 +2942,7 @@ export class Engine {
     conversation: WatchedConversation,
     label: ConversationLabel,
     decision: Extract<BrainDecision, { kind: 'delegate' }>,
+    tainted = false,
   ): Promise<void> {
     const { store, config } = this.#d;
     const now = this.#d.now();
@@ -3066,10 +3089,15 @@ export class Engine {
         // high risk goes to the owner to choose. Otherwise only when asked for.
         const wantsFull = acting || session !== null || !sandboxable || ('fullEnvironment' in decision && decision.fullEnvironment === true)
           || store.getSetting(`${repoDeniedKey}${task.id}`) !== null || this.#judges(worker.name);
-        if (fullAllowed && ownerTrusted) environment = 'full';
+        if (fullAllowed && ownerTrusted && !(tainted && acting)) environment = 'full';
         else if (fullAllowed && wantsFull) {
           const why = { reason: '' };
-          byBrain = await this.#judgeLocal(task, { ...check, kind: 'environment' }, worker.name, why);
+          if (ownerTrusted && tainted && acting) {
+            // Tainted owner DM requesting arbitrary `act` execution in full env: require owner card (R2/M3).
+            why.reason = '本轮已读取外部不可信内容，执行前需主人确认';
+          } else {
+            byBrain = await this.#judgeLocal(task, { ...check, kind: 'environment' }, worker.name, why);
+          }
           // What "no" really means for this assistant, so the card can say it (mirrors the sandbox branch below).
           const otherwise: FullEnvironmentRunner['otherwise'] = sandboxable ? (session === null ? 'sandbox' : 'sandbox_fresh')
             : chosen === null && workers.some((candidate) => candidate.name === 'codex') ? 'codex_fresh' : 'stop';
@@ -4820,6 +4848,15 @@ export class Engine {
 
   // -- generic multi-stage workflows (DESIGN-FORGE-WORKFLOW.md §5) -----------
 
+  #workerCapabilitiesInput(): { workerCapabilities?: WorkerCapabilityCatalog } {
+    try {
+      const catalog = this.#d.workerCapabilities?.() ?? null;
+      return catalog === null ? {} : { workerCapabilities: catalog };
+    } catch {
+      return {};
+    }
+  }
+
   #workflowListInput(ticketId?: string | null): {
     workflows?: { id: string; name: string; description: string; suggestWhen?: string }[];
     activeWorkflow?: { id: string; name: string; repo: string; state: string; stage: string; step: string; changeUrl?: string | null };
@@ -4884,6 +4921,7 @@ export class Engine {
     label: ConversationLabel,
     decision: { workflow: string; repo: string; summary: string },
     ownerInitiated: boolean,
+    tainted = false,
   ): Promise<void> {
     const { store, config } = this.#d;
     const now = this.#d.now();
@@ -4948,12 +4986,15 @@ export class Engine {
     // Colleague start policy (owner confirmed 2026-12-15):
     // Safe prep stages (sandbox investigate or sandbox fix with `approval: auto`)
     // start without interrupting the owner; act / full-env / L2 stage 1 asks first.
-    const forceFirstAsk = !ownerInitiated && !(
+    // Tainted owner DM (S2): high-risk first stages (`act` or `full` environment) also ask first.
+    const firstStageHighRisk = firstStage.kind === 'delegate'
+      && (firstStage.mode === 'act' || firstStage.environment === 'full');
+    const forceFirstAsk = (ownerInitiated && tainted && firstStageHighRisk) || (!ownerInitiated && !(
       firstStage.kind === 'delegate'
       && ((firstStage.mode ?? 'investigate') === 'investigate' || firstStage.mode === 'fix')
       && (firstStage.environment ?? 'sandbox') !== 'full'
       && firstStage.approval === 'auto'
-    );
+    ));
     await this.#advanceWorkflow(runId, { forceAsk: forceFirstAsk });
   }
 

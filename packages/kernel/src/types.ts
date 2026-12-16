@@ -172,6 +172,15 @@ export class OwnerCardExpiredError extends Error {
  */
 export class CapabilityUserError extends Error {
   override readonly name = 'CapabilityUserError';
+  /** True when a side-effecting call timed out or broke mid-flight and MUST NOT be retried (R6). */
+  readonly uncertain?: boolean;
+  /** Optional redacted-before-audit underlying cause for diagnostics when the user-facing message is fixed. */
+  readonly detail?: string;
+  constructor(message: string, options?: { uncertain?: boolean; cause?: string }) {
+    super(message);
+    if (options?.uncertain === true) this.uncertain = true;
+    if (options?.cause !== undefined) this.detail = options.cause;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -186,6 +195,13 @@ export interface CapabilityIntent {
   description: string;
 }
 
+/** Deterministic per-turn taint tracker (Lethal Trifecta defense: untrusted read escalates subsequent L1 writes to L2). */
+export interface TaintTracker {
+  isTainted(): boolean;
+  markTainted(source: string): void;
+  sources(): readonly string[];
+}
+
 export interface CapabilityContext {
   taskId: string;
   conversationId: string;
@@ -195,6 +211,8 @@ export interface CapabilityContext {
   readable?: readonly string[];
   /** Registers an L2 call for owner approval; returns the approval ID. Absent: L2 calls are just refused. */
   requestApproval?: (intent: CapabilityIntent) => Promise<string>;
+  /** Per-turn taint tracker managed by the kernel; external reads taint it and escalate L1 writes to L2. */
+  taint?: TaintTracker;
 }
 
 export interface Capability<S extends TSchema = TSchema> {
@@ -203,6 +221,11 @@ export interface Capability<S extends TSchema = TSchema> {
   parameters: S;
   /** Safe to invoke concurrently with other read-only capabilities in a single brain turn. */
   readOnly?: boolean;
+  /**
+   * Whether reading from this capability brings untrusted external data into the turn (taint tracking).
+   * Defaults to `true` for L0 / readOnly capabilities (Rule 10 fail-safe); set `false` only for pure internal state.
+   */
+  taints?: boolean;
   /** Allowed to return a `$image` payload that bypasses the hub's text truncation limit. */
   returnsImage?: boolean;
   /** Deterministic risk of this concrete call. */
@@ -377,6 +400,12 @@ export interface BrainImage {
   data: string;
 }
 
+/** Safe, non-sensitive summary of local skills and MCP servers installed for full-env workers. */
+export interface WorkerCapabilityCatalog {
+  skills: { name: string; description: string; source: string }[];
+  mcpServers: { name: string; worker: string }[];
+}
+
 export interface BrainInput {
   taskId: string;
   conversation: { kind: ConversationKind; name: string };
@@ -419,6 +448,8 @@ export interface BrainInput {
   workflows?: { id: string; name: string; description: string; suggestWhen?: string }[];
   /** Active workflow execution on this ticket, when one is running or waiting. */
   activeWorkflow?: { id: string; name: string; repo: string; state: string; stage: string; step: string; changeUrl?: string | null };
+  /** Safe metadata catalog of local skills & MCP servers installed for full-env workers. */
+  workerCapabilities?: WorkerCapabilityCatalog;
   contextIncomplete: boolean;
   capabilities: CapabilitySession;
   signal: AbortSignal;
@@ -539,6 +570,8 @@ export interface OwnerTaskInput {
   runningWork?: { worker: string; brief: string; startedAt: string }[];
   /** Available owner-configured workflows (`workflows/*.yaml`); absent when none are configured. */
   workflows?: { id: string; name: string; description: string; suggestWhen?: string }[];
+  /** Safe metadata catalog of local skills & MCP servers installed for full-env workers. */
+  workerCapabilities?: WorkerCapabilityCatalog;
 }
 
 /** Composable owner-mode actions that can be bundled into one `respond` turn and executed sequentially by the kernel. */

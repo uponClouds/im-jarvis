@@ -7,7 +7,8 @@ import { resolveModel, PiBrain } from '@im-jarvis/brain';
 import { LarkChannel, LarkCli } from '@im-jarvis/channel-lark';
 import type { LarkChannelSettings } from '@im-jarvis/channel-lark';
 import { SlackApi, SlackChannel, SocketMode } from '@im-jarvis/channel-slack';
-import { Hub } from '@im-jarvis/hub';
+import { createMcpTransport, externalMcpCapabilities, Hub } from '@im-jarvis/hub';
+import type { McpToolTransport } from '@im-jarvis/hub';
 import {
   AttachmentArchive,
   eraseCapability,
@@ -46,6 +47,7 @@ import { codexEgressHosts, probeWorkerPath } from '@im-jarvis/sandbox';
 import { codexModelSettings, CodexLogin, CodexWorker } from '@im-jarvis/worker-codex';
 import type { JarvisConfig } from './config.ts';
 import { fileConfigEditor } from './configEdit.ts';
+import { cachedWorkerCapabilities } from './capabilitiesCatalog.ts';
 import { localGitSnapshot } from './git.ts';
 import { learnedPlaybookFile, playbookReader } from './playbook.ts';
 import { ConfigReloader } from './reload.ts';
@@ -118,11 +120,12 @@ export function createForgeRegistry(config: JarvisConfig, options: { gh?: GhCli;
 }
 
 /** The brain may also ask for `forge.change.ready` (and `forge.change.merge` when allow_merge_repos is set), both always L2. */
-export function brainGrant(config: JarvisConfig): string[] {
+export function brainGrant(config: JarvisConfig, extraMcpBrainGrants: readonly string[] = []): string[] {
   return [
     'im.history.read',
     ...(hasForgeRepos(config) ? [...forgeReadCapabilities, 'forge.change.ready', ...(hasMergeRepos(config) ? ['forge.change.merge'] : [])] : []),
     ...workGrant(config),
+    ...extraMcpBrainGrants,
   ];
 }
 
@@ -146,15 +149,20 @@ export function findExecutable(command: string, env: NodeJS.ProcessEnv = process
 /** Owner tasks (private chat with the bot) read across watched conversations; colleague tasks never get these. */
 const ownerReadCapabilities = ['im.conversations.list', 'im.conversation.read', 'im.conversation.image', 'jarvis.status'];
 
-export function ownerGrant(config: JarvisConfig): string[] {
+export function ownerGrant(config: JarvisConfig, extraMcpOwnerGrants: readonly string[] = []): string[] {
   return [
     ...ownerReadCapabilities,
     ...(hasForgeRepos(config) ? [...forgeReadCapabilities, 'forge.change.ready', ...(hasMergeRepos(config) ? ['forge.change.merge'] : [])] : []),
     ...workGrant(config),
+    ...extraMcpOwnerGrants,
   ];
 }
 
-export function engineConfig(config: JarvisConfig, workflows: readonly WorkflowSpec[] = []): EngineConfig {
+export function engineConfig(
+  config: JarvisConfig,
+  workflows: readonly WorkflowSpec[] = [],
+  mcpGrants: { owner?: readonly string[]; brain?: readonly string[] } = {},
+): EngineConfig {
   return {
     owner: { id: config.owner.openId, name: config.owner.name, aliases: config.owner.aliases },
     mode: config.mode,
@@ -175,10 +183,10 @@ export function engineConfig(config: JarvisConfig, workflows: readonly WorkflowS
     ...(config.owner.timeZone === null ? {} : { timeZone: config.owner.timeZone }),
     maxClarifyRounds: 3,
     replyMark: config.reply.mark,
-    brainGrant: brainGrant(config),
+    brainGrant: brainGrant(config, mcpGrants.brain ?? []),
     // Replies drawing on the owner's own work go to the owner first.
     ...(config.workContext.enabled ? { approvalCapabilities: workGrant(config) } : {}),
-    ownerGrant: ownerGrant(config),
+    ownerGrant: ownerGrant(config, mcpGrants.owner ?? []),
     concurrency: 2,
     loopBreaker: { maxReplies: 4, windowMs: 10 * 60_000, pauseMs: 30 * 60_000 },
     defaultWorker: config.defaultWorker,
@@ -229,6 +237,54 @@ export interface Components {
   attachmentRoot?: string;
   /** Loaded declarative workflows (`workflows/*.yaml`), empty when none are configured. */
   workflows?: readonly WorkflowSpec[];
+  /** Extra Hub capabilities (e.g. external allowlisted MCP tools) and their grants. */
+  externalMcp?: { capabilities: readonly Capability[]; ownerGrants: readonly string[]; brainGrants: readonly string[] };
+}
+
+/**
+ * Connects to all configured `mcp_servers` (fault-isolated per server) and
+ * collects ONLY explicitly allowlisted tools for Hub registration.
+ */
+export async function connectExternalMcpServers(
+  config: JarvisConfig,
+  log: Logger,
+  signal: AbortSignal,
+  transportFactory: (serverCfg: JarvisConfig['mcpServers'][number]) => McpToolTransport = createMcpTransport,
+): Promise<{
+  capabilities: Capability[];
+  ownerGrants: string[];
+  brainGrants: string[];
+  close: () => Promise<void>;
+}> {
+  const transports: McpToolTransport[] = [];
+  const capabilities: Capability[] = [];
+  const ownerGrants: string[] = [];
+  const brainGrants: string[] = [];
+  await Promise.allSettled(config.mcpServers.map(async (serverCfg) => {
+    const transport = transportFactory(serverCfg);
+    try {
+      const loaded = await externalMcpCapabilities(serverCfg, transport, signal);
+      transports.push(transport);
+      capabilities.push(...loaded.capabilities);
+      ownerGrants.push(...loaded.ownerGrants);
+      brainGrants.push(...loaded.brainGrants);
+      if (loaded.missingTools.length > 0) {
+        log.warn('mcp.missing_tools', { server: serverCfg.id, missing: loaded.missingTools });
+      }
+      log.info('mcp.connected', { server: serverCfg.id, tools: loaded.capabilities.length });
+    } catch (error) {
+      await transport.close().catch(() => undefined);
+      log.warn('mcp.connect_failed', { server: serverCfg.id, error: String(error) });
+    }
+  }));
+  return {
+    capabilities,
+    ownerGrants,
+    brainGrants,
+    close: async () => {
+      await Promise.allSettled(transports.map((t) => t.close()));
+    },
+  };
 }
 
 /** Wires the kernel to its plugins. The only place that knows every package. */
@@ -307,6 +363,9 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
       },
     }));
   }
+  if (components.externalMcp !== undefined) {
+    capabilities.push(...components.externalMcp.capabilities);
+  }
   const hub = new Hub({
     capabilities,
     mode: (ctx) => current().conversations.get(ctx.conversationId)?.mode ?? current().mode,
@@ -331,8 +390,21 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
     ...(components.configEditor === undefined ? {} : { configEditor: components.configEditor }),
     ...(components.playbook === undefined ? {} : { playbook: components.playbook }),
     ...(components.learnedPlaybook === undefined ? {} : { learnedPlaybook: components.learnedPlaybook }),
+    workerCapabilities: cachedWorkerCapabilities(() => {
+      const cfg = current();
+      return {
+        home: process.env.HOME ?? homedir(),
+        claudeEnabled: cfg.claude.enabled,
+        codexFullEnv: cfg.codex.enabled && cfg.codex.fullEnvironment,
+        antigravityEnabled: cfg.antigravity.enabled,
+      };
+    }, 5 * 60_000, now),
     ...(config.probes.httpUrls.length === 0 ? {} : { http: { status: async (url: string, signal: AbortSignal) => await httpStatus(url, signal) } }),
-    config: engineConfig(config, components.workflows ?? []),
+    config: engineConfig(
+      config,
+      components.workflows ?? [],
+      components.externalMcp === undefined ? {} : { owner: components.externalMcp.ownerGrants, brain: components.externalMcp.brainGrants },
+    ),
     now,
     newId: components.newId ?? randomUUID,
     log,
@@ -659,6 +731,9 @@ export async function runJarvis(input: {
     for (const error of loaded.errors) log.error('workflow.config_error', { message: error });
     return loaded.workflows;
   };
+  const externalMcp = input.config.mcpServers.length === 0
+    ? null
+    : await connectExternalMcpServers(input.config, log, signal);
   const playbookFile = input.configFile === undefined ? null : input.config.owner.playbookFile ?? join(dirname(input.configFile), 'playbook.md');
   const engine = createEngine(input.config, {
     store,
@@ -667,6 +742,7 @@ export async function runJarvis(input: {
     log,
     workers,
     workflows: loadWorkflows(input.config),
+    ...(externalMcp === null ? {} : { externalMcp }),
     ...(input.workdirRoot === undefined ? {} : { workdirRoot: input.workdirRoot }),
     ...(input.attachmentRoot === undefined ? {} : { attachmentRoot: input.attachmentRoot }),
     currentConfig: () => current,
@@ -683,7 +759,11 @@ export async function runJarvis(input: {
     running: () => current,
     apply: (next) => {
       current = next;
-      engine.reconfigure(engineConfig(next, loadWorkflows(next)));
+      engine.reconfigure(engineConfig(
+        next,
+        loadWorkflows(next),
+        externalMcp === null ? {} : { owner: externalMcp.ownerGrants, brain: externalMcp.brainGrants },
+      ));
       reload.reconfigureChannel?.(next);
     },
     notify: async (title, lines, tone) => await engine.notice(title, lines, tone),
@@ -723,6 +803,7 @@ export async function runJarvis(input: {
   } finally {
     clearInterval(timer);
     signal.removeEventListener('abort', stop);
+    await externalMcp?.close();
     store.releaseLease(holder);
     log.info('jarvis.stopped');
   }

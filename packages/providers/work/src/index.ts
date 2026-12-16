@@ -516,6 +516,7 @@ export function workSearchCapability(options: {
     description: '查主人最近在 Claude Code、Codex 与 Antigravity 里做的工作（主人的提问与助手的答复，不含工具输出），按关键词找相关会话与片段；结果里的 assistant 与 id 可用于 delegate 接着那个会话干活。只读。',
     parameters: workSearchParameters,
     readOnly: true,
+    taints: true,
     risk: () => 0,
     targets: (args) => [`work:${args.query.trim() === '' ? '(最近)' : args.query.trim()}`],
     async execute(args) {

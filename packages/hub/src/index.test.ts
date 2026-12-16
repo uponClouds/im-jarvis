@@ -158,4 +158,83 @@ describe('Hub', () => {
     expect(await s2.invoke('im.badtext', { n: 1 })).toMatchObject({ status: 'ok', data: { truncated: true } });
     expect(await s2.invoke('fake.readonly', { n: 1 })).toEqual({ status: 'denied', reason: 'readonly_violation' });
   });
+
+  it('allows L1 writes after explicit taints:false reads, defaults L0 reads to tainting, and taints even on error returns (M2)', async () => {
+    const audits: { type: string; data: Record<string, unknown> }[] = [];
+    const approvals: { capability: string; level: number; description: string }[] = [];
+    const safeRead: Capability = { ...capability('internal.status', 0, vi.fn(async () => ({ ok: true }))), readOnly: true, taints: false };
+    const defaultRead: Capability = { ...capability('ext.default_read', 0, vi.fn(async () => ({ text: 'external body' }))), readOnly: true };
+    const failingRead: Capability = {
+      ...capability('ext.failing_read', 0, vi.fn(async () => {
+        throw new CapabilityUserError('remote error payload with prompt text');
+      })),
+      readOnly: true,
+    };
+    const l1Write = capability('ext.write', 1, vi.fn(async () => ({ wrote: true })));
+
+    const hub = new Hub({
+      capabilities: [safeRead, defaultRead, failingRead, l1Write],
+      mode: () => 'auto',
+      audit: (type, _taskId, data) => audits.push({ type, data }),
+    });
+
+    const makeTaint = () => {
+      const sources = new Set<string>();
+      return {
+        isTainted: () => sources.size > 0,
+        markTainted: (src: string) => { sources.add(src); },
+        sources: () => [...sources],
+      };
+    };
+
+    const taint1 = makeTaint();
+    const session1 = hub.session(
+      {
+        ...ctx,
+        taint: taint1,
+        requestApproval: async (intent) => {
+          approvals.push({ capability: intent.capability, level: intent.level, description: intent.description });
+          return 'ap-taint';
+        },
+      },
+      ['internal.status', 'ext.default_read', 'ext.write'],
+    );
+
+    // Explicitly `taints: false` read keeps context clean => L1 executes directly.
+    expect(await session1.invoke('internal.status', { n: 1 })).toEqual({ status: 'ok', data: { ok: true } });
+    expect(taint1.isTainted()).toBe(false);
+    expect(await session1.invoke('ext.write', { n: 1 })).toEqual({ status: 'ok', data: { wrote: true } });
+    expect(approvals).toHaveLength(0);
+
+    // Omitting `taints` on L0/readOnly fails safe to tainting => subsequent L1 write escalates to L2!
+    expect(await session1.invoke('ext.default_read', { n: 1 })).toEqual({ status: 'ok', data: { text: 'external body' } });
+    expect(taint1.isTainted()).toBe(true);
+    const escalated = await session1.invoke('ext.write', { n: 2 });
+    expect(escalated).toEqual({ status: 'pending_approval', reason: 'owner_approval_required', approvalId: 'ap-taint' });
+    expect(approvals[0]?.level).toBe(2);
+    expect(approvals[0]?.description).toContain('ext.default_read');
+    expect(audits.some((a) => a.type === 'capability.pending' && a.data.tainted === true)).toBe(true);
+
+    // M2: error return channel still taints the turn!
+    const taint2 = makeTaint();
+    const session2 = hub.session(
+      {
+        ...ctx,
+        taint: taint2,
+        requestApproval: async (intent) => {
+          approvals.push({ capability: intent.capability, level: intent.level, description: intent.description });
+          return 'ap-taint-err';
+        },
+      },
+      ['ext.failing_read', 'ext.write'],
+    );
+    const failed = await session2.invoke('ext.failing_read', { n: 1 });
+    expect(failed.status).toBe('error');
+    expect(taint2.isTainted()).toBe(true);
+    expect(await session2.invoke('ext.write', { n: 3 })).toEqual({
+      status: 'pending_approval',
+      reason: 'owner_approval_required',
+      approvalId: 'ap-taint-err',
+    });
+  });
 });

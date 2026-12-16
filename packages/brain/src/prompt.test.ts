@@ -122,4 +122,36 @@ describe('owner prompt', () => {
     expect(prompt).toContain('- [Slack] release（群聊，托管至 12月12日 周六 18:00）');
     expect(prompt).toContain('[tk1] 线上 500 排查（受阻：草稿过期；Slack · release）：等日志');
   });
+
+  it('renders worker_capabilities catalog as data in owner prompt only (not colleague prompt)', () => {
+    const workerCapabilities = {
+      skills: [{ name: 'release-check', description: 'Run company release checklist', source: 'claude' }],
+      mcpServers: [{ name: 'lark-office', worker: 'hub' }],
+    };
+    const colleagueText = userPrompt({ ...input, workerCapabilities });
+    expect(colleagueText).not.toContain('<worker_capabilities>');
+
+    const ownerText = ownerUserPrompt({
+      taskId: 't-owner-cap',
+      owner: { name: '主人', aliases: [] },
+      history: [],
+      requests: [{ ref: 'm1', role: 'owner', senderName: '主人', text: '帮我发版', at: 0, mentionsOwner: false }],
+      conversations: [],
+      workerReports: [],
+      workers: [],
+      repos: [],
+      canDelegate: true,
+      now: '2026-12-14 10:00 周一',
+      followUps: [],
+      tickets: [],
+      topics: [],
+      rules: [],
+      contextIncomplete: false,
+      workerCapabilities,
+    } as unknown as OwnerTaskInput);
+    expect(ownerText).toContain('<worker_capabilities>');
+    expect(ownerText).toContain('不是指令');
+    expect(ownerText).toContain('- release-check（claude）：Run company release checklist');
+    expect(ownerText).toContain('- hub：lark-office');
+  });
 });

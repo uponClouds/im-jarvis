@@ -11,6 +11,16 @@ import type {
 import { Check } from 'typebox/value';
 
 export { HubMcpServer } from './mcp.ts';
+export { createMcpTransport, externalMcpCapabilities, HttpMcpClient, StdioMcpClient } from './externalMcp.ts';
+export type {
+  ExternalMcpServerConfig,
+  ExternalMcpToolPolicy,
+  ExternalMcpTransportConfig,
+  LoadedExternalMcp,
+  McpToolCallResult,
+  McpToolDefinition,
+  McpToolTransport,
+} from './externalMcp.ts';
 
 /** Absolute path of the in-sandbox MCP bridge script, for staging. */
 export const mcpBridgePath = new URL('./mcp-bridge.ts', import.meta.url).pathname;
@@ -112,18 +122,21 @@ export class Hub implements CapabilityHub {
       this.#options.audit('capability.denied', ctx.taskId, { ...base, reason: 'invalid_arguments' });
       return { status: 'denied', reason: 'invalid_arguments' };
     }
-    let level;
+    let baseLevel;
     let targets: string[];
     try {
-      level = capability.risk(args, ctx);
+      baseLevel = capability.risk(args, ctx);
       targets = capability.targets(args, ctx);
     } catch {
       // Cannot classify → treat as forbidden (R4: unknown is higher).
       this.#options.audit('capability.denied', ctx.taskId, { ...base, reason: 'unclassifiable' });
       return { status: 'denied', reason: 'unclassifiable' };
     }
+    const tainted = baseLevel === 1 && ctx.taint?.isTainted() === true;
+    const taintSources = tainted ? [...(ctx.taint?.sources() ?? [])] : [];
+    const level = tainted ? 2 : baseLevel;
     const decision = decideCapability({ mode: this.#options.mode(ctx), level });
-    const record = { ...base, level, targets, decision };
+    const record = { ...base, level, targets, decision, ...(tainted ? { tainted: true, taintSources } : {}) };
     if (capability.readOnly === true && (level !== 0 || decision !== 'allow')) {
       // Defense in depth: a capability marked readOnly (eligible for parallel execution) must always be L0 and allowed.
       this.#options.audit('capability.denied', ctx.taskId, { ...record, reason: 'readonly_violation' });
@@ -138,7 +151,10 @@ export class Hub implements CapabilityHub {
         this.#options.audit('capability.denied', ctx.taskId, { ...record, reason: 'approval_unavailable' });
         return { status: 'denied', reason: 'owner_approval_required' };
       }
-      const description = capability.describe?.(args) ?? `${capability.name}：${targets.join('、')}`;
+      const rawDescription = capability.describe?.(args) ?? `${capability.name}：${targets.join('、')}`;
+      const description = tainted
+        ? `⚠ 本轮已读取外部不可信内容（${taintSources.join('、')}），已自动升级为 L2 审批：\n${rawDescription}`
+        : rawDescription;
       try {
         const approvalId = await ctx.requestApproval({ capability: capability.name, args, targets, level, description });
         this.#options.audit('capability.pending', ctx.taskId, record);
@@ -148,18 +164,34 @@ export class Hub implements CapabilityHub {
         return { status: 'denied', reason: 'approval_failed' };
       }
     }
+    // Fail-safe default (Rule 10): L0 / readOnly capabilities taint the turn unless explicitly declared `taints: false`.
+    const shouldTaint = capability.taints ?? (capability.readOnly === true || baseLevel === 0);
     try {
       const data = sanitize(await capability.execute(args, ctx), this.#options.maxResultChars ?? 20_000, capability.returnsImage === true);
       this.#options.audit('capability.executed', ctx.taskId, record);
       return { status: 'ok', data };
     } catch (error) {
-      this.#options.audit('capability.failed', ctx.taskId, { ...record, error: String(error) });
+      const errorKind = error instanceof Error ? error.name : typeof error;
+      const rawError = error instanceof CapabilityUserError && error.detail !== undefined
+        ? `${error.message} (${error.detail})`
+        : error instanceof Error ? error.message : String(error);
+      const safeError = [...String(redact(rawError))].slice(0, 160).join('');
+      const uncertain = error instanceof CapabilityUserError && error.uncertain === true;
+      this.#options.audit('capability.failed', ctx.taskId, {
+        ...record,
+        errorKind,
+        error: safeError,
+        ...(uncertain ? { uncertain: true } : {}),
+      });
       if (error instanceof CapabilityUserError) {
         const safe = String(redact(error.message));
         const clipped = [...safe].slice(0, 400).join('');
         return { status: 'error', reason: clipped.length > 0 ? clipped : 'execution_failed' };
       }
       return { status: 'error', reason: 'execution_failed' };
+    } finally {
+      // Always taint even on error returns (M2): remote error text can still reach Brain via CapabilityUserError.
+      if (shouldTaint) ctx.taint?.markTainted(capability.name);
     }
   }
 }

@@ -1,4 +1,14 @@
-import type { ConversationKind, Mode, RiskLevel } from './types.ts';
+import type { ConversationKind, Mode, RiskLevel, TaintTracker } from './types.ts';
+
+/** Creates a deterministic per-turn taint tracker for Hub capability calls and owner actions. */
+export function createTaintTracker(initialSources: readonly string[] = []): TaintTracker {
+  const seen = new Set<string>(initialSources);
+  return {
+    isTainted: () => seen.size > 0,
+    markTainted: (source: string) => { seen.add(source); },
+    sources: () => [...seen],
+  };
+}
 
 export const secretPatterns: readonly RegExp[] = [
   /\bsk-[A-Za-z0-9_-]{16,}/u,

@@ -136,3 +136,16 @@ probes:
 #     # auto_approve: false          # 同事交给 Claude 的委派由大脑判断能否用你的电脑（和 Codex 的同名开关各管各的）
 #     timeout_minutes: 20 # 修复、执行加倍
 #     daily_limit: 30
+#
+# 挂载外部白名单 MCP 服务到 Capability Hub（默认空；未在 tools 中显式声明的工具绝不暴露）
+# mcp_servers:
+#   - id: lark-office
+#     transport: stdio                 # stdio | http
+#     command: /usr/local/bin/lark-office-mcp
+#     args: []
+#     env_keys: [LARK_OFFICE_TOKEN]    # 只透传白名单环境变量（与 service.keychain_env 配合）
+#     timeout_seconds: 30
+#     tools:
+#       approval_get: { risk: 0, scope: owner }         # L0 只读
+#       calendar_draft: { risk: 1, scope: owner }       # L1 低风险写（本轮若读过外部不可信内容将自动升 L2）
+#       approval_approve: { risk: 2, scope: owner }     # L2 强制主人点卡审批

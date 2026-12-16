@@ -572,6 +572,7 @@ export function forgeCapabilities(options: { forge: RoutedForge<ForgePlugin>; ch
     description: `读取代码托管 Issue（只读）。可用仓库：${listed}`,
     parameters: issueParameters,
     readOnly: true,
+    taints: true,
     risk: (args) => readRisk(args.repo),
     targets: (args) => [repoTarget(forge, args.repo, args.number)],
     async execute(args, ctx) {
@@ -598,6 +599,7 @@ export function forgeCapabilities(options: { forge: RoutedForge<ForgePlugin>; ch
     description: `按关键字搜索代码仓库的 PR / MR（只读），返回标题、状态、来源分支与目标分支。可用仓库：${listed}`,
     parameters: changeListParameters,
     readOnly: true,
+    taints: true,
     risk: (args) => readRisk(args.repo),
     targets: (args) => [repoTarget(forge, args.repo)],
     async execute(args, ctx) {
@@ -615,6 +617,7 @@ export function forgeCapabilities(options: { forge: RoutedForge<ForgePlugin>; ch
     description: `查看 PR / MR 的 CI 检查与流水线明细（只读），定位失败任务。可用仓库：${listed}`,
     parameters: changeChecksParameters,
     readOnly: true,
+    taints: true,
     risk: (args) => readRisk(args.repo),
     targets: (args) => [repoTarget(forge, args.repo, args.number)],
     async execute(args, ctx) {

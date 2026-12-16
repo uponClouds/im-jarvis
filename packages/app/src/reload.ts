@@ -59,6 +59,7 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
     ['workers.antigravity', running.antigravity, next.antigravity],
     ['workers.default', running.defaultWorker, next.defaultWorker],
     ['workers.update_check', running.updateCheck, next.updateCheck],
+    ['mcp_servers', running.mcpServers, next.mcpServers],
     ['service', running.service, next.service],
   ];
   const changed = (entries: [string, unknown, unknown][]) => entries.filter(([, a, b]) => !same(a, b)).map(([path]) => path);
@@ -89,6 +90,7 @@ function withRunningRestartSettings(running: JarvisConfig, next: JarvisConfig): 
     log: running.log,
     topics: running.topics,
     probes: running.probes,
+    mcpServers: running.mcpServers,
     service: running.service,
   };
 }

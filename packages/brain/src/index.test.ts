@@ -42,12 +42,12 @@ function input(capabilities: CapabilitySession = { capabilities: [], invoke: asy
   };
 }
 
-function ownerInput(): OwnerTaskInput {
+function ownerInput(text = '测试群今天在聊什么？'): OwnerTaskInput {
   return {
     taskId: 't2',
     owner: { name: '主人', aliases: [] },
     history: [{ ref: 'm1', role: 'bot', senderName: 'Jarvis', text: '上次的答复', at: 0, mentionsOwner: false }],
-    requests: [{ ref: 'm2', role: 'owner', senderName: '主人', text: '测试群今天在聊什么？', at: 1, mentionsOwner: false }],
+    requests: [{ ref: 'm2', role: 'owner', senderName: '主人', text, at: 1, mentionsOwner: false }],
     conversations: [{ name: '测试群', kind: 'group' }],
     workerReports: [],
     workers: [],
@@ -187,7 +187,7 @@ describe('PiBrain owner mode', () => {
   it('turns the owner\'s ask to log in to Lark again into a renewal', async () => {
     const { faux, brain } = harness();
     faux.setResponses([() => fauxAssistantMessage([fauxToolCall('renew_lark_login', { summary: '主人要重新登录飞书' })], { stopReason: 'toolUse' })]);
-    expect(await brain.runOwnerTask?.(ownerInput())).toEqual({ kind: 'renew_login', summary: '主人要重新登录飞书' });
+    expect(await brain.runOwnerTask?.(ownerInput('帮我重新登录飞书'))).toEqual({ kind: 'renew_login', summary: '主人要重新登录飞书' });
   });
 
   it('lists tickets and can close one or attach a conversation to it', async () => {
@@ -201,10 +201,10 @@ describe('PiBrain owner mode', () => {
       fauxAssistantMessage('完成'),
       fauxAssistantMessage([fauxToolCall('attach_thread', { ticket_id: 'k1', conversation: '与同事甲的私聊', summary: 's' })], { stopReason: 'toolUse' }),
     ]);
-    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'close_ticket', ticketId: 'k1', how: 'end', summary: 's' });
+    await expect(brain.runOwnerTask(ownerInput('把 k1 这张工单关掉'))).resolves.toEqual({ kind: 'close_ticket', ticketId: 'k1', how: 'end', summary: 's' });
     expect(request).toContain('[k1] CI 挂了');
     expect(request).toContain('测试群 · 同事甲');
-    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'attach_thread', ticketId: 'k1', conversation: '与同事甲的私聊', summary: 's' });
+    await expect(brain.runOwnerTask(ownerInput('把和同事甲的私聊挂到 k1 工单'))).resolves.toEqual({ kind: 'attach_thread', ticketId: 'k1', conversation: '与同事甲的私聊', summary: 's' });
     expect(request).toContain('[p1] 发布');
     expect(request).toContain('发版窗口是周四下午');
   });
@@ -221,12 +221,12 @@ describe('PiBrain owner mode', () => {
       fauxAssistantMessage([fauxToolCall('set_rule_mode', { rule_id: 'r1', mode: 'auto', summary: 's' })], { stopReason: 'toolUse' }),
       fauxAssistantMessage([fauxToolCall('delete_rule', { rule_id: 'r1', summary: 's' })], { stopReason: 'toolUse' }),
     ]);
-    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'add_rule', text: 'CI 失败就让 Codex 查原因告诉我', trigger: { kind: 'github', events: ['ci_failed'], repo: 'example/app' }, summary: 's' });
+    await expect(brain.runOwnerTask(ownerInput('加一条主动规则：CI 失败就让 Codex 查'))).resolves.toEqual({ kind: 'add_rule', text: 'CI 失败就让 Codex 查原因告诉我', trigger: { kind: 'github', events: ['ci_failed'], repo: 'example/app' }, summary: 's' });
     expect(request).toContain('[r1] CI 失败就让 Codex 查');
     expect(request).toContain('本会：委派 codex排查');
-    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'add_rule', text: '每天九点总结开着的工单', trigger: { kind: 'daily', at: '09:00' }, summary: 's' });
-    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'set_rule_mode', ruleId: 'r1', mode: 'auto', summary: 's' });
-    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'delete_rule', ruleId: 'r1', summary: 's' });
+    await expect(brain.runOwnerTask(ownerInput('加一条每天九点的规则'))).resolves.toEqual({ kind: 'add_rule', text: '每天九点总结开着的工单', trigger: { kind: 'daily', at: '09:00' }, summary: 's' });
+    await expect(brain.runOwnerTask(ownerInput('把规则 r1 升级为 auto'))).resolves.toEqual({ kind: 'set_rule_mode', ruleId: 'r1', mode: 'auto', summary: 's' });
+    await expect(brain.runOwnerTask(ownerInput('删除规则 r1'))).resolves.toEqual({ kind: 'delete_rule', ruleId: 'r1', summary: 's' });
   });
 
   it('in a rule firing offers only reporting, drafting, delegating, reminding or nothing, with the rule as the instruction', async () => {
@@ -258,11 +258,11 @@ describe('PiBrain owner mode', () => {
       fauxAssistantMessage([fauxToolCall('unwatch_conversation', { conversation: '测试群', summary: 's' })], { stopReason: 'toolUse' }),
       fauxAssistantMessage([fauxToolCall('unwatch_conversation', { conversation: 'release', platform: 'lark', summary: 's' })], { stopReason: 'toolUse' }),
     ]);
-    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'watch_group', query: '项目一群', summary: 's' });
+    await expect(brain.runOwnerTask(ownerInput('把项目一群加进监听'))).resolves.toEqual({ kind: 'watch_group', query: '项目一群', summary: 's' });
     expect(system).toContain('watch_group');
-    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'watch_group', query: 'release', platform: 'slack', summary: 's' });
-    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'unwatch_conversation', conversation: '测试群', summary: 's' });
-    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'unwatch_conversation', conversation: 'release', platform: 'lark', summary: 's' });
+    await expect(brain.runOwnerTask(ownerInput('监听 Slack 的 release 群'))).resolves.toEqual({ kind: 'watch_group', query: 'release', platform: 'slack', summary: 's' });
+    await expect(brain.runOwnerTask(ownerInput('取消监听测试群'))).resolves.toEqual({ kind: 'unwatch_conversation', conversation: '测试群', summary: 's' });
+    await expect(brain.runOwnerTask(ownerInput('不再看飞书的 release 群'))).resolves.toEqual({ kind: 'unwatch_conversation', conversation: 'release', platform: 'lark', summary: 's' });
   });
 
   it('hands a conversation to another agent for some hours and takes it back, seeing which are handed off', async () => {
@@ -279,12 +279,12 @@ describe('PiBrain owner mode', () => {
       fauxAssistantMessage([fauxToolCall('resume_conversation', { conversations: ['测试群'], summary: 's' })], { stopReason: 'toolUse' }),
       fauxAssistantMessage('ok'),
     ]);
-    const input = { ...ownerInput(), conversations: [{ name: '测试群', kind: 'group' as const, handedOffUntil: '12月12日 周六 18:00' }] };
+    const input = { ...ownerInput('把测试群和与同事甲的私聊托管 3 小时'), conversations: [{ name: '测试群', kind: 'group' as const, handedOffUntil: '12月12日 周六 18:00' }] };
     await expect(brain.runOwnerTask(input)).resolves.toEqual({ kind: 'handoff_conversation', conversations: ['测试群', '与同事甲的私聊'], hours: 3, summary: 's' });
     expect(request).toContain('托管至 12月12日 周六 18:00');
     expect(request).toContain('handoff_conversation');
-    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'handoff_conversation', conversations: ['测试群'], summary: 's' });
-    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'resume_conversation', conversations: ['测试群'], summary: 's' });
+    await expect(brain.runOwnerTask(ownerInput('把测试群托管'))).resolves.toEqual({ kind: 'handoff_conversation', conversations: ['测试群'], summary: 's' });
+    await expect(brain.runOwnerTask(ownerInput('把测试群接回来'))).resolves.toEqual({ kind: 'resume_conversation', conversations: ['测试群'], summary: 's' });
   });
 
   it('records and cancels follow-ups, seeing the current time and the open ones', async () => {
@@ -334,9 +334,9 @@ describe('PiBrain owner mode', () => {
       fauxAssistantMessage([fauxToolCall('attach_thread', { ticket_id: 'tk1', conversation: 'release', platform: 'slack', person: '同事甲', summary: 's' })], { stopReason: 'toolUse' }),
     ]);
     await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'propose_message', conversation: 'release', platform: 'slack', text: 'hi', summary: 's' });
-    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'handoff_conversation', conversations: ['release'], platform: 'slack', hours: 2, summary: 's' });
-    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'resume_conversation', conversations: ['release'], platform: 'lark', summary: 's' });
-    await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'attach_thread', ticketId: 'tk1', conversation: 'release', platform: 'slack', person: '同事甲', summary: 's' });
+    await expect(brain.runOwnerTask(ownerInput('把 Slack 的 release 托管 2 小时'))).resolves.toEqual({ kind: 'handoff_conversation', conversations: ['release'], platform: 'slack', hours: 2, summary: 's' });
+    await expect(brain.runOwnerTask(ownerInput('把飞书的 release 接回'))).resolves.toEqual({ kind: 'resume_conversation', conversations: ['release'], platform: 'lark', summary: 's' });
+    await expect(brain.runOwnerTask(ownerInput('把 Slack release 挂到工单 tk1'))).resolves.toEqual({ kind: 'attach_thread', ticketId: 'tk1', conversation: 'release', platform: 'slack', person: '同事甲', summary: 's' });
 
     faux.setResponses([
       fauxAssistantMessage([fauxToolCall('request_read', { conversation: 'release', platform: 'slack', reason: '查上下文', summary: 's' })], { stopReason: 'toolUse' }),
@@ -481,7 +481,7 @@ describe('PiBrain', () => {
     });
     expect(seen[0]).toContain('<learned_playbook>');
     expect(seen[0]).toContain('[n1] 压测报告在 example/loadtest');
-    await expect(brain.runOwnerTask({ ...ownerInput(), learned })).resolves.toEqual({
+    await expect(brain.runOwnerTask({ ...ownerInput('记住：日志用 kubectl logs 查，把手册里旧的那条删掉'), learned })).resolves.toEqual({
       kind: 'edit_playbook',
       edits: [{ id: null, text: '日志用 kubectl logs 查' }, { id: 'n1', text: null }],
       summary: 's',
@@ -1154,7 +1154,7 @@ describe('PiBrain Batch 2 behaviors', () => {
         fauxToolCall('respond_to_owner', { text: '已经帮你安排好了。', summary: '两件事都办了' }),
       ], { stopReason: 'toolUse' }),
     ]);
-    const decision = await brain.runOwnerTask(ownerInput());
+    const decision = await brain.runOwnerTask(ownerInput('把测试群托管 3 小时，明早十点提醒我看发布'));
     expect(decision).toEqual({
       kind: 'respond',
       text: '已经帮你安排好了。',
@@ -1179,7 +1179,7 @@ describe('PiBrain Batch 2 behaviors', () => {
       () => fauxAssistantMessage([fauxToolCall('respond_to_owner', { text: '好的', summary: '汇总' })], { stopReason: 'toolUse' }),
     ]);
     const sequential = await brain.runOwnerTask({
-      ...ownerInput(),
+      ...ownerInput('把测试群托管 2 小时并加个提醒'),
       runningWork: [{ worker: 'codex', brief: '排查慢查询', startedAt: '2026-11-03 13:55' }],
     });
     expect(seenPrompt).toContain('<running_work>');
@@ -1201,7 +1201,7 @@ describe('PiBrain Batch 2 behaviors', () => {
         fauxToolCall('handoff_conversation', { conversations: ['测试群'], hours: 1, summary: '托管' }),
       ], { stopReason: 'toolUse' }),
     ]);
-    const reordered = await brain.runOwnerTask(ownerInput());
+    const reordered = await brain.runOwnerTask(ownerInput('把测试群托管 1 小时'));
     expect(reordered).toEqual({
       kind: 'respond',
       text: '马上处理',
@@ -1219,7 +1219,7 @@ describe('PiBrain Batch 2 behaviors', () => {
       () => fauxAssistantMessage([fauxToolCall('handoff_conversation', { conversations: ['测试群'], hours: 2, summary: '托管' })], { stopReason: 'toolUse' }),
       () => fauxAssistantMessage([], { stopReason: 'error', errorMessage: '503 service unavailable' }),
     ]);
-    await expect(brain.runOwnerTask(ownerInput())).rejects.toThrow(/503 service unavailable/);
+    await expect(brain.runOwnerTask(ownerInput('把测试群托管 2 小时'))).rejects.toThrow(/503 service unavailable/);
 
     // Timeout (stopReason: aborted) on turn 2 after turn 1 queued a composable action: must reject as timeout.
     const { faux: faux2, brain: brain2 } = harness();
@@ -1227,6 +1227,6 @@ describe('PiBrain Batch 2 behaviors', () => {
       () => fauxAssistantMessage([fauxToolCall('handoff_conversation', { conversations: ['测试群'], hours: 2, summary: '托管' })], { stopReason: 'toolUse' }),
       () => fauxAssistantMessage([], { stopReason: 'aborted' }),
     ]);
-    await expect(brain2.runOwnerTask(ownerInput())).rejects.toThrow(/brain made no decision/);
+    await expect(brain2.runOwnerTask(ownerInput('把测试群托管 2 小时'))).rejects.toThrow(/brain made no decision/);
   });
 });

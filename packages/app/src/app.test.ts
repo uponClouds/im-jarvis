@@ -13,7 +13,7 @@ import { parseConfig } from './config.ts';
 import { createLogger } from './log.ts';
 import { main } from './main.ts';
 import { resolvePaths } from './paths.ts';
-import { antigravityBackground, antigravityIndexes, antigravitySessionSource, brainGrant, createAntigravityWorker, createEngine, createSlackChannel, engineConfig, findExecutable, httpStatus, larkChannelSettings, postSlackSample, routedChannel } from './runtime.ts';
+import { antigravityBackground, antigravityIndexes, antigravitySessionSource, brainGrant, connectExternalMcpServers, createAntigravityWorker, createEngine, createSlackChannel, engineConfig, findExecutable, httpStatus, larkChannelSettings, postSlackSample, routedChannel } from './runtime.ts';
 
 const config = parseConfig(`
 owner: { open_id: ou_test_owner, name: 主人 }
@@ -338,5 +338,46 @@ slack: { enabled: true }
     expect(createSlackChannel(on, store, log, () => on, tokens)).not.toBeNull();
     expect(createSlackChannel(parseConfig('owner: { open_id: ou_test_owner, name: 主人 }\n'), store, log, () => on, tokens)).toBeNull();
     store.close();
+  });
+
+  it('connects external MCP servers in parallel with fault isolation and aggregates owner/brain grants', async () => {
+    const cfg = parseConfig(`
+owner: { open_id: ou_test_owner, name: 主人 }
+mcp_servers:
+  - id: ok_svc
+    command: /bin/true
+    tools:
+      read_a: { risk: 0, scope: all }
+      write_b: { risk: 2, scope: owner }
+  - id: broken_svc
+    command: /bin/false
+    tools:
+      fail_c: { risk: 0 }
+`);
+    const closed: string[] = [];
+    const warnings: string[] = [];
+    const connected = await connectExternalMcpServers(
+      cfg,
+      { info() {}, warn: (event) => warnings.push(event), error() {} },
+      new AbortController().signal,
+      (serverCfg) => ({
+        async listTools() {
+          if (serverCfg.id === 'broken_svc') throw new Error('connection refused');
+          return [
+            { name: 'read_a', inputSchema: { type: 'object', properties: {} } },
+            { name: 'write_b', inputSchema: { type: 'object', properties: {} } },
+          ];
+        },
+        async callTool() { return { content: [{ type: 'text', text: 'ok' }] }; },
+        async close() { closed.push(serverCfg.id); },
+      }),
+    );
+    expect(connected.capabilities.map((c) => c.name)).toEqual(['mcp.ok_svc.read_a', 'mcp.ok_svc.write_b']);
+    expect(connected.ownerGrants).toEqual(['mcp.ok_svc.read_a', 'mcp.ok_svc.write_b']);
+    expect(connected.brainGrants).toEqual(['mcp.ok_svc.read_a']);
+    expect(warnings).toContain('mcp.connect_failed');
+    await connected.close();
+    expect(closed).toContain('broken_svc');
+    expect(closed).toContain('ok_svc');
   });
 });

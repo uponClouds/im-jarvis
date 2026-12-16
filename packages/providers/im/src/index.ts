@@ -97,6 +97,7 @@ export function imConversationReadCapability(options: {
     description: '按会话名称（可选限定渠道）读取任一监听会话最近的聊天记录（只读）。',
     parameters: conversationReadParameters,
     readOnly: true,
+    taints: true,
     risk: () => 0,
     targets: (args) => [args.platform === undefined ? `conversation:${args.conversation}` : `conversation:${args.platform}:${args.conversation}`],
     async execute(args) {
@@ -125,6 +126,7 @@ export function imHistoryCapability(options: {
     description: '读取当前会话更早的聊天记录（只读，仅限当前会话）。上下文不足时使用。',
     parameters: historyParameters,
     readOnly: true,
+    taints: true,
     risk: () => 0,
     targets: (_args, ctx) => [`conversation:${ctx.conversationId}`],
     async execute(args, ctx) {
@@ -154,6 +156,7 @@ export function imGrantedReadCapability(options: {
     description: '读取主人已允许这件事读取的会话（见 <readable>）最近的聊天记录（只读）。',
     parameters: conversationReadParameters,
     readOnly: true,
+    taints: true,
     risk: () => 0,
     targets: (args) => [args.platform === undefined ? `conversation:${args.conversation}` : `conversation:${args.platform}:${args.conversation}`],
     async execute(args, ctx) {
@@ -189,6 +192,7 @@ export function imConversationImageCapability(options: {
     description: '查看某个监听会话里的一张图片（先用 im_conversation_read 拿到 images 里的引用）。只读。',
     parameters: conversationImageParameters,
     readOnly: true,
+    taints: true,
     returnsImage: true,
     risk: () => 0,
     targets: (args) => [args.platform === undefined ? `conversation:${args.conversation}` : `conversation:${args.platform}:${args.conversation}`],

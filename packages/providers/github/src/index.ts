@@ -54,6 +54,7 @@ export function githubIssueCapability(options: { gh: GhCli; repos: RepoAllowlist
     description: `读取 GitHub issue（只读）。可用仓库：${options.repos.list.join('、') || '（无）'}`,
     parameters: issueParameters,
     readOnly: true,
+    taints: true,
     risk: (args): RiskLevel => (options.repos.resolve(args.repo) === null ? 3 : 0),
     targets: (args) => [`github:${args.repo}#${args.number}`],
     async execute(args, ctx) {
@@ -180,6 +181,7 @@ export function githubPrCapability(options: { gh: GhCli; repos: RepoAllowlist })
     description: `按关键字搜索 GitHub 仓库的 PR（只读），返回标题、状态、来源分支与目标分支。可用仓库：${options.repos.list.join('、') || '（无）'}`,
     parameters: prParameters,
     readOnly: true,
+    taints: true,
     risk: (args): RiskLevel => (options.repos.resolve(args.repo) === null ? 3 : 0),
     targets: (args) => [`github:${args.repo}`],
     async execute(args, ctx) {
