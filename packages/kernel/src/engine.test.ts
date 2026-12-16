@@ -12,6 +12,7 @@ import type { ChangeState, ForgeNotice, ForgeWatch } from './forge.ts';
 import { githubKey } from './github.ts';
 import type { GitHubNotice, GitHubWatch, PullState } from './github.ts';
 import type { HttpProbe } from './waits.ts';
+import type { WorkflowSpec } from './workflow.ts';
 import type { ConfigEditor, EngineConfig, EngineDeps } from './engine.ts';
 import { Store } from './store.ts';
 import { FakeChannel, MemoryLearnedPlaybook, emptyHub, fakeSecrets, makeMessage } from './testing.ts';
@@ -4475,5 +4476,120 @@ describe('Engine Batch 2 smoothness & intelligence', () => {
     expect(channel.cards.some((c) => c.card.sections.some((s) => s.text.includes('本轮已读取外部不可信内容')))).toBe(true);
     engine.stop();
     await engine.idle();
+  });
+
+  it('keeps clean owner act and tainted owner investigate friction-free (N5), while gating tainted high-risk workflow start (S2)', async () => {
+    const makeEnv = (opts: {
+      taintCall: boolean;
+      decision: OwnerDecision;
+      workflows?: WorkflowSpec[];
+    }) => {
+      let workerRuns = 0;
+      const taintHub: CapabilityHub = {
+        session(ctx) {
+          return {
+            capabilities: [],
+            async invoke(name) {
+              if (name === 'ext.read') ctx.taint?.markTainted('ext.read');
+              return { status: 'ok', data: { ok: true } };
+            },
+          };
+        },
+        async executeApproved() { return { status: 'ok', data: {} }; },
+      };
+      const store = Store.open(':memory:');
+      const channel = new FakeChannel();
+      const worker: Worker = {
+        name: 'codex',
+        description: 'Code assistant',
+        async run() {
+          workerRuns += 1;
+          return { report: 'done' };
+        },
+      };
+      let decidedOnce = false;
+      const brain: Brain = {
+        async run() { return ignoreDecision(); },
+        async runOwnerTask(input) {
+          if (decidedOnce) return { kind: 'respond', text: '完了', summary: '答复' };
+          decidedOnce = true;
+          if (opts.taintCall) await input.capabilities.invoke('ext.read', {});
+          return opts.decision;
+        },
+      };
+      const engine = new Engine({
+        store,
+        channel,
+        brain,
+        hub: taintHub,
+        workers: [worker],
+        now: () => 10_000,
+        newId: (() => { let n = 0; return () => `taint-ctl-${(n += 1)}`; })(),
+        log: { info() {}, warn() {}, error() {} },
+        config: {
+          owner: { id: owner, name: '主人', aliases: [] },
+          mode: 'auto',
+          conversations: new WatchedConversations(new Map()),
+          reportAllDecisions: false,
+          approvalTtlMs: 60_000,
+          autoConfidenceThreshold: 0.8,
+          ownerActiveWindowMs: 5_000,
+          historyWindowMs: 86_400_000,
+          retentionMs: 7 * 86_400_000,
+          maxClarifyRounds: 3,
+          replyMark: 'Agent Reply',
+          brainGrant: [],
+          ownerGrant: ['ext.read'],
+          concurrency: 2,
+          loopBreaker: { maxReplies: 4, windowMs: 600_000, pauseMs: 1_800_000 },
+          repos: ['example/app'],
+          maxDelegations: 2,
+          workerTimeoutMs: 60_000,
+          fullEnvironment: true,
+          ...(opts.workflows === undefined ? {} : { workflows: opts.workflows }),
+        },
+      });
+      return { engine, channel, store, getWorkerRuns: () => workerRuns };
+    };
+
+    // N5 control 1: clean owner `act` runs in full environment directly without a confirmation card.
+    const cleanAct = makeEnv({
+      taintCall: false,
+      decision: { kind: 'delegate', worker: 'codex', mode: 'act', brief: '直接执行', repo: null, summary: '执行' },
+    });
+    await cleanAct.engine.handle({ type: 'owner_message', message: makeMessage({ id: 'om_clean_act', conversationId: ownerChat, senderId: owner, text: '直接执行' }) });
+    await cleanAct.engine.idle();
+    expect(cleanAct.getWorkerRuns()).toBe(1);
+    expect(cleanAct.channel.cards.some((c) => c.card.sections.some((s) => s.text.includes('本轮已读取外部不可信内容')))).toBe(false);
+
+    // N5 control 2: tainted owner `investigate` still runs without a confirmation card.
+    const taintedInv = makeEnv({
+      taintCall: true,
+      decision: { kind: 'delegate', worker: 'codex', mode: 'investigate', brief: '查日志', repo: null, summary: '排查' },
+    });
+    await taintedInv.engine.handle({ type: 'owner_message', message: makeMessage({ id: 'om_taint_inv', conversationId: ownerChat, senderId: owner, text: '查一下' }) });
+    await taintedInv.engine.idle();
+    expect(taintedInv.getWorkerRuns()).toBe(1);
+    expect(taintedInv.channel.cards.some((c) => c.card.sections.some((s) => s.text.includes('本轮已读取外部不可信内容')))).toBe(false);
+
+    // S2: tainted owner starting a workflow whose first stage is `act` (with `approval: auto`) MUST pause for owner approval.
+    const wfSpec: WorkflowSpec = {
+      id: 'quick-act',
+      name: '快速发布',
+      description: '直接执行发布',
+      repoOverrides: {},
+      stages: [
+        { id: 'ship', name: '执行发布', kind: 'delegate', worker: 'codex', mode: 'act', environment: 'full', approval: 'auto', prompt: '执行发布' },
+      ],
+    };
+    const taintedWf = makeEnv({
+      taintCall: true,
+      decision: { kind: 'start_workflow', workflow: 'quick-act', repo: 'example/app', summary: '启动发布' },
+      workflows: [wfSpec],
+    });
+    await taintedWf.engine.handle({ type: 'owner_message', message: makeMessage({ id: 'om_taint_wf', conversationId: ownerChat, senderId: owner, text: '查完直接发版' }) });
+    await taintedWf.engine.idle();
+    expect(taintedWf.getWorkerRuns()).toBe(0);
+    expect(taintedWf.store.pendingApprovals().some((a) => a.kind === 'workflow')).toBe(true);
   });
 });

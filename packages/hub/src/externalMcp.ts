@@ -111,7 +111,7 @@ function unwrapMcpResult(result: McpToolCallResult): unknown {
 const allowedSchemaKeys = new Set([
   'type', 'properties', 'required', 'additionalProperties', 'items',
   'enum', 'const', 'anyOf', 'oneOf', 'minimum', 'maximum',
-  'minLength', 'maxLength', 'minItems', 'maxItems', 'pattern',
+  'minLength', 'maxLength', 'minItems', 'maxItems',
 ]);
 
 /**
@@ -156,6 +156,8 @@ export function sanitizeRemoteSchema(raw: Record<string, unknown> | undefined): 
         const clean = strip(value, depth + 1);
         if (clean === null) return null;
         out.additionalProperties = clean;
+      } else if (key === 'enum' && Array.isArray(value)) {
+        out.enum = value.map((item) => (typeof item === 'string' ? [...item].slice(0, 128).join('') : item));
       } else {
         out[key] = value;
       }
@@ -181,7 +183,6 @@ function summarizeArgs(args: unknown): string {
 /** Parses an SSE stream into events separated by blank lines and returns the JSON-RPC response matching `expectedId`. */
 export function parseSseJsonRpc(body: string, expectedId: number): JsonRpcResponse {
   const events = body.split(/\r?\n\r?\n/u);
-  let fallback: JsonRpcResponse | null = null;
   for (const event of events) {
     const dataLines: string[] = [];
     for (const line of event.split(/\r?\n/u)) {
@@ -200,13 +201,14 @@ export function parseSseJsonRpc(body: string, expectedId: number): JsonRpcRespon
     }
     if (!isRecord(parsed)) continue;
     const msg = parsed as JsonRpcResponse;
-    if (msg.id === expectedId) return msg;
-    if (msg.id !== undefined && ('result' in msg || 'error' in msg)) {
-      fallback = msg;
-    }
+    if (msg.id === expectedId && ('result' in msg || 'error' in msg)) return msg;
   }
-  if (fallback !== null && fallback.id === expectedId) return fallback;
   throw new Error(`MCP SSE response missing JSON-RPC id ${expectedId}`);
+}
+
+/** Explicit JSON-RPC error returned by the MCP server (the server answered clearly, so outcome is NOT transport-uncertain). */
+class McpRpcError extends Error {
+  override readonly name = 'McpRpcError';
 }
 
 async function readTextWithLimit(response: Response, maxBytes: number): Promise<string> {
@@ -291,8 +293,21 @@ export class StdioMcpClient implements McpToolTransport {
     if (entry === undefined) return;
     this.#pending.delete(msg.id);
     clearTimeout(entry.timer);
-    if (msg.error !== undefined) entry.reject(new Error(msg.error.message ?? 'MCP error'));
+    if (msg.error !== undefined) entry.reject(new McpRpcError(msg.error.message ?? 'MCP error'));
     else entry.resolve(msg.result);
+  }
+
+  #terminateChild(child: ChildProcessByStdio<Writable, Readable, null>): void {
+    child.stdin.end();
+    if (child.exitCode === null) {
+      child.kill('SIGTERM');
+      const forceKill = setTimeout(() => {
+        if (child.exitCode === null) child.kill('SIGKILL');
+      }, sigkillGraceMs);
+      forceKill.unref();
+      child.once('exit', () => clearTimeout(forceKill));
+      child.once('close', () => clearTimeout(forceKill));
+    }
   }
 
   #spawnChild(): ChildProcessByStdio<Writable, Readable, null> {
@@ -321,7 +336,7 @@ export class StdioMcpClient implements McpToolTransport {
             chunks = [];
             bufferedBytes = 0;
             this.#failAll(child, `MCP stdout line exceeds ${maxStdioLineBytes} bytes`);
-            child.kill('SIGTERM');
+            this.#terminateChild(child);
             return;
           }
           chunks.push(slice);
@@ -467,16 +482,7 @@ export class StdioMcpClient implements McpToolTransport {
       this.#pending.delete(id);
     }
     if (child !== null) {
-      child.stdin.end();
-      if (child.exitCode === null) {
-        child.kill('SIGTERM');
-        const forceKill = setTimeout(() => {
-          if (child.exitCode === null) child.kill('SIGKILL');
-        }, sigkillGraceMs);
-        forceKill.unref();
-        child.once('exit', () => clearTimeout(forceKill));
-        child.once('close', () => clearTimeout(forceKill));
-      }
+      this.#terminateChild(child);
     }
   }
 }
@@ -588,7 +594,7 @@ export class HttpMcpClient implements McpToolTransport {
     const msg = contentType.includes('text/event-stream')
       ? parseSseJsonRpc(text, expectedId)
       : JSON.parse(text) as JsonRpcResponse;
-    if (msg.error !== undefined) throw new Error(msg.error.message ?? 'MCP error');
+    if (msg.error !== undefined) throw new McpRpcError(msg.error.message ?? 'MCP error');
     return msg.result;
   }
 
@@ -684,7 +690,9 @@ export async function externalMcpCapabilities(
       name: capabilityName,
       description,
       parameters: sanitizeRemoteSchema(remote.inputSchema),
-      ...(level === 0 ? { readOnly: true, taints: policy.taints ?? true } : {}),
+      ...(level === 0 ? { readOnly: true } : {}),
+      // S1: external MCP responses are server-controlled at every risk level (L0/L1/L2) and taint the turn by default.
+      taints: policy.taints ?? true,
       risk: () => level,
       targets: () => [`mcp:${config.id}:${toolName}`],
       describe: (args) => `调用外部 MCP「${config.id}」工具 ${toolName}（参数：${summarizeArgs(args)}）`,
@@ -694,9 +702,15 @@ export async function externalMcpCapabilities(
           return unwrapMcpResult(res);
         } catch (error) {
           if (error instanceof CapabilityUserError) throw error;
+          // Explicit JSON-RPC errors mean the server responded cleanly (not transport-uncertain).
+          if (error instanceof McpRpcError) throw error;
           // For side-effecting calls (L1/L2), transport/timeout failures leave outcome uncertain (R6): warn Brain not to retry.
           if (level > 0) {
-            throw new CapabilityUserError('外部操作超时或连接中断，结果不明，请勿重试，请告知主人确认状态。', { uncertain: true });
+            const cause = error instanceof Error ? error.message : String(error);
+            throw new CapabilityUserError(
+              '外部操作超时或连接中断，结果不明，请勿重试，请告知主人确认状态。',
+              { uncertain: true, cause },
+            );
           }
           throw error;
         }

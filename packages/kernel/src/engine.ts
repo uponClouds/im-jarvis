@@ -1742,7 +1742,7 @@ export class Engine {
         await this.#delegate(task, { kind: 'p2p', name: label.name }, label, decision, tainted);
         return;
       case 'start_workflow':
-        await this.#startWorkflow(task, { kind: 'p2p', name: label.name }, label, decision, true);
+        await this.#startWorkflow(task, { kind: 'p2p', name: label.name }, label, decision, true, tainted);
         return;
       case 'propose_message':
         await this.#proposeForOwner(task, requests, decision);
@@ -4921,6 +4921,7 @@ export class Engine {
     label: ConversationLabel,
     decision: { workflow: string; repo: string; summary: string },
     ownerInitiated: boolean,
+    tainted = false,
   ): Promise<void> {
     const { store, config } = this.#d;
     const now = this.#d.now();
@@ -4985,12 +4986,15 @@ export class Engine {
     // Colleague start policy (owner confirmed 2026-12-15):
     // Safe prep stages (sandbox investigate or sandbox fix with `approval: auto`)
     // start without interrupting the owner; act / full-env / L2 stage 1 asks first.
-    const forceFirstAsk = !ownerInitiated && !(
+    // Tainted owner DM (S2): high-risk first stages (`act` or `full` environment) also ask first.
+    const firstStageHighRisk = firstStage.kind === 'delegate'
+      && (firstStage.mode === 'act' || firstStage.environment === 'full');
+    const forceFirstAsk = (ownerInitiated && tainted && firstStageHighRisk) || (!ownerInitiated && !(
       firstStage.kind === 'delegate'
       && ((firstStage.mode ?? 'investigate') === 'investigate' || firstStage.mode === 'fix')
       && (firstStage.environment ?? 'sandbox') !== 'full'
       && firstStage.approval === 'auto'
-    );
+    ));
     await this.#advanceWorkflow(runId, { forceAsk: forceFirstAsk });
   }
 

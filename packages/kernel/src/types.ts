@@ -174,9 +174,12 @@ export class CapabilityUserError extends Error {
   override readonly name = 'CapabilityUserError';
   /** True when a side-effecting call timed out or broke mid-flight and MUST NOT be retried (R6). */
   readonly uncertain?: boolean;
-  constructor(message: string, options?: { uncertain?: boolean }) {
+  /** Optional redacted-before-audit underlying cause for diagnostics when the user-facing message is fixed. */
+  readonly detail?: string;
+  constructor(message: string, options?: { uncertain?: boolean; cause?: string }) {
     super(message);
     if (options?.uncertain === true) this.uncertain = true;
+    if (options?.cause !== undefined) this.detail = options.cause;
   }
 }
 

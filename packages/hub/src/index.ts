@@ -172,7 +172,10 @@ export class Hub implements CapabilityHub {
       return { status: 'ok', data };
     } catch (error) {
       const errorKind = error instanceof Error ? error.name : typeof error;
-      const safeError = [...String(redact(error instanceof Error ? error.message : String(error)))].slice(0, 160).join('');
+      const rawError = error instanceof CapabilityUserError && error.detail !== undefined
+        ? `${error.message} (${error.detail})`
+        : error instanceof Error ? error.message : String(error);
+      const safeError = [...String(redact(rawError))].slice(0, 160).join('');
       const uncertain = error instanceof CapabilityUserError && error.uncertain === true;
       this.#options.audit('capability.failed', ctx.taskId, {
         ...record,

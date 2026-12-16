@@ -397,7 +397,6 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
         claudeEnabled: cfg.claude.enabled,
         codexFullEnv: cfg.codex.enabled && cfg.codex.fullEnvironment,
         antigravityEnabled: cfg.antigravity.enabled,
-        configuredMcpServers: cfg.mcpServers.map((s) => ({ name: s.id, worker: 'hub' })),
       };
     }, 5 * 60_000, now),
     ...(config.probes.httpUrls.length === 0 ? {} : { http: { status: async (url: string, signal: AbortSignal) => await httpStatus(url, signal) } }),

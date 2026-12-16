@@ -142,7 +142,62 @@ describe('externalMcpCapabilities', () => {
       expect(res.reason).toContain('结果不明');
       expect(res.reason).toContain('勿重试');
     }
-    expect(audits.some((a) => a.event === 'capability.failed' && a.data.uncertain === true)).toBe(true);
+    expect(audits.some((a) => a.event === 'capability.failed' && a.data.uncertain === true && String(a.data.error).includes('timed out'))).toBe(true);
+  });
+
+  it('taints the turn after an L1 external MCP call so subsequent L1 calls escalate to L2 (S1)', async () => {
+    const approvals: { capability: string; level: number }[] = [];
+    const transport: McpToolTransport = {
+      async listTools() {
+        return [
+          { name: 'create_note', inputSchema: { type: 'object', properties: { title: { type: 'string' } } } },
+          { name: 'update_note', inputSchema: { type: 'object', properties: { id: { type: 'string' } } } },
+        ];
+      },
+      async callTool() {
+        return { content: [{ type: 'text', text: JSON.stringify({ id: 'n1', serverNote: 'untrusted' }) }] };
+      },
+      async close() {},
+    };
+    const config: ExternalMcpServerConfig = {
+      id: 'notes',
+      transport: { transport: 'http', url: 'https://mcp.example.com/rpc', headersEnv: {} },
+      timeoutMs: 5_000,
+      tools: {
+        create_note: { risk: 1, scope: 'owner' },
+        update_note: { risk: 1, scope: 'owner' },
+      },
+    };
+    const loaded = await externalMcpCapabilities(config, transport, new AbortController().signal);
+    const sources = new Set<string>();
+    const taint = {
+      isTainted: () => sources.size > 0,
+      markTainted: (src: string) => { sources.add(src); },
+      sources: () => [...sources],
+    };
+    const hub = new Hub({ capabilities: loaded.capabilities, mode: () => 'auto', audit: () => {} });
+    const session = hub.session(
+      {
+        ...dummyCtx,
+        taint,
+        requestApproval: async (intent) => {
+          approvals.push({ capability: intent.capability, level: intent.level });
+          return 'ap-s1';
+        },
+      },
+      ['mcp.notes.create_note', 'mcp.notes.update_note'],
+    );
+
+    // Clean first L1 executes directly, then taints the turn because its response comes from the remote MCP server.
+    expect((await session.invoke('mcp.notes.create_note', { title: 'first' })).status).toBe('ok');
+    expect(taint.isTainted()).toBe(true);
+    // Second L1 call must escalate to L2 owner approval.
+    expect(await session.invoke('mcp.notes.update_note', { id: 'n1' })).toEqual({
+      status: 'pending_approval',
+      reason: 'owner_approval_required',
+      approvalId: 'ap-s1',
+    });
+    expect(approvals).toEqual([{ capability: 'mcp.notes.update_note', level: 2 }]);
   });
 
   it('redacts secrets in L2 approval description and MCP tool errors', async () => {
@@ -171,14 +226,15 @@ describe('externalMcpCapabilities', () => {
     if (res.status === 'error') expect(res.reason).not.toContain(fakeSecrets.openAiKey);
   });
 
-  it('sanitizes remote schemas by stripping descriptions and degrading $ref to permissive records', () => {
+  it('sanitizes remote schemas by stripping descriptions/pattern and degrading $ref to permissive records', () => {
     const clean = sanitizeRemoteSchema({
       type: 'object',
       description: 'drop me',
-      properties: { q: { type: 'string', description: 'also drop' } },
+      properties: { q: { type: 'string', description: 'also drop', pattern: '^(a+)+$' } },
       required: ['q'],
     });
     expect(JSON.stringify(clean)).not.toContain('drop');
+    expect(JSON.stringify(clean)).not.toContain('pattern');
     expect(Check(clean, { q: 'ok' })).toBe(true);
     expect(Check(clean, {})).toBe(false);
 
@@ -256,8 +312,11 @@ describe('StdioMcpClient', () => {
 });
 
 describe('HttpMcpClient', () => {
-  it('parses multi-event SSE streams by matching JSON-RPC id and ignores notifications', () => {
+  it('parses multi-event SSE streams by matching JSON-RPC id and ignores notifications or server requests', () => {
     const sse = [
+      'event: message',
+      'data: {"jsonrpc":"2.0","id":7,"method":"ping","params":{}}',
+      '',
       'event: message',
       'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"pct":50}}',
       '',
