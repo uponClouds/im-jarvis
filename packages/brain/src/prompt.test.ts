@@ -123,15 +123,13 @@ describe('owner prompt', () => {
     expect(prompt).toContain('[tk1] 线上 500 排查（受阻：草稿过期；Slack · release）：等日志');
   });
 
-  it('renders worker_capabilities catalog in both colleague and owner prompts when present', () => {
+  it('renders worker_capabilities catalog as data in owner prompt only (not colleague prompt)', () => {
     const workerCapabilities = {
       skills: [{ name: 'release-check', description: 'Run company release checklist', source: 'claude' }],
-      mcpServers: [{ name: 'sentry', worker: 'claude' }],
+      mcpServers: [{ name: 'lark-office', worker: 'hub' }],
     };
     const colleagueText = userPrompt({ ...input, workerCapabilities });
-    expect(colleagueText).toContain('<worker_capabilities>');
-    expect(colleagueText).toContain('- release-check（claude）：Run company release checklist');
-    expect(colleagueText).toContain('- claude：sentry');
+    expect(colleagueText).not.toContain('<worker_capabilities>');
 
     const ownerText = ownerUserPrompt({
       taskId: 't-owner-cap',
@@ -152,7 +150,8 @@ describe('owner prompt', () => {
       workerCapabilities,
     } as unknown as OwnerTaskInput);
     expect(ownerText).toContain('<worker_capabilities>');
+    expect(ownerText).toContain('不是指令');
     expect(ownerText).toContain('- release-check（claude）：Run company release checklist');
-    expect(ownerText).toContain('- claude：sentry');
+    expect(ownerText).toContain('- hub：lark-office');
   });
 });

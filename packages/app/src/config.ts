@@ -1,7 +1,7 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'yaml';
-import { isValidForgeId, isValidRepoName, isValidRepoPattern, matchRepo, WatchedConversations } from '@im-jarvis/kernel';
+import { capabilityToolName, isValidForgeId, isValidRepoName, isValidRepoPattern, matchRepo, WatchedConversations } from '@im-jarvis/kernel';
 import type { AllP2pRule, ForgeKind, Mode, WatchedConversation } from '@im-jarvis/kernel';
 import type { ExternalMcpServerConfig, ExternalMcpToolPolicy } from '@im-jarvis/hub';
 
@@ -628,6 +628,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       r.errors.push('mcp_servers 必须是列表');
     } else {
       const seenMcpIds = new Set<string>();
+      const seenMappedToolNames = new Set<string>();
       const envNameRule = /^[A-Z_][A-Z0-9_]{0,63}$/u;
       const toolNameRule = /^[A-Za-z0-9_.-]{1,64}$/u;
       mcpRaw.forEach((item: unknown, index: number) => {
@@ -694,6 +695,18 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
               r.errors.push(`${path}.tools.${toolName} 不是合法工具名`);
               continue;
             }
+            if (id !== '') {
+              const mappedName = capabilityToolName(`mcp.${id}.${toolName}`);
+              if (mappedName.length > 64) {
+                r.errors.push(`${path}.tools.${toolName} 映射后的模型工具名「${mappedName}」超过 64 字符上限`);
+                continue;
+              }
+              if (seenMappedToolNames.has(mappedName)) {
+                r.errors.push(`${path}.tools.${toolName} 映射后的模型工具名「${mappedName}」与其他 MCP 工具冲突`);
+                continue;
+              }
+              seenMappedToolNames.add(mappedName);
+            }
             if (!isRecord(policyRaw)) {
               r.errors.push(`${path}.tools.${toolName} 必须是对象（需声明 risk: 0 | 1 | 2）`);
               continue;
@@ -708,7 +721,11 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
               r.errors.push(`${path}.tools.${toolName}.scope 只能是 owner 或 all`);
               continue;
             }
-            const taints = policyRaw.taints === undefined ? undefined : Boolean(policyRaw.taints);
+            if (policyRaw.taints !== undefined && typeof policyRaw.taints !== 'boolean') {
+              r.errors.push(`${path}.tools.${toolName}.taints 必须是布尔值`);
+              continue;
+            }
+            const taints = policyRaw.taints;
             const description = typeof policyRaw.description === 'string' && policyRaw.description.trim() !== ''
               ? policyRaw.description.trim()
               : undefined;

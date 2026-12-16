@@ -172,6 +172,12 @@ export class OwnerCardExpiredError extends Error {
  */
 export class CapabilityUserError extends Error {
   override readonly name = 'CapabilityUserError';
+  /** True when a side-effecting call timed out or broke mid-flight and MUST NOT be retried (R6). */
+  readonly uncertain?: boolean;
+  constructor(message: string, options?: { uncertain?: boolean }) {
+    super(message);
+    if (options?.uncertain === true) this.uncertain = true;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -212,7 +218,10 @@ export interface Capability<S extends TSchema = TSchema> {
   parameters: S;
   /** Safe to invoke concurrently with other read-only capabilities in a single brain turn. */
   readOnly?: boolean;
-  /** True when reading from this capability brings untrusted external data into the turn (taint tracking). */
+  /**
+   * Whether reading from this capability brings untrusted external data into the turn (taint tracking).
+   * Defaults to `true` for L0 / readOnly capabilities (Rule 10 fail-safe); set `false` only for pure internal state.
+   */
   taints?: boolean;
   /** Allowed to return a `$image` payload that bypasses the hub's text truncation limit. */
   returnsImage?: boolean;

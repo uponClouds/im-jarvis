@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcessByStdio } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
-import { createInterface } from 'node:readline';
 import { CapabilityUserError, eraseCapability, redact } from '@im-jarvis/kernel';
 import type { Capability, RiskLevel } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
@@ -14,6 +13,11 @@ import type { TSchema } from 'typebox';
  * Streamable HTTP JSON-RPC 2.0, and exposes ONLY tools explicitly listed in
  * `config.tools` with their declared risk level (L0 / L1 / L2). Unlisted tools
  * on the remote server are never registered in the Hub (R3 / Rule 10).
+ *
+ * Security note: stdio MCP servers run as trusted host-side Hub providers (not inside
+ * the worker sandbox), receiving basic runtime env (`PATH`, `HOME`, etc.) plus explicit
+ * `envKeys` from `config.yaml`. Remote tool descriptions and schema prose are stripped
+ * so untrusted servers cannot inject prompt instructions via tool metadata (R2).
  */
 
 export interface ExternalMcpToolPolicy {
@@ -72,7 +76,9 @@ interface JsonRpcResponse {
 }
 
 const basePassthroughEnv = ['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TMPDIR'] as const;
-const maxStdioLineChars = 2 * 1024 * 1024;
+const maxStdioLineBytes = 2 * 1024 * 1024;
+const maxHttpResponseBytes = 2 * 1024 * 1024;
+const sigkillGraceMs = 2_000;
 const mcpProtocolVersion = '2025-06-18';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -95,14 +101,71 @@ function unwrapMcpResult(result: McpToolCallResult): unknown {
     }
   }
   if (texts.length > 1) return combined;
-  return result.content;
+  // Avoid dumping raw binary/base64 non-text content items directly into model context.
+  return {
+    contentCount: result.content.length,
+    itemTypes: [...new Set(result.content.map((item) => item.type))],
+  };
 }
 
-function safeSchema(raw: Record<string, unknown> | undefined): TSchema {
-  if (raw !== undefined && raw.type === 'object') {
-    return raw as unknown as TSchema;
-  }
-  return Type.Record(Type.String(), Type.Unknown());
+const allowedSchemaKeys = new Set([
+  'type', 'properties', 'required', 'additionalProperties', 'items',
+  'enum', 'const', 'anyOf', 'oneOf', 'minimum', 'maximum',
+  'minLength', 'maxLength', 'minItems', 'maxItems', 'pattern',
+]);
+
+/**
+ * Sanitizes a remote MCP JSON Schema:
+ * - Recursively strips prose fields (`description`, `title`, `$comment`, `examples`) to block R2 prompt injection.
+ * - Falls back to a permissive Record schema if `$ref` / `$defs` / `definitions` are present (TypeBox Check rejects unresolved `$ref`).
+ */
+export function sanitizeRemoteSchema(raw: Record<string, unknown> | undefined): TSchema {
+  const fallback = Type.Record(Type.String(), Type.Unknown());
+  if (raw === undefined || raw.type !== 'object') return fallback;
+
+  const strip = (node: unknown, depth: number): unknown | null => {
+    if (depth > 12) return null;
+    if (!isRecord(node)) return null;
+    if ('$ref' in node || '$defs' in node || 'definitions' in node) return null;
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(node)) {
+      if (!allowedSchemaKeys.has(key)) continue;
+      if (key === 'properties') {
+        if (!isRecord(value)) return null;
+        const props: Record<string, unknown> = {};
+        for (const [propName, propSchema] of Object.entries(value)) {
+          const clean = strip(propSchema, depth + 1);
+          if (clean === null) return null;
+          props[propName] = clean;
+        }
+        out.properties = props;
+      } else if (key === 'items') {
+        const clean = strip(value, depth + 1);
+        if (clean === null) return null;
+        out.items = clean;
+      } else if (key === 'anyOf' || key === 'oneOf') {
+        if (!Array.isArray(value)) return null;
+        const variants: unknown[] = [];
+        for (const variant of value) {
+          const clean = strip(variant, depth + 1);
+          if (clean === null) return null;
+          variants.push(clean);
+        }
+        out[key] = variants;
+      } else if (key === 'additionalProperties' && isRecord(value)) {
+        const clean = strip(value, depth + 1);
+        if (clean === null) return null;
+        out.additionalProperties = clean;
+      } else {
+        out[key] = value;
+      }
+    }
+    return out;
+  };
+
+  const cleaned = strip(raw, 0);
+  if (cleaned === null) return fallback;
+  return cleaned as unknown as TSchema;
 }
 
 function summarizeArgs(args: unknown): string {
@@ -115,6 +178,61 @@ function summarizeArgs(args: unknown): string {
   }
 }
 
+/** Parses an SSE stream into events separated by blank lines and returns the JSON-RPC response matching `expectedId`. */
+export function parseSseJsonRpc(body: string, expectedId: number): JsonRpcResponse {
+  const events = body.split(/\r?\n\r?\n/u);
+  let fallback: JsonRpcResponse | null = null;
+  for (const event of events) {
+    const dataLines: string[] = [];
+    for (const line of event.split(/\r?\n/u)) {
+      if (!line.startsWith('data:')) continue;
+      const value = line.slice('data:'.length);
+      dataLines.push(value.startsWith(' ') ? value.slice(1) : value);
+    }
+    if (dataLines.length === 0) continue;
+    const payload = dataLines.join('\n').trim();
+    if (payload === '' || payload === '[DONE]') continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      continue;
+    }
+    if (!isRecord(parsed)) continue;
+    const msg = parsed as JsonRpcResponse;
+    if (msg.id === expectedId) return msg;
+    if (msg.id !== undefined && ('result' in msg || 'error' in msg)) {
+      fallback = msg;
+    }
+  }
+  if (fallback !== null && fallback.id === expectedId) return fallback;
+  throw new Error(`MCP SSE response missing JSON-RPC id ${expectedId}`);
+}
+
+async function readTextWithLimit(response: Response, maxBytes: number): Promise<string> {
+  if (response.body === null) return '';
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let total = 0;
+  let text = '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error(`MCP HTTP response exceeds ${maxBytes} bytes`);
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    return text;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 /** Stdio JSON-RPC 2.0 MCP client (spawns child with `shell: false` and minimal allowlisted env). */
 export class StdioMcpClient implements McpToolTransport {
   readonly #command: string;
@@ -124,6 +242,7 @@ export class StdioMcpClient implements McpToolTransport {
   #child: ChildProcessByStdio<Writable, Readable, null> | null = null;
   #nextId = 1;
   #initialized = false;
+  #initPromise: Promise<void> | null = null;
   readonly #pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
 
   constructor(options: {
@@ -147,48 +266,103 @@ export class StdioMcpClient implements McpToolTransport {
     this.#env = env;
   }
 
-  async #ensureStarted(signal: AbortSignal): Promise<void> {
-    if (this.#child !== null && this.#initialized) return;
-    if (this.#child === null) {
-      const child = spawn(this.#command, [...this.#args], {
-        env: this.#env,
-        shell: false,
-        stdio: ['pipe', 'pipe', 'ignore'],
-      });
-      this.#child = child;
-      const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
-      rl.on('error', () => { /* handled via child exit */ });
-      rl.on('line', (line) => {
-        if (line.length > maxStdioLineChars) return;
-        let msg: JsonRpcResponse;
-        try {
-          msg = JSON.parse(line) as JsonRpcResponse;
-        } catch {
+  #failAll(child: ChildProcessByStdio<Writable, Readable, null>, reason: string): void {
+    if (this.#child === child) {
+      this.#child = null;
+      this.#initialized = false;
+      this.#initPromise = null;
+    }
+    for (const [id, entry] of this.#pending) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+      this.#pending.delete(id);
+    }
+  }
+
+  #handleLine(line: string): void {
+    let msg: JsonRpcResponse;
+    try {
+      msg = JSON.parse(line) as JsonRpcResponse;
+    } catch {
+      return;
+    }
+    if (typeof msg.id !== 'number') return;
+    const entry = this.#pending.get(msg.id);
+    if (entry === undefined) return;
+    this.#pending.delete(msg.id);
+    clearTimeout(entry.timer);
+    if (msg.error !== undefined) entry.reject(new Error(msg.error.message ?? 'MCP error'));
+    else entry.resolve(msg.result);
+  }
+
+  #spawnChild(): ChildProcessByStdio<Writable, Readable, null> {
+    const child = spawn(this.#command, [...this.#args], {
+      env: this.#env,
+      shell: false,
+      stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    this.#child = child;
+
+    // Guard stdin against unhandled EPIPE / stream errors when child crashes mid-write (M1).
+    child.stdin.on('error', (error) => {
+      this.#failAll(child, `MCP stdin error: ${error.message}`);
+    });
+
+    // Incremental line framing enforcing maxStdioLineBytes before unbounded buffering.
+    let chunks: Buffer[] = [];
+    let bufferedBytes = 0;
+    child.stdout.on('data', (chunk: Buffer) => {
+      let start = 0;
+      for (let i = 0; i < chunk.length; i += 1) {
+        if (chunk[i] === 0x0a) { // '\n'
+          const slice = chunk.subarray(start, i);
+          bufferedBytes += slice.length;
+          if (bufferedBytes > maxStdioLineBytes) {
+            chunks = [];
+            bufferedBytes = 0;
+            this.#failAll(child, `MCP stdout line exceeds ${maxStdioLineBytes} bytes`);
+            child.kill('SIGTERM');
+            return;
+          }
+          chunks.push(slice);
+          const line = Buffer.concat(chunks).toString('utf8').replace(/\r$/u, '');
+          chunks = [];
+          bufferedBytes = 0;
+          if (line.length > 0) this.#handleLine(line);
+          start = i + 1;
+        }
+      }
+      if (start < chunk.length) {
+        const tail = chunk.subarray(start);
+        bufferedBytes += tail.length;
+        if (bufferedBytes > maxStdioLineBytes) {
+          chunks = [];
+          bufferedBytes = 0;
+          this.#failAll(child, `MCP stdout line exceeds ${maxStdioLineBytes} bytes`);
+          child.kill('SIGTERM');
           return;
         }
-        if (typeof msg.id !== 'number') return;
-        const entry = this.#pending.get(msg.id);
-        if (entry === undefined) return;
-        this.#pending.delete(msg.id);
-        clearTimeout(entry.timer);
-        if (msg.error !== undefined) entry.reject(new Error(msg.error.message ?? 'MCP error'));
-        else entry.resolve(msg.result);
-      });
-      const failAll = (reason: string) => {
-        if (this.#child === child) {
-          this.#child = null;
-          this.#initialized = false;
-        }
-        for (const [id, entry] of this.#pending) {
-          clearTimeout(entry.timer);
-          entry.reject(new Error(reason));
-          this.#pending.delete(id);
-        }
-      };
-      child.once('error', (error) => failAll(`MCP process error: ${String(error)}`));
-      child.once('close', (code) => failAll(`MCP process exited (${String(code)})`));
+        chunks.push(tail);
+      }
+    });
+    child.stdout.on('error', (error) => {
+      this.#failAll(child, `MCP stdout error: ${error.message}`);
+    });
+    child.once('error', (error) => this.#failAll(child, `MCP process error: ${String(error)}`));
+    child.once('close', (code) => this.#failAll(child, `MCP process exited (${String(code)})`));
+    return child;
+  }
+
+  async #ensureStarted(signal: AbortSignal): Promise<void> {
+    if (this.#child !== null && this.#child.exitCode === null && this.#initialized) return;
+    if (this.#initPromise !== null) {
+      await this.#initPromise;
+      return;
     }
-    if (!this.#initialized) {
+    const init = (async () => {
+      if (this.#child === null || this.#child.exitCode !== null) {
+        this.#spawnChild();
+      }
       await this.#request('initialize', {
         protocolVersion: mcpProtocolVersion,
         capabilities: {},
@@ -196,17 +370,29 @@ export class StdioMcpClient implements McpToolTransport {
       }, signal);
       this.#notify('notifications/initialized', {});
       this.#initialized = true;
+    })();
+    this.#initPromise = init;
+    try {
+      await init;
+    } catch (error) {
+      if (this.#initPromise === init) this.#initPromise = null;
+      throw error;
     }
   }
 
+  #canWrite(child: ChildProcessByStdio<Writable, Readable, null> | null): child is ChildProcessByStdio<Writable, Readable, null> {
+    return child !== null && child.exitCode === null && !child.killed && !child.stdin.destroyed && child.stdin.writable;
+  }
+
   #notify(method: string, params: Record<string, unknown>): void {
-    if (this.#child === null || this.#child.stdin.destroyed) return;
-    this.#child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+    const child = this.#child;
+    if (!this.#canWrite(child)) return;
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
   }
 
   async #request(method: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
     const child = this.#child;
-    if (child === null || child.stdin.destroyed) throw new Error('MCP process not running');
+    if (!this.#canWrite(child)) throw new Error('MCP process not running');
     const id = this.#nextId++;
     return await new Promise<unknown>((resolve, reject) => {
       if (signal.aborted) {
@@ -232,7 +418,16 @@ export class StdioMcpClient implements McpToolTransport {
         reject: (error) => { signal.removeEventListener('abort', onAbort); reject(error); },
         timer,
       });
-      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`, (writeError) => {
+        if (writeError !== null && writeError !== undefined) {
+          const entry = this.#pending.get(id);
+          if (entry !== undefined) {
+            this.#pending.delete(id);
+            clearTimeout(entry.timer);
+            entry.reject(new Error(`MCP stdin write failed: ${writeError.message}`));
+          }
+        }
+      });
     });
   }
 
@@ -265,6 +460,7 @@ export class StdioMcpClient implements McpToolTransport {
     const child = this.#child;
     this.#child = null;
     this.#initialized = false;
+    this.#initPromise = null;
     for (const [id, entry] of this.#pending) {
       clearTimeout(entry.timer);
       entry.reject(new Error('MCP client closed'));
@@ -272,7 +468,15 @@ export class StdioMcpClient implements McpToolTransport {
     }
     if (child !== null) {
       child.stdin.end();
-      child.kill('SIGTERM');
+      if (child.exitCode === null) {
+        child.kill('SIGTERM');
+        const forceKill = setTimeout(() => {
+          if (child.exitCode === null) child.kill('SIGKILL');
+        }, sigkillGraceMs);
+        forceKill.unref();
+        child.once('exit', () => clearTimeout(forceKill));
+        child.once('close', () => clearTimeout(forceKill));
+      }
     }
   }
 }
@@ -286,6 +490,7 @@ export class HttpMcpClient implements McpToolTransport {
   #nextId = 1;
   #sessionId: string | null = null;
   #initialized = false;
+  #initPromise: Promise<void> | null = null;
 
   constructor(options: {
     url: string;
@@ -307,21 +512,44 @@ export class HttpMcpClient implements McpToolTransport {
 
   async #ensureInitialized(signal: AbortSignal): Promise<void> {
     if (this.#initialized) return;
-    await this.#post({
-      jsonrpc: '2.0',
-      id: this.#nextId++,
-      method: 'initialize',
-      params: {
-        protocolVersion: mcpProtocolVersion,
-        capabilities: {},
-        clientInfo: { name: 'im-jarvis-hub', version: '0.1.0' },
-      },
-    }, signal);
-    await this.#post({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }, signal, true);
-    this.#initialized = true;
+    if (this.#initPromise !== null) {
+      await this.#initPromise;
+      return;
+    }
+    const init = (async () => {
+      await this.#post({
+        jsonrpc: '2.0',
+        id: this.#nextId++,
+        method: 'initialize',
+        params: {
+          protocolVersion: mcpProtocolVersion,
+          capabilities: {},
+          clientInfo: { name: 'im-jarvis-hub', version: '0.1.0' },
+        },
+      }, signal, { isNotification: false, allowSessionRetry: false });
+      await this.#post(
+        { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
+        signal,
+        { isNotification: true, allowSessionRetry: false },
+      );
+      this.#initialized = true;
+    })();
+    this.#initPromise = init;
+    try {
+      await init;
+    } catch (error) {
+      if (this.#initPromise === init) this.#initPromise = null;
+      throw error;
+    }
   }
 
-  async #post(body: Record<string, unknown>, signal: AbortSignal, isNotification = false): Promise<unknown> {
+  async #post(
+    body: Record<string, unknown>,
+    signal: AbortSignal,
+    options: { isNotification?: boolean; allowSessionRetry?: boolean } = {},
+  ): Promise<unknown> {
+    const isNotification = options.isNotification === true;
+    const allowSessionRetry = options.allowSessionRetry ?? true;
     const headers: Record<string, string> = {
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
@@ -332,25 +560,34 @@ export class HttpMcpClient implements McpToolTransport {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
+      redirect: 'error',
       signal: AbortSignal.any([signal, AbortSignal.timeout(this.#timeoutMs)]),
     });
+    // Session expired on remote MCP server (Streamable HTTP 404): re-initialize once and retry.
+    if (response.status === 404 && allowSessionRetry && this.#sessionId !== null) {
+      await response.body?.cancel().catch(() => undefined);
+      this.#sessionId = null;
+      this.#initialized = false;
+      this.#initPromise = null;
+      await this.#ensureInitialized(signal);
+      return await this.#post(body, signal, { isNotification, allowSessionRetry: false });
+    }
     const sessionHeader = response.headers.get('mcp-session-id');
     if (sessionHeader !== null && sessionHeader !== '') this.#sessionId = sessionHeader;
-    if (!response.ok) throw new Error(`MCP HTTP ${response.status}`);
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`MCP HTTP ${response.status}`);
+    }
     if (isNotification || response.status === 202) {
       await response.body?.cancel().catch(() => undefined);
       return null;
     }
     const contentType = response.headers.get('content-type') ?? '';
-    const text = await response.text();
-    let msg: JsonRpcResponse;
-    if (contentType.includes('text/event-stream')) {
-      const dataLine = text.split('\n').map((line) => line.trim()).filter((line) => line.startsWith('data:')).pop();
-      if (dataLine === undefined) throw new Error('empty MCP SSE response');
-      msg = JSON.parse(dataLine.slice('data:'.length).trim()) as JsonRpcResponse;
-    } else {
-      msg = JSON.parse(text) as JsonRpcResponse;
-    }
+    const text = await readTextWithLimit(response, maxHttpResponseBytes);
+    const expectedId = typeof body.id === 'number' ? body.id : -1;
+    const msg = contentType.includes('text/event-stream')
+      ? parseSseJsonRpc(text, expectedId)
+      : JSON.parse(text) as JsonRpcResponse;
     if (msg.error !== undefined) throw new Error(msg.error.message ?? 'MCP error');
     return msg.result;
   }
@@ -387,6 +624,7 @@ export class HttpMcpClient implements McpToolTransport {
 
   async close(): Promise<void> {
     this.#initialized = false;
+    this.#initPromise = null;
     this.#sessionId = null;
   }
 }
@@ -440,18 +678,28 @@ export async function externalMcpCapabilities(
     }
     const capabilityName = `mcp.${config.id}.${toolName}`;
     const level: RiskLevel = policy.risk;
-    const description = policy.description ?? (remote.description ? `[MCP:${config.id}] ${remote.description}` : `[MCP:${config.id}] ${toolName}`);
+    // Never pass untrusted remote tool descriptions into Brain (R2); use owner config or fixed safe template.
+    const description = policy.description ?? `[MCP:${config.id}] ${toolName}`;
     const cap: Capability = {
       name: capabilityName,
       description,
-      parameters: safeSchema(remote.inputSchema),
+      parameters: sanitizeRemoteSchema(remote.inputSchema),
       ...(level === 0 ? { readOnly: true, taints: policy.taints ?? true } : {}),
       risk: () => level,
       targets: () => [`mcp:${config.id}:${toolName}`],
       describe: (args) => `调用外部 MCP「${config.id}」工具 ${toolName}（参数：${summarizeArgs(args)}）`,
       async execute(args, ctx) {
-        const res = await transport.callTool(toolName, args, ctx.signal);
-        return unwrapMcpResult(res);
+        try {
+          const res = await transport.callTool(toolName, args, ctx.signal);
+          return unwrapMcpResult(res);
+        } catch (error) {
+          if (error instanceof CapabilityUserError) throw error;
+          // For side-effecting calls (L1/L2), transport/timeout failures leave outcome uncertain (R6): warn Brain not to retry.
+          if (level > 0) {
+            throw new CapabilityUserError('外部操作超时或连接中断，结果不明，请勿重试，请告知主人确认状态。', { uncertain: true });
+          }
+          throw error;
+        }
       },
     };
     capabilities.push(eraseCapability(cap));

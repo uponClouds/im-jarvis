@@ -54,13 +54,13 @@ const adminIntentPattern = new RegExp([
   // Proactive rules
   '规则|影子|\\bshadow\\b|以后.{0,20}就|\\brule\\b',
   // Tickets & topics
-  '工单|不用跟|关掉|结束.{0,12}事|停止.{0,12}事|挂到|归到|主题|改名|\\bticket\\b|\\btopic\\b',
+  '工单|不用跟|结束.{0,12}事|停止.{0,12}事|挂到|归到|主题.{0,8}改名|改.{0,6}主题名|\\bticket\\b|\\btopic\\b',
   // Playbook
   '手册|记住|熟悉环境|\\bplaybook\\b',
   // Lark auth renewal
   '重新登录|重新授权|登录过期|授权过期|飞书登录|飞书授权|\\breauth\\b|\\brelogin\\b',
   // Jarvis self-status
-  'jarvis.{0,12}状态|运行状态|当前状态|健康|暂停|待审批|\\bstatus\\b',
+  '(?:jarvis|助手).{0,12}(?:状态|健康|情况)|运行状态|暂停|待审批|\\bjarvis\\s+status\\b',
 ].join('|'), 'iu');
 
 const playbookContextPattern = /手册|熟悉环境|\bplaybook\b/iu;

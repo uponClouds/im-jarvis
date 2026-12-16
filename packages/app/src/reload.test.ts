@@ -73,6 +73,10 @@ conversations:
       live: [],
       restart: ['owner.slack_user_id', 'slack', 'workers.antigravity', 'workers.default', 'workers.update_check', 'service'],
     });
+    expect(configChanges(before, parseConfig(`${base}\nmcp_servers:\n  - { id: s1, command: /bin/true, tools: { t1: { risk: 0 } } }\n`))).toEqual({
+      live: [],
+      restart: ['mcp_servers'],
+    });
   });
 });
 

@@ -249,6 +249,7 @@ export async function connectExternalMcpServers(
   config: JarvisConfig,
   log: Logger,
   signal: AbortSignal,
+  transportFactory: (serverCfg: JarvisConfig['mcpServers'][number]) => McpToolTransport = createMcpTransport,
 ): Promise<{
   capabilities: Capability[];
   ownerGrants: string[];
@@ -259,8 +260,8 @@ export async function connectExternalMcpServers(
   const capabilities: Capability[] = [];
   const ownerGrants: string[] = [];
   const brainGrants: string[] = [];
-  for (const serverCfg of config.mcpServers) {
-    const transport = createMcpTransport(serverCfg);
+  await Promise.allSettled(config.mcpServers.map(async (serverCfg) => {
+    const transport = transportFactory(serverCfg);
     try {
       const loaded = await externalMcpCapabilities(serverCfg, transport, signal);
       transports.push(transport);
@@ -275,7 +276,7 @@ export async function connectExternalMcpServers(
       await transport.close().catch(() => undefined);
       log.warn('mcp.connect_failed', { server: serverCfg.id, error: String(error) });
     }
-  }
+  }));
   return {
     capabilities,
     ownerGrants,
@@ -396,8 +397,9 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
         claudeEnabled: cfg.claude.enabled,
         codexFullEnv: cfg.codex.enabled && cfg.codex.fullEnvironment,
         antigravityEnabled: cfg.antigravity.enabled,
+        configuredMcpServers: cfg.mcpServers.map((s) => ({ name: s.id, worker: 'hub' })),
       };
-    }, now),
+    }, 5 * 60_000, now),
     ...(config.probes.httpUrls.length === 0 ? {} : { http: { status: async (url: string, signal: AbortSignal) => await httpStatus(url, signal) } }),
     config: engineConfig(
       config,

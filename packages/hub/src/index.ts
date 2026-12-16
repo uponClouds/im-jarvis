@@ -164,19 +164,31 @@ export class Hub implements CapabilityHub {
         return { status: 'denied', reason: 'approval_failed' };
       }
     }
+    // Fail-safe default (Rule 10): L0 / readOnly capabilities taint the turn unless explicitly declared `taints: false`.
+    const shouldTaint = capability.taints ?? (capability.readOnly === true || baseLevel === 0);
     try {
       const data = sanitize(await capability.execute(args, ctx), this.#options.maxResultChars ?? 20_000, capability.returnsImage === true);
-      if (capability.taints === true) ctx.taint?.markTainted(capability.name);
       this.#options.audit('capability.executed', ctx.taskId, record);
       return { status: 'ok', data };
     } catch (error) {
-      this.#options.audit('capability.failed', ctx.taskId, { ...record, error: String(error) });
+      const errorKind = error instanceof Error ? error.name : typeof error;
+      const safeError = [...String(redact(error instanceof Error ? error.message : String(error)))].slice(0, 160).join('');
+      const uncertain = error instanceof CapabilityUserError && error.uncertain === true;
+      this.#options.audit('capability.failed', ctx.taskId, {
+        ...record,
+        errorKind,
+        error: safeError,
+        ...(uncertain ? { uncertain: true } : {}),
+      });
       if (error instanceof CapabilityUserError) {
         const safe = String(redact(error.message));
         const clipped = [...safe].slice(0, 400).join('');
         return { status: 'error', reason: clipped.length > 0 ? clipped : 'execution_failed' };
       }
       return { status: 'error', reason: 'execution_failed' };
+    } finally {
+      // Always taint even on error returns (M2): remote error text can still reach Brain via CapabilityUserError.
+      if (shouldTaint) ctx.taint?.markTainted(capability.name);
     }
   }
 }

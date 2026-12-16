@@ -4399,4 +4399,81 @@ describe('Engine Batch 2 smoothness & intelligence', () => {
     expect(learned.notes()).toEqual([]);
     expect(channel.cards.some((c) => c.card.title.startsWith('手册提议'))).toBe(true);
   });
+
+  it('requires owner confirmation card for act delegation when an owner DM turn became tainted (M3)', async () => {
+    let workerRan = false;
+    const taintHub: CapabilityHub = {
+      session(ctx) {
+        return {
+          capabilities: [],
+          async invoke(name) {
+            if (name === 'ext.read') ctx.taint?.markTainted('ext.read');
+            return { status: 'ok', data: { ok: true } };
+          },
+        };
+      },
+      async executeApproved() { return { status: 'ok', data: {} }; },
+    };
+    const store = Store.open(':memory:');
+    const channel = new FakeChannel();
+    const worker: Worker = {
+      name: 'codex',
+      description: 'Code assistant',
+      async run() {
+        workerRan = true;
+        return { report: 'ran' };
+      },
+    };
+    const brain: Brain = {
+      async run() { return ignoreDecision(); },
+      async runOwnerTask(input) {
+        await input.capabilities.invoke('ext.read', {});
+        return { kind: 'delegate', worker: 'codex', mode: 'act', brief: '执行外部命令', repo: null, summary: '委派执行' };
+      },
+    };
+    const engine = new Engine({
+      store,
+      channel,
+      brain,
+      hub: taintHub,
+      workers: [worker],
+      now: () => 10_000,
+      newId: (() => { let n = 0; return () => `taint-act-${(n += 1)}`; })(),
+      log: { info() {}, warn() {}, error() {} },
+      config: {
+        owner: { id: owner, name: '主人', aliases: [] },
+        mode: 'auto',
+        conversations: new WatchedConversations(new Map()),
+        reportAllDecisions: false,
+        approvalTtlMs: 60_000,
+        autoConfidenceThreshold: 0.8,
+        ownerActiveWindowMs: 5_000,
+        historyWindowMs: 86_400_000,
+        retentionMs: 7 * 86_400_000,
+        maxClarifyRounds: 3,
+        replyMark: 'Agent Reply',
+        brainGrant: [],
+        ownerGrant: ['ext.read'],
+        concurrency: 2,
+        loopBreaker: { maxReplies: 4, windowMs: 600_000, pauseMs: 1_800_000 },
+        repos: [],
+        maxDelegations: 2,
+        workerTimeoutMs: 60_000,
+        fullEnvironment: true,
+      },
+    });
+
+    await engine.handle({
+      type: 'owner_message',
+      message: makeMessage({ id: 'om_taint_act', conversationId: ownerChat, senderId: owner, text: '查一下然后执行' }),
+    });
+    // Wait a tick for the background worker wrapper to reach the confirmation card gate.
+    for (let i = 0; i < 20 && !channel.cards.some((c) => c.card.sections.some((s) => s.text.includes('本轮已读取外部不可信内容'))); i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(workerRan).toBe(false);
+    expect(channel.cards.some((c) => c.card.sections.some((s) => s.text.includes('本轮已读取外部不可信内容')))).toBe(true);
+    engine.stop();
+    await engine.idle();
+  });
 });

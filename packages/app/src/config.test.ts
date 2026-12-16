@@ -459,5 +459,20 @@ mcp_servers:
     expect(() => parseConfig(`${minimal}\nmcp_servers:\n  - { id: s1, command: /bin/true, tools: {} }\n`)).toThrow(/tools/u);
     expect(() => parseConfig(`${minimal}\nmcp_servers:\n  - { id: s1, command: /bin/true, tools: { a: { risk: 3 } } }\n`)).toThrow(/risk/u);
     expect(() => parseConfig(`${minimal}\nmcp_servers:\n  - { id: s1, transport: http, url: 'https://user:pass@example.com/mcp', tools: { a: { risk: 0 } } }\n`)).toThrow(/账号密码/u);
+
+    // Mapped tool name collisions (mcp.a_b.c vs mcp.a.b_c), >64 char mapped names, and non-boolean taints are refused.
+    expect(() => parseConfig(`${minimal}
+mcp_servers:
+  - { id: a_b, command: /bin/true, tools: { c: { risk: 0 } } }
+  - { id: a, command: /bin/true, tools: { b_c: { risk: 0 } } }
+`)).toThrow(/冲突/u);
+    expect(() => parseConfig(`${minimal}
+mcp_servers:
+  - { id: very-long-mcp-server-identifier, command: /bin/true, tools: { this_tool_name_pushes_total_over_sixty_four_characters: { risk: 0 } } }
+`)).toThrow(/64/u);
+    expect(() => parseConfig(`${minimal}
+mcp_servers:
+  - { id: s1, command: /bin/true, tools: { a: { risk: 0, taints: 'false' } } }
+`)).toThrow(/布尔值/u);
   });
 });

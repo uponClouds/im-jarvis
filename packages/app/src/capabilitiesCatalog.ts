@@ -4,107 +4,91 @@ import { redact } from '@im-jarvis/kernel';
 import type { WorkerCapabilityCatalog } from '@im-jarvis/kernel';
 
 /**
- * Discovers non-sensitive metadata (local skill names + frontmatter descriptions,
- * and MCP server names ONLY) for enabled full-environment workers so the Brain
- * knows what the owner's local workers can actually do without guessing.
+ * Safe, credential-free discovery of local Worker Skills (Route 3).
  *
- * Security invariant (Rule 3): NEVER reads, stores, or returns env values,
- * tokens, headers, command arguments, or auth files.
+ * Strictly complies with AGENTS.md Rule 3: NEVER opens or reads credential-bearing
+ * config files (`~/.claude.json`, `~/.codex/config.toml`, auth files, `.env`, etc.).
+ * Reads ONLY `SKILL.md` frontmatter (`name` and `description`) from skill directories
+ * and runs every extracted string through `redact()`.
  */
 
-const maxSkills = 30;
-const maxMcpServers = 30;
-const maxDescChars = 100;
-const maxSkillFileBytes = 4_096;
+const maxSkills = 40;
+const maxMcpServers = 40;
+const maxDescChars = 140;
+const maxSkillFileBytes = 64 * 1024;
 
-function clip(text: string, max: number): string {
-  const safe = String(redact(text)).replace(/\s+/gu, ' ').trim();
-  const chars = [...safe];
-  return chars.length > max ? `${chars.slice(0, max).join('')}…` : chars.join('');
+function clip(value: string, max: number): string {
+  const clean = String(redact(value)).replace(/\s+/gu, ' ').trim();
+  const chars = [...clean];
+  return chars.length > max ? `${chars.slice(0, max).join('')}…` : clean;
 }
 
-function parseFrontmatter(raw: string): { name?: string; description?: string } {
-  if (!raw.startsWith('---')) return {};
-  const end = raw.indexOf('\n---', 3);
-  if (end === -1) return {};
-  const block = raw.slice(3, end);
-  let name: string | undefined;
-  let description: string | undefined;
-  for (const line of block.split('\n')) {
-    const m = /^(name|description)\s*:\s*(.+)$/u.exec(line.trim());
-    if (m === null) continue;
-    const key = m[1];
-    let val = (m[2] ?? '').trim();
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-      val = val.slice(1, -1);
+/** Extracts `name` and `description` from YAML frontmatter (supports single-line, quoted, and `|`/`>` block scalars). */
+export function parseSkillFrontmatter(markdown: string): { name?: string; description?: string } {
+  const normalized = markdown.replace(/\r\n/gu, '\n');
+  if (!normalized.startsWith('---\n')) return {};
+  const end = normalized.indexOf('\n---', 4);
+  if (end < 0) return {};
+  const lines = normalized.slice(4, end).split('\n');
+  const out: { name?: string; description?: string } = {};
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? '';
+    const match = /^(name|description)\s*:\s*(.*)$/u.exec(line);
+    if (match === null) continue;
+    const key = match[1] as 'name' | 'description';
+    const rawVal = (match[2] ?? '').trim();
+    if (/^[|>][+-]?$/u.test(rawVal)) {
+      const blockLines: string[] = [];
+      let j = i + 1;
+      while (j < lines.length) {
+        const next = lines[j] ?? '';
+        if (next.trim() === '') {
+          blockLines.push('');
+          j += 1;
+        } else if (/^[ \t]+/u.test(next)) {
+          blockLines.push(next.trim());
+          j += 1;
+        } else {
+          break;
+        }
+      }
+      i = j - 1;
+      const joined = blockLines.filter((l) => l.length > 0).join(' ').trim();
+      if (joined.length > 0) out[key] = joined;
+      continue;
     }
-    if (key === 'name' && val.length > 0) name = val;
-    if (key === 'description' && val.length > 0) description = val;
+    const stripped = rawVal.replace(/^['"]|['"]$/gu, '').trim();
+    if (stripped.length > 0) out[key] = stripped;
   }
-  return { ...(name === undefined ? {} : { name }), ...(description === undefined ? {} : { description }) };
+  return out;
 }
 
-function scanSkillDir(dir: string, source: string, out: { name: string; description: string; source: string }[], seen: Set<string>): void {
+function scanSkillsDir(dir: string, source: string, out: WorkerCapabilityCatalog['skills'], seen: Set<string>): void {
   if (!existsSync(dir)) return;
   let entries: string[];
   try {
-    entries = readdirSync(dir).sort();
+    entries = readdirSync(dir);
   } catch {
     return;
   }
-  for (const entry of entries) {
+  for (const entry of entries.sort()) {
     if (out.length >= maxSkills) return;
     if (entry.startsWith('.')) continue;
     const skillMd = join(dir, entry, 'SKILL.md');
     if (!existsSync(skillMd)) continue;
-    let raw: string;
     try {
-      raw = readFileSync(skillMd, 'utf8').slice(0, maxSkillFileBytes);
+      const raw = readFileSync(skillMd, 'utf8').slice(0, maxSkillFileBytes);
+      const fm = parseSkillFrontmatter(raw);
+      const name = clip(fm.name ?? entry, 64);
+      const description = clip(fm.description ?? '', maxDescChars);
+      const key = name.toLowerCase();
+      if (name === '' || seen.has(key)) continue;
+      seen.add(key);
+      out.push({ name, description: description || '（无描述）', source });
     } catch {
-      continue;
+      // Ignore unreadable individual skill files.
     }
-    const fm = parseFrontmatter(raw);
-    const name = clip(fm.name ?? entry, 64);
-    const key = name.toLowerCase();
-    if (name === '' || seen.has(key)) continue;
-    seen.add(key);
-    out.push({ name, description: clip(fm.description ?? '本地已安装 Skill', maxDescChars), source });
-  }
-}
-
-function readJsonMcpNames(filePath: string, worker: string, out: { name: string; worker: string }[], seen: Set<string>): void {
-  if (!existsSync(filePath)) return;
-  try {
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as { mcpServers?: unknown };
-    if (typeof parsed.mcpServers !== 'object' || parsed.mcpServers === null || Array.isArray(parsed.mcpServers)) return;
-    for (const key of Object.keys(parsed.mcpServers)) {
-      if (out.length >= maxMcpServers) return;
-      const safeName = clip(key, 64);
-      const dedup = `${worker}:${safeName.toLowerCase()}`;
-      if (safeName === '' || seen.has(dedup)) continue;
-      seen.add(dedup);
-      out.push({ name: safeName, worker });
-    }
-  } catch {
-    // Ignore malformed or unreadable user config files.
-  }
-}
-
-function readCodexTomlMcpNames(filePath: string, out: { name: string; worker: string }[], seen: Set<string>): void {
-  if (!existsSync(filePath)) return;
-  try {
-    const raw = readFileSync(filePath, 'utf8');
-    // Match ONLY top-level `[mcp_servers.<name>]` section headers (not `.env`/`.headers` subtables); never touch value lines.
-    for (const match of raw.matchAll(/^\[mcp_servers\.([A-Za-z0-9_-]+)\]\s*$/gmu)) {
-      if (out.length >= maxMcpServers) return;
-      const safeName = clip(match[1] ?? '', 64);
-      const dedup = `codex:${safeName.toLowerCase()}`;
-      if (safeName === '' || seen.has(dedup)) continue;
-      seen.add(dedup);
-      out.push({ name: safeName, worker: 'codex' });
-    }
-  } catch {
-    // Ignore unreadable config.
   }
 }
 
@@ -113,50 +97,51 @@ export interface DiscoverWorkerCapabilitiesOptions {
   claudeEnabled: boolean;
   codexFullEnv: boolean;
   antigravityEnabled: boolean;
-  extraSkillDirs?: readonly string[];
+  /** Optional safe, credential-free MCP server names already declared in Jarvis config. */
+  configuredMcpServers?: readonly { name: string; worker: string }[];
 }
 
 export function discoverWorkerCapabilities(options: DiscoverWorkerCapabilitiesOptions): WorkerCapabilityCatalog {
-  const anyFull = options.claudeEnabled || options.codexFullEnv || options.antigravityEnabled;
-  if (!anyFull) return { skills: [], mcpServers: [] };
-
-  const skills: { name: string; description: string; source: string }[] = [];
+  const skills: WorkerCapabilityCatalog['skills'] = [];
   const seenSkills = new Set<string>();
-  const mcpServers: { name: string; worker: string }[] = [];
-  const seenMcp = new Set<string>();
+  const mcpServers: WorkerCapabilityCatalog['mcpServers'] = [];
+  const seenMcps = new Set<string>();
 
   if (options.claudeEnabled) {
-    scanSkillDir(join(options.home, '.claude', 'skills'), 'claude', skills, seenSkills);
-    readJsonMcpNames(join(options.home, '.claude', 'settings.json'), 'claude', mcpServers, seenMcp);
-    readJsonMcpNames(join(options.home, '.claude.json'), 'claude', mcpServers, seenMcp);
+    scanSkillsDir(join(options.home, '.claude', 'skills'), 'claude', skills, seenSkills);
   }
   if (options.codexFullEnv) {
-    scanSkillDir(join(options.home, '.codex', 'skills'), 'codex', skills, seenSkills);
-    readCodexTomlMcpNames(join(options.home, '.codex', 'config.toml'), mcpServers, seenMcp);
+    scanSkillsDir(join(options.home, '.codex', 'skills'), 'codex', skills, seenSkills);
   }
-  if (options.antigravityEnabled || options.claudeEnabled || options.codexFullEnv) {
-    scanSkillDir(join(options.home, '.agents', 'skills'), 'shared', skills, seenSkills);
+  if (options.claudeEnabled || options.codexFullEnv || options.antigravityEnabled) {
+    scanSkillsDir(join(options.home, '.agents', 'skills'), 'agents', skills, seenSkills);
   }
-  for (const dir of options.extraSkillDirs ?? []) {
-    scanSkillDir(dir, 'custom', skills, seenSkills);
+
+  for (const entry of options.configuredMcpServers ?? []) {
+    if (mcpServers.length >= maxMcpServers) break;
+    const safeName = clip(entry.name, 64);
+    const dedup = `${entry.worker}:${safeName.toLowerCase()}`;
+    if (safeName === '' || seenMcps.has(dedup)) continue;
+    seenMcps.add(dedup);
+    mcpServers.push({ name: safeName, worker: entry.worker });
   }
 
   return { skills, mcpServers };
 }
 
-/** Caches local capability catalog with a 5-minute TTL so turns pay zero filesystem cost. */
+/** Returns a cached discovery callback refreshed at most once per `ttlMs` (default 5 min). */
 export function cachedWorkerCapabilities(
-  options: () => DiscoverWorkerCapabilitiesOptions,
-  now: () => number = Date.now,
+  options: DiscoverWorkerCapabilitiesOptions | (() => DiscoverWorkerCapabilitiesOptions),
   ttlMs = 5 * 60_000,
-): () => WorkerCapabilityCatalog | null {
+  now: () => number = Date.now,
+): () => WorkerCapabilityCatalog {
   let cached: { at: number; catalog: WorkerCapabilityCatalog } | null = null;
   return () => {
     const t = now();
-    if (cached === null || t - cached.at >= ttlMs) {
-      cached = { at: t, catalog: discoverWorkerCapabilities(options()) };
-    }
-    const { skills, mcpServers } = cached.catalog;
-    return skills.length === 0 && mcpServers.length === 0 ? null : cached.catalog;
+    if (cached !== null && t - cached.at < ttlMs) return cached.catalog;
+    const resolved = typeof options === 'function' ? options() : options;
+    const catalog = discoverWorkerCapabilities(resolved);
+    cached = { at: t, catalog };
+    return catalog;
   };
 }

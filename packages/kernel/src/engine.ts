@@ -1461,6 +1461,9 @@ export class Engine {
     if (runs.length > 0) initialTaints.push('worker_reports');
     if (ruleRun !== null) initialTaints.push('rule_event');
     if (requests.some((m) => (m.images ?? []).length > 0)) initialTaints.push('images');
+    if (context.requests.some((m) => /\[合并转发\]/u.test(m.text) || (m.quote !== undefined && m.quote.from !== config.owner.name && m.quote.from !== 'Jarvis'))) {
+      initialTaints.push('forwarded_or_quoted');
+    }
     const taint = createTaintTracker(initialTaints);
     const capabilities = this.#d.hub.session(
       {
@@ -1736,7 +1739,7 @@ export class Engine {
         return;
       }
       case 'delegate':
-        await this.#delegate(task, { kind: 'p2p', name: label.name }, label, decision);
+        await this.#delegate(task, { kind: 'p2p', name: label.name }, label, decision, tainted);
         return;
       case 'start_workflow':
         await this.#startWorkflow(task, { kind: 'p2p', name: label.name }, label, decision, true);
@@ -2657,7 +2660,6 @@ export class Engine {
         ...this.#playbookInput(),
         ...this.#learnedInput(),
         ...this.#workflowListInput(task.ticketId),
-        ...this.#workerCapabilitiesInput(),
         ...(readable.length === 0 ? {} : { readable: readable.map((entry) => entry.name) }),
         record: (entry: string) => {
           const log = [...entry.trim()].slice(0, 3_000).join('');
@@ -2940,6 +2942,7 @@ export class Engine {
     conversation: WatchedConversation,
     label: ConversationLabel,
     decision: Extract<BrainDecision, { kind: 'delegate' }>,
+    tainted = false,
   ): Promise<void> {
     const { store, config } = this.#d;
     const now = this.#d.now();
@@ -3086,10 +3089,15 @@ export class Engine {
         // high risk goes to the owner to choose. Otherwise only when asked for.
         const wantsFull = acting || session !== null || !sandboxable || ('fullEnvironment' in decision && decision.fullEnvironment === true)
           || store.getSetting(`${repoDeniedKey}${task.id}`) !== null || this.#judges(worker.name);
-        if (fullAllowed && ownerTrusted) environment = 'full';
+        if (fullAllowed && ownerTrusted && !(tainted && acting)) environment = 'full';
         else if (fullAllowed && wantsFull) {
           const why = { reason: '' };
-          byBrain = await this.#judgeLocal(task, { ...check, kind: 'environment' }, worker.name, why);
+          if (ownerTrusted && tainted && acting) {
+            // Tainted owner DM requesting arbitrary `act` execution in full env: require owner card (R2/M3).
+            why.reason = '本轮已读取外部不可信内容，执行前需主人确认';
+          } else {
+            byBrain = await this.#judgeLocal(task, { ...check, kind: 'environment' }, worker.name, why);
+          }
           // What "no" really means for this assistant, so the card can say it (mirrors the sandbox branch below).
           const otherwise: FullEnvironmentRunner['otherwise'] = sandboxable ? (session === null ? 'sandbox' : 'sandbox_fresh')
             : chosen === null && workers.some((candidate) => candidate.name === 'codex') ? 'codex_fresh' : 'stop';
