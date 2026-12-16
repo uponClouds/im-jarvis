@@ -31,7 +31,7 @@ describe('startPanel', () => {
     close = undefined;
   });
 
-  async function start(load: () => unknown = () => ({ ok: true }), actions: Record<string, (body: unknown) => Promise<void>> = {}) {
+  async function start(load: () => unknown = () => ({ ok: true }), actions: Record<string, (body: unknown) => Promise<unknown>> = {}) {
     const panel = await startPanel({ port: 0, token, load, actions });
     close = panel.close;
     return panel;
@@ -109,6 +109,16 @@ describe('startPanel', () => {
     expect(failed.status).toBe(500);
     expect(failed.body).not.toContain('/x');
     expect((await call(panel.port, '/api/playbook', { method: 'GET', headers: json })).status).toBe(405);
+  });
+
+  it('merges JSON payload returned by an action into { ok: true, ... }', async () => {
+    const panel = await start(undefined, {
+      '/api/mcp-probe': async () => ({ tools: [{ name: 'ping', description: 'Ping' }] }),
+    });
+    const json = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+    const reply = await call(panel.port, '/api/mcp-probe', { method: 'POST', headers: json, body: '{}' });
+    expect(reply.status).toBe(200);
+    expect(JSON.parse(reply.body)).toEqual({ ok: true, tools: [{ name: 'ping', description: 'Ping' }] });
   });
 
   it('refuses a short token', async () => {

@@ -3,7 +3,9 @@ import { readFileSync } from 'node:fs';
 import { chmod, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isMap, isScalar, isSeq, parseDocument } from 'yaml';
-import { checkPlaybookEdits, looksLikeCredential } from '@im-jarvis/kernel';
+import { createMcpTransport } from '@im-jarvis/hub';
+import type { ExternalMcpServerConfig, McpToolTransport } from '@im-jarvis/hub';
+import { checkPlaybookEdits, looksLikeCredential, redact } from '@im-jarvis/kernel';
 import type { PlaybookEdit } from '@im-jarvis/kernel';
 import { parseConfig } from './config.ts';
 import { learnedPlaybookFile } from './playbook.ts';
@@ -40,7 +42,9 @@ type SettingType =
   /** `key: value` pairs, both strings. */
   | { kind: 'map' }
   /** Any YAML, given as text (topic seeds). */
-  | { kind: 'yaml' };
+  | { kind: 'yaml' }
+  /** Structured external MCP server definitions (`mcp_servers`). */
+  | { kind: 'mcp_servers' };
 
 export interface EditableSetting {
   path: string;
@@ -161,6 +165,8 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'github.watch_minutes', group: 'GitHub', label: 'GitHub 通知轮询间隔', hint: '单位分钟：把 GitHub 通知当消息来源；0 为关闭', type: num(0, 1440), fallback: 0, optional: true, applies: restart },
   { path: 'github.gh_path', group: 'GitHub', label: 'gh 程序', advanced: true, type: str, fallback: 'gh', optional: true, applies: restart, sensitive: programWarning },
 
+  { path: 'mcp_servers', group: '外部 MCP', label: '外部 MCP 服务器', hint: '按工具名白名单接入外部 MCP（stdio / HTTP）；未勾选的工具绝不暴露，密钥只填环境变量名并配合 service.keychain_env', type: { kind: 'mcp_servers' }, fallback: [], optional: true, applies: restart, sensitive: '决定大脑可经 Hub 调用哪些外部 MCP 服务器与工具（stdio 会以你的身份运行对应命令，请确认命令可信）' },
+
   { path: 'probes.http_urls', group: '条件等待', label: '可检查的地址', hint: '完整地址，或以 / 结尾的前缀', type: list, fallback: [], optional: true, applies: restart, sensitive: '决定条件等待能访问哪些地址' },
   { path: 'probes.interval_minutes', group: '条件等待', label: '检查间隔', hint: '单位分钟', type: num(1, 60), fallback: 2, optional: true, applies: restart },
 
@@ -182,6 +188,63 @@ export function versionOf(text: string | null): string {
 
 const bad = (message: string) => new PanelEditError(400, message);
 const credential = (path: string) => bad(`${path} 像是凭据，没有写入`);
+
+function hasCredentialValue(value: unknown, depth = 0): boolean {
+  if (depth > 8) return false;
+  if (typeof value === 'string') return value.split('\n').some((line) => looksLikeCredential(line));
+  if (Array.isArray(value)) return value.some((item) => hasCredentialValue(item, depth + 1));
+  if (typeof value === 'object' && value !== null) {
+    return Object.entries(value as Record<string, unknown>).some(([k, v]) => looksLikeCredential(k) || hasCredentialValue(v, depth + 1));
+  }
+  return false;
+}
+
+const probeEnvNameRule = /^[A-Z_][A-Z0-9_]{0,63}$/u;
+const probeHeaderNameRule = /^[A-Za-z0-9-]{1,64}$/u;
+
+function normalizeMcpServerEntry(raw: unknown, index: number): Record<string, unknown> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw bad(`mcp_servers[${index}] 必须是对象`);
+  if (hasCredentialValue(raw)) throw credential(`mcp_servers[${index}]`);
+  const item = raw as Record<string, unknown>;
+  const id = typeof item.id === 'string' ? item.id.trim() : '';
+  const transport = item.transport === 'http' ? 'http' : item.transport === 'stdio' ? 'stdio' : (item.url !== undefined ? 'http' : 'stdio');
+  const out: Record<string, unknown> = { id, transport };
+  if (transport === 'stdio') {
+    out.command = typeof item.command === 'string' ? item.command.trim() : '';
+    const args = Array.isArray(item.args) ? item.args.filter((a): a is string => typeof a === 'string' && a.trim() !== '').map((a) => a.trim()) : [];
+    if (args.length > 0) out.args = args;
+    const envKeys = Array.isArray(item.env_keys) ? item.env_keys.filter((k): k is string => typeof k === 'string' && k.trim() !== '').map((k) => k.trim()) : [];
+    if (envKeys.length > 0) out.env_keys = envKeys;
+  } else {
+    out.url = typeof item.url === 'string' ? item.url.trim() : '';
+    if (typeof item.headers_env === 'object' && item.headers_env !== null && !Array.isArray(item.headers_env)) {
+      const headersEnv = Object.fromEntries(
+        Object.entries(item.headers_env as Record<string, unknown>)
+          .filter(([k, v]) => k.trim() !== '' && typeof v === 'string' && v.trim() !== '')
+          .map(([k, v]) => [k.trim(), (v as string).trim()]),
+      );
+      if (Object.keys(headersEnv).length > 0) out.headers_env = headersEnv;
+    }
+  }
+  if (typeof item.timeout_seconds === 'number' && Number.isFinite(item.timeout_seconds)) {
+    out.timeout_seconds = item.timeout_seconds;
+  }
+  const toolsOut: Record<string, Record<string, unknown>> = {};
+  if (typeof item.tools === 'object' && item.tools !== null && !Array.isArray(item.tools)) {
+    for (const [name, policyRaw] of Object.entries(item.tools as Record<string, unknown>)) {
+      const cleanName = name.trim();
+      if (cleanName === '' || typeof policyRaw !== 'object' || policyRaw === null || Array.isArray(policyRaw)) continue;
+      const p = policyRaw as Record<string, unknown>;
+      const entry: Record<string, unknown> = { risk: p.risk };
+      if (p.scope !== undefined && p.scope !== 'owner') entry.scope = p.scope;
+      if (p.taints !== undefined) entry.taints = p.taints;
+      if (typeof p.description === 'string' && p.description.trim() !== '') entry.description = p.description.trim();
+      toolsOut[cleanName] = entry;
+    }
+  }
+  out.tools = toolsOut;
+  return out;
+}
 
 function checkValue(setting: EditableSetting, value: unknown): unknown {
   if (value === null) {
@@ -223,6 +286,11 @@ function checkValue(setting: EditableSetting, value: unknown): unknown {
     const parsed = doc.toJS() as unknown;
     if (parsed === null || parsed === undefined) return null;
     return Array.isArray(parsed) ? parsed : [parsed];
+  }
+  if (type.kind === 'mcp_servers') {
+    if (!Array.isArray(value) || value.length > 30) throw bad(`${setting.path} 必须是外部 MCP 服务器列表（最多 30 个）`);
+    if (value.length === 0) return null;
+    return value.map((entry, index) => normalizeMcpServerEntry(entry, index));
   }
   return value;
 }
@@ -303,6 +371,7 @@ export interface PanelEditor {
   config(body: unknown): Promise<void>;
   playbook(body: unknown): Promise<void>;
   learned(body: unknown): Promise<void>;
+  probeMcp(body: unknown): Promise<{ tools: { name: string; description: string }[] }>;
 }
 
 /** Where the owner's playbook lives: as the config says, else next to the config file. */
@@ -323,6 +392,8 @@ export function createPanelEditor(options: {
   audit: (type: string, data: Record<string, unknown>) => void;
   /** Restarts the running Jarvis; throws with a message for the owner when it cannot. */
   restart: () => Promise<void>;
+  /** Injectable MCP transport factory for testing `/api/mcp-probe` without spawning processes. */
+  probeTransport?: (cfg: ExternalMcpServerConfig) => McpToolTransport;
 }): PanelEditor {
   return {
     restart: async () => {
@@ -379,6 +450,75 @@ export function createPanelEditor(options: {
       if (checked.refused.length > 0) throw bad(`没有写入：${checked.refused.join('；')}`);
       await file.apply(checked.edits);
       options.audit('panel.learned_edited', { count: checked.edits.length });
+    },
+    probeMcp: async (body) => {
+      if (typeof body !== 'object' || body === null || Array.isArray(body)) throw bad('请求格式不对');
+      if (hasCredentialValue(body)) throw credential('mcp_probe');
+      const item = body as Record<string, unknown>;
+      const transportType = item.transport === 'http' ? 'http' : item.transport === 'stdio' ? 'stdio' : null;
+      if (transportType === null) throw bad('transport 只能是 stdio 或 http');
+      const timeoutSec = typeof item.timeout_seconds === 'number' && Number.isFinite(item.timeout_seconds)
+        ? Math.min(30, Math.max(1, item.timeout_seconds))
+        : 15;
+
+      let transportCfg: ExternalMcpServerConfig['transport'];
+      if (transportType === 'stdio') {
+        const command = typeof item.command === 'string' ? item.command.trim() : '';
+        if (command === '' || /[\r\n]/u.test(command)) throw bad('请填写 stdio 命令（command）');
+        const args = Array.isArray(item.args)
+          ? item.args.filter((a): a is string => typeof a === 'string' && a.trim() !== '').map((a) => a.trim())
+          : [];
+        const envKeys = Array.isArray(item.env_keys)
+          ? item.env_keys.filter((k): k is string => typeof k === 'string' && k.trim() !== '').map((k) => k.trim())
+          : [];
+        if (envKeys.some((k) => !probeEnvNameRule.test(k))) throw bad('env_keys 只能填写合法环境变量名（大写字母/数字/下划线）');
+        transportCfg = { transport: 'stdio', command, args, envKeys };
+      } else {
+        const url = typeof item.url === 'string' ? item.url.trim() : '';
+        try {
+          const parsed = new URL(url);
+          if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username !== '' || parsed.password !== '') {
+            throw new Error('invalid');
+          }
+        } catch {
+          throw bad('url 必须是有效的 http(s) 地址且不含账号密码');
+        }
+        const headersEnv: Record<string, string> = {};
+        if (typeof item.headers_env === 'object' && item.headers_env !== null && !Array.isArray(item.headers_env)) {
+          for (const [header, envVar] of Object.entries(item.headers_env as Record<string, unknown>)) {
+            const hName = header.trim();
+            const eName = typeof envVar === 'string' ? envVar.trim() : '';
+            if (hName === '' && eName === '') continue;
+            if (!probeHeaderNameRule.test(hName) || !probeEnvNameRule.test(eName)) {
+              throw bad(`headers_env 中的「${hName}」必须是合法 Header 与环境变量名`);
+            }
+            headersEnv[hName] = eName;
+          }
+        }
+        transportCfg = { transport: 'http', url, headersEnv };
+      }
+
+      const cfg: ExternalMcpServerConfig = { id: 'probe', transport: transportCfg, tools: {}, timeoutMs: timeoutSec * 1_000 };
+      const transport = (options.probeTransport ?? createMcpTransport)(cfg);
+      try {
+        const discovered = await transport.listTools(AbortSignal.timeout(timeoutSec * 1_000));
+        const clip = (s: string) => {
+          const clean = String(redact(s)).replace(/\s+/gu, ' ').trim();
+          const chars = [...clean];
+          return chars.length > 120 ? `${chars.slice(0, 120).join('')}…` : clean;
+        };
+        const tools = discovered.slice(0, 100).map((tool) => ({
+          name: clip(tool.name),
+          description: tool.description ? clip(tool.description) : '',
+        }));
+        options.audit('panel.mcp_probed', { transport: transportType, toolCount: tools.length });
+        return { tools };
+      } catch (error) {
+        const safeErr = [...String(redact(error instanceof Error ? error.message : String(error)))].slice(0, 200).join('');
+        throw bad(`连接 MCP 失败：${safeErr}`);
+      } finally {
+        await transport.close().catch(() => undefined);
+      }
     },
   };
 }

@@ -127,7 +127,7 @@ export async function main(argv: string[], output: Output): Promise<number> {
           port,
           token: randomBytes(24).toString('base64url'),
           load: createPanelLoader(store, paths.configFile),
-          actions: { '/api/config': editor.config, '/api/playbook': editor.playbook, '/api/learned': editor.learned, '/api/restart': editor.restart },
+          actions: { '/api/config': editor.config, '/api/playbook': editor.playbook, '/api/learned': editor.learned, '/api/restart': editor.restart, '/api/mcp-probe': editor.probeMcp },
           onError: (error) => { output.err(`面板读取失败：${error instanceof Error ? error.message : String(error)}`); },
         });
         output.out('Jarvis 面板已启动（只监听本机），在浏览器打开：');

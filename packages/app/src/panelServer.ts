@@ -16,8 +16,8 @@ export interface PanelServerOptions {
   port: number;
   token: string;
   load: () => unknown;
-  /** Edits by path (`/api/...`), each given the parsed JSON body; may throw `PanelEditError`. */
-  actions?: Readonly<Record<string, (body: unknown) => Promise<void>>>;
+  /** Edits/actions by path (`/api/...`), each given the parsed JSON body; may throw `PanelEditError`. */
+  actions?: Readonly<Record<string, (body: unknown) => Promise<unknown>>>;
   onError?: (error: unknown) => void;
 }
 
@@ -110,7 +110,7 @@ export async function startPanel(options: PanelServerOptions): Promise<PanelServ
     }
   };
 
-  const runAction = async (req: IncomingMessage, res: ServerResponse, action: (body: unknown) => Promise<void>) => {
+  const runAction = async (req: IncomingMessage, res: ServerResponse, action: (body: unknown) => Promise<unknown>) => {
     const json = 'application/json; charset=utf-8';
     let raw: string | null;
     try {
@@ -126,8 +126,11 @@ export async function startPanel(options: PanelServerOptions): Promise<PanelServ
       return send(res, 400, json, JSON.stringify({ error: '请求不是 JSON' }));
     }
     try {
-      await action(body);
-      return send(res, 200, json, JSON.stringify({ ok: true }));
+      const result = await action(body);
+      const payload = typeof result === 'object' && result !== null && !Array.isArray(result)
+        ? { ok: true, ...(result as Record<string, unknown>) }
+        : { ok: true };
+      return send(res, 200, json, JSON.stringify(payload));
     } catch (error) {
       const status = editStatus(error);
       if (status !== null) return send(res, status, json, JSON.stringify({ error: (error as Error).message }));

@@ -161,6 +161,70 @@ describe('applySettingEdits', () => {
     expect(parseConfig(next).conversations.get('C0TESTSL')?.mode).toBe('auto');
   });
 
+  it('edits mcp_servers with structured stdio/http configs, rejects credentials and invalid risk/collisions, and removes key when empty', () => {
+    const next = applySettingEdits(config, [{
+      path: 'mcp_servers',
+      value: [
+        {
+          id: 'lark-office',
+          transport: 'stdio',
+          command: '/usr/local/bin/lark-office-mcp',
+          args: ['--readonly'],
+          env_keys: ['LARK_OFFICE_TOKEN'],
+          timeout_seconds: 20,
+          tools: {
+            approval_get: { risk: 0, scope: 'owner', taints: true, description: '读取飞书审批单' },
+            approval_approve: { risk: 2, scope: 'owner' },
+          },
+        },
+        {
+          id: 'docs-http',
+          transport: 'http',
+          url: 'https://mcp.example.com/rpc',
+          headers_env: { Authorization: 'DOCS_MCP_AUTH' },
+          tools: {
+            doc_read: { risk: 0, scope: 'all' },
+          },
+        },
+      ],
+    }]);
+    const parsed = parseConfig(next);
+    expect(parsed.mcpServers).toHaveLength(2);
+    expect(parsed.mcpServers[0]).toMatchObject({
+      id: 'lark-office',
+      timeoutMs: 20_000,
+      transport: { transport: 'stdio', command: '/usr/local/bin/lark-office-mcp', args: ['--readonly'], envKeys: ['LARK_OFFICE_TOKEN'] },
+      tools: {
+        approval_get: { risk: 0, scope: 'owner', taints: true, description: '读取飞书审批单' },
+        approval_approve: { risk: 2, scope: 'owner' },
+      },
+    });
+    expect(parsed.mcpServers[1]).toMatchObject({
+      id: 'docs-http',
+      transport: { transport: 'http', url: 'https://mcp.example.com/rpc', headersEnv: { Authorization: 'DOCS_MCP_AUTH' } },
+    });
+
+    // Clearing with [] or null removes mcp_servers cleanly.
+    expect(parseConfig(applySettingEdits(next, [{ path: 'mcp_servers', value: [] }])).mcpServers).toEqual([]);
+    expect(parseConfig(applySettingEdits(next, [{ path: 'mcp_servers', value: null }])).mcpServers).toEqual([]);
+
+    // Credentials pasted into args/description/url are refused before writing.
+    expect(() => applySettingEdits(config, [{
+      path: 'mcp_servers',
+      value: [{ id: 'bad', transport: 'stdio', command: '/bin/true', args: [`--token=${fakeKey}`], tools: { a: { risk: 0 } } }],
+    }])).toThrow(PanelEditError);
+
+    // Invalid risk level (L3) is refused.
+    expect(() => applySettingEdits(config, [{
+      path: 'mcp_servers',
+      value: [{ id: 'bad', transport: 'stdio', command: '/bin/true', tools: { a: { risk: 3 } } }],
+    }])).toThrow(PanelEditError);
+
+    const setting = editableSettings.find((s) => s.path === 'mcp_servers');
+    expect(setting).toMatchObject({ group: '外部 MCP', applies: 'restart', optional: true });
+    expect(setting?.sensitive).toBeDefined();
+  });
+
   it('refuses unknown settings, wrong types, out-of-range values, invalid results and credentials', () => {
     const refused = (path: string, value: unknown) => expect(() => applySettingEdits(config, [{ path, value }])).toThrow(PanelEditError);
     refused('brain.unknown', 'other');
@@ -253,6 +317,47 @@ describe('createPanelEditor', () => {
     writeFileSync(configFile, config.replace('  name: 测试主人', `  name: 测试主人\n  playbook_file: ${join(elsewhere, 'my.md')}`));
     await editor().playbook({ version: versionOf(null), text: '- 一条' });
     expect(readFileSync(join(elsewhere, 'my.md'), 'utf8')).toBe('- 一条');
+  });
+
+  it('probes an external MCP server and returns redacted tool names/descriptions, rejecting credentials and invalid URLs', async () => {
+    let closed = false;
+    const probeEditor = createPanelEditor({
+      configFile,
+      audit: (type, data) => { audits.push({ type, data }); },
+      restart: async () => {},
+      probeTransport: () => ({
+        async listTools() {
+          return [
+            { name: 'approval_get', description: `Read approval with ${fakeKey}` },
+            { name: 'doc_search', description: 'Search docs' },
+          ];
+        },
+        async callTool() { return { content: [] }; },
+        async close() { closed = true; },
+      }),
+    });
+    const res = await probeEditor.probeMcp({
+      transport: 'http',
+      url: 'https://mcp.example.com/rpc',
+      headers_env: { Authorization: 'DOCS_TOKEN' },
+      timeout_seconds: 10,
+    });
+    expect(closed).toBe(true);
+    expect(res.tools).toEqual([
+      { name: 'approval_get', description: '[redacted]' },
+      { name: 'doc_search', description: 'Search docs' },
+    ]);
+    expect(audits).toContainEqual({ type: 'panel.mcp_probed', data: { transport: 'http', toolCount: 2 } });
+
+    await expect(probeEditor.probeMcp({
+      transport: 'http',
+      url: 'https://user:pass@example.com/rpc',
+    })).rejects.toMatchObject({ status: 400 });
+    await expect(probeEditor.probeMcp({
+      transport: 'stdio',
+      command: '/bin/true',
+      args: [fakeKey],
+    })).rejects.toMatchObject({ status: 400 });
   });
 
   it('refuses malformed requests', async () => {
