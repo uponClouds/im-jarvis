@@ -29,6 +29,7 @@ export const JARVIS_ADMIN_TOOL_NAMES: ReadonlySet<string> = new Set([
   'rename_topic',
   'edit_playbook',
   'renew_lark_login',
+  'add_mcp_server',
 ]);
 
 /** Hub read-only capabilities tied to Jarvis self-ops diagnostics. */
@@ -59,6 +60,8 @@ const adminIntentPattern = new RegExp([
   '手册|记住|熟悉环境|\\bplaybook\\b',
   // Lark auth renewal
   '重新登录|重新授权|登录过期|授权过期|飞书登录|飞书授权|\\breauth\\b|\\brelogin\\b',
+  // External MCP server management
+  '\\bmcp\\b',
   // Jarvis self-status
   '(?:jarvis|助手).{0,12}(?:状态|健康|情况)|运行状态|暂停|待审批|\\bjarvis\\s+status\\b',
 ].join('|'), 'iu');

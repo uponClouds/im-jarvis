@@ -610,6 +610,20 @@ export type OwnerDecision =
   | { kind: 'watch_group'; query: string; platform?: 'lark' | 'slack'; summary: string }
   /** Stop watching a listed conversation, after the owner confirms on a card. */
   | { kind: 'unwatch_conversation'; conversation: string; platform?: 'lark' | 'slack'; summary: string }
+  /** Add an external allowlisted MCP server to config.yaml after probing & owner card confirmation (R1/R3/R4). */
+  | {
+    kind: 'add_mcp_server';
+    id: string;
+    transport: 'stdio' | 'http';
+    command?: string;
+    args?: string[];
+    envKeys?: string[];
+    url?: string;
+    headersEnv?: Record<string, string>;
+    timeoutSeconds?: number;
+    tools?: { name: string; risk: 0 | 1 | 2; scope?: 'owner' | 'all'; description?: string }[];
+    summary: string;
+  }
   /** Another agent minds watched conversations for a while (托管): kept as history, no brain; absent hours: the configured default. */
   | { kind: 'handoff_conversation'; conversations: string[]; platform?: 'lark' | 'slack'; hours?: number; summary: string }
   /** Jarvis takes handed-off conversations back before their window ends. */

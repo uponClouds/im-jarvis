@@ -26,6 +26,7 @@ import {
   forgeEventLabels,
   forgeKey,
   githubWatchToForge,
+  isValidForgeId,
   matchRepo,
   parseForgeKey,
   parseScopedRepo,
@@ -57,6 +58,7 @@ import {
 } from './workflow.ts';
 import type { WorkflowSpec, WorkflowStageSpec } from './workflow.ts';
 import {
+  capabilityToolName,
   DeliveryRejectedError,
   OwnerCardExpiredError,
 } from './types.ts';
@@ -217,12 +219,32 @@ export interface Logger {
 export interface ConfigEditor {
   addConversation(entry: { id: string; kind: 'group'; name: string; platform?: ChatPlatform }): Promise<void>;
   removeConversation(id: string): Promise<void>;
+  /** Appends an owner-confirmed external MCP server to `mcp_servers` in config.yaml. */
+  addMcpServer?(entry: Record<string, unknown>): Promise<void>;
 }
 
 /** A watch card waiting for the owner, stored by its card message ID. */
 type WatchCardData =
   | { action: 'add'; nonce: string; candidates: { id: string; name: string; platform?: ChatPlatform }[]; card: OwnerCard }
   | { action: 'remove'; nonce: string; target: { id: string; name: string; platform?: ChatPlatform }; card: OwnerCard };
+
+/** An external MCP addition card waiting for the owner, stored by its card message ID. */
+interface McpCardData {
+  nonce: string;
+  id: string;
+  entry: Record<string, unknown>;
+  card: OwnerCard;
+}
+
+export interface McpProbeTarget {
+  transport: 'stdio' | 'http';
+  command?: string;
+  args?: string[];
+  envKeys?: string[];
+  url?: string;
+  headersEnv?: Record<string, string>;
+  timeoutMs: number;
+}
 
 export interface EngineDeps {
   store: Store;
@@ -241,6 +263,8 @@ export interface EngineDeps {
   http?: HttpProbe;
   /** Writes watched conversations into the config file (owner-approved); absent: the owner edits it by hand. */
   configEditor?: ConfigEditor;
+  /** Probes a proposed external MCP server to discover its tools before sending an owner confirmation card. */
+  probeMcp?: (target: McpProbeTarget, signal: AbortSignal) => Promise<{ name: string; description?: string }[]>;
   /** The owner's playbook (where to find what), read each round so edits apply at once; null when there is none. */
   playbook?: () => string | null;
   /** Notes Jarvis learned (a file next to the playbook); absent: no learning. */
@@ -1967,6 +1991,223 @@ export class Engine {
         await this.#answerOwner(task, requests, `已删除规则「${rule.text}」。`, 'rule_deleted');
         return;
       }
+      case 'add_mcp_server': {
+        await this.#proposeAddMcp(task, requests, decision, tainted);
+        return;
+      }
+    }
+  }
+
+  async #proposeAddMcp(
+    task: TaskRecord,
+    requests: readonly Message[],
+    decision: Extract<OwnerDecision, { kind: 'add_mcp_server' }>,
+    tainted: boolean,
+  ): Promise<void> {
+    const editor = this.#d.configEditor;
+    if (editor?.addMcpServer === undefined) {
+      await this.#answerOwner(task, requests, '这里没法直接改配置文件：请运行 `pnpm jarvis ui` 在「配置 → 外部 MCP」里粘贴导入，或直接编辑 config.yaml。', 'mcp_unavailable');
+      return;
+    }
+    const allStrings: string[] = [
+      decision.id,
+      ...(decision.command === undefined ? [] : [decision.command]),
+      ...(decision.args ?? []),
+      ...(decision.envKeys ?? []),
+      ...(decision.url === undefined ? [] : [decision.url]),
+      ...Object.entries(decision.headersEnv ?? {}).flat(),
+      ...(decision.tools ?? []).flatMap((t) => [t.name, ...(t.description === undefined ? [] : [t.description])]),
+    ];
+    if (allStrings.some((s) => looksLikeCredential(s))) {
+      await this.#answerOwner(task, requests, '检测到疑似明文密钥，未继续处理：请勿在聊天里发送密钥本身，只提供环境变量名（并将密钥存入钥匙串）。', 'mcp_secret_refused');
+      return;
+    }
+    const id = decision.id.trim().toLowerCase();
+    if (!isValidForgeId(id)) {
+      await this.#answerOwner(task, requests, `MCP 服务器 ID「${decision.id}」格式不对：只能用小写字母、数字、-、_（1–32 字）。`, 'mcp_invalid');
+      return;
+    }
+    const envNameRule = /^[A-Z_][A-Z0-9_]{0,63}$/u;
+    const headerNameRule = /^[A-Za-z0-9-]{1,64}$/u;
+    const toolNameRule = /^[A-Za-z0-9_.-]{1,64}$/u;
+    const timeoutSeconds = decision.timeoutSeconds !== undefined && Number.isFinite(decision.timeoutSeconds)
+      ? Math.min(120, Math.max(1, Math.round(decision.timeoutSeconds)))
+      : 30;
+    const entry: Record<string, unknown> = { id, transport: decision.transport };
+    let probeTarget: McpProbeTarget;
+    let endpointSummary: string;
+    if (decision.transport === 'stdio') {
+      const command = decision.command?.trim() ?? '';
+      if (command === '' || /[\r\n]/u.test(command)) {
+        await this.#answerOwner(task, requests, '缺少 stdio 启动命令（command），请说明要运行的命令。', 'mcp_invalid');
+        return;
+      }
+      const args = (decision.args ?? []).map((a) => a.trim()).filter(Boolean);
+      const envKeys = (decision.envKeys ?? []).map((k) => k.trim()).filter(Boolean);
+      if (envKeys.some((k) => !envNameRule.test(k))) {
+        await this.#answerOwner(task, requests, 'env_keys 里包含非法环境变量名（只能是大写字母、数字和下划线）。', 'mcp_invalid');
+        return;
+      }
+      entry.command = command;
+      if (args.length > 0) entry.args = args;
+      if (envKeys.length > 0) entry.env_keys = envKeys;
+      probeTarget = { transport: 'stdio', command, args, envKeys, timeoutMs: Math.min(timeoutSeconds, 20) * 1_000 };
+      endpointSummary = `stdio：\`${[command, ...args].join(' ')}\`${envKeys.length === 0 ? '' : `（环境变量：${envKeys.join('、')}）`}`;
+    } else {
+      const url = decision.url?.trim() ?? '';
+      try {
+        const parsed = new URL(url);
+        if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username !== '' || parsed.password !== '') {
+          throw new Error('invalid');
+        }
+      } catch {
+        await this.#answerOwner(task, requests, 'HTTP MCP 地址必须是有效的 http(s) URL，且不能包含账号密码。', 'mcp_invalid');
+        return;
+      }
+      const headersEnv: Record<string, string> = {};
+      for (const [header, envVar] of Object.entries(decision.headersEnv ?? {})) {
+        if (!headerNameRule.test(header.trim()) || !envNameRule.test(envVar.trim())) {
+          await this.#answerOwner(task, requests, `headers_env 中的「${header}」格式不合法。`, 'mcp_invalid');
+          return;
+        }
+        headersEnv[header.trim()] = envVar.trim();
+      }
+      entry.url = url;
+      if (Object.keys(headersEnv).length > 0) entry.headers_env = headersEnv;
+      probeTarget = { transport: 'http', url, headersEnv, timeoutMs: Math.min(timeoutSeconds, 20) * 1_000 };
+      endpointSummary = `HTTP：${url}${Object.keys(headersEnv).length === 0 ? '' : `（鉴权头变量：${Object.values(headersEnv).join('、')}）`}`;
+    }
+    if (timeoutSeconds !== 30) entry.timeout_seconds = timeoutSeconds;
+
+    const toolsMap: Record<string, { risk: 0 | 1 | 2; scope?: 'owner' | 'all'; taints: boolean; description?: string }> = {};
+    const readOnlyHint = /(?:^|[_.-])(get|list|search|read|query|fetch|describe|find|check|status|view|show|inspect|lookup|count|stats|detail|details|info|ping)(?:$|[_.-])/iu;
+    const writeHint = /(?:^|[_.-])(create|add|new|update|edit|modify|patch|set|put|post|delete|remove|drop|approve|reject|send|reply|merge|close|cancel|submit|write|run|exec|execute|trigger|deploy|publish|grant|revoke)(?:$|[_.-])/iu;
+    const skippedTools: string[] = [];
+
+    if (decision.tools !== undefined && decision.tools.length > 0) {
+      for (const t of decision.tools) {
+        if (!toolNameRule.test(t.name) || capabilityToolName(`mcp.${id}.${t.name}`).length > 64) {
+          skippedTools.push(t.name);
+          continue;
+        }
+        toolsMap[t.name] = {
+          risk: t.risk,
+          ...(t.scope === 'all' ? { scope: 'all' as const } : {}),
+          taints: true,
+          ...(t.description !== undefined && t.description.trim() !== '' ? { description: t.description.trim() } : {}),
+        };
+      }
+    } else if (this.#d.probeMcp !== undefined) {
+      let discovered: { name: string; description?: string }[];
+      try {
+        discovered = await this.#d.probeMcp(probeTarget, AbortSignal.any([this.#abort.signal, AbortSignal.timeout(probeTarget.timeoutMs)]));
+      } catch (error) {
+        const reason = [...String(redact(error instanceof Error ? error.message : String(error)))].slice(0, 180).join('');
+        await this.#answerOwner(task, requests, `连接 MCP「${id}」探测工具失败：${reason}。你可以检查命令/地址或环境变量后重试，或运行 \`pnpm jarvis ui\` 在面板里导入。`, 'mcp_probe_failed');
+        return;
+      }
+      const seenMapped = new Set<string>();
+      for (const t of discovered) {
+        if (Object.keys(toolsMap).length >= 30) break;
+        if (!toolNameRule.test(t.name)) continue;
+        const mapped = capabilityToolName(`mcp.${id}.${t.name}`);
+        if (mapped.length > 64 || seenMapped.has(mapped)) continue;
+        if (readOnlyHint.test(t.name) && !writeHint.test(t.name)) {
+          seenMapped.add(mapped);
+          toolsMap[t.name] = { risk: 0, taints: true };
+        }
+      }
+      if (Object.keys(toolsMap).length === 0) {
+        const sample = discovered.slice(0, 10).map((t) => t.name).join('、');
+        await this.#answerOwner(
+          task,
+          requests,
+          discovered.length === 0
+            ? `连接上了 MCP「${id}」，但它没有返回任何工具。`
+            : `连接上了 MCP「${id}」（共 ${discovered.length} 个工具：${sample}${discovered.length > 10 ? '…' : ''}），但未识别到明显的只读工具。请直接告诉我你要开放哪几个工具及风险等级，或运行 \`pnpm jarvis ui\` 勾选。`,
+          'mcp_no_readonly_tools',
+        );
+        return;
+      }
+    } else {
+      await this.#answerOwner(task, requests, '请指明要开放的工具名和风险等级，或运行 `pnpm jarvis ui` 在面板里一键拉取勾选。', 'mcp_tools_required');
+      return;
+    }
+
+    if (Object.keys(toolsMap).length === 0) {
+      await this.#answerOwner(task, requests, '提供的工具名均不符合规范或映射后超过 64 字符上限，未生成确认卡片。', 'mcp_invalid');
+      return;
+    }
+    entry.tools = toolsMap;
+
+    const riskLabel = (risk: 0 | 1 | 2) => (risk === 0 ? 'L0 只读' : risk === 1 ? 'L1 低风险写' : 'L2 需审批');
+    const toolLines = Object.entries(toolsMap).map(([name, policy]) => `- \`${name}\`（${riskLabel(policy.risk)}${policy.scope === 'all' ? '，全部会话' : '，仅主人'}）`);
+    const nonce = this.#d.newId();
+    const card: OwnerCard = {
+      title: `接入外部 MCP「${id}」？`,
+      tone: 'warning',
+      sections: [
+        { label: '连接方式', text: endpointSummary },
+        { label: `将开放的工具（${toolLines.length} 个）`, text: toolLines.slice(0, 20).join('\n') + (toolLines.length > 20 ? `\n… 另有 ${toolLines.length - 20} 个` : '') },
+        ...(skippedTools.length === 0 ? [] : [{ label: '已跳过（超长或非法名）', text: skippedTools.join('、') }]),
+        ...(tainted ? [{ text: '⚠ 本轮读取过外部内容，请仔细核对上面的命令/地址与工具清单后再确认。' }] : []),
+        { text: '点「确认接入」会写入 config.yaml 的 mcp_servers（未列出的工具绝不暴露）；写入后重启 Jarvis 即可生效。' },
+      ],
+      buttons: [
+        { label: '确认接入', style: 'primary', value: { verb: 'approve', nonce } },
+        { label: '取消', style: 'default', value: { verb: 'reject', nonce } },
+      ],
+      footnote: '只有你本人点击有效。',
+    };
+    const sent = await this.#sendMcpCard({ nonce, id, entry, card });
+    await this.#answerOwner(
+      task,
+      requests,
+      sent ? `已发确认卡片：接入外部 MCP「${id}」（共 ${toolLines.length} 个工具），请在卡片上确认。` : '发确认卡片失败，没有修改配置。',
+      sent ? 'mcp_proposed' : 'mcp_card_failed',
+    );
+  }
+
+  async #sendMcpCard(data: McpCardData): Promise<boolean> {
+    try {
+      const sent = await this.#d.channel.sendOwnerCard({ card: data.card, idempotencyKey: data.nonce, signal: this.#abort.signal });
+      this.#d.store.setSetting(`mcp.card.${sent.messageId}`, JSON.stringify(data));
+      return true;
+    } catch (error) {
+      this.#d.log.error('mcp.card_failed', { error: String(error) });
+      return false;
+    }
+  }
+
+  async #handleMcpCard(action: CardAction, saved: McpCardData): Promise<void> {
+    const { store, config } = this.#d;
+    const now = this.#d.now();
+    const verb = action.value.verb;
+    if (action.operatorId !== config.owner.id || action.value.nonce !== saved.nonce || (verb !== 'approve' && verb !== 'reject')) {
+      store.audit('card.rejected', null, { reason: action.operatorId !== config.owner.id ? 'not_owner' : 'binding_mismatch', card: 'mcp' }, now);
+      return;
+    }
+    store.setSetting(`mcp.card.${action.cardMessageId}`, '');
+    let footnote = '已取消';
+    let tone: OwnerCard['tone'] = 'neutral';
+    const editor = this.#d.configEditor;
+    if (verb === 'approve' && editor?.addMcpServer !== undefined) {
+      try {
+        await editor.addMcpServer(saved.entry);
+        store.audit('mcp.added', null, { id: saved.id }, now);
+        footnote = `已写入配置（外部 MCP「${saved.id}」），重启 Jarvis 后生效`;
+        tone = 'success';
+      } catch (error) {
+        const reason = String(redact(error instanceof Error ? error.message : String(error)));
+        store.audit('mcp.add_failed', null, { id: saved.id }, now);
+        footnote = `没有修改配置：${[...reason].slice(0, 120).join('')}`;
+        tone = 'danger';
+      }
+    }
+    try {
+      await this.#d.channel.updateOwnerCard({ messageId: action.cardMessageId, card: { ...saved.card, buttons: [], tone, footnote }, signal: this.#abort.signal });
+    } catch (error) {
+      this.#d.log.error('mcp.card_update_failed', { error: String(error) });
     }
   }
 
@@ -3694,6 +3935,11 @@ export class Engine {
     const watchCard = store.getSetting(`watch.card.${action.cardMessageId}`);
     if (watchCard !== null && watchCard !== '') {
       await this.#handleWatchCard(action, JSON.parse(watchCard) as WatchCardData);
+      return;
+    }
+    const mcpCard = store.getSetting(`mcp.card.${action.cardMessageId}`);
+    if (mcpCard !== null && mcpCard !== '') {
+      await this.#handleMcpCard(action, JSON.parse(mcpCard) as McpCardData);
       return;
     }
     const ruleCard = store.getSetting(`rule.card.${action.cardMessageId}`);

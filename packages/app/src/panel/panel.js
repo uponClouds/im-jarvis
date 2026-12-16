@@ -40,6 +40,8 @@ let playbookDraft = null;
 let editingNote = null;
 /** Discovered MCP tools per server index during this panel session: index -> { loading, tools, error }. */
 const mcpProbeState = new Map();
+/** Unsubmitted text in the quick MCP paste-import box. */
+let mcpImportText = '';
 
 const dirty = () => draft.size > 0 || playbookDraft !== null || editingNote !== null || [...mcpProbeState.values()].some((s) => s.loading);
 
@@ -246,6 +248,140 @@ function cloneMcpServers(list) {
   }));
 }
 
+const mcpReadOnlyHint = /(?:^|[_.-])(get|list|search|read|query|fetch|describe|find|check|status|view|show|inspect|lookup|count|stats|detail|details|info|ping)(?:$|[_.-])/iu;
+const mcpWriteHint = /(?:^|[_.-])(create|add|new|update|edit|modify|patch|set|put|post|delete|remove|drop|approve|reject|send|reply|merge|close|cancel|submit|write|run|exec|execute|trigger|deploy|publish|grant|revoke)(?:$|[_.-])/iu;
+
+function isLikelyReadOnlyTool(name) {
+  return mcpReadOnlyHint.test(name) && !mcpWriteHint.test(name);
+}
+
+function slugMcpId(raw, fallback) {
+  const clean = String(raw || '').toLowerCase().replace(/^@[^/]+\//u, '').replace(/[^a-z0-9_-]+/gu, '-').replace(/^-+|-+$/gu, '').slice(0, 32);
+  return /^[a-z0-9][a-z0-9_-]{0,31}$/u.test(clean) ? clean : fallback;
+}
+
+function splitCommandLine(line) {
+  const tokens = [];
+  let cur = '';
+  let quote = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/u.test(ch)) {
+      if (cur !== '') { tokens.push(cur); cur = ''; }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur !== '') tokens.push(cur);
+  return tokens;
+}
+
+function parseMcpQuickImport(rawText, existingIds) {
+  const trimmed = rawText.trim().replace(/^```(?:json|sh|bash)?\s*/iu, '').replace(/\s*```$/u, '').trim();
+  if (trimmed === '') throw new Error('请粘贴 MCP JSON 配置、HTTP 地址或启动命令');
+  const extractedEnvKeys = [];
+  const warnings = [];
+  const nextId = (preferred) => {
+    const base = slugMcpId(preferred, 'mcp-server');
+    if (!existingIds.has(base)) { existingIds.add(base); return base; }
+    for (let n = 2; n < 50; n += 1) {
+      const candidate = `${base.slice(0, 28)}-${n}`;
+      if (!existingIds.has(candidate)) { existingIds.add(candidate); return candidate; }
+    }
+    return base;
+  };
+
+  const fromSpec = (idHint, spec) => {
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) throw new Error('MCP 配置项格式不对');
+    if (typeof spec.url === 'string' && spec.url.trim() !== '') {
+      const url = spec.url.trim();
+      let hostHint = idHint;
+      if (!hostHint) {
+        try { hostHint = new URL(url).hostname.split('.')[0]; } catch { hostHint = 'http-mcp'; }
+      }
+      const headersEnv = {};
+      if (spec.headers_env && typeof spec.headers_env === 'object') {
+        for (const [k, v] of Object.entries(spec.headers_env)) {
+          if (typeof v === 'string' && v.trim() !== '') headersEnv[k] = v.trim();
+        }
+      }
+      if (spec.headers && typeof spec.headers === 'object' && Object.keys(spec.headers).length > 0) {
+        warnings.push('检测到 HTTP headers，未写入明文值；如需鉴权请在「高级选项」用 headers_env 指向环境变量名');
+      }
+      return {
+        id: nextId(hostHint),
+        transport: 'http',
+        url,
+        ...(Object.keys(headersEnv).length > 0 ? { headers_env: headersEnv } : {}),
+        timeout_seconds: 30,
+        tools: {},
+      };
+    }
+    if (typeof spec.command === 'string' && spec.command.trim() !== '') {
+      const args = Array.isArray(spec.args) ? spec.args.filter((a) => typeof a === 'string' && a.trim() !== '') : [];
+      const envKeys = new Set(Array.isArray(spec.env_keys) ? spec.env_keys.filter((k) => typeof k === 'string' && /^[A-Z_][A-Z0-9_]{0,63}$/u.test(k)) : []);
+      if (spec.env && typeof spec.env === 'object' && !Array.isArray(spec.env)) {
+        for (const key of Object.keys(spec.env)) {
+          if (/^[A-Z_][A-Z0-9_]{0,63}$/u.test(key)) {
+            envKeys.add(key);
+            extractedEnvKeys.push(key);
+          }
+        }
+      }
+      const pkgArg = args.find((a) => !a.startsWith('-'));
+      return {
+        id: nextId(idHint || pkgArg || spec.command.split('/').pop()),
+        transport: 'stdio',
+        command: spec.command.trim(),
+        ...(args.length > 0 ? { args } : {}),
+        ...(envKeys.size > 0 ? { env_keys: [...envKeys] } : {}),
+        timeout_seconds: 30,
+        tools: {},
+      };
+    }
+    throw new Error('缺少 command 或 url 字段');
+  };
+
+  // 1) JSON format: { mcpServers: { ... } }, { name: { command/url } }, or { command/url }
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    let parsed;
+    try { parsed = JSON.parse(trimmed); } catch { throw new Error('JSON 格式有误，请检查括号与引号'); }
+    const servers = [];
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) servers.push(fromSpec(item && item.id, item));
+    } else if (parsed && typeof parsed === 'object') {
+      if (parsed.mcpServers && typeof parsed.mcpServers === 'object' && !Array.isArray(parsed.mcpServers)) {
+        for (const [name, spec] of Object.entries(parsed.mcpServers)) servers.push(fromSpec(name, spec));
+      } else if (typeof parsed.command === 'string' || typeof parsed.url === 'string') {
+        servers.push(fromSpec(parsed.id, parsed));
+      } else {
+        for (const [name, spec] of Object.entries(parsed)) {
+          if (spec && typeof spec === 'object' && (typeof spec.command === 'string' || typeof spec.url === 'string')) {
+            servers.push(fromSpec(name, spec));
+          }
+        }
+      }
+    }
+    if (servers.length === 0) throw new Error('未在 JSON 中找到包含 command 或 url 的 MCP 配置');
+    return { servers, extractedEnvKeys: [...new Set(extractedEnvKeys)], warnings };
+  }
+
+  // 2) Single HTTP URL
+  if (/^https?:\/\/\S+$/iu.test(trimmed)) {
+    return { servers: [fromSpec('', { url: trimmed })], extractedEnvKeys, warnings };
+  }
+
+  // 3) Shell command line (e.g. `npx -y @org/some-mcp --readonly`)
+  const tokens = splitCommandLine(trimmed.replace(/\s*\n\s*/gu, ' '));
+  if (tokens.length === 0) throw new Error('无法识别输入内容');
+  return { servers: [fromSpec('', { command: tokens[0], args: tokens.slice(1) })], extractedEnvKeys, warnings };
+}
+
 function mcpServersControl(setting, shown) {
   const servers = cloneMcpServers(shown);
   const commit = (next) => {
@@ -269,8 +405,10 @@ function mcpServersControl(setting, shown) {
         headers_env: server.headers_env || {},
         timeout_seconds: server.timeout_seconds || 15,
       });
-      mcpProbeState.set(index, { loading: false, tools: Array.isArray(reply.tools) ? reply.tools : [], error: null });
-      toast(`已连接，发现 ${(reply.tools || []).length} 个工具；勾选即可加入白名单`);
+      const tools = Array.isArray(reply.tools) ? reply.tools : [];
+      mcpProbeState.set(index, { loading: false, tools, error: null });
+      const roCount = tools.filter((t) => isLikelyReadOnlyTool(t.name)).length;
+      toast(`已连接，发现 ${tools.length} 个工具（其中 ${roCount} 个只读）；可一键全选只读工具`);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       mcpProbeState.set(index, { loading: false, tools: [], error: msg });
@@ -279,10 +417,32 @@ function mcpServersControl(setting, shown) {
     render();
   };
 
+  const handleQuickImport = async () => {
+    try {
+      const existingIds = new Set(servers.map((s) => s.id).filter(Boolean));
+      const { servers: imported, extractedEnvKeys, warnings } = parseMcpQuickImport(mcpImportText, existingIds);
+      const startIndex = servers.length;
+      const next = [...cloneMcpServers(servers), ...imported];
+      mcpImportText = '';
+      commit(next);
+      if (extractedEnvKeys.length > 0) {
+        toast(`已导入 ${imported.length} 个 MCP（仅提取环境变量名 ${extractedEnvKeys.join(', ')}，密钥请存入钥匙串）`);
+      } else if (warnings.length > 0) {
+        toast(warnings[0], true);
+      } else {
+        toast(`已导入 ${imported.length} 个 MCP，正在连接拉取工具列表…`);
+      }
+      if (imported.length === 1) {
+        await probeServer(startIndex, imported[0]);
+      }
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), true);
+    }
+  };
+
   const renderToolRow = (serverIndex, toolName, policy) => {
     const riskVal = policy.risk === 0 || policy.risk === 1 || policy.risk === 2 ? String(policy.risk) : '0';
     const scopeVal = policy.scope === 'all' ? 'all' : 'owner';
-    const taintsVal = policy.taints !== false;
     return h('div', { class: 'mcp-tool-row' },
       h('input', {
         type: 'text',
@@ -316,25 +476,6 @@ function mcpServersControl(setting, shown) {
         h('option', { value: 'owner', selected: scopeVal === 'owner' }, '仅主人'),
         h('option', { value: 'all', selected: scopeVal === 'all' }, '全部会话'),
       ),
-      h('label', { class: 'chip', title: '调用后把本轮标为外部污点（防提示词注入）' },
-        h('input', {
-          type: 'checkbox',
-          checked: taintsVal,
-          onchange: (e) => updateAt(serverIndex, (srv) => { srv.tools[toolName].taints = e.target.checked; }),
-        }),
-        h('span', {}, '污点'),
-      ),
-      h('input', {
-        type: 'text',
-        class: 'mcp-tool-desc',
-        value: policy.description || '',
-        placeholder: '给大脑看的说明（可选）',
-        onchange: (e) => updateAt(serverIndex, (srv) => {
-          const desc = e.target.value.trim();
-          if (desc === '') delete srv.tools[toolName].description;
-          else srv.tools[toolName].description = desc;
-        }),
-      }),
       h('button', {
         type: 'button',
         class: 'btn danger small',
@@ -351,6 +492,32 @@ function mcpServersControl(setting, shown) {
     const argsText = (server.args || []).join(' ');
     const envKeysText = (server.env_keys || []).join(', ');
     const headersText = Object.entries(server.headers_env || {}).map(([k, v]) => `${k} = ${v}`).join('\n');
+    const discoveredTools = (probe && probe.tools) || [];
+    const readOnlyTools = discoveredTools.filter((t) => isLikelyReadOnlyTool(t.name));
+    const writeTools = discoveredTools.filter((t) => !isLikelyReadOnlyTool(t.name));
+
+    const renderPick = (t, defaultRisk) => {
+      const enabled = Boolean(server.tools && server.tools[t.name]);
+      return h('label', { class: `mcp-pick ${enabled ? 'on' : ''}` },
+        h('input', {
+          type: 'checkbox',
+          checked: enabled,
+          onchange: (e) => updateAt(index, (srv) => {
+            if (e.target.checked) {
+              if (!srv.tools[t.name]) srv.tools[t.name] = { risk: defaultRisk, scope: 'owner', taints: true };
+            } else {
+              delete srv.tools[t.name];
+            }
+          }),
+        }),
+        h('code', {}, t.name),
+        t.description ? h('span', { class: 'mcp-pick-desc' }, t.description) : null,
+      );
+    };
+
+    const hasAdvanced = (server.env_keys && server.env_keys.length > 0)
+      || (server.headers_env && Object.keys(server.headers_env).length > 0)
+      || (server.timeout_seconds && server.timeout_seconds !== 30);
 
     return h('div', { class: 'mcp-card' },
       h('div', { class: 'mcp-head' },
@@ -362,7 +529,7 @@ function mcpServersControl(setting, shown) {
             placeholder: '服务器 ID（如 lark-office）',
             onchange: (e) => updateAt(index, (srv) => { srv.id = e.target.value.trim(); }),
           }),
-          seg([['stdio', 'stdio 命令'], ['http', 'HTTP']], server.transport, (picked) => {
+          seg([['stdio', '本地命令'], ['http', 'HTTP']], server.transport, (picked) => {
             updateAt(index, (srv) => {
               srv.transport = picked;
               if (picked === 'stdio') {
@@ -380,21 +547,6 @@ function mcpServersControl(setting, shown) {
           }),
         ),
         h('div', { class: 'mcp-head-right' },
-          h('label', { class: 'mcp-inline-num' },
-            h('span', {}, '超时'),
-            h('input', {
-              type: 'number',
-              min: 1,
-              max: 120,
-              value: String(server.timeout_seconds || 30),
-              onchange: (e) => {
-                const n = Number(e.target.value);
-                if (!Number.isFinite(n) || n < 1 || n > 120) { toast('超时要在 1–120 秒之间', true); render(); return; }
-                updateAt(index, (srv) => { srv.timeout_seconds = n; });
-              },
-            }),
-            h('span', {}, '秒'),
-          ),
           h('button', {
             type: 'button',
             class: 'btn danger small',
@@ -420,49 +572,27 @@ function mcpServersControl(setting, shown) {
               onchange: (e) => updateAt(index, (srv) => { srv.url = e.target.value.trim(); }),
             }),
           ),
-          h('label', { class: 'mcp-field' },
-            h('span', {}, '认证头 → 环境变量名（每行 Header = ENV_VAR）'),
-            h('textarea', {
-              class: 'small-area mono',
-              rows: 2,
-              value: headersText,
-              placeholder: 'Authorization = DOCS_MCP_TOKEN',
-              onchange: (e) => {
-                const out = {};
-                for (const line of e.target.value.split('\n')) {
-                  if (line.trim() === '') continue;
-                  const at = line.indexOf('=');
-                  if (at < 0) { toast(`「${line.trim()}」缺少 =`, true); return; }
-                  out[line.slice(0, at).trim()] = line.slice(at + 1).trim();
-                }
-                updateAt(index, (srv) => {
-                  if (Object.keys(out).length === 0) delete srv.headers_env;
-                  else srv.headers_env = out;
-                });
-              },
-            }),
-          ),
         )
         : h('div', { class: 'mcp-grid' },
           h('label', { class: 'mcp-field' },
-            h('span', {}, '启动命令（command）'),
+            h('span', {}, '启动命令'),
             h('input', {
               type: 'text',
               class: 'mono',
               value: server.command || '',
-              placeholder: '如 npx 或 /usr/local/bin/lark-office-mcp',
+              placeholder: '如 npx 或 /usr/local/bin/lark-mcp',
               onchange: (e) => updateAt(index, (srv) => { srv.command = e.target.value.trim(); }),
             }),
           ),
           h('label', { class: 'mcp-field' },
-            h('span', {}, '命令参数（args，空格或换行分隔）'),
+            h('span', {}, '参数'),
             h('input', {
               type: 'text',
               class: 'mono',
               value: argsText,
-              placeholder: '如 -y @org/mcp-server --readonly',
+              placeholder: '如 -y @org/mcp-server',
               onchange: (e) => {
-                const parts = e.target.value.trim().split(/\s+/u).filter(Boolean);
+                const parts = splitCommandLine(e.target.value.trim());
                 updateAt(index, (srv) => {
                   if (parts.length === 0) delete srv.args;
                   else srv.args = parts;
@@ -470,29 +600,13 @@ function mcpServersControl(setting, shown) {
               },
             }),
           ),
-          h('label', { class: 'mcp-field' },
-            h('span', {}, '透传环境变量名（env_keys，逗号分隔，勿填明文密钥）'),
-            h('input', {
-              type: 'text',
-              class: 'mono',
-              value: envKeysText,
-              placeholder: '如 LARK_OFFICE_TOKEN, LARK_APP_ID',
-              onchange: (e) => {
-                const keys = e.target.value.split(/[,，\s]+/u).map((x) => x.trim()).filter(Boolean);
-                updateAt(index, (srv) => {
-                  if (keys.length === 0) delete srv.env_keys;
-                  else srv.env_keys = keys;
-                });
-              },
-            }),
-          ),
         ),
       h('div', { class: 'mcp-tools-head' },
-        h('span', { class: 'mcp-tools-title' }, `工具白名单（${toolEntries.length}）`),
+        h('span', { class: 'mcp-tools-title' }, `已勾选工具（${toolEntries.length}）`),
         h('div', { class: 'mcp-tools-actions' },
           h('button', {
             type: 'button',
-            class: 'btn ghost small',
+            class: 'btn primary small',
             disabled: probe && probe.loading,
             onclick: () => probeServer(index, server),
           }, probe && probe.loading ? '连接中…' : '连接并拉取工具'),
@@ -500,63 +614,137 @@ function mcpServersControl(setting, shown) {
             type: 'button',
             class: 'btn ghost small',
             onclick: () => {
-              const name = window.prompt('输入要加入白名单的远端工具名（例如 approval_get）：');
+              const name = window.prompt('输入远端工具名（例如 approval_get）：');
               if (name === null) return;
               const clean = name.trim();
               if (clean === '') return;
               updateAt(index, (srv) => {
-                if (!srv.tools[clean]) srv.tools[clean] = { risk: 0, scope: 'owner', taints: true };
+                if (!srv.tools[clean]) srv.tools[clean] = { risk: isLikelyReadOnlyTool(clean) ? 0 : 2, scope: 'owner', taints: true };
               });
             },
-          }, '+ 手动添加工具'),
+          }, '+ 手动加工具'),
         ),
       ),
       probe && probe.error ? h('div', { class: 'banner bad mcp-probe-msg' }, probe.error) : null,
-      probe && probe.tools && probe.tools.length > 0
+      discoveredTools.length > 0
         ? h('div', { class: 'mcp-discovered' },
           h('div', { class: 'mcp-discovered-head' },
-            h('span', {}, `远端发现 ${probe.tools.length} 个工具（勾选加入白名单，默认 L0 只读 / 仅主人）`),
-            h('button', { type: 'button', class: 'link', onclick: () => { mcpProbeState.delete(index); render(); } }, '收起'),
-          ),
-          h('div', { class: 'mcp-discovered-list' }, probe.tools.map((t) => {
-            const enabled = Boolean(server.tools && server.tools[t.name]);
-            return h('label', { class: `mcp-pick ${enabled ? 'on' : ''}` },
-              h('input', {
-                type: 'checkbox',
-                checked: enabled,
-                onchange: (e) => updateAt(index, (srv) => {
-                  if (e.target.checked) {
+            h('span', {}, `发现 ${discoveredTools.length} 个工具（只读 ${readOnlyTools.length} / 写操作 ${writeTools.length}）`),
+            h('div', { class: 'mcp-tools-actions' },
+              readOnlyTools.length > 0 ? h('button', {
+                type: 'button',
+                class: 'btn ghost small',
+                onclick: () => updateAt(index, (srv) => {
+                  for (const t of readOnlyTools) {
                     if (!srv.tools[t.name]) srv.tools[t.name] = { risk: 0, scope: 'owner', taints: true };
-                  } else {
-                    delete srv.tools[t.name];
                   }
                 }),
-              }),
-              h('code', {}, t.name),
-              t.description ? h('span', { class: 'mcp-pick-desc' }, t.description) : null,
-            );
-          })),
+              }, `一键全选只读（${readOnlyTools.length}）`) : null,
+              h('button', { type: 'button', class: 'link', onclick: () => { mcpProbeState.delete(index); render(); } }, '收起'),
+            ),
+          ),
+          readOnlyTools.length > 0
+            ? h('div', { class: 'mcp-discovered-list' }, readOnlyTools.map((t) => renderPick(t, 0)))
+            : null,
+          writeTools.length > 0
+            ? h('details', { class: 'mcp-write-group', open: readOnlyTools.length === 0 || undefined },
+              h('summary', {}, `写操作 / 其他工具（${writeTools.length}，勾选后默认 L2 需你点卡审批）`),
+              h('div', { class: 'mcp-discovered-list' }, writeTools.map((t) => renderPick(t, 2))),
+            )
+            : null,
         )
         : null,
       toolEntries.length === 0
-        ? h('p', { class: 'empty' }, '尚未勾选任何工具；点击「连接并拉取工具」或「+ 手动添加工具」加入白名单（保存时至少需要 1 个工具）。')
+        ? h('p', { class: 'empty' }, '点「连接并拉取工具」即可一键勾选；保存前至少勾选 1 个工具。')
         : h('div', { class: 'mcp-tools-list' }, toolEntries.map(([name, policy]) => renderToolRow(index, name, policy))),
+      h('details', { class: 'mcp-adv', open: hasAdvanced || undefined },
+        h('summary', {}, '高级选项（密钥环境变量 / 超时）'),
+        h('div', { class: 'mcp-grid' },
+          isHttp
+            ? h('label', { class: 'mcp-field' },
+              h('span', {}, '认证头 → 环境变量名（每行 Header = ENV_VAR）'),
+              h('textarea', {
+                class: 'small-area mono',
+                rows: 2,
+                value: headersText,
+                placeholder: 'Authorization = DOCS_MCP_TOKEN',
+                onchange: (e) => {
+                  const out = {};
+                  for (const line of e.target.value.split('\n')) {
+                    if (line.trim() === '') continue;
+                    const at = line.indexOf('=');
+                    if (at < 0) { toast(`「${line.trim()}」缺少 =`, true); return; }
+                    out[line.slice(0, at).trim()] = line.slice(at + 1).trim();
+                  }
+                  updateAt(index, (srv) => {
+                    if (Object.keys(out).length === 0) delete srv.headers_env;
+                    else srv.headers_env = out;
+                  });
+                },
+              }),
+            )
+            : h('label', { class: 'mcp-field' },
+              h('span', {}, '透传环境变量名（逗号分隔，密钥值放钥匙串）'),
+              h('input', {
+                type: 'text',
+                class: 'mono',
+                value: envKeysText,
+                placeholder: '如 LARK_OFFICE_TOKEN',
+                onchange: (e) => {
+                  const keys = e.target.value.split(/[,，\s]+/u).map((x) => x.trim()).filter(Boolean);
+                  updateAt(index, (srv) => {
+                    if (keys.length === 0) delete srv.env_keys;
+                    else srv.env_keys = keys;
+                  });
+                },
+              }),
+            ),
+          h('label', { class: 'mcp-field' },
+            h('span', {}, '超时（1–120 秒，默认 30）'),
+            h('input', {
+              type: 'number',
+              min: 1,
+              max: 120,
+              value: String(server.timeout_seconds || 30),
+              onchange: (e) => {
+                const n = Number(e.target.value);
+                if (!Number.isFinite(n) || n < 1 || n > 120) { toast('超时要在 1–120 秒之间', true); render(); return; }
+                updateAt(index, (srv) => { srv.timeout_seconds = n; });
+              },
+            }),
+          ),
+        ),
+      ),
     );
   };
 
   return h('div', { class: 'mcp-editor' },
-    servers.length === 0 ? empty('还没有配置外部 MCP 服务器。点击下方按钮添加一个，即可让大脑按白名单调用外部工具。') : servers.map(renderServer),
-    h('div', { class: 'mcp-footer' },
-      h('button', {
-        type: 'button',
-        class: 'btn ghost small',
-        onclick: () => {
-          const next = cloneMcpServers(servers);
-          next.push({ id: '', transport: 'stdio', command: '', args: [], env_keys: [], timeout_seconds: 30, tools: {} });
-          commit(next);
-        },
-      }, '+ 添加外部 MCP'),
+    h('div', { class: 'mcp-import' },
+      h('div', { class: 'mcp-import-head' },
+        h('span', { class: 'mcp-tools-title' }, '快速导入（推荐）'),
+        h('span', { class: 'fine' }, '直接粘贴 Cursor / Claude JSON 配置、npx 命令或 HTTP 地址'),
+      ),
+      h('textarea', {
+        class: 'small-area mono',
+        rows: 3,
+        value: mcpImportText,
+        placeholder: '例如：{"mcpServers":{"lark-mcp":{"command":"npx","args":["-y","@larksuiteoapi/lark-mcp","mcp"]}}}\n或直接贴：npx -y @org/mcp-server  /  https://mcp.example.com/v1',
+        oninput: (e) => { mcpImportText = e.target.value; },
+      }),
+      h('div', { class: 'mcp-import-actions' },
+        h('button', { type: 'button', class: 'btn primary small', onclick: handleQuickImport }, '识别并拉取工具'),
+        h('button', {
+          type: 'button',
+          class: 'btn ghost small',
+          onclick: () => {
+            const next = cloneMcpServers(servers);
+            next.push({ id: '', transport: 'stdio', command: '', args: [], env_keys: [], timeout_seconds: 30, tools: {} });
+            commit(next);
+          },
+        }, '+ 手动新建空白项'),
+      ),
     ),
+    servers.length === 0 ? empty('还没有配置外部 MCP。在上面粘贴一段 JSON 或命令即可 10 秒接入。') : servers.map(renderServer),
   );
 }
 

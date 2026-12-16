@@ -270,6 +270,23 @@ const ownerDecisionTools = {
     edits: Type.Array(playbookEdit, { minItems: 1, maxItems: 20, description: '新增（只写 text）、修改（id + text）或删除（id + remove）' }),
     summary,
   }, { additionalProperties: false }),
+  add_mcp_server: Type.Object({
+    id: Type.String({ minLength: 1, maxLength: 32, description: '服务器标识（小写字母/数字/-/_，例如 lark-office、docs）' }),
+    transport: Type.Union([Type.Literal('stdio'), Type.Literal('http')], { description: '连接方式：stdio（本地命令）或 http（远端地址）' }),
+    command: Type.Optional(Type.String({ minLength: 1, maxLength: 200, description: 'stdio 启动命令（如 npx 或绝对路径）' })),
+    args: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 200 }), { maxItems: 30, description: 'stdio 参数数组（勿放明文密钥）' })),
+    env_keys: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { maxItems: 20, description: '要透传的环境变量名（只写变量名，如 LARK_APP_TOKEN，绝不写密钥值）' })),
+    url: Type.Optional(Type.String({ minLength: 1, maxLength: 300, description: 'http 服务地址（http/https，不含账号密码）' })),
+    headers_env: Type.Optional(Type.Record(Type.String({ minLength: 1, maxLength: 64 }), Type.String({ minLength: 1, maxLength: 64 }), { description: 'HTTP 认证头到环境变量名的映射（如 {"Authorization":"DOCS_TOKEN"}）' })),
+    timeout_seconds: Type.Optional(Type.Number({ minimum: 1, maximum: 120, description: '调用超时秒数（默认 30）' })),
+    tools: Type.Optional(Type.Array(Type.Object({
+      name: Type.String({ minLength: 1, maxLength: 64 }),
+      risk: Type.Union([Type.Literal(0), Type.Literal(1), Type.Literal(2)]),
+      scope: Type.Optional(Type.Union([Type.Literal('owner'), Type.Literal('all')])),
+      description: Type.Optional(Type.String({ minLength: 1, maxLength: 120 })),
+    }, { additionalProperties: false }), { maxItems: 30, description: '可选：明确指定的工具白名单；省略时由内核自动探测并勾选只读工具（L0）' })),
+    summary,
+  }, { additionalProperties: false }),
   ignore: Type.Object({ summary }, { additionalProperties: false }),
 };
 
@@ -306,6 +323,7 @@ const ownerDecisionDescriptions: Record<keyof typeof ownerDecisionTools, string>
   handoff_conversation: '主人让别的 Agent 盯某个会话、要 Jarvis 先别管时用（托管）：期间只存消息不处理，有人 @ 主人时提醒，到时自动接回。',
   resume_conversation: '主人要 Jarvis 提前接回一个托管中的会话时用。',
   edit_playbook: '新增、修改或删除学习手册（<learned_playbook>）里的条目：「去哪查什么」。',
+  add_mcp_server: '主人要在私聊里接入新的外部 MCP 服务器时用；内核会自动探测只读工具并发确认卡片，主人点确认后才写入配置（绝不把明文密钥写进参数）。',
   ignore: '主人的消息不需要答复（例如只是道谢）。',
 };
 
@@ -832,6 +850,26 @@ export class PiBrain implements Brain {
         summary: args.summary,
       })),
       tool('edit_playbook', (args) => composable({ kind: 'edit_playbook', edits: playbookEdits(args.edits), summary: args.summary })),
+      tool('add_mcp_server', (args) => decide({
+        kind: 'add_mcp_server',
+        id: args.id.trim().toLowerCase(),
+        transport: args.transport,
+        ...(args.command === undefined ? {} : { command: args.command.trim() }),
+        ...(args.args === undefined ? {} : { args: [...args.args] }),
+        ...(args.env_keys === undefined ? {} : { envKeys: [...args.env_keys] }),
+        ...(args.url === undefined ? {} : { url: args.url.trim() }),
+        ...(args.headers_env === undefined ? {} : { headersEnv: { ...args.headers_env } }),
+        ...(args.timeout_seconds === undefined ? {} : { timeoutSeconds: args.timeout_seconds }),
+        ...(args.tools === undefined ? {} : {
+          tools: args.tools.map((t) => ({
+            name: t.name.trim(),
+            risk: t.risk,
+            ...(t.scope === undefined ? {} : { scope: t.scope }),
+            ...(t.description === undefined ? {} : { description: t.description.trim() }),
+          })),
+        }),
+        summary: args.summary,
+      })),
       tool('ignore', (args) => decide({ kind: 'ignore', summary: args.summary })),
     ];
 

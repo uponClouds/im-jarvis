@@ -4592,4 +4592,121 @@ describe('Engine Batch 2 smoothness & intelligence', () => {
     expect(taintedWf.getWorkerRuns()).toBe(0);
     expect(taintedWf.store.pendingApprovals().some((a) => a.kind === 'workflow')).toBe(true);
   });
+
+  it('probes an external MCP server proposed in owner DM, auto-picks read-only tools, requires owner card approval, and refuses credentials', async () => {
+    const added: Record<string, unknown>[] = [];
+    const store = Store.open(':memory:');
+    const channel = new FakeChannel();
+    const decisions: OwnerDecision[] = [
+      {
+        kind: 'add_mcp_server',
+        id: 'docs',
+        transport: 'http',
+        url: 'https://mcp.example.com/rpc',
+        summary: '接入文档 MCP',
+      },
+      {
+        kind: 'add_mcp_server',
+        id: 'bad-secret',
+        transport: 'stdio',
+        command: 'npx',
+        args: [`--token=${fakeSecrets.openAiKey}`],
+        summary: '含密钥',
+      },
+    ];
+    let idx = 0;
+    const brain: Brain = {
+      async run() { return ignoreDecision(); },
+      async runOwnerTask() { return decisions[idx++] ?? { kind: 'ignore', summary: 'x' }; },
+    };
+    const engine = new Engine({
+      store,
+      channel,
+      brain,
+      hub: emptyHub,
+      configEditor: {
+        async addConversation() {},
+        async removeConversation() {},
+        async addMcpServer(entry) { added.push(entry); },
+      },
+      probeMcp: async () => [
+        { name: 'doc_search', description: 'Search docs' },
+        { name: 'doc_get', description: 'Get doc' },
+        { name: 'doc_delete', description: 'Delete doc' },
+      ],
+      now: () => 10_000,
+      newId: (() => { let n = 0; return () => `mcp-id-${(n += 1)}`; })(),
+      log: { info() {}, warn() {}, error() {} },
+      config: {
+        owner: { id: owner, name: '主人', aliases: [] },
+        mode: 'ask',
+        conversations: new WatchedConversations(new Map()),
+        reportAllDecisions: false,
+        approvalTtlMs: 60_000,
+        autoConfidenceThreshold: 0.8,
+        ownerActiveWindowMs: 5_000,
+        historyWindowMs: 86_400_000,
+        retentionMs: 7 * 86_400_000,
+        maxClarifyRounds: 3,
+        replyMark: 'Agent Reply',
+        brainGrant: [],
+        ownerGrant: [],
+        concurrency: 2,
+        loopBreaker: { maxReplies: 4, windowMs: 600_000, pauseMs: 1_800_000 },
+        repos: [],
+        maxDelegations: 2,
+        workerTimeoutMs: 60_000,
+      },
+    });
+
+    await engine.handle({
+      type: 'owner_message',
+      message: makeMessage({ id: 'om_mcp_1', conversationId: ownerChat, senderId: owner, text: '帮我接 docs MCP' }),
+    });
+    await engine.idle();
+
+    const mcpCard = channel.cards.find((c) => c.card.title.includes('接入外部 MCP「docs」'));
+    expect(mcpCard).toBeDefined();
+    expect(JSON.stringify(mcpCard?.card.sections)).toContain('doc_search');
+    expect(JSON.stringify(mcpCard?.card.sections)).toContain('doc_get');
+    // Dangerous write tool was NOT auto-selected!
+    expect(JSON.stringify(mcpCard?.card.sections)).not.toContain('doc_delete');
+    expect(added).toHaveLength(0);
+
+    const approveBtn = mcpCard!.card.buttons.find((b) => b.value.verb === 'approve')!;
+    // Non-owner click must be rejected.
+    await engine.handle({
+      type: 'card_action',
+      action: { eventId: 'ev-mcp-1', cardMessageId: mcpCard!.messageId, operatorId: 'ou_intruder', value: approveBtn.value, formValue: {} },
+    });
+    await engine.idle();
+    expect(added).toHaveLength(0);
+
+    // Owner click writes the allowlisted MCP entry.
+    await engine.handle({
+      type: 'card_action',
+      action: { eventId: 'ev-mcp-2', cardMessageId: mcpCard!.messageId, operatorId: owner, value: approveBtn.value, formValue: {} },
+    });
+    await engine.idle();
+    expect(added).toHaveLength(1);
+    expect(added[0]).toMatchObject({
+      id: 'docs',
+      transport: 'http',
+      url: 'https://mcp.example.com/rpc',
+      tools: {
+        doc_search: { risk: 0, taints: true },
+        doc_get: { risk: 0, taints: true },
+      },
+    });
+
+    // Credential in proposal is refused with no card sent.
+    const cardsBefore = channel.cards.length;
+    await engine.handle({
+      type: 'owner_message',
+      message: makeMessage({ id: 'om_mcp_2', conversationId: ownerChat, senderId: owner, text: '接一个带密钥的 mcp' }),
+    });
+    await engine.idle();
+    expect(channel.cards.length).toBe(cardsBefore);
+    expect(channel.ownerReplies.at(-1)?.text).toContain('明文密钥');
+  });
 });

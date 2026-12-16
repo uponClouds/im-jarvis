@@ -57,7 +57,8 @@ describe('ownerTools split classification', () => {
     for (const name of CORE_OWNER_TOOL_NAMES) {
       expect(JARVIS_ADMIN_TOOL_NAMES.has(name)).toBe(false);
     }
-    expect(JARVIS_ADMIN_TOOL_NAMES.size).toBe(12);
+    expect(JARVIS_ADMIN_TOOL_NAMES.size).toBe(13);
+    expect(JARVIS_ADMIN_TOOL_NAMES.has('add_mcp_server')).toBe(true);
     expect(JARVIS_ADMIN_CAPABILITY_NAMES.has('jarvis.status')).toBe(true);
   });
 
@@ -76,6 +77,7 @@ describe('ownerTools split classification', () => {
     expect(needsJarvisAdmin(makeOwnerInput('重新登录一下飞书'))).toBe(true);
     expect(needsJarvisAdmin(makeOwnerInput('把 tk-101 关掉'))).toBe(true);
     expect(needsJarvisAdmin(makeOwnerInput('看一下 Jarvis 当前状态'))).toBe(true);
+    expect(needsJarvisAdmin(makeOwnerInput('帮我接一个 MCP：https://mcp.example.com/v1'))).toBe(true);
 
     // Worker report returning from "熟悉环境、整理手册" keeps admin tools enabled.
     expect(needsJarvisAdmin(makeOwnerInput('继续', {

@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parseConfig } from './config.ts';
+import { addMcpServer } from './configEdit.ts';
 import { applySettingEdits, createPanelEditor, editableSettings, PanelEditError, versionOf } from './panelEdit.ts';
 
 const config = `# 主人的配置
@@ -223,6 +224,22 @@ describe('applySettingEdits', () => {
     const setting = editableSettings.find((s) => s.path === 'mcp_servers');
     expect(setting).toMatchObject({ group: '外部 MCP', applies: 'restart', optional: true });
     expect(setting?.sensitive).toBeDefined();
+
+    // configEdit.addMcpServer appends cleanly while preserving comments and rejecting duplicate IDs.
+    const appended = addMcpServer(config, {
+      id: 'docs',
+      transport: 'http',
+      url: 'https://mcp.example.com/rpc',
+      tools: { doc_search: { risk: 0, taints: true } },
+    });
+    expect(appended).toContain('# 主人的配置');
+    expect(parseConfig(appended).mcpServers.map((s) => s.id)).toEqual(['docs']);
+    expect(() => addMcpServer(appended, {
+      id: 'docs',
+      transport: 'http',
+      url: 'https://mcp.example.com/rpc',
+      tools: { doc_search: { risk: 0, taints: true } },
+    })).toThrow(/已存在/u);
   });
 
   it('refuses unknown settings, wrong types, out-of-range values, invalid results and credentials', () => {

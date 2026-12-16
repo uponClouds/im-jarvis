@@ -49,6 +49,24 @@ export function removeConversation(text: string, id: string): string {
   return next;
 }
 
+export function addMcpServer(text: string, entry: Record<string, unknown>): string {
+  const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+  if (id === '') throw new Error('MCP 服务器 ID 不能为空');
+  if (parseConfig(text).mcpServers.some((existing) => existing.id === id)) {
+    throw new Error(`外部 MCP「${id}」已存在`);
+  }
+  const doc = parseDocument(text);
+  const item = doc.createNode(entry);
+  const list = doc.get('mcp_servers', true);
+  if (isSeq(list)) list.add(item);
+  else doc.set('mcp_servers', doc.createNode([item]));
+  const next = doc.toString({ flowCollectionPadding: false });
+  if (!parseConfig(next).mcpServers.some((added) => added.id === id)) {
+    throw new Error('写入后没有找到该外部 MCP，配置未修改');
+  }
+  return next;
+}
+
 /** Reads, edits and atomically replaces the file, keeping its permissions; a failed edit writes nothing. */
 export async function editConfigFile(path: string, edit: (text: string) => string): Promise<void> {
   const text = await readFile(path, 'utf8');
@@ -65,5 +83,6 @@ export function fileConfigEditor(path: string): ConfigEditor {
   return {
     addConversation: async (entry) => { await editConfigFile(path, (text) => addConversation(text, entry)); },
     removeConversation: async (id) => { await editConfigFile(path, (text) => removeConversation(text, id)); },
+    addMcpServer: async (entry) => { await editConfigFile(path, (text) => addMcpServer(text, entry)); },
   };
 }

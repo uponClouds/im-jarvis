@@ -400,6 +400,21 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
     ...(forge === undefined ? {} : { forge }),
     ...(components.attachmentRoot === undefined ? {} : { attachments: new AttachmentArchive(components.attachmentRoot) }),
     ...(components.configEditor === undefined ? {} : { configEditor: components.configEditor }),
+    probeMcp: async (target, signal) => {
+      const transport = createMcpTransport({
+        id: 'probe',
+        transport: target.transport === 'stdio'
+          ? { transport: 'stdio', command: target.command ?? '', args: target.args ?? [], envKeys: target.envKeys ?? [] }
+          : { transport: 'http', url: target.url ?? '', headersEnv: target.headersEnv ?? {} },
+        tools: {},
+        timeoutMs: target.timeoutMs,
+      });
+      try {
+        return await transport.listTools(signal);
+      } finally {
+        await transport.close().catch(() => undefined);
+      }
+    },
     ...(components.playbook === undefined ? {} : { playbook: components.playbook }),
     ...(components.learnedPlaybook === undefined ? {} : { learnedPlaybook: components.learnedPlaybook }),
     workerCapabilities: cachedWorkerCapabilities(() => {
