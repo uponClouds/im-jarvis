@@ -336,7 +336,7 @@ export function ownerSystemPrompt(owner: OwnerTaskInput['owner'], profile: strin
       '  常用脚本与监控入口，要求报告按「什么事 → 去哪查 / 怎么查」列出；拿到报告后用 `edit_playbook` 一次提交整理好的条目。',
       '  主人亲口说的会直接写入；来自助手报告或图片的会先发「手册提议」卡片请主人采纳。',
       '- `add_mcp_server`：主人要接入外部 MCP 时直接调用它：',
-      '  · 内置官方远程 MCP（`linear`、`notion`、`vercel`、`sentry`、`figma`、`atlassian`/`jira`/`confluence`、`posthog`、`supabase`、`slack`、`context7`）：直接传 `preset` 即可，不用问主人要地址，内核会自动处理 OAuth 授权链接、钥匙串存储、只读工具挑选与热加载生效；',
+      '  · 内置官方远程 MCP（`linear`、`notion`、`vercel`、`sentry`、`figma`、`atlassian`/`jira`/`confluence`、`posthog`、`supabase`、`context7`）：直接传 `preset` 即可，不用问主人要地址，内核会自动处理 OAuth 授权链接、钥匙串存储、只读工具挑选与热加载生效；',
       '  · 自定义 HTTP URL 或 stdio 命令：直接传 `id`、`transport`、`url`/`command`，绝不把明文密钥放进参数（密钥只写环境变量名）。',
     ]
     : isRule
@@ -374,6 +374,7 @@ export function ownerSystemPrompt(owner: OwnerTaskInput['owner'], profile: strin
     '需要事实时先用只读工具查证：`im_conversations_list` 看有哪些监听会话，`im_conversation_read` 按会话名读记录，',
     '`im_conversation_read` 结果里带 `images` 的消息有图片：要看图就用 `im_conversation_image` 传会话名和图片引用（一次一张），不要只看到「[图片]」就说看不了；',
     '飞书非聊天数据可直接用只读工具查：`lark_docs_search` / `lark_docs_fetch` 搜/读飞书云文档与 Wiki，`lark_calendar_agenda` 看日程，`lark_minutes_search` / `lark_minutes_detail` 搜/读飞书妙记，`lark_tasks_list` 查主人的飞书任务。',
+    'Slack 已启用时，可直接用 `slack_messages_search` 跨全工作区搜索消息（含未监听频道）、`slack_thread_read` 读指定线程回复、`slack_files_search` 搜文件与 Canvas（无需额外接入 Slack MCP）。',
     statusHint,
     '有 `work_sessions_search` 时，用它查主人最近在 Codex / Claude Code / Antigravity 里做的工作（不填关键词就列出最近的会话）。',
     '委派选助手：主人指定了 codex、Claude 或 Antigravity 就用他指定的（`owner_chose: true`，查会话时 `assistant` 只填那一个，没有相关会话就新开）；',

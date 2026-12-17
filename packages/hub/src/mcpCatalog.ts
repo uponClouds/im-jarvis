@@ -22,7 +22,6 @@ export const mcpPresets: readonly McpPreset[] = [
   { id: 'atlassian', label: 'Atlassian (Jira / Confluence)', url: 'https://mcp.atlassian.com/v1/mcp', aliases: ['atlassian', 'jira', 'confluence'], summary: 'Jira 与 Confluence' },
   { id: 'posthog', label: 'PostHog', url: 'https://mcp.posthog.com/mcp', aliases: ['posthog'], summary: 'PostHog 数据分析' },
   { id: 'supabase', label: 'Supabase', url: 'https://mcp.supabase.com/mcp', aliases: ['supabase'], summary: 'Supabase 数据库与项目' },
-  { id: 'slack', label: 'Slack', url: 'https://mcp.slack.com/mcp', aliases: ['slack'], summary: 'Slack 全文搜索 / Canvas / Lists' },
   { id: 'context7', label: 'Context7', url: 'https://mcp.context7.com/mcp', aliases: ['context7'], summary: 'Context7 开源库文档' },
 ];
 

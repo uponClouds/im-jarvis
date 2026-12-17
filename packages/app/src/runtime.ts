@@ -6,7 +6,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { resolveModel, PiBrain } from '@im-jarvis/brain';
 import { LarkChannel, LarkCli, larkWorkspaceCapabilities, larkWorkspaceCapabilityNames } from '@im-jarvis/channel-lark';
 import type { LarkChannelSettings } from '@im-jarvis/channel-lark';
-import { SlackApi, SlackChannel, SocketMode } from '@im-jarvis/channel-slack';
+import { SlackApi, SlackChannel, slackWorkspaceCapabilities, slackWorkspaceCapabilityNames, SocketMode } from '@im-jarvis/channel-slack';
 import {
   buildAuthorizationUrl,
   createMcpTransport,
@@ -167,6 +167,7 @@ export function ownerGrant(config: JarvisConfig, extraMcpOwnerGrants: readonly s
   return [
     ...ownerReadCapabilities,
     ...larkWorkspaceCapabilityNames,
+    ...(config.slack.enabled ? slackWorkspaceCapabilityNames : []),
     ...(hasForgeRepos(config) ? [...forgeReadCapabilities, 'forge.change.ready', ...(hasMergeRepos(config) ? ['forge.change.merge'] : [])] : []),
     ...workGrant(config),
     ...extraMcpOwnerGrants,
@@ -401,6 +402,9 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
       path: config.lark.cliPath,
       ...(config.lark.profile === null ? {} : { profile: config.lark.profile }),
     })),
+    ...(config.slack.enabled && typeof process.env.SLACK_USER_TOKEN === 'string' && process.env.SLACK_USER_TOKEN.trim() !== ''
+      ? slackWorkspaceCapabilities({ api: new SlackApi({ token: process.env.SLACK_USER_TOKEN }), timeZone })
+      : []),
   );
   const forge = createForgeRegistry(config, { ...(components.gh === undefined ? {} : { gh: components.gh }), log });
   if (forge !== undefined) {

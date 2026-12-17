@@ -2061,7 +2061,7 @@ export class Engine {
       await this.#answerOwner(
         task,
         requests,
-        `内置目录里还没有「${decision.preset}」。目前内置支持：linear、notion、vercel、sentry、figma、atlassian（jira/confluence）、posthog、supabase、slack、context7；如果是自定义 MCP，把它的 HTTP 地址或 stdio 命令发给我就行。`,
+        `内置目录里还没有「${decision.preset}」。目前内置支持：linear、notion、vercel、sentry、figma、atlassian（jira/confluence）、posthog、supabase、context7；如果是自定义 MCP，把它的 HTTP 地址或 stdio 命令发给我就行。`,
         'mcp_unknown_preset',
       );
       return;

@@ -4,5 +4,8 @@
   "private": true,
   "type": "module",
   "exports": { ".": "./src/index.ts" },
-  "dependencies": {"@im-jarvis/kernel": "workspace:*"}
+  "dependencies": {
+    "@im-jarvis/kernel": "workspace:*",
+    "typebox": "1.3.27"
+  }
 }
