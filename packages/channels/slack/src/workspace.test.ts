@@ -12,19 +12,26 @@ const ctx: CapabilityContext = {
   signal: new AbortController().signal,
 };
 
-function fakeApi(handler: (method: string, params: Record<string, string | number | boolean | undefined>) => Record<string, unknown>) {
+function fakeApi(
+  handler: (method: string, params: Record<string, string | number | boolean | undefined>) => Record<string, unknown>,
+  pages: Record<string, unknown[]> = {},
+) {
   const seen: { method: string; params: Record<string, string | number | boolean | undefined> }[] = [];
-  const api: Pick<SlackCalls, 'call'> = {
+  const api: Pick<SlackCalls, 'call' | 'paginate'> = {
     async call(method, params) {
       seen.push({ method, params });
       return handler(method, params);
+    },
+    async *paginate(method, params) {
+      seen.push({ method, params });
+      for (const item of pages[method] ?? []) yield item;
     },
   };
   return { api, seen };
 }
 
 describe('slackWorkspaceCapabilities', () => {
-  it('registers all 3 read-only L0 tainting Slack workspace capabilities', () => {
+  it('registers all 5 read-only L0 tainting Slack workspace capabilities', () => {
     const { api } = fakeApi(() => ({ ok: true }));
     const caps = slackWorkspaceCapabilities({ api, timeZone: () => 'Asia/Shanghai' });
     expect(caps.map((c) => c.name)).toEqual([...slackWorkspaceCapabilityNames]);
@@ -110,5 +117,28 @@ describe('slackWorkspaceCapabilities', () => {
 
     await expect(byName.get('slack.thread.read')!.execute({ channel_id: 'bad id', thread_ts: '123.456' }, ctx)).rejects.toBeInstanceOf(CapabilityUserError);
     await expect(byName.get('slack.messages.search')!.execute({ query: 'test' }, ctx)).rejects.toThrow(/search:read/u);
+  });
+
+  it('searches workspace users via users.list and channels via users.conversations using existing scopes', async () => {
+    const { api } = fakeApi(() => ({ ok: true }), {
+      'users.list': [
+        { id: 'U01', name: 'ivy.chen', real_name: 'Ivy Chen', deleted: false, is_bot: false, profile: { display_name: 'Ivy', title: 'PM', email: 'ivy@example.com' } },
+        { id: 'U02', name: 'ivy.old', real_name: 'Old Ivy', deleted: true, is_bot: false, profile: { display_name: 'Old Ivy' } },
+        { id: 'U03', name: 'bob', real_name: 'Bob Li', deleted: false, is_bot: false, profile: { display_name: 'Bob' } },
+      ],
+      'users.conversations': [
+        { id: 'C01', name: 'eng-voice', is_private: false, num_members: 12, topic: { value: 'Voice team' } },
+        { id: 'C02', name: 'general', is_private: false, num_members: 50, topic: { value: 'Company' } },
+      ],
+    });
+    const byName = new Map(slackWorkspaceCapabilities({ api, timeZone: () => 'UTC' }).map((c) => [c.name, c]));
+
+    const users = await byName.get('slack.users.search')!.execute({ query: 'ivy' }, ctx) as { matches: Record<string, unknown>[] };
+    expect(users.matches).toHaveLength(1);
+    expect(users.matches[0]).toMatchObject({ id: 'U01', name: 'ivy.chen', real_name: 'Ivy Chen', display_name: 'Ivy', title: 'PM', is_bot: false });
+
+    const channels = await byName.get('slack.channels.list')!.execute({ query: 'voice' }, ctx) as { channels: Record<string, unknown>[] };
+    expect(channels.channels).toHaveLength(1);
+    expect(channels.channels[0]).toMatchObject({ id: 'C01', name: 'eng-voice', is_private: false });
   });
 });

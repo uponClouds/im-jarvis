@@ -15,6 +15,8 @@ import { slackText } from './normalize.ts';
  */
 
 export const slackWorkspaceCapabilityNames = [
+  'slack.users.search',
+  'slack.channels.list',
   'slack.messages.search',
   'slack.thread.read',
   'slack.files.search',
@@ -56,6 +58,15 @@ function wrapSlackError(error: unknown, scopeHint?: string): never {
   throw new CapabilityUserError(`Slack 请求失败：${error instanceof Error ? error.message : String(error)}`);
 }
 
+const searchUsersParams = Type.Object({
+  query: Type.String({ minLength: 1, maxLength: 120, description: '按姓名、显示名、用户名、头衔或邮箱前缀模糊匹配 Slack 成员（不区分大小写）' }),
+  include_deleted: Type.Optional(Type.Boolean({ description: '是否包含已停用成员（默认 false）' })),
+}, { additionalProperties: false });
+
+const listChannelsParams = Type.Object({
+  query: Type.Optional(Type.String({ minLength: 1, maxLength: 120, description: '按频道名或主题关键词过滤（省略则列出前若干个已加入频道）' })),
+}, { additionalProperties: false });
+
 const searchMessagesParams = Type.Object({
   query: Type.String({ minLength: 1, maxLength: 300, description: 'Slack 全文搜索关键词（支持 in:#频道名、from:@某人、after:YYYY-MM-DD 等语法）' }),
   count: Type.Optional(Type.Integer({ minimum: 1, maximum: 20, description: '返回条数（1–20，默认 10）' })),
@@ -74,10 +85,96 @@ const searchFilesParams = Type.Object({
 }, { additionalProperties: false });
 
 export function slackWorkspaceCapabilities(options: {
-  api: Pick<SlackCalls, 'call'>;
+  api: Pick<SlackCalls, 'call' | 'paginate'>;
   timeZone: () => string;
 }): Capability[] {
   const { api, timeZone } = options;
+
+  const usersSearch: Capability<typeof searchUsersParams> = {
+    name: 'slack.users.search',
+    description: '在 Slack 工作区按姓名 / 显示名 / 用户名 / 邮箱搜索成员（基于 users.list，只需 users:read，只读）。',
+    parameters: searchUsersParams,
+    readOnly: true,
+    taints: true,
+    risk: () => 0,
+    targets: (args) => [`slack:users:${args.query.slice(0, 40)}`],
+    async execute(args, ctx) {
+      const needle = args.query.trim().toLowerCase();
+      if (needle === '') throw new CapabilityUserError('搜索关键词不能为空');
+      const includeDeleted = args.include_deleted === true;
+      const matches: Record<string, unknown>[] = [];
+      let scanned = 0;
+      try {
+        for await (const raw of api.paginate('users.list', { limit: 200 }, 'members', ctx.signal)) {
+          if (!isRecord(raw)) continue;
+          scanned += 1;
+          if (!includeDeleted && raw.deleted === true) continue;
+          const profile = isRecord(raw.profile) ? raw.profile : {};
+          const name = typeof raw.name === 'string' ? raw.name : '';
+          const realName = typeof raw.real_name === 'string'
+            ? raw.real_name
+            : (typeof profile.real_name === 'string' ? profile.real_name : '');
+          const displayName = typeof profile.display_name === 'string' ? profile.display_name : '';
+          const title = typeof profile.title === 'string' ? profile.title : '';
+          const email = typeof profile.email === 'string' ? profile.email : '';
+          const haystack = [name, realName, displayName, title, email].join('\n').toLowerCase();
+          if (!haystack.includes(needle)) continue;
+          matches.push({
+            id: typeof raw.id === 'string' ? raw.id : '',
+            name,
+            real_name: realName,
+            display_name: displayName,
+            ...(title === '' ? {} : { title }),
+            ...(email === '' ? {} : { email }),
+            is_bot: raw.is_bot === true,
+            ...(raw.deleted === true ? { deleted: true } : {}),
+          });
+          if (matches.length >= 25) break;
+          if (scanned >= 5_000) break;
+        }
+        return { query: args.query.trim(), scanned, matches };
+      } catch (error) {
+        wrapSlackError(error, 'users:read');
+      }
+    },
+  };
+
+  const channelsList: Capability<typeof listChannelsParams> = {
+    name: 'slack.channels.list',
+    description: '列出或按关键词搜索主人已加入的 Slack 频道（公开与私有，只读）。',
+    parameters: listChannelsParams,
+    readOnly: true,
+    taints: true,
+    risk: () => 0,
+    targets: (args) => [`slack:channels:${(args.query ?? 'all').slice(0, 40)}`],
+    async execute(args, ctx) {
+      const needle = (args.query ?? '').trim().toLowerCase();
+      const channels: Record<string, unknown>[] = [];
+      let scanned = 0;
+      try {
+        for await (const raw of api.paginate('users.conversations', { types: 'public_channel,private_channel', exclude_archived: true, limit: 200 }, 'channels', ctx.signal)) {
+          if (!isRecord(raw)) continue;
+          scanned += 1;
+          const name = typeof raw.name === 'string' ? raw.name : '';
+          const topic = isRecord(raw.topic) && typeof raw.topic.value === 'string' ? raw.topic.value : '';
+          const purpose = isRecord(raw.purpose) && typeof raw.purpose.value === 'string' ? raw.purpose.value : '';
+          if (needle !== '' && ![name, topic, purpose].join('\n').toLowerCase().includes(needle)) continue;
+          channels.push({
+            id: typeof raw.id === 'string' ? raw.id : '',
+            name,
+            is_private: raw.is_private === true,
+            ...(typeof raw.num_members === 'number' ? { num_members: raw.num_members } : {}),
+            ...(topic === '' ? {} : { topic: [...topic].slice(0, 120).join('') }),
+          });
+          if (channels.length >= 40) break;
+          if (scanned >= 2_000) break;
+        }
+        return { scanned, channels };
+      } catch (error) {
+        wrapSlackError(error, 'channels:read / groups:read');
+      }
+    },
+  };
 
   const messagesSearch: Capability<typeof searchMessagesParams> = {
     name: 'slack.messages.search',
@@ -203,6 +300,8 @@ export function slackWorkspaceCapabilities(options: {
   };
 
   return [
+    eraseCapability(usersSearch),
+    eraseCapability(channelsList),
     eraseCapability(messagesSearch),
     eraseCapability(threadRead),
     eraseCapability(filesSearch),
