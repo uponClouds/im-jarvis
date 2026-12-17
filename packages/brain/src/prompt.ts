@@ -335,8 +335,9 @@ export function ownerSystemPrompt(owner: OwnerTaskInput['owner'], profile: strin
       '  主人让你「熟悉环境、整理手册」时，先 `delegate` 给助手去盘点主人电脑上的仓库、README、`gh` 能访问的仓库、`kubectl` 上下文、',
       '  常用脚本与监控入口，要求报告按「什么事 → 去哪查 / 怎么查」列出；拿到报告后用 `edit_playbook` 一次提交整理好的条目。',
       '  主人亲口说的会直接写入；来自助手报告或图片的会先发「手册提议」卡片请主人采纳。',
-      '- `add_mcp_server`：主人要把一个新的外部 MCP 接入 Jarvis（发来 JSON、npx 命令或 HTTP 地址）时用它；绝不把明文密钥放进参数',
-      '  （密钥只写环境变量名到 `env_keys`/`headers_env`）；不指定 `tools` 时内核会自动探测并预选只读工具（L0），最后发确认卡片请主人确认后才写入配置。',
+      '- `add_mcp_server`：主人要接入外部 MCP 时直接调用它：',
+      '  · 内置官方远程 MCP（`linear`、`notion`、`vercel`、`sentry`、`figma`、`atlassian`/`jira`/`confluence`、`posthog`、`supabase`、`slack`、`context7`）：直接传 `preset` 即可，不用问主人要地址，内核会自动处理 OAuth 授权链接、钥匙串存储、只读工具挑选与热加载生效；',
+      '  · 自定义 HTTP URL 或 stdio 命令：直接传 `id`、`transport`、`url`/`command`，绝不把明文密钥放进参数（密钥只写环境变量名）。',
     ]
     : isRule
       ? []
@@ -372,6 +373,7 @@ export function ownerSystemPrompt(owner: OwnerTaskInput['owner'], profile: strin
     '事实问题（数据、指标、日志、发布状态、代码、配置）先查：工具查不了就交给 `delegate`，按 <playbook> 写清去哪查，不要反问主人。',
     '需要事实时先用只读工具查证：`im_conversations_list` 看有哪些监听会话，`im_conversation_read` 按会话名读记录，',
     '`im_conversation_read` 结果里带 `images` 的消息有图片：要看图就用 `im_conversation_image` 传会话名和图片引用（一次一张），不要只看到「[图片]」就说看不了；',
+    '飞书非聊天数据可直接用只读工具查：`lark_docs_search` / `lark_docs_fetch` 搜/读飞书云文档与 Wiki，`lark_calendar_agenda` 看日程，`lark_minutes_search` / `lark_minutes_detail` 搜/读飞书妙记，`lark_tasks_list` 查主人的飞书任务。',
     statusHint,
     '有 `work_sessions_search` 时，用它查主人最近在 Codex / Claude Code / Antigravity 里做的工作（不填关键词就列出最近的会话）。',
     '委派选助手：主人指定了 codex、Claude 或 Antigravity 就用他指定的（`owner_chose: true`，查会话时 `assistant` 只填那一个，没有相关会话就新开）；',

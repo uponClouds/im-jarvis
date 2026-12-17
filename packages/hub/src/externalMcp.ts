@@ -5,6 +5,8 @@ import { CapabilityUserError, eraseCapability, redact } from '@im-jarvis/kernel'
 import type { Capability, RiskLevel } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 import type { TSchema } from 'typebox';
+import { McpAuthRequiredError, parseOAuthTokenBundle, refreshOAuthToken } from './mcpOAuth.ts';
+import type { McpOAuthTokenBundle } from './mcpOAuth.ts';
 
 /**
  * External allowlisted MCP client for Capability Hub (Route 1).
@@ -43,6 +45,8 @@ export type ExternalMcpTransportConfig =
     url: string;
     /** HTTP header name -> env var name holding the secret/value (never logged). */
     headersEnv: Record<string, string>;
+    /** Keychain env var holding a JSON `McpOAuthTokenBundle` when `auth: oauth`. */
+    oauthEnvKey?: string;
   };
 
 export interface ExternalMcpServerConfig {
@@ -487,12 +491,16 @@ export class StdioMcpClient implements McpToolTransport {
   }
 }
 
-/** Streamable HTTP JSON-RPC 2.0 MCP client (Node 22 native `fetch`, supports JSON and SSE responses). */
+/** Streamable HTTP JSON-RPC 2.0 MCP client (Node 22 native `fetch`, supports JSON, SSE, and OAuth 2.1 auto-refresh). */
 export class HttpMcpClient implements McpToolTransport {
   readonly #url: string;
   readonly #headers: Record<string, string>;
   readonly #timeoutMs: number;
   readonly #fetcher: typeof fetch;
+  readonly #oauthEnvKey: string | undefined;
+  readonly #onOAuthTokenRefreshed: ((envKey: string, bundle: McpOAuthTokenBundle) => Promise<void> | void) | undefined;
+  #oauthBundle: McpOAuthTokenBundle | null;
+  #refreshPromise: Promise<void> | null = null;
   #nextId = 1;
   #sessionId: string | null = null;
   #initialized = false;
@@ -501,6 +509,9 @@ export class HttpMcpClient implements McpToolTransport {
   constructor(options: {
     url: string;
     headersEnv: Readonly<Record<string, string>>;
+    oauthEnvKey?: string;
+    oauthToken?: McpOAuthTokenBundle;
+    onOAuthTokenRefreshed?: (envKey: string, bundle: McpOAuthTokenBundle) => Promise<void> | void;
     timeoutMs: number;
     sourceEnv?: NodeJS.ProcessEnv;
     fetcher?: typeof fetch;
@@ -508,12 +519,50 @@ export class HttpMcpClient implements McpToolTransport {
     this.#url = options.url;
     this.#timeoutMs = options.timeoutMs;
     this.#fetcher = options.fetcher ?? fetch;
+    this.#oauthEnvKey = options.oauthEnvKey;
+    this.#onOAuthTokenRefreshed = options.onOAuthTokenRefreshed;
     const source = options.sourceEnv ?? process.env;
+    this.#oauthBundle = options.oauthToken ?? (options.oauthEnvKey === undefined ? null : parseOAuthTokenBundle(source[options.oauthEnvKey]));
     this.#headers = {};
     for (const [header, envName] of Object.entries(options.headersEnv)) {
       const value = source[envName];
       if (value !== undefined && value !== '') this.#headers[header] = value;
     }
+  }
+
+  async #refreshOAuthIfPossible(signal: AbortSignal): Promise<boolean> {
+    if (this.#oauthBundle?.refreshToken === undefined) return false;
+    if (this.#refreshPromise !== null) {
+      await this.#refreshPromise;
+      return true;
+    }
+    const currentBundle = this.#oauthBundle;
+    const task = (async () => {
+      const next = await refreshOAuthToken({ bundle: currentBundle, signal, fetcher: this.#fetcher });
+      this.#oauthBundle = next;
+      if (this.#oauthEnvKey !== undefined) {
+        await this.#onOAuthTokenRefreshed?.(this.#oauthEnvKey, next);
+      }
+    })();
+    this.#refreshPromise = task;
+    try {
+      await task;
+      return true;
+    } finally {
+      if (this.#refreshPromise === task) this.#refreshPromise = null;
+    }
+  }
+
+  async #authHeader(signal: AbortSignal): Promise<Record<string, string>> {
+    if (this.#oauthBundle === null) return {};
+    if (
+      this.#oauthBundle.expiresAt !== undefined
+      && this.#oauthBundle.expiresAt - Date.now() < 60_000
+      && this.#oauthBundle.refreshToken !== undefined
+    ) {
+      await this.#refreshOAuthIfPossible(signal);
+    }
+    return { authorization: `Bearer ${this.#oauthBundle.accessToken}` };
   }
 
   async #ensureInitialized(signal: AbortSignal): Promise<void> {
@@ -552,14 +601,17 @@ export class HttpMcpClient implements McpToolTransport {
   async #post(
     body: Record<string, unknown>,
     signal: AbortSignal,
-    options: { isNotification?: boolean; allowSessionRetry?: boolean } = {},
+    options: { isNotification?: boolean; allowSessionRetry?: boolean; allowAuthRetry?: boolean } = {},
   ): Promise<unknown> {
     const isNotification = options.isNotification === true;
     const allowSessionRetry = options.allowSessionRetry ?? true;
+    const allowAuthRetry = options.allowAuthRetry ?? true;
+    const oauthHeader = await this.#authHeader(signal);
     const headers: Record<string, string> = {
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
       ...this.#headers,
+      ...oauthHeader,
       ...(this.#sessionId === null ? {} : { 'mcp-session-id': this.#sessionId }),
     };
     const response = await this.#fetcher(this.#url, {
@@ -569,6 +621,14 @@ export class HttpMcpClient implements McpToolTransport {
       redirect: 'error',
       signal: AbortSignal.any([signal, AbortSignal.timeout(this.#timeoutMs)]),
     });
+    if (response.status === 401) {
+      const wwwAuth = response.headers.get('www-authenticate');
+      await response.body?.cancel().catch(() => undefined);
+      if (allowAuthRetry && await this.#refreshOAuthIfPossible(signal)) {
+        return await this.#post(body, signal, { isNotification, allowSessionRetry, allowAuthRetry: false });
+      }
+      throw new McpAuthRequiredError(wwwAuth);
+    }
     // Session expired on remote MCP server (Streamable HTTP 404): re-initialize once and retry.
     if (response.status === 404 && allowSessionRetry && this.#sessionId !== null) {
       await response.body?.cancel().catch(() => undefined);
@@ -576,7 +636,7 @@ export class HttpMcpClient implements McpToolTransport {
       this.#initialized = false;
       this.#initPromise = null;
       await this.#ensureInitialized(signal);
-      return await this.#post(body, signal, { isNotification, allowSessionRetry: false });
+      return await this.#post(body, signal, { isNotification, allowSessionRetry: false, allowAuthRetry });
     }
     const sessionHeader = response.headers.get('mcp-session-id');
     if (sessionHeader !== null && sessionHeader !== '') this.#sessionId = sessionHeader;
@@ -635,7 +695,17 @@ export class HttpMcpClient implements McpToolTransport {
   }
 }
 
-export function createMcpTransport(config: ExternalMcpServerConfig, sourceEnv?: NodeJS.ProcessEnv): McpToolTransport {
+export interface CreateMcpTransportOptions {
+  fetcher?: typeof fetch;
+  oauthToken?: McpOAuthTokenBundle;
+  onOAuthTokenRefreshed?: (envKey: string, bundle: McpOAuthTokenBundle) => Promise<void> | void;
+}
+
+export function createMcpTransport(
+  config: ExternalMcpServerConfig,
+  sourceEnv?: NodeJS.ProcessEnv,
+  options?: CreateMcpTransportOptions,
+): McpToolTransport {
   if (config.transport.transport === 'stdio') {
     return new StdioMcpClient({
       command: config.transport.command,
@@ -648,6 +718,10 @@ export function createMcpTransport(config: ExternalMcpServerConfig, sourceEnv?: 
   return new HttpMcpClient({
     url: config.transport.url,
     headersEnv: config.transport.headersEnv,
+    ...(config.transport.oauthEnvKey === undefined ? {} : { oauthEnvKey: config.transport.oauthEnvKey }),
+    ...(options?.oauthToken === undefined ? {} : { oauthToken: options.oauthToken }),
+    ...(options?.onOAuthTokenRefreshed === undefined ? {} : { onOAuthTokenRefreshed: options.onOAuthTokenRefreshed }),
+    ...(options?.fetcher === undefined ? {} : { fetcher: options.fetcher }),
     timeoutMs: config.timeoutMs,
     ...(sourceEnv === undefined ? {} : { sourceEnv }),
   });

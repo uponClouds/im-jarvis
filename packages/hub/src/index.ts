@@ -13,6 +13,7 @@ import { Check } from 'typebox/value';
 export { HubMcpServer } from './mcp.ts';
 export { createMcpTransport, externalMcpCapabilities, HttpMcpClient, StdioMcpClient } from './externalMcp.ts';
 export type {
+  CreateMcpTransportOptions,
   ExternalMcpServerConfig,
   ExternalMcpToolPolicy,
   ExternalMcpTransportConfig,
@@ -21,6 +22,21 @@ export type {
   McpToolDefinition,
   McpToolTransport,
 } from './externalMcp.ts';
+export { mcpPresets, oauthKeychainVar, resolveMcpPreset } from './mcpCatalog.ts';
+export type { McpPreset } from './mcpCatalog.ts';
+export {
+  buildAuthorizationUrl,
+  discoverOAuthMetadata,
+  exchangeOAuthCode,
+  generatePkce,
+  McpAuthRequiredError,
+  parseOAuthTokenBundle,
+  refreshOAuthToken,
+  registerOAuthClient,
+  serializeOAuthTokenBundle,
+  startLoopbackOAuthCallback,
+} from './mcpOAuth.ts';
+export type { McpOAuthMetadata, McpOAuthTokenBundle } from './mcpOAuth.ts';
 
 /** Absolute path of the in-sandbox MCP bridge script, for staging. */
 export const mcpBridgePath = new URL('./mcp-bridge.ts', import.meta.url).pathname;

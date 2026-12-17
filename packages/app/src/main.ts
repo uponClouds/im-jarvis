@@ -10,7 +10,6 @@ import { createFileLogSink, createLogger } from './log.ts';
 import { resolvePaths } from './paths.ts';
 import { parseConfig } from './config.ts';
 import { healthCommand } from './health.ts';
-import { importLocalMcps, scanLocalAgentMcps, toPublicScannedMcp } from './mcpImport.ts';
 import { createPanelLoader } from './panel.ts';
 import { createPanelEditor } from './panelEdit.ts';
 import { startPanel } from './panelServer.ts';
@@ -30,7 +29,6 @@ const usage = `用法：jarvis <命令>
   doctor           检查运行环境
   selftest         运行 Codex 沙箱自检（不启动 Codex）
   ui [--port N]    打开本机面板：查看状态与审计，修改手册和配置、重启 Jarvis；Ctrl-C 退出
-  mcp import [...] 扫描并导入本地 Claude / Codex 的 MCP（不带参数只预览，加 --all 或名称执行导入并热生效）
   health           零 token 健康检查：ok / stalled / lost（退出码 0 / 1 / 2），状态变化时通知你
   service install  用 launchd 托管 Jarvis（开机自启、崩溃重启）并每 5 分钟跑一次 health
   service uninstall 移除 launchd 托管
@@ -135,9 +133,6 @@ export async function main(argv: string[], output: Output): Promise<number> {
             '/api/learned': editor.learned,
             '/api/restart': editor.restart,
             '/api/mcp-probe': editor.probeMcp,
-            '/api/mcp-import-scan': editor.scanLocalMcps,
-            '/api/mcp-import-apply': editor.importLocalMcps,
-            '/api/mcp-import-migrate-env': editor.migrateLocalMcpEnv,
           },
           onError: (error) => { output.err(`面板读取失败：${error instanceof Error ? error.message : String(error)}`); },
         });
@@ -233,80 +228,6 @@ export async function main(argv: string[], output: Output): Promise<number> {
       for (const path of installed) output.out(`已安装 ${path}`);
       output.out(`模型密钥从「钥匙串」读取（${config.service.keychainEnv.join('、') || '无'}）；还没存的话运行：security add-generic-password -s im-jarvis -a <变量名> -w`);
       return 0;
-    }
-    case 'mcp': {
-      if (rest[0] !== 'import') {
-        output.err('用法：jarvis mcp import [--all | <名称...>]');
-        return 2;
-      }
-      const args = rest.slice(1);
-      const config = loadConfig(paths);
-      const configuredIds = new Set(config.mcpServers.map((s) => s.id));
-      const scanned = scanLocalAgentMcps();
-      const pub = scanned.map((item) => toPublicScannedMcp(item, configuredIds));
-      if (pub.length === 0) {
-        output.out('未在本地 Claude / Claude 插件 / Codex / Cursor / Antigravity 配置中发现任何 MCP 服务器。');
-        return 0;
-      }
-      if (args.length === 0) {
-        output.out(`在本地发现 ${pub.length} 个 MCP 服务器（只读扫描，未改动任何文件）：`);
-        for (const item of pub) {
-          const target = item.transport === 'http' ? item.url ?? '' : [item.command ?? '', ...(item.args ?? [])].join(' ');
-          const tags: string[] = [item.sourceLabel, item.transport];
-          if (item.alreadyConfigured) tags.push('已接入');
-          if (item.disabled) tags.push('原配置已禁用');
-          if (item.unsupportedReason !== undefined) tags.push(`不支持：${item.unsupportedReason}`);
-          else if (item.authNote === 'keychain-migrate') {
-            const envCount = item.secretEnvKeys.length;
-            const hdrCount = item.secretHeaderNames.length;
-            const label = envCount === 0 ? `${hdrCount} 项认证头` : `${envCount + hdrCount} 项环境变量`;
-            tags.push(`含 ${label}→导入时自动存钥匙串`);
-          }
-          else if (item.authNote === 'possible-oauth') tags.push('可能需要 OAuth');
-          output.out(`  - ${item.suggestedId}（${tags.join(' · ')}）${target === '' ? '' : ` — ${target}`}`);
-        }
-        output.out('');
-        output.out('执行导入：');
-        output.out('  pnpm jarvis mcp import <名称...>   导入指定 MCP（自动探测只读工具、迁移密钥到钥匙串并热生效）');
-        output.out('  pnpm jarvis mcp import --all       导入以上全部未接入且启用的 MCP');
-        return 0;
-      }
-      const importAll = args.includes('--all');
-      const wantedNames = new Set(args.filter((a) => !a.startsWith('--')).map((a) => a.toLowerCase()));
-      const selectedKeys = pub
-        .filter((item) => {
-          if (importAll) return !item.alreadyConfigured && !item.disabled && item.unsupportedReason === undefined;
-          return wantedNames.has(item.suggestedId.toLowerCase()) || wantedNames.has(item.rawName.toLowerCase()) || wantedNames.has(item.sourceKey.toLowerCase());
-        })
-        .map((item) => item.sourceKey);
-      if (selectedKeys.length === 0) {
-        output.err(importAll ? '没有需要新导入的 MCP（均已接入、禁用或暂不支持）。' : `未匹配到指定的 MCP：${[...wantedNames].join('、')}`);
-        return 1;
-      }
-      const result = await importLocalMcps({
-        configFile: paths.configFile,
-        items: scanned,
-        sourceKeys: selectedKeys,
-      });
-      for (const item of result.imported) {
-        const migrated = item.migratedKeys.length > 0 ? `；已将 ${item.migratedKeys.join(', ')} 存入钥匙串` : '';
-        output.out(`✓ 已导入 ${item.id}（自动启用 ${item.tools.length}/${item.totalDiscovered} 个只读工具${migrated}）`);
-        for (const warn of item.warnings) output.out(`  ! ${warn}`);
-      }
-      for (const item of result.manualPick) {
-        const names = item.discoveredTools.map((t) => t.name).slice(0, 6).join('、');
-        output.out(`! 需手动勾选工具：${item.id}（发现 ${item.discoveredTools.length} 个非只读工具：${names}${item.discoveredTools.length > 6 ? ' 等' : ''}）— 请运行 pnpm jarvis ui 在面板点「载入下方手动勾选」`);
-      }
-      for (const item of result.needsOAuth) {
-        output.out(`! 需要 OAuth 授权：${item.id}（${item.url}）— ${item.reason}`);
-      }
-      for (const item of result.failed) {
-        output.err(`✗ 导入失败 ${item.id}：${item.reason}`);
-      }
-      if (result.imported.length > 0) {
-        output.out('运行中的 Jarvis 会在几秒内热加载上述 MCP（无需重启）。');
-      }
-      return result.imported.length > 0 || result.manualPick.length > 0 || result.needsOAuth.length > 0 ? 0 : 1;
     }
     case 'selftest': {
       const config = loadConfig(paths);

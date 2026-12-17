@@ -1,14 +1,27 @@
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { accessSync, constants, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { resolveModel, PiBrain } from '@im-jarvis/brain';
-import { LarkChannel, LarkCli } from '@im-jarvis/channel-lark';
+import { LarkChannel, LarkCli, larkWorkspaceCapabilities, larkWorkspaceCapabilityNames } from '@im-jarvis/channel-lark';
 import type { LarkChannelSettings } from '@im-jarvis/channel-lark';
 import { SlackApi, SlackChannel, SocketMode } from '@im-jarvis/channel-slack';
-import { createMcpTransport, externalMcpCapabilities, Hub } from '@im-jarvis/hub';
-import type { McpToolTransport } from '@im-jarvis/hub';
+import {
+  buildAuthorizationUrl,
+  createMcpTransport,
+  discoverOAuthMetadata,
+  exchangeOAuthCode,
+  externalMcpCapabilities,
+  generatePkce,
+  Hub,
+  oauthKeychainVar,
+  registerOAuthClient,
+  resolveMcpPreset,
+  serializeOAuthTokenBundle,
+  startLoopbackOAuthCallback,
+} from '@im-jarvis/hub';
+import type { McpOAuthTokenBundle, McpToolTransport } from '@im-jarvis/hub';
 import {
   AttachmentArchive,
   eraseCapability,
@@ -51,7 +64,7 @@ import { cachedWorkerCapabilities } from './capabilitiesCatalog.ts';
 import { localGitSnapshot } from './git.ts';
 import { learnedPlaybookFile, playbookReader } from './playbook.ts';
 import { ConfigReloader } from './reload.ts';
-import { fillFromKeychain } from './service.ts';
+import { fillFromKeychain, writeKeychain } from './service.ts';
 import { loadWorkflowsFromDir } from './workflows.ts';
 
 /** Platform-neutral forge capabilities; granted only when at least one forge repo is configured. */
@@ -153,6 +166,7 @@ const ownerReadCapabilities = ['im.conversations.list', 'im.conversation.read', 
 export function ownerGrant(config: JarvisConfig, extraMcpOwnerGrants: readonly string[] = []): string[] {
   return [
     ...ownerReadCapabilities,
+    ...larkWorkspaceCapabilityNames,
     ...(hasForgeRepos(config) ? [...forgeReadCapabilities, 'forge.change.ready', ...(hasMergeRepos(config) ? ['forge.change.merge'] : [])] : []),
     ...workGrant(config),
     ...extraMcpOwnerGrants,
@@ -244,6 +258,21 @@ export interface Components {
   onHub?: (hub: Hub) => void;
 }
 
+function defaultMcpTransportFactory(log: Logger): (serverCfg: JarvisConfig['mcpServers'][number]) => McpToolTransport {
+  return (serverCfg) => createMcpTransport(serverCfg, process.env, {
+    onOAuthTokenRefreshed: async (envKey: string, bundle: McpOAuthTokenBundle) => {
+      const serialized = serializeOAuthTokenBundle(bundle);
+      process.env[envKey] = serialized;
+      try {
+        await writeKeychain(envKey, serialized);
+        log.info('mcp.oauth_refreshed', { server: serverCfg.id, envKey });
+      } catch (error) {
+        log.warn('mcp.oauth_refresh_save_failed', { server: serverCfg.id, envKey, error: String(error) });
+      }
+    },
+  });
+}
+
 /**
  * Connects to all configured `mcp_servers` (fault-isolated per server) and
  * collects ONLY explicitly allowlisted tools for Hub registration.
@@ -252,19 +281,20 @@ export async function connectExternalMcpServers(
   config: JarvisConfig,
   log: Logger,
   signal: AbortSignal,
-  transportFactory: (serverCfg: JarvisConfig['mcpServers'][number]) => McpToolTransport = createMcpTransport,
+  transportFactory?: (serverCfg: JarvisConfig['mcpServers'][number]) => McpToolTransport,
 ): Promise<{
   capabilities: Capability[];
   ownerGrants: string[];
   brainGrants: string[];
   close: () => Promise<void>;
 }> {
+  const makeTransport = transportFactory ?? defaultMcpTransportFactory(log);
   const transports: McpToolTransport[] = [];
   const capabilities: Capability[] = [];
   const ownerGrants: string[] = [];
   const brainGrants: string[] = [];
   await Promise.allSettled(config.mcpServers.map(async (serverCfg) => {
-    const transport = transportFactory(serverCfg);
+    const transport = makeTransport(serverCfg);
     try {
       const loaded = await externalMcpCapabilities(serverCfg, transport, signal);
       transports.push(transport);
@@ -367,6 +397,10 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
       },
       now,
     })),
+    ...larkWorkspaceCapabilities(new LarkCli({
+      path: config.lark.cliPath,
+      ...(config.lark.profile === null ? {} : { profile: config.lark.profile }),
+    })),
   );
   const forge = createForgeRegistry(config, { ...(components.gh === undefined ? {} : { gh: components.gh }), log });
   if (forge !== undefined) {
@@ -418,6 +452,78 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
       } finally {
         await transport.close().catch(() => undefined);
       }
+    },
+    mcpOnboarding: {
+      resolvePreset: (nameOrId) => {
+        const preset = resolveMcpPreset(nameOrId);
+        return preset === null ? null : { id: preset.id, label: preset.label, url: preset.url };
+      },
+      startOAuth: async ({ id, url, wwwAuthenticate, signal }) => {
+        const meta = await discoverOAuthMetadata(url, wwwAuthenticate, signal);
+        if (meta.registrationEndpoint === undefined) {
+          throw new Error('该 MCP 授权服务器未提供动态客户端注册（registration_endpoint），暂不支持零配置 OAuth');
+        }
+        const state = randomBytes(24).toString('base64url');
+        const pkce = generatePkce();
+        const callback = await startLoopbackOAuthCallback({ expectedState: state, ttlMs: 5 * 60_000, signal });
+        let reg: { clientId: string; clientSecret?: string };
+        try {
+          reg = await registerOAuthClient(meta.registrationEndpoint, callback.redirectUri, signal);
+        } catch (error) {
+          callback.close();
+          throw error;
+        }
+        const scope = meta.scopesSupported !== undefined && meta.scopesSupported.length > 0
+          ? meta.scopesSupported.join(' ')
+          : undefined;
+        const authorizationUrl = buildAuthorizationUrl({
+          authorizationEndpoint: meta.authorizationEndpoint,
+          clientId: reg.clientId,
+          redirectUri: callback.redirectUri,
+          state,
+          codeChallenge: pkce.codeChallenge,
+          resource: meta.resource,
+          ...(scope === undefined ? {} : { scope }),
+        });
+        return {
+          authorizationUrl,
+          cancel: () => callback.close(),
+          waitForCompletion: async () => {
+            const code = await callback.waitForCode;
+            const bundle = await exchangeOAuthCode({
+              tokenEndpoint: meta.tokenEndpoint,
+              clientId: reg.clientId,
+              ...(reg.clientSecret === undefined ? {} : { clientSecret: reg.clientSecret }),
+              code,
+              redirectUri: callback.redirectUri,
+              codeVerifier: pkce.codeVerifier,
+              resource: meta.resource,
+              signal,
+            });
+            const probeTransport = createMcpTransport({
+              id,
+              transport: { transport: 'http', url, headersEnv: {} },
+              tools: {},
+              timeoutMs: 20_000,
+            }, process.env, { oauthToken: bundle });
+            let tools: { name: string; description?: string }[];
+            try {
+              tools = await probeTransport.listTools(AbortSignal.any([signal, AbortSignal.timeout(20_000)]));
+            } finally {
+              await probeTransport.close().catch(() => undefined);
+            }
+            const envKey = oauthKeychainVar(id);
+            return {
+              tools,
+              saveToken: async () => {
+                const serialized = serializeOAuthTokenBundle(bundle);
+                await writeKeychain(envKey, serialized);
+                process.env[envKey] = serialized;
+              },
+            };
+          },
+        };
+      },
     },
     ...(components.playbook === undefined ? {} : { playbook: components.playbook }),
     ...(components.learnedPlaybook === undefined ? {} : { learnedPlaybook: components.learnedPlaybook }),

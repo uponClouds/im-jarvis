@@ -610,11 +610,13 @@ export type OwnerDecision =
   | { kind: 'watch_group'; query: string; platform?: 'lark' | 'slack'; summary: string }
   /** Stop watching a listed conversation, after the owner confirms on a card. */
   | { kind: 'unwatch_conversation'; conversation: string; platform?: 'lark' | 'slack'; summary: string }
-  /** Add an external allowlisted MCP server to config.yaml after probing & owner card confirmation (R1/R3/R4). */
+  /** Add an external allowlisted MCP server to config.yaml after probing / OAuth & owner confirmation (R1/R3/R4). */
   | {
     kind: 'add_mcp_server';
-    id: string;
-    transport: 'stdio' | 'http';
+    /** Official preset name from the curated catalog (e.g. `linear`, `notion`, `sentry`, `figma`, `vercel`, `atlassian`). */
+    preset?: string;
+    id?: string;
+    transport?: 'stdio' | 'http';
     command?: string;
     args?: string[];
     envKeys?: string[];

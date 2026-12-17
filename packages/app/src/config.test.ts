@@ -474,5 +474,22 @@ mcp_servers:
 mcp_servers:
   - { id: s1, command: /bin/true, tools: { a: { risk: 0, taints: 'false' } } }
 `)).toThrow(/布尔值/u);
+
+    // OAuth HTTP MCP derives MCP_OAUTH_<ID> automatically and registers it in service.keychain_env.
+    const oauthParsed = parseConfig(`${minimal}
+mcp_servers:
+  - id: linear
+    url: https://mcp.linear.app/mcp
+    auth: oauth
+    tools:
+      list_issues: { risk: 0 }
+`);
+    expect(oauthParsed.mcpServers[0]?.transport).toMatchObject({
+      transport: 'http',
+      url: 'https://mcp.linear.app/mcp',
+      oauthEnvKey: 'MCP_OAUTH_LINEAR',
+    });
+    expect(oauthParsed.service.keychainEnv).toContain('MCP_OAUTH_LINEAR');
+    expect(() => parseConfig(`${minimal}\nmcp_servers:\n  - { id: s1, command: /bin/true, auth: oauth, tools: { a: { risk: 0 } } }\n`)).toThrow(/http/u);
   });
 });

@@ -271,8 +271,9 @@ const ownerDecisionTools = {
     summary,
   }, { additionalProperties: false }),
   add_mcp_server: Type.Object({
-    id: Type.String({ minLength: 1, maxLength: 32, description: '服务器标识（小写字母/数字/-/_，例如 lark-office、docs）' }),
-    transport: Type.Union([Type.Literal('stdio'), Type.Literal('http')], { description: '连接方式：stdio（本地命令）或 http（远端地址）' }),
+    preset: Type.Optional(Type.String({ minLength: 1, maxLength: 32, description: '内置官方远程 MCP 名称（linear / notion / vercel / sentry / figma / atlassian / jira / confluence / posthog / supabase / slack / context7）；填它时无需再填 url/transport/id' })),
+    id: Type.Optional(Type.String({ minLength: 1, maxLength: 32, description: '自定义服务器标识（小写字母/数字/-/_，例如 docs）；填 preset 时可省略' })),
+    transport: Type.Optional(Type.Union([Type.Literal('stdio'), Type.Literal('http')], { description: '连接方式：stdio（本地命令）或 http（远端地址）；填 preset 时可省略' })),
     command: Type.Optional(Type.String({ minLength: 1, maxLength: 200, description: 'stdio 启动命令（如 npx 或绝对路径）' })),
     args: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 200 }), { maxItems: 30, description: 'stdio 参数数组（勿放明文密钥）' })),
     env_keys: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { maxItems: 20, description: '要透传的环境变量名（只写变量名，如 LARK_APP_TOKEN，绝不写密钥值）' })),
@@ -323,7 +324,7 @@ const ownerDecisionDescriptions: Record<keyof typeof ownerDecisionTools, string>
   handoff_conversation: '主人让别的 Agent 盯某个会话、要 Jarvis 先别管时用（托管）：期间只存消息不处理，有人 @ 主人时提醒，到时自动接回。',
   resume_conversation: '主人要 Jarvis 提前接回一个托管中的会话时用。',
   edit_playbook: '新增、修改或删除学习手册（<learned_playbook>）里的条目：「去哪查什么」。',
-  add_mcp_server: '主人要在私聊里接入新的外部 MCP 服务器时用；内核会自动探测只读工具并发确认卡片，主人点确认后才写入配置（绝不把明文密钥写进参数）。',
+  add_mcp_server: '主人要接入外部 MCP 服务器时用（支持内置官方预设 linear/notion/vercel/sentry/figma/atlassian/posthog/supabase/slack/context7 或自定义 URL/stdio 命令）；需要 OAuth 时内核会自动弹授权链接卡片，授权后自动开启只读工具并热加载生效。',
   ignore: '主人的消息不需要答复（例如只是道谢）。',
 };
 
@@ -852,8 +853,9 @@ export class PiBrain implements Brain {
       tool('edit_playbook', (args) => composable({ kind: 'edit_playbook', edits: playbookEdits(args.edits), summary: args.summary })),
       tool('add_mcp_server', (args) => decide({
         kind: 'add_mcp_server',
-        id: args.id.trim().toLowerCase(),
-        transport: args.transport,
+        ...(args.preset === undefined ? {} : { preset: args.preset.trim().toLowerCase() }),
+        ...(args.id === undefined ? {} : { id: args.id.trim().toLowerCase() }),
+        ...(args.transport === undefined ? {} : { transport: args.transport }),
         ...(args.command === undefined ? {} : { command: args.command.trim() }),
         ...(args.args === undefined ? {} : { args: [...args.args] }),
         ...(args.env_keys === undefined ? {} : { envKeys: [...args.env_keys] }),

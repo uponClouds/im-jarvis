@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { parse } from 'yaml';
 import { capabilityToolName, isValidForgeId, isValidRepoName, isValidRepoPattern, matchRepo, WatchedConversations } from '@im-jarvis/kernel';
 import type { AllP2pRule, ForgeKind, Mode, WatchedConversation } from '@im-jarvis/kernel';
+import { oauthKeychainVar } from '@im-jarvis/hub';
 import type { ExternalMcpServerConfig, ExternalMcpToolPolicy } from '@im-jarvis/hub';
 
 /** One configured code hosting instance (`forges:` or migrated from legacy `github:`). */
@@ -645,6 +646,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
         const transportType = item.transport ?? (item.url !== undefined ? 'http' : 'stdio');
         let transport: ExternalMcpServerConfig['transport'] | null = null;
         if (transportType === 'stdio') {
+          if (item.auth !== undefined) r.errors.push(`${path}.auth 仅适用于 http 传输`);
           const command = r.string(item, 'command', `${path}.command`);
           const argsRaw = item.args ?? [];
           if (!Array.isArray(argsRaw) || !argsRaw.every((a) => typeof a === 'string')) {
@@ -681,7 +683,23 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
               }
             }
           }
-          transport = { transport: 'http', url, headersEnv };
+          let oauthEnvKey: string | undefined;
+          if (item.auth !== undefined) {
+            if (item.auth !== 'oauth') {
+              r.errors.push(`${path}.auth 目前只支持 oauth`);
+            } else if (id !== '') {
+              oauthEnvKey = oauthKeychainVar(id);
+              if (!config.service.keychainEnv.includes(oauthEnvKey)) {
+                config.service.keychainEnv.push(oauthEnvKey);
+              }
+            }
+          }
+          transport = {
+            transport: 'http',
+            url,
+            headersEnv,
+            ...(oauthEnvKey === undefined ? {} : { oauthEnvKey }),
+          };
         } else {
           r.errors.push(`${path}.transport 只能是 stdio 或 http`);
         }

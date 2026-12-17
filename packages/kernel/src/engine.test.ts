@@ -4709,4 +4709,134 @@ describe('Engine Batch 2 smoothness & intelligence', () => {
     expect(channel.cards.length).toBe(cardsBefore);
     expect(channel.ownerReplies.at(-1)?.text).toContain('明文密钥');
   });
+
+  it('onboards an official preset MCP via OAuth 2.1 link card, saves token, writes read-only tools, and supports cancel', async () => {
+    const store = Store.open(':memory:');
+    const channel = new FakeChannel();
+    const added: Record<string, unknown>[] = [];
+    let savedTokens = 0;
+    let cancelledCount = 0;
+    let resolveOAuth!: (val: { tools: { name: string; description?: string }[]; saveToken(): Promise<void> }) => void;
+    let step = 0;
+
+    const brain: Brain = {
+      async run() { return { kind: 'ignore', summary: 'none' }; },
+      async runOwnerTask() {
+        step += 1;
+        return { kind: 'add_mcp_server', preset: step === 1 ? 'linear' : 'notion', summary: '接入云端 MCP' };
+      },
+    };
+
+    const engine = new Engine({
+      store,
+      channel,
+      brain,
+      hub: emptyHub,
+      now: () => 1_000_000,
+      newId: (() => { let n = 0; return () => `id-oauth-${++n}`; })(),
+      log: { info() {}, warn() {}, error() {} },
+      configEditor: {
+        async addConversation() {},
+        async removeConversation() {},
+        async addMcpServer(entry) { added.push(entry); },
+      },
+      probeMcp: async () => {
+        const err = Object.assign(new Error('MCP HTTP 401'), {
+          name: 'McpAuthRequiredError',
+          status: 401,
+          wwwAuthenticate: 'Bearer resource_metadata="https://mcp.linear.app/.well-known/oauth-protected-resource"',
+        });
+        throw err;
+      },
+      mcpOnboarding: {
+        resolvePreset(name) {
+          if (name === 'linear') return { id: 'linear', label: 'Linear', url: 'https://mcp.linear.app/mcp' };
+          if (name === 'notion') return { id: 'notion', label: 'Notion', url: 'https://mcp.notion.com/mcp' };
+          return null;
+        },
+        async startOAuth({ id }) {
+          return {
+            authorizationUrl: `https://auth.example.com/authorize?client_id=${id}`,
+            cancel() { cancelledCount += 1; },
+            waitForCompletion() {
+              return new Promise((resolve) => { resolveOAuth = resolve; });
+            },
+          };
+        },
+      },
+      config: {
+        owner: { id: owner, name: '主人', aliases: [] },
+        mode: 'ask',
+        conversations: new WatchedConversations(new Map()),
+        reportAllDecisions: false,
+        approvalTtlMs: 60_000,
+        autoConfidenceThreshold: 0.8,
+        ownerActiveWindowMs: 5_000,
+        historyWindowMs: 86_400_000,
+        retentionMs: 7 * 86_400_000,
+        maxClarifyRounds: 3,
+        replyMark: 'Agent Reply',
+        brainGrant: [],
+        ownerGrant: [],
+        concurrency: 2,
+        loopBreaker: { maxReplies: 4, windowMs: 600_000, pauseMs: 1_800_000 },
+        repos: [],
+        maxDelegations: 2,
+        workerTimeoutMs: 60_000,
+      },
+    });
+
+    // 1) Linear preset -> 401 -> sends OAuth card with clickable link -> callback completes -> writes auth: oauth + read-only tools.
+    await engine.handle({
+      type: 'owner_message',
+      message: makeMessage({ id: 'om_oauth_1', conversationId: ownerChat, senderId: owner, text: '帮我接入 Linear MCP' }),
+    });
+    await engine.idle();
+
+    const linearCard = channel.cards.find((c) => c.card.title.includes('Linear'));
+    expect(linearCard).toBeDefined();
+    expect(linearCard?.card.links).toEqual([{ label: '前往 Linear 授权', url: 'https://auth.example.com/authorize?client_id=linear' }]);
+
+    resolveOAuth({
+      tools: [
+        { name: 'list_issues', description: 'List issues' },
+        { name: 'get_issue', description: 'Get issue' },
+        { name: 'create_issue', description: 'Create issue' },
+      ],
+      async saveToken() { savedTokens += 1; },
+    });
+    for (let i = 0; i < 30 && added.length === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(savedTokens).toBe(1);
+    expect(added).toHaveLength(1);
+    expect(added[0]).toMatchObject({
+      id: 'linear',
+      transport: 'http',
+      url: 'https://mcp.linear.app/mcp',
+      auth: 'oauth',
+      tools: {
+        list_issues: { risk: 0, taints: true },
+        get_issue: { risk: 0, taints: true },
+      },
+    });
+
+    // 2) Notion preset -> owner clicks cancel -> cancels callback cleanly and updates card.
+    await engine.handle({
+      type: 'owner_message',
+      message: makeMessage({ id: 'om_oauth_2', conversationId: ownerChat, senderId: owner, text: '帮我接入 Notion MCP' }),
+    });
+    await engine.idle();
+
+    const notionCard = channel.cards.find((c) => c.card.title.includes('Notion'));
+    expect(notionCard).toBeDefined();
+    const cancelBtn = notionCard!.card.buttons.find((b) => b.value.verb === 'cancel_oauth')!;
+    await engine.handle({
+      type: 'card_action',
+      action: { eventId: 'ev-oauth-cancel', cardMessageId: notionCard!.messageId, operatorId: owner, value: cancelBtn.value, formValue: {} },
+    });
+    await engine.idle();
+    expect(cancelledCount).toBe(1);
+    expect(channel.updates.at(-1)?.card.footnote).toBe('已取消');
+  });
 });

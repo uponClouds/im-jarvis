@@ -8,10 +8,8 @@ import type { ExternalMcpServerConfig, McpToolTransport } from '@im-jarvis/hub';
 import { checkPlaybookEdits, looksLikeCredential, redact } from '@im-jarvis/kernel';
 import type { PlaybookEdit } from '@im-jarvis/kernel';
 import { parseConfig } from './config.ts';
-import { importLocalMcps, migrateLocalMcpEnv, scanLocalAgentMcps, toPublicScannedMcp } from './mcpImport.ts';
-import type { ImportLocalMcpsResult, PublicScannedMcp } from './mcpImport.ts';
 import { learnedPlaybookFile } from './playbook.ts';
-import { readKeychain, writeKeychain } from './service.ts';
+import { readKeychain } from './service.ts';
 
 /**
  * Edits the owner makes on the local panel (R2, fourth source): the owner's
@@ -220,6 +218,7 @@ function normalizeMcpServerEntry(raw: unknown, index: number): Record<string, un
     if (envKeys.length > 0) out.env_keys = envKeys;
   } else {
     out.url = typeof item.url === 'string' ? item.url.trim() : '';
+    if (item.auth === 'oauth') out.auth = 'oauth';
     if (typeof item.headers_env === 'object' && item.headers_env !== null && !Array.isArray(item.headers_env)) {
       const headersEnv = Object.fromEntries(
         Object.entries(item.headers_env as Record<string, unknown>)
@@ -375,9 +374,6 @@ export interface PanelEditor {
   playbook(body: unknown): Promise<void>;
   learned(body: unknown): Promise<void>;
   probeMcp(body: unknown): Promise<{ tools: { name: string; description: string }[] }>;
-  scanLocalMcps(body: unknown): Promise<{ items: PublicScannedMcp[] }>;
-  importLocalMcps(body: unknown): Promise<ImportLocalMcpsResult>;
-  migrateLocalMcpEnv(body: unknown): Promise<{ migratedKeys: string[]; warnings: string[] }>;
 }
 
 /** Where the owner's playbook lives: as the config says, else next to the config file. */
@@ -398,13 +394,10 @@ export function createPanelEditor(options: {
   audit: (type: string, data: Record<string, unknown>) => void;
   /** Restarts the running Jarvis; throws with a message for the owner when it cannot. */
   restart: () => Promise<void>;
-  /** Injectable MCP transport factory for testing `/api/mcp-probe` and local import without spawning processes. */
+  /** Injectable MCP transport factory for testing `/api/mcp-probe` without spawning processes. */
   probeTransport?: (cfg: ExternalMcpServerConfig, sourceEnv?: NodeJS.ProcessEnv) => McpToolTransport;
-  /** Injectable home directory for scanning local Claude/Codex configs in tests. */
-  localMcpHome?: string;
-  /** Injectable Keychain reader/writer for tests. */
+  /** Injectable Keychain reader for tests. */
   readKeychain?: (name: string) => Promise<string | null>;
-  writeKeychain?: (name: string, value: string) => Promise<void>;
 }): PanelEditor {
   return {
     restart: async () => {
@@ -539,66 +532,6 @@ export function createPanelEditor(options: {
       } finally {
         await transport.close().catch(() => undefined);
       }
-    },
-    scanLocalMcps: async () => {
-      const current = await readOrNull(options.configFile);
-      let configuredIds = new Set<string>();
-      if (current !== null) {
-        try {
-          configuredIds = new Set(parseConfig(current).mcpServers.map((s) => s.id));
-        } catch { /* ignore invalid config when only scanning */ }
-      }
-      const scanned = scanLocalAgentMcps(options.localMcpHome === undefined ? {} : { home: options.localMcpHome });
-      const items = scanned.map((item) => toPublicScannedMcp(item, configuredIds));
-      options.audit('panel.mcp_import_scanned', { count: items.length });
-      return { items };
-    },
-    importLocalMcps: async (body) => {
-      const request = record(body);
-      const rawKeys = request.sourceKeys;
-      if (!Array.isArray(rawKeys) || rawKeys.length === 0 || rawKeys.length > 50 || rawKeys.some((k) => typeof k !== 'string' || k.trim() === '')) {
-        throw bad('请至少勾选 1 个要导入的本地 MCP');
-      }
-      const current = await readOrNull(options.configFile);
-      checkVersion(current, request.version);
-      if (current === null) throw bad('找不到配置文件');
-      const scanned = scanLocalAgentMcps(options.localMcpHome === undefined ? {} : { home: options.localMcpHome });
-      const result = await importLocalMcps({
-        configFile: options.configFile,
-        items: scanned,
-        sourceKeys: rawKeys as string[],
-        readKeychain: options.readKeychain ?? readKeychain,
-        writeKeychain: options.writeKeychain ?? writeKeychain,
-        ...(options.probeTransport === undefined ? {} : { probeTransport: options.probeTransport }),
-      });
-      options.audit('panel.mcp_imported', {
-        imported: result.imported.map((i) => i.id),
-        manualPick: result.manualPick.map((m) => m.id),
-        needsOAuth: result.needsOAuth.map((o) => o.id),
-        failed: result.failed.length,
-      });
-      return result;
-    },
-    migrateLocalMcpEnv: async (body) => {
-      const request = record(body);
-      const sourceKey = typeof request.sourceKey === 'string' ? request.sourceKey.trim() : '';
-      const id = typeof request.id === 'string' ? request.id.trim() : '';
-      if (sourceKey === '' || id === '') throw bad('缺少 sourceKey 或 id');
-      const current = await readOrNull(options.configFile);
-      checkVersion(current, request.version);
-      if (current === null) throw bad('找不到配置文件');
-      const scanned = scanLocalAgentMcps(options.localMcpHome === undefined ? {} : { home: options.localMcpHome });
-      const item = scanned.find((candidate) => candidate.sourceKey === sourceKey);
-      if (item === undefined) throw bad('未在本地配置中找到该 MCP');
-      const result = await migrateLocalMcpEnv({
-        configFile: options.configFile,
-        item,
-        id,
-        readKeychain: options.readKeychain ?? readKeychain,
-        writeKeychain: options.writeKeychain ?? writeKeychain,
-      });
-      options.audit('panel.mcp_env_migrated', { id, keys: result.migratedKeys });
-      return result;
     },
   };
 }

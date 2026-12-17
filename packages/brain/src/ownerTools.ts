@@ -60,8 +60,8 @@ const adminIntentPattern = new RegExp([
   '手册|记住|熟悉环境|\\bplaybook\\b',
   // Lark auth renewal
   '重新登录|重新授权|登录过期|授权过期|飞书登录|飞书授权|\\breauth\\b|\\brelogin\\b',
-  // External MCP server management
-  '\\bmcp\\b',
+  // External MCP server management (including official preset onboarding)
+  '\\bmcp\\b|(?:接入|添加|安装|连接|绑定).{0,12}(?:linear|notion|vercel|sentry|figma|atlassian|jira|confluence|posthog|supabase|context7)',
   // Jarvis self-status
   '(?:jarvis|助手).{0,12}(?:状态|健康|情况)|运行状态|暂停|待审批|\\bjarvis\\s+status\\b',
 ].join('|'), 'iu');

@@ -246,6 +246,26 @@ export interface McpProbeTarget {
   timeoutMs: number;
 }
 
+export interface McpOAuthSession {
+  authorizationUrl: string;
+  cancel(): void;
+  waitForCompletion(): Promise<{
+    tools: { name: string; description?: string }[];
+    saveToken(): Promise<void>;
+  }>;
+}
+
+export interface McpOnboarding {
+  resolvePreset(nameOrId: string): { id: string; label: string; url: string } | null;
+  startOAuth(input: {
+    id: string;
+    label: string;
+    url: string;
+    wwwAuthenticate: string | null;
+    signal: AbortSignal;
+  }): Promise<McpOAuthSession>;
+}
+
 export interface EngineDeps {
   store: Store;
   channel: Channel;
@@ -265,6 +285,8 @@ export interface EngineDeps {
   configEditor?: ConfigEditor;
   /** Probes a proposed external MCP server to discover its tools before sending an owner confirmation card. */
   probeMcp?: (target: McpProbeTarget, signal: AbortSignal) => Promise<{ name: string; description?: string }[]>;
+  /** Preset catalog & OAuth 2.1 onboarding for remote MCP servers requested in owner DM. */
+  mcpOnboarding?: McpOnboarding;
   /** The owner's playbook (where to find what), read each round so edits apply at once; null when there is none. */
   playbook?: () => string | null;
   /** Notes Jarvis learned (a file next to the playbook); absent: no learning. */
@@ -548,6 +570,8 @@ export class Engine {
   }>();
   /** Worker approval cards waiting for the owner, by card message ID. */
   readonly #workerApprovals = new Map<string, { nonce: string; deadline: number; settle: (approved: boolean, via: 'owner' | 'timeout' | 'stopped') => void }>();
+  /** Active MCP OAuth onboarding sessions keyed by their Lark card message ID. */
+  readonly #activeOAuthFlows = new Map<string, { nonce: string; id: string; label: string; card: OwnerCard; cancel(): void; cancelled: boolean }>();
   /** Exact wakeup timers for debounced group conversations. */
   readonly #debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Serialized async card-action pipelines per card message ID so slow deliveries never block the event loop. */
@@ -589,6 +613,11 @@ export class Engine {
     this.#abort.abort();
     for (const timer of this.#debounceTimers.values()) clearTimeout(timer);
     this.#debounceTimers.clear();
+    for (const flow of this.#activeOAuthFlows.values()) {
+      flow.cancelled = true;
+      flow.cancel();
+    }
+    this.#activeOAuthFlows.clear();
   }
 
   /** Waits until no conversation, card action (and, unless told otherwise, no worker run) is in progress. */
@@ -2010,7 +2039,8 @@ export class Engine {
       return;
     }
     const allStrings: string[] = [
-      decision.id,
+      ...(decision.preset === undefined ? [] : [decision.preset]),
+      ...(decision.id === undefined ? [] : [decision.id]),
       ...(decision.command === undefined ? [] : [decision.command]),
       ...(decision.args ?? []),
       ...(decision.envKeys ?? []),
@@ -2022,24 +2052,46 @@ export class Engine {
       await this.#answerOwner(task, requests, '检测到疑似明文密钥，未继续处理：请勿在聊天里发送密钥本身，只提供环境变量名（并将密钥存入钥匙串）。', 'mcp_secret_refused');
       return;
     }
-    const id = decision.id.trim().toLowerCase();
-    if (!isValidForgeId(id)) {
-      await this.#answerOwner(task, requests, `MCP 服务器 ID「${decision.id}」格式不对：只能用小写字母、数字、-、_（1–32 字）。`, 'mcp_invalid');
+
+    // Resolve curated official preset if specified (or if `id` names a preset without custom command/url).
+    const presetQuery = decision.preset?.trim()
+      ?? (decision.command === undefined && decision.url === undefined && decision.id !== undefined ? decision.id.trim() : '');
+    const preset = presetQuery !== '' ? (this.#d.mcpOnboarding?.resolvePreset(presetQuery) ?? null) : null;
+    if (decision.preset !== undefined && preset === null) {
+      await this.#answerOwner(
+        task,
+        requests,
+        `内置目录里还没有「${decision.preset}」。目前内置支持：linear、notion、vercel、sentry、figma、atlassian（jira/confluence）、posthog、supabase、slack、context7；如果是自定义 MCP，把它的 HTTP 地址或 stdio 命令发给我就行。`,
+        'mcp_unknown_preset',
+      );
       return;
     }
+
+    const rawId = preset?.id ?? decision.id?.trim().toLowerCase() ?? '';
+    const label = preset?.label ?? rawId;
+    if (!isValidForgeId(rawId)) {
+      await this.#answerOwner(task, requests, `MCP 服务器 ID「${decision.id ?? ''}」格式不对：只能用小写字母、数字、-、_（1–32 字）。`, 'mcp_invalid');
+      return;
+    }
+    const id = rawId;
+    const transport: 'stdio' | 'http' = preset !== null
+      ? 'http'
+      : decision.transport ?? (decision.url !== undefined ? 'http' : 'stdio');
+    const resolvedUrl = preset?.url ?? decision.url?.trim() ?? '';
+
     const envNameRule = /^[A-Z_][A-Z0-9_]{0,63}$/u;
     const headerNameRule = /^[A-Za-z0-9-]{1,64}$/u;
     const toolNameRule = /^[A-Za-z0-9_.-]{1,64}$/u;
     const timeoutSeconds = decision.timeoutSeconds !== undefined && Number.isFinite(decision.timeoutSeconds)
       ? Math.min(120, Math.max(1, Math.round(decision.timeoutSeconds)))
       : 30;
-    const entry: Record<string, unknown> = { id, transport: decision.transport };
+    const entry: Record<string, unknown> = { id, transport };
     let probeTarget: McpProbeTarget;
     let endpointSummary: string;
-    if (decision.transport === 'stdio') {
+    if (transport === 'stdio') {
       const command = decision.command?.trim() ?? '';
       if (command === '' || /[\r\n]/u.test(command)) {
-        await this.#answerOwner(task, requests, '缺少 stdio 启动命令（command），请说明要运行的命令。', 'mcp_invalid');
+        await this.#answerOwner(task, requests, '缺少 stdio 启动命令（command），请说明要运行的命令，或直接说内置名称（如 Linear / Notion / Sentry）。', 'mcp_invalid');
         return;
       }
       const args = (decision.args ?? []).map((a) => a.trim()).filter(Boolean);
@@ -2054,7 +2106,7 @@ export class Engine {
       probeTarget = { transport: 'stdio', command, args, envKeys, timeoutMs: Math.min(timeoutSeconds, 20) * 1_000 };
       endpointSummary = `stdio：\`${[command, ...args].join(' ')}\`${envKeys.length === 0 ? '' : `（环境变量：${envKeys.join('、')}）`}`;
     } else {
-      const url = decision.url?.trim() ?? '';
+      const url = resolvedUrl;
       try {
         const parsed = new URL(url);
         if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username !== '' || parsed.password !== '') {
@@ -2082,6 +2134,21 @@ export class Engine {
     const toolsMap: Record<string, { risk: 0 | 1 | 2; scope?: 'owner' | 'all'; taints: boolean; description?: string }> = {};
     const readOnlyHint = /(?:^|[_.-])(get|list|search|read|query|fetch|describe|find|check|status|view|show|inspect|lookup|count|stats|detail|details|info|ping)(?:$|[_.-])/iu;
     const writeHint = /(?:^|[_.-])(create|add|new|update|edit|modify|patch|set|put|post|delete|remove|drop|approve|reject|send|reply|merge|close|cancel|submit|write|run|exec|execute|trigger|deploy|publish|grant|revoke)(?:$|[_.-])/iu;
+    const pickReadOnlyTools = (discovered: readonly { name: string }[]) => {
+      const out: Record<string, { risk: 0; taints: true }> = {};
+      const seenMapped = new Set<string>();
+      for (const t of discovered) {
+        if (Object.keys(out).length >= 30) break;
+        if (!toolNameRule.test(t.name)) continue;
+        const mapped = capabilityToolName(`mcp.${id}.${t.name}`);
+        if (mapped.length > 64 || seenMapped.has(mapped)) continue;
+        if (readOnlyHint.test(t.name) && !writeHint.test(t.name)) {
+          seenMapped.add(mapped);
+          out[t.name] = { risk: 0, taints: true };
+        }
+      }
+      return out;
+    };
     const skippedTools: string[] = [];
 
     if (decision.tools !== undefined && decision.tools.length > 0) {
@@ -2102,21 +2169,29 @@ export class Engine {
       try {
         discovered = await this.#d.probeMcp(probeTarget, AbortSignal.any([this.#abort.signal, AbortSignal.timeout(probeTarget.timeoutMs)]));
       } catch (error) {
+        const authErr = error as { status?: unknown; name?: unknown; wwwAuthenticate?: unknown } | null;
+        const isAuthRequired = transport === 'http'
+          && authErr !== null
+          && typeof authErr === 'object'
+          && (authErr.status === 401 || authErr.name === 'McpAuthRequiredError');
+        if (isAuthRequired && this.#d.mcpOnboarding !== undefined) {
+          const wwwAuthenticate = typeof authErr.wwwAuthenticate === 'string' ? authErr.wwwAuthenticate : null;
+          await this.#startMcpOAuthFlow(task, requests, {
+            id,
+            label,
+            url: resolvedUrl,
+            wwwAuthenticate,
+            timeoutSeconds,
+            tainted,
+            pickReadOnlyTools,
+          });
+          return;
+        }
         const reason = [...String(redact(error instanceof Error ? error.message : String(error)))].slice(0, 180).join('');
         await this.#answerOwner(task, requests, `连接 MCP「${id}」探测工具失败：${reason}。你可以检查命令/地址或环境变量后重试，或运行 \`pnpm jarvis ui\` 在面板里导入。`, 'mcp_probe_failed');
         return;
       }
-      const seenMapped = new Set<string>();
-      for (const t of discovered) {
-        if (Object.keys(toolsMap).length >= 30) break;
-        if (!toolNameRule.test(t.name)) continue;
-        const mapped = capabilityToolName(`mcp.${id}.${t.name}`);
-        if (mapped.length > 64 || seenMapped.has(mapped)) continue;
-        if (readOnlyHint.test(t.name) && !writeHint.test(t.name)) {
-          seenMapped.add(mapped);
-          toolsMap[t.name] = { risk: 0, taints: true };
-        }
-      }
+      Object.assign(toolsMap, pickReadOnlyTools(discovered));
       if (Object.keys(toolsMap).length === 0) {
         const sample = discovered.slice(0, 10).map((t) => t.name).join('、');
         await this.#answerOwner(
@@ -2144,14 +2219,14 @@ export class Engine {
     const toolLines = Object.entries(toolsMap).map(([name, policy]) => `- \`${name}\`（${riskLabel(policy.risk)}${policy.scope === 'all' ? '，全部会话' : '，仅主人'}）`);
     const nonce = this.#d.newId();
     const card: OwnerCard = {
-      title: `接入外部 MCP「${id}」？`,
+      title: `接入外部 MCP「${label}」？`,
       tone: 'warning',
       sections: [
         { label: '连接方式', text: endpointSummary },
         { label: `将开放的工具（${toolLines.length} 个）`, text: toolLines.slice(0, 20).join('\n') + (toolLines.length > 20 ? `\n… 另有 ${toolLines.length - 20} 个` : '') },
         ...(skippedTools.length === 0 ? [] : [{ label: '已跳过（超长或非法名）', text: skippedTools.join('、') }]),
         ...(tainted ? [{ text: '⚠ 本轮读取过外部内容，请仔细核对上面的命令/地址与工具清单后再确认。' }] : []),
-        { text: '点「确认接入」会写入 config.yaml 的 mcp_servers（未列出的工具绝不暴露）；写入后重启 Jarvis 即可生效。' },
+        { text: '点「确认接入」会写入 config.yaml 的 mcp_servers（未列出的工具绝不暴露），几秒内热加载生效（无需重启）。' },
       ],
       buttons: [
         { label: '确认接入', style: 'primary', value: { verb: 'approve', nonce } },
@@ -2163,9 +2238,166 @@ export class Engine {
     await this.#answerOwner(
       task,
       requests,
-      sent ? `已发确认卡片：接入外部 MCP「${id}」（共 ${toolLines.length} 个工具），请在卡片上确认。` : '发确认卡片失败，没有修改配置。',
+      sent ? `已发确认卡片：接入外部 MCP「${label}」（共 ${toolLines.length} 个工具），请在卡片上确认。` : '发确认卡片失败，没有修改配置。',
       sent ? 'mcp_proposed' : 'mcp_card_failed',
     );
+  }
+
+  async #startMcpOAuthFlow(
+    task: TaskRecord,
+    requests: readonly Message[],
+    input: {
+      id: string;
+      label: string;
+      url: string;
+      wwwAuthenticate: string | null;
+      timeoutSeconds: number;
+      tainted: boolean;
+      pickReadOnlyTools: (discovered: readonly { name: string }[]) => Record<string, { risk: 0; taints: true }>;
+    },
+  ): Promise<void> {
+    const onboarding = this.#d.mcpOnboarding;
+    const editor = this.#d.configEditor;
+    if (onboarding === undefined || editor?.addMcpServer === undefined) {
+      await this.#answerOwner(task, requests, `外部 MCP「${input.label}」需要 OAuth 授权，但当前环境未启用 OAuth 接入能力。`, 'mcp_oauth_unavailable');
+      return;
+    }
+    let session: McpOAuthSession;
+    try {
+      session = await onboarding.startOAuth({
+        id: input.id,
+        label: input.label,
+        url: input.url,
+        wwwAuthenticate: input.wwwAuthenticate,
+        signal: this.#abort.signal,
+      });
+    } catch (error) {
+      const reason = [...String(redact(error instanceof Error ? error.message : String(error)))].slice(0, 180).join('');
+      await this.#answerOwner(task, requests, `发起「${input.label}」OAuth 授权失败：${reason}`, 'mcp_oauth_failed');
+      return;
+    }
+
+    const nonce = this.#d.newId();
+    const card: OwnerCard = {
+      title: `授权接入外部 MCP「${input.label}」`,
+      tone: 'warning',
+      sections: [
+        { label: '服务地址', text: input.url },
+        ...(input.tainted ? [{ text: '⚠ 本轮读取过外部内容，请先确认上方服务地址是你信任的官方地址再点击授权。' }] : []),
+        { text: '请在运行 Jarvis 的 Mac 浏览器里点击下方按钮完成 OAuth 授权（5 分钟内有效）。授权完成后，凭据会直接存入本机钥匙串，并自动开启只读工具且热加载生效（无需重启）。' },
+      ],
+      links: [{ label: `前往 ${input.label} 授权`, url: session.authorizationUrl }],
+      buttons: [{ label: '取消', style: 'default', value: { verb: 'cancel_oauth', nonce } }],
+      footnote: '只有你本人操作有效；授权回调仅监听本机 127.0.0.1。',
+    };
+
+    let cardMessageId: string;
+    try {
+      const sent = await this.#d.channel.sendOwnerCard({ card, idempotencyKey: nonce, signal: this.#abort.signal });
+      cardMessageId = sent.messageId;
+    } catch (error) {
+      session.cancel();
+      this.#d.log.error('mcp.oauth_card_failed', { id: input.id, error: String(error) });
+      await this.#answerOwner(task, requests, `发送「${input.label}」OAuth 授权卡片失败。`, 'mcp_card_failed');
+      return;
+    }
+
+    const flowEntry = { nonce, id: input.id, label: input.label, card, cancel: () => session.cancel(), cancelled: false };
+    this.#activeOAuthFlows.set(cardMessageId, flowEntry);
+    this.#d.store.audit('mcp.oauth_started', task.id, { id: input.id }, this.#d.now());
+    await this.#answerOwner(
+      task,
+      requests,
+      `已发授权卡片：请点击「前往 ${input.label} 授权」在 Mac 浏览器完成登录（5 分钟内有效），授权后我会自动启用只读工具并热加载生效。`,
+      'mcp_oauth_proposed',
+    );
+
+    // Wait for OAuth callback in the background without blocking other tasks.
+    void session.waitForCompletion().then(async (completed) => {
+      this.#activeOAuthFlows.delete(cardMessageId);
+      if (flowEntry.cancelled) return;
+      try {
+        await completed.saveToken();
+        const toolsMap = input.pickReadOnlyTools(completed.tools);
+        const toolNames = Object.keys(toolsMap);
+        if (toolNames.length === 0) {
+          const sample = completed.tools.slice(0, 8).map((t) => t.name).join('、');
+          const footnote = completed.tools.length === 0
+            ? '授权成功并已存入钥匙串，但该 MCP 未返回任何工具'
+            : `授权成功并已存入钥匙串，但未识别到只读工具（共 ${completed.tools.length} 个：${sample}），可去 jarvis ui 手动勾选`;
+          this.#d.store.audit('mcp.oauth_no_readonly_tools', null, { id: input.id, discovered: completed.tools.length }, this.#d.now());
+          await this.#d.channel.updateOwnerCard({
+            messageId: cardMessageId,
+            card: { ...card, links: [], buttons: [], tone: 'warning', footnote },
+            signal: this.#abort.signal,
+          }).catch(() => undefined);
+          return;
+        }
+        const entry: Record<string, unknown> = {
+          id: input.id,
+          transport: 'http',
+          url: input.url,
+          auth: 'oauth',
+          ...(input.timeoutSeconds !== 30 ? { timeout_seconds: input.timeoutSeconds } : {}),
+          tools: toolsMap,
+        };
+        await editor.addMcpServer?.(entry);
+        this.#d.store.audit('mcp.added', null, { id: input.id, auth: 'oauth', tools: toolNames.length }, this.#d.now());
+        const preview = toolNames.slice(0, 6).join('、') + (toolNames.length > 6 ? ` 等 ${toolNames.length} 个` : '');
+        await this.#d.channel.updateOwnerCard({
+          messageId: cardMessageId,
+          card: {
+            ...card,
+            links: [],
+            buttons: [],
+            tone: 'success',
+            footnote: `已授权并接入（自动开启 ${toolNames.length} 个只读工具：${preview}），几秒内热加载生效`,
+          },
+          signal: this.#abort.signal,
+        }).catch(() => undefined);
+        await this.#notify(`已接入外部 MCP · ${input.label}`, [
+          { text: `授权完成，凭据已安全存入本机钥匙串，自动启用 ${toolNames.length} 个只读工具（${preview}），几秒内热加载生效，无需重启。` },
+        ], 'success');
+      } catch (error) {
+        const reason = [...String(redact(error instanceof Error ? error.message : String(error)))].slice(0, 140).join('');
+        this.#d.store.audit('mcp.add_failed', null, { id: input.id, auth: 'oauth' }, this.#d.now());
+        await this.#d.channel.updateOwnerCard({
+          messageId: cardMessageId,
+          card: { ...card, links: [], buttons: [], tone: 'danger', footnote: `授权后写入失败：${reason}` },
+          signal: this.#abort.signal,
+        }).catch(() => undefined);
+      }
+    }).catch(async (error: unknown) => {
+      this.#activeOAuthFlows.delete(cardMessageId);
+      if (flowEntry.cancelled) return;
+      const reason = [...String(redact(error instanceof Error ? error.message : String(error)))].slice(0, 140).join('');
+      this.#d.store.audit('mcp.oauth_failed', null, { id: input.id }, this.#d.now());
+      await this.#d.channel.updateOwnerCard({
+        messageId: cardMessageId,
+        card: { ...card, links: [], buttons: [], tone: 'danger', footnote: `授权未完成：${reason}` },
+        signal: this.#abort.signal,
+      }).catch(() => undefined);
+    });
+  }
+
+  async #handleMcpOAuthCancel(action: CardAction): Promise<boolean> {
+    const flow = this.#activeOAuthFlows.get(action.cardMessageId);
+    if (flow === undefined) return false;
+    const now = this.#d.now();
+    if (action.operatorId !== this.#d.config.owner.id || action.value.nonce !== flow.nonce || action.value.verb !== 'cancel_oauth') {
+      this.#d.store.audit('card.rejected', null, { reason: action.operatorId !== this.#d.config.owner.id ? 'not_owner' : 'binding_mismatch', card: 'mcp_oauth' }, now);
+      return true;
+    }
+    flow.cancelled = true;
+    this.#activeOAuthFlows.delete(action.cardMessageId);
+    flow.cancel();
+    this.#d.store.audit('mcp.oauth_cancelled', null, { id: flow.id }, now);
+    await this.#d.channel.updateOwnerCard({
+      messageId: action.cardMessageId,
+      card: { ...flow.card, links: [], buttons: [], tone: 'neutral', footnote: '已取消' },
+      signal: this.#abort.signal,
+    }).catch(() => undefined);
+    return true;
   }
 
   async #sendMcpCard(data: McpCardData): Promise<boolean> {
@@ -3937,6 +4169,7 @@ export class Engine {
       await this.#handleWatchCard(action, JSON.parse(watchCard) as WatchCardData);
       return;
     }
+    if (await this.#handleMcpOAuthCancel(action)) return;
     const mcpCard = store.getSetting(`mcp.card.${action.cardMessageId}`);
     if (mcpCard !== null && mcpCard !== '') {
       await this.#handleMcpCard(action, JSON.parse(mcpCard) as McpCardData);
