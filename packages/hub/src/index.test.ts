@@ -237,4 +237,29 @@ describe('Hub', () => {
       approvalId: 'ap-taint-err',
     });
   });
+
+  it('hot-swaps capabilities matching a prefix while preserving built-ins and enforcing prefix safety', async () => {
+    const hub = new Hub({
+      capabilities: [
+        capability('builtin.read', 0, async () => 'builtin-ok'),
+        capability('mcp.old.search', 0, async () => 'old-ok'),
+      ],
+      mode: () => 'ask',
+      audit: () => undefined,
+    });
+    hub.replaceByPrefix('mcp.', [capability('mcp.new.lookup', 0, async () => 'new-ok')]);
+    const session = hub.session(ctx, ['builtin.read', 'mcp.old.search', 'mcp.new.lookup']);
+    expect(session.capabilities.map((c) => c.name)).toEqual(['builtin.read', 'mcp.new.lookup']);
+    expect(await session.invoke('builtin.read', { n: 1 })).toEqual({ status: 'ok', data: 'builtin-ok' });
+    expect(await session.invoke('mcp.new.lookup', { n: 1 })).toEqual({ status: 'ok', data: 'new-ok' });
+    expect(await session.invoke('mcp.old.search', { n: 1 })).toEqual({ status: 'denied', reason: 'not_granted' });
+
+    // Refuses to replace capabilities outside the declared prefix.
+    expect(() => hub.replaceByPrefix('mcp.', [capability('builtin.read', 0, async () => 'hijack')])).toThrow(/prefix/u);
+    expect(() => hub.replaceByPrefix('', [capability('mcp.a.b', 0, async () => 'x')])).toThrow(/prefix/u);
+    expect(() => hub.replaceByPrefix('mcp.', [
+      capability('mcp.dup.x', 0, async () => '1'),
+      capability('mcp.dup.x', 0, async () => '2'),
+    ])).toThrow(/duplicate/u);
+  });
 });

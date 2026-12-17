@@ -8,7 +8,10 @@ import type { ExternalMcpServerConfig, McpToolTransport } from '@im-jarvis/hub';
 import { checkPlaybookEdits, looksLikeCredential, redact } from '@im-jarvis/kernel';
 import type { PlaybookEdit } from '@im-jarvis/kernel';
 import { parseConfig } from './config.ts';
+import { importLocalMcps, scanLocalAgentMcps, toPublicScannedMcp } from './mcpImport.ts';
+import type { ImportLocalMcpsResult, PublicScannedMcp } from './mcpImport.ts';
 import { learnedPlaybookFile } from './playbook.ts';
+import { readKeychain, writeKeychain } from './service.ts';
 
 /**
  * Edits the owner makes on the local panel (R2, fourth source): the owner's
@@ -165,7 +168,7 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'github.watch_minutes', group: 'GitHub', label: 'GitHub 通知轮询间隔', hint: '单位分钟：把 GitHub 通知当消息来源；0 为关闭', type: num(0, 1440), fallback: 0, optional: true, applies: restart },
   { path: 'github.gh_path', group: 'GitHub', label: 'gh 程序', advanced: true, type: str, fallback: 'gh', optional: true, applies: restart, sensitive: programWarning },
 
-  { path: 'mcp_servers', group: '外部 MCP', label: '外部 MCP 服务器', hint: '按工具名白名单接入外部 MCP（stdio / HTTP）；未勾选的工具绝不暴露，密钥只填环境变量名并配合 service.keychain_env', type: { kind: 'mcp_servers' }, fallback: [], optional: true, applies: restart, sensitive: '决定大脑可经 Hub 调用哪些外部 MCP 服务器与工具（stdio 会以你的身份运行对应命令，请确认命令可信）' },
+  { path: 'mcp_servers', group: '外部 MCP', label: '外部 MCP 服务器', hint: '按工具名白名单接入外部 MCP（stdio / HTTP），保存后热加载生效；未勾选的工具绝不暴露，密钥只填环境变量名并配合 service.keychain_env', type: { kind: 'mcp_servers' }, fallback: [], optional: true, applies: live, sensitive: '决定大脑可经 Hub 调用哪些外部 MCP 服务器与工具（stdio 会以你的身份运行对应命令，请确认命令可信）' },
 
   { path: 'probes.http_urls', group: '条件等待', label: '可检查的地址', hint: '完整地址，或以 / 结尾的前缀', type: list, fallback: [], optional: true, applies: restart, sensitive: '决定条件等待能访问哪些地址' },
   { path: 'probes.interval_minutes', group: '条件等待', label: '检查间隔', hint: '单位分钟', type: num(1, 60), fallback: 2, optional: true, applies: restart },
@@ -175,7 +178,7 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'retention_days', group: '运行与日志', label: '消息与草稿保留天数', type: num(1, 90), fallback: 7, optional: true, applies: live },
   { path: 'log.retention_days', group: '运行与日志', label: '日志保留天数', type: num(1, 90), fallback: 7, optional: true, applies: restart },
   { path: 'log.dir', group: '运行与日志', label: '日志目录', hint: '绝对路径；空为状态目录下的 logs', advanced: true, type: str, fallback: null, optional: true, applies: restart, sensitive: '决定日志写到哪里' },
-  { path: 'service.keychain_env', group: '运行与日志', label: '从钥匙串读取的变量', hint: 'Jarvis 启动时从钥匙串补齐的环境变量名', advanced: true, type: list, fallback: ['DEEPSEEK_API_KEY'], optional: true, applies: restart, sensitive: '决定 Jarvis 启动时从钥匙串取出哪些密钥' },
+  { path: 'service.keychain_env', group: '运行与日志', label: '从钥匙串读取的变量', hint: 'Jarvis 启动与热重载时从钥匙串补齐的环境变量名', advanced: true, type: list, fallback: ['DEEPSEEK_API_KEY'], optional: true, applies: live, sensitive: '决定 Jarvis 从钥匙串取出哪些密钥' },
 ];
 
 const conversationMode = /^conversations\.((?:oc_[A-Za-z0-9_-]{1,64}|[CGD][A-Z0-9]{2,20}))\.mode$/u;
@@ -372,6 +375,8 @@ export interface PanelEditor {
   playbook(body: unknown): Promise<void>;
   learned(body: unknown): Promise<void>;
   probeMcp(body: unknown): Promise<{ tools: { name: string; description: string }[] }>;
+  scanLocalMcps(body: unknown): Promise<{ items: PublicScannedMcp[] }>;
+  importLocalMcps(body: unknown): Promise<ImportLocalMcpsResult>;
 }
 
 /** Where the owner's playbook lives: as the config says, else next to the config file. */
@@ -392,8 +397,13 @@ export function createPanelEditor(options: {
   audit: (type: string, data: Record<string, unknown>) => void;
   /** Restarts the running Jarvis; throws with a message for the owner when it cannot. */
   restart: () => Promise<void>;
-  /** Injectable MCP transport factory for testing `/api/mcp-probe` without spawning processes. */
-  probeTransport?: (cfg: ExternalMcpServerConfig) => McpToolTransport;
+  /** Injectable MCP transport factory for testing `/api/mcp-probe` and local import without spawning processes. */
+  probeTransport?: (cfg: ExternalMcpServerConfig, sourceEnv?: NodeJS.ProcessEnv) => McpToolTransport;
+  /** Injectable home directory for scanning local Claude/Codex configs in tests. */
+  localMcpHome?: string;
+  /** Injectable Keychain reader/writer for tests. */
+  readKeychain?: (name: string) => Promise<string | null>;
+  writeKeychain?: (name: string, value: string) => Promise<void>;
 }): PanelEditor {
   return {
     restart: async () => {
@@ -499,7 +509,16 @@ export function createPanelEditor(options: {
       }
 
       const cfg: ExternalMcpServerConfig = { id: 'probe', transport: transportCfg, tools: {}, timeoutMs: timeoutSec * 1_000 };
-      const transport = (options.probeTransport ?? createMcpTransport)(cfg);
+      const loadKeychain = options.readKeychain ?? readKeychain;
+      const probeEnv: NodeJS.ProcessEnv = { ...process.env };
+      const neededVars = transportCfg.transport === 'stdio' ? transportCfg.envKeys : Object.values(transportCfg.headersEnv);
+      for (const envName of neededVars) {
+        if (probeEnv[envName] === undefined || probeEnv[envName] === '') {
+          const val = await loadKeychain(envName);
+          if (val !== null) probeEnv[envName] = val;
+        }
+      }
+      const transport = (options.probeTransport ?? createMcpTransport)(cfg, probeEnv);
       try {
         const discovered = await transport.listTools(AbortSignal.timeout(timeoutSec * 1_000));
         const clip = (s: string) => {
@@ -519,6 +538,44 @@ export function createPanelEditor(options: {
       } finally {
         await transport.close().catch(() => undefined);
       }
+    },
+    scanLocalMcps: async () => {
+      const current = await readOrNull(options.configFile);
+      let configuredIds = new Set<string>();
+      if (current !== null) {
+        try {
+          configuredIds = new Set(parseConfig(current).mcpServers.map((s) => s.id));
+        } catch { /* ignore invalid config when only scanning */ }
+      }
+      const scanned = scanLocalAgentMcps(options.localMcpHome === undefined ? {} : { home: options.localMcpHome });
+      const items = scanned.map((item) => toPublicScannedMcp(item, configuredIds));
+      options.audit('panel.mcp_import_scanned', { count: items.length });
+      return { items };
+    },
+    importLocalMcps: async (body) => {
+      const request = record(body);
+      const rawKeys = request.sourceKeys;
+      if (!Array.isArray(rawKeys) || rawKeys.length === 0 || rawKeys.length > 50 || rawKeys.some((k) => typeof k !== 'string' || k.trim() === '')) {
+        throw bad('请至少勾选 1 个要导入的本地 MCP');
+      }
+      const current = await readOrNull(options.configFile);
+      checkVersion(current, request.version);
+      if (current === null) throw bad('找不到配置文件');
+      const scanned = scanLocalAgentMcps(options.localMcpHome === undefined ? {} : { home: options.localMcpHome });
+      const result = await importLocalMcps({
+        configFile: options.configFile,
+        items: scanned,
+        sourceKeys: rawKeys as string[],
+        readKeychain: options.readKeychain ?? readKeychain,
+        writeKeychain: options.writeKeychain ?? writeKeychain,
+        ...(options.probeTransport === undefined ? {} : { probeTransport: options.probeTransport }),
+      });
+      options.audit('panel.mcp_imported', {
+        imported: result.imported.map((i) => i.id),
+        needsOAuth: result.needsOAuth.map((o) => o.id),
+        failed: result.failed.length,
+      });
+      return result;
     },
   };
 }

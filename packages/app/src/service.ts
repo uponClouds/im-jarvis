@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -97,6 +97,45 @@ export async function readKeychain(name: string): Promise<string | null> {
       resolve(error === null && value.length > 0 ? value : null);
     });
   });
+}
+
+export type StdinExec = (file: string, args: readonly string[], stdin: string) => Promise<{ ok: boolean }>;
+
+const envVarNameRule = /^[A-Z][A-Z0-9_]{0,63}$/u;
+const maxKeychainValueBytes = 16 * 1024;
+
+export const nodeStdinExec: StdinExec = async (file, args, stdin) =>
+  await new Promise((resolve) => {
+    const child = spawn(file, [...args], { stdio: ['pipe', 'ignore', 'ignore'], shell: false });
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok });
+    };
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      finish(false);
+    }, 15_000);
+    child.once('error', () => finish(false));
+    child.stdin.once('error', () => finish(false));
+    child.once('close', (code) => finish(code === 0));
+    child.stdin.end(stdin, 'utf8');
+  });
+
+/**
+ * Writes or updates one secret in the login Keychain (`service: im-jarvis`, `account: name`).
+ * Passes the hex-encoded secret over stdin to `/usr/bin/security -i` so the value never appears on argv.
+ */
+export async function writeKeychain(name: string, value: string, exec: StdinExec = nodeStdinExec): Promise<void> {
+  if (!envVarNameRule.test(name)) throw new Error(`非法的环境变量名：${name}`);
+  if (value.length === 0) throw new Error(`密钥 ${name} 不能为空`);
+  const bytes = Buffer.from(value, 'utf8');
+  if (bytes.length > maxKeychainValueBytes) throw new Error(`密钥 ${name} 过长`);
+  const hex = bytes.toString('hex');
+  const result = await exec('/usr/bin/security', ['-i'], `add-generic-password -U -s im-jarvis -a ${name} -X ${hex}\n`);
+  if (!result.ok) throw new Error(`钥匙串写入失败（${name}）`);
 }
 
 /**

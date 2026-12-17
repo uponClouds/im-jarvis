@@ -38,6 +38,8 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
     ['attachments', running.attachments, next.attachments],
     ['digest', running.digest, next.digest],
     ['workers.max_delegations', running.maxDelegations, next.maxDelegations],
+    ['mcp_servers', running.mcpServers, next.mcpServers],
+    ['service', running.service, next.service],
   ];
   const restart: [string, unknown, unknown][] = [
     ['owner.open_id', running.owner.openId, next.owner.openId],
@@ -59,8 +61,6 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
     ['workers.antigravity', running.antigravity, next.antigravity],
     ['workers.default', running.defaultWorker, next.defaultWorker],
     ['workers.update_check', running.updateCheck, next.updateCheck],
-    ['mcp_servers', running.mcpServers, next.mcpServers],
-    ['service', running.service, next.service],
   ];
   const changed = (entries: [string, unknown, unknown][]) => entries.filter(([, a, b]) => !same(a, b)).map(([path]) => path);
   return { live: changed(live), restart: changed(restart) };
@@ -90,8 +90,6 @@ function withRunningRestartSettings(running: JarvisConfig, next: JarvisConfig): 
     log: running.log,
     topics: running.topics,
     probes: running.probes,
-    mcpServers: running.mcpServers,
-    service: running.service,
   };
 }
 
@@ -100,7 +98,7 @@ export interface ConfigReloaderOptions {
   text: string;
   read: () => string;
   running: () => JarvisConfig;
-  apply: (next: JarvisConfig, changes: ConfigChanges) => void;
+  apply: (next: JarvisConfig, changes: ConfigChanges) => void | Promise<void>;
   notify: (title: string, lines: string[], tone: 'success' | 'warning' | 'danger') => Promise<void>;
   audit: (type: string, data: Record<string, unknown>) => void;
   log: Logger;
@@ -152,7 +150,7 @@ export class ConfigReloader {
     if (changes.live.length > 0) {
       const next = withRunningRestartSettings(running, parsed);
       next.conversations.inherit(running.conversations);
-      this.#o.apply(next, changes);
+      await this.#o.apply(next, changes);
     }
     this.#o.audit('config.reloaded', { live: changes.live, restart: changes.restart });
     this.#o.log.info('config.reloaded', { live: changes.live, restart: changes.restart });

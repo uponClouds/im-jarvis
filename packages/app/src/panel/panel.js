@@ -42,8 +42,18 @@ let editingNote = null;
 const mcpProbeState = new Map();
 /** Unsubmitted text in the quick MCP paste-import box. */
 let mcpImportText = '';
+/** Local Claude/Codex scan state for one-click import. */
+const localMcpState = {
+  scanning: false,
+  importing: false,
+  scanned: false,
+  items: [],
+  selected: new Set(),
+  result: null,
+  error: null,
+};
 
-const dirty = () => draft.size > 0 || playbookDraft !== null || editingNote !== null || [...mcpProbeState.values()].some((s) => s.loading);
+const dirty = () => draft.size > 0 || playbookDraft !== null || editingNote !== null || [...mcpProbeState.values()].some((s) => s.loading) || localMcpState.importing;
 
 /** A token in the address (a fresh `jarvis ui` link) replaces the stored one; a tab name opens that tab. */
 function readHash() {
@@ -718,11 +728,164 @@ function mcpServersControl(setting, shown) {
     );
   };
 
+  const handleScanLocal = async () => {
+    localMcpState.scanning = true;
+    localMcpState.error = null;
+    localMcpState.result = null;
+    render();
+    try {
+      const reply = await post('/api/mcp-import-scan', {});
+      const items = Array.isArray(reply.items) ? reply.items : [];
+      localMcpState.items = items;
+      localMcpState.scanned = true;
+      localMcpState.selected = new Set(
+        items
+          .filter((item) => !item.alreadyConfigured && !item.disabled && !item.unsupportedReason)
+          .map((item) => item.sourceKey),
+      );
+      toast(items.length === 0 ? '未在本地 Claude / Codex 配置中发现 MCP' : `扫描到 ${items.length} 个本地 MCP（仅读取配置结构，未读取登录凭据）`);
+    } catch (error) {
+      localMcpState.error = error instanceof Error ? error.message : String(error);
+      toast(localMcpState.error, true);
+    } finally {
+      localMcpState.scanning = false;
+      render();
+    }
+  };
+
+  const handleImportLocal = async () => {
+    const sourceKeys = [...localMcpState.selected];
+    if (sourceKeys.length === 0) {
+      toast('请至少勾选 1 个本地 MCP', true);
+      return;
+    }
+    if (draft.size > 0) {
+      toast('你有尚未保存的配置修改，请先保存或撤销后再导入本地 MCP', true);
+      return;
+    }
+    localMcpState.importing = true;
+    localMcpState.error = null;
+    localMcpState.result = null;
+    render();
+    try {
+      const reply = await post('/api/mcp-import-apply', {
+        version: data.versions.config,
+        sourceKeys,
+      });
+      localMcpState.result = {
+        imported: Array.isArray(reply.imported) ? reply.imported : [],
+        needsOAuth: Array.isArray(reply.needsOAuth) ? reply.needsOAuth : [],
+        failed: Array.isArray(reply.failed) ? reply.failed : [],
+      };
+      if (localMcpState.result.imported.length > 0) {
+        toast(`已导入 ${localMcpState.result.imported.length} 个 MCP 并将在几秒内热加载生效（无需重启）`);
+        await load();
+        const fresh = await post('/api/mcp-import-scan', {});
+        localMcpState.items = Array.isArray(fresh.items) ? fresh.items : [];
+        localMcpState.selected = new Set(
+          localMcpState.items
+            .filter((item) => !item.alreadyConfigured && !item.disabled && !item.unsupportedReason)
+            .map((item) => item.sourceKey),
+        );
+      } else if (localMcpState.result.needsOAuth.length > 0) {
+        toast(`${localMcpState.result.needsOAuth.length} 个远程 MCP 需要独立 OAuth 授权`, true);
+      } else {
+        toast('没有成功导入的 MCP，请查看下方详情', true);
+      }
+    } catch (error) {
+      localMcpState.error = error instanceof Error ? error.message : String(error);
+      toast(localMcpState.error, true);
+    } finally {
+      localMcpState.importing = false;
+      render();
+    }
+  };
+
+  const renderLocalAuthBadge = (item) => {
+    if (item.alreadyConfigured) return h('span', { class: 'mcp-tag ok' }, '已接入');
+    if (item.unsupportedReason) return h('span', { class: 'mcp-tag bad' }, '不支持');
+    if (item.disabled) return h('span', { class: 'mcp-tag' }, '原配置已禁用');
+    if (item.authNote === 'keychain-migrate') {
+      const count = (item.secretEnvKeys?.length || 0) + (item.secretHeaderNames?.length || 0);
+      return h('span', { class: 'mcp-tag warn' }, `含 ${count} 项密钥→自动存钥匙串`);
+    }
+    if (item.authNote === 'possible-oauth') return h('span', { class: 'mcp-tag warn' }, '可能需要 OAuth');
+    if (item.authNote === 'env') return h('span', { class: 'mcp-tag' }, '复用环境变量');
+    return h('span', { class: 'mcp-tag ok' }, '无密钥直连');
+  };
+
+  const renderLocalImportBox = () => h('div', { class: 'mcp-local-import' },
+    h('div', { class: 'mcp-import-head' },
+      h('span', { class: 'mcp-tools-title' }, '从本地 Claude / Codex 一键导入（推荐）'),
+      h('span', { class: 'fine' }, '自动识别只读工具、将明文密钥转存到钥匙串，导入后热加载生效（无需重启）'),
+    ),
+    h('div', { class: 'mcp-import-actions' },
+      h('button', {
+        type: 'button',
+        class: 'btn primary small',
+        disabled: localMcpState.scanning || localMcpState.importing,
+        onclick: handleScanLocal,
+      }, localMcpState.scanning ? '正在扫描…' : (localMcpState.scanned ? '重新扫描本地 Claude / Codex' : '扫描本地 Claude / Codex')),
+      localMcpState.scanned && localMcpState.items.length > 0 ? h('button', {
+        type: 'button',
+        class: 'btn ghost small',
+        disabled: localMcpState.importing || localMcpState.selected.size === 0,
+        onclick: handleImportLocal,
+      }, localMcpState.importing ? '正在探测并导入…' : `导入所选（${localMcpState.selected.size}）并热生效`) : null,
+    ),
+    localMcpState.error ? h('p', { class: 'banner bad mcp-probe-msg' }, localMcpState.error) : null,
+    localMcpState.scanned && localMcpState.items.length === 0
+      ? h('p', { class: 'empty' }, '未在 ~/.claude.json、Claude Desktop 或 ~/.codex/config.toml 中发现 MCP 配置。')
+      : null,
+    localMcpState.items.length > 0 ? h('div', { class: 'mcp-local-list' }, localMcpState.items.map((item) => {
+      const blocked = item.alreadyConfigured || Boolean(item.unsupportedReason);
+      const checked = localMcpState.selected.has(item.sourceKey);
+      const target = item.transport === 'http'
+        ? (item.url || '')
+        : [item.command || '', ...(item.args || [])].join(' ');
+      return h('label', { class: `mcp-local-row ${checked ? 'on' : ''} ${blocked ? 'disabled' : ''}` },
+        h('input', {
+          type: 'checkbox',
+          checked,
+          disabled: blocked || localMcpState.importing,
+          onchange: (e) => {
+            if (e.target.checked) localMcpState.selected.add(item.sourceKey);
+            else localMcpState.selected.delete(item.sourceKey);
+            render();
+          },
+        }),
+        h('div', { class: 'mcp-local-info' },
+          h('div', { class: 'mcp-local-title' },
+            h('code', { class: 'mono' }, item.suggestedId),
+            h('span', { class: 'mcp-tag' }, item.sourceLabel),
+            h('span', { class: 'mcp-tag' }, item.transport),
+            renderLocalAuthBadge(item),
+          ),
+          h('div', { class: 'mcp-local-target mono' }, item.unsupportedReason || target),
+        ),
+      );
+    })) : null,
+    localMcpState.result ? h('div', { class: 'mcp-local-result' },
+      ...localMcpState.result.imported.map((item) => h('p', { class: 'banner ok mcp-probe-msg' },
+        `✅ ${item.id}：已启用 ${item.tools.length}/${item.totalDiscovered} 个只读工具`
+        + (item.migratedKeys.length > 0 ? `，已将 ${item.migratedKeys.join(', ')} 存入钥匙串` : '')
+        + '（几秒内热生效）',
+      )),
+      ...localMcpState.result.needsOAuth.map((item) => h('p', { class: 'banner warn mcp-probe-msg' },
+        `🔐 ${item.id}：${item.reason}`,
+      )),
+      ...localMcpState.result.failed.map((item) => h('p', { class: 'banner bad mcp-probe-msg' },
+        `❌ ${item.id}：${item.reason}`,
+      )),
+    ) : null,
+  );
+
   return h('div', { class: 'mcp-editor' },
+    renderLocalImportBox(),
     h('div', { class: 'mcp-import' },
       h('div', { class: 'mcp-import-head' },
-        h('span', { class: 'mcp-tools-title' }, '快速导入（推荐）'),
-        h('span', { class: 'fine' }, '直接粘贴 Cursor / Claude JSON 配置、npx 命令或 HTTP 地址'),
+        h('span', { class: 'mcp-tools-title' }, '或直接粘贴配置 / 命令 / URL'),
+        h('span', { class: 'fine' }, '支持 Cursor / Claude JSON、npx 命令或 HTTP 地址'),
       ),
       h('textarea', {
         class: 'small-area mono',

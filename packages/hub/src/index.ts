@@ -51,6 +51,26 @@ export class Hub implements CapabilityHub {
     this.#options = options;
   }
 
+  /**
+   * Atomically replaces all capabilities whose names start with `prefix` (e.g. `mcp.`),
+   * leaving built-in capabilities untouched. Used for live hot-reload of external MCPs.
+   */
+  replaceByPrefix(prefix: string, next: readonly Capability[]): void {
+    if (prefix.length === 0) throw new Error('capability prefix must be non-empty');
+    const seen = new Set<string>();
+    for (const capability of next) {
+      if (!capability.name.startsWith(prefix)) throw new Error(`capability ${capability.name} does not match prefix ${prefix}`);
+      if (seen.has(capability.name)) throw new Error(`duplicate capability ${capability.name}`);
+      seen.add(capability.name);
+    }
+    for (const name of [...this.#capabilities.keys()]) {
+      if (name.startsWith(prefix)) this.#capabilities.delete(name);
+    }
+    for (const capability of next) {
+      this.#capabilities.set(capability.name, capability);
+    }
+  }
+
   session(ctx: CapabilityContext, grant: readonly string[]): CapabilitySession {
     // Unknown names in a grant are dropped: unregistered capabilities are never exposed.
     const granted = new Map(

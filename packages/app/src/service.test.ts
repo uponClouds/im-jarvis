@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { fillFromKeychain, installService, restartService, servicePlists, uninstallService } from './service.ts';
+import { fillFromKeychain, installService, restartService, servicePlists, uninstallService, writeKeychain } from './service.ts';
 
 describe('servicePlists', () => {
   it('runs Jarvis kept alive and the health check every 5 minutes, passing only safe variables', () => {
@@ -95,5 +95,32 @@ describe('fillFromKeychain', () => {
     expect(asked).toEqual(['DEEPSEEK_API_KEY', 'MISSING_KEY']);
     expect(env.DEEPSEEK_API_KEY).toBe('synthetic-value');
     expect(env.OTHER_KEY).toBe('from-env');
+  });
+});
+
+describe('writeKeychain', () => {
+  it('writes hex-encoded secret via interactive stdin so the secret never appears on argv', async () => {
+    const calls: { file: string; args: readonly string[]; stdin: string }[] = [];
+    await writeKeychain('MCP_DEMO_TOKEN', 'synthetic-secret-value', async (file, args, stdin) => {
+      calls.push({ file, args, stdin });
+      return { ok: true };
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.file).toBe('/usr/bin/security');
+    expect(calls[0]?.args).toEqual(['-i']);
+    const hex = Buffer.from('synthetic-secret-value', 'utf8').toString('hex');
+    expect(calls[0]?.stdin).toBe(`add-generic-password -U -s im-jarvis -a MCP_DEMO_TOKEN -X ${hex}\n`);
+  });
+
+  it('rejects invalid variable names, empty values, and never leaks the secret on failure', async () => {
+    const secret = 'synthetic-top-secret-xyz';
+    await expect(writeKeychain('bad-name', secret, async () => ({ ok: true }))).rejects.toThrow(/环境变量名/u);
+    await expect(writeKeychain('MCP_DEMO_TOKEN', '', async () => ({ ok: true }))).rejects.toThrow(/不能为空/u);
+    await expect(writeKeychain('MCP_DEMO_TOKEN', secret, async () => ({ ok: false }))).rejects.toThrow(/钥匙串写入失败/u);
+    try {
+      await writeKeychain('MCP_DEMO_TOKEN', secret, async () => ({ ok: false }));
+    } catch (error) {
+      expect(String(error)).not.toContain(secret);
+    }
   });
 });

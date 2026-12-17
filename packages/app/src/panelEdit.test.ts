@@ -222,7 +222,7 @@ describe('applySettingEdits', () => {
     }])).toThrow(PanelEditError);
 
     const setting = editableSettings.find((s) => s.path === 'mcp_servers');
-    expect(setting).toMatchObject({ group: '外部 MCP', applies: 'restart', optional: true });
+    expect(setting).toMatchObject({ group: '外部 MCP', applies: 'live', optional: true });
     expect(setting?.sensitive).toBeDefined();
 
     // configEdit.addMcpServer appends cleanly while preserving comments and rejecting duplicate IDs.
@@ -375,6 +375,68 @@ describe('createPanelEditor', () => {
       command: '/bin/true',
       args: [fakeKey],
     })).rejects.toMatchObject({ status: 400 });
+  });
+
+  it('scans and imports local Claude/Codex MCPs with version checks, Keychain migration, and zero secret exposure', async () => {
+    const { mkdirSync } = await import('node:fs');
+    const fakeHome = join(dir, 'fake-home');
+    mkdirSync(join(fakeHome, '.codex'), { recursive: true });
+    writeFileSync(join(fakeHome, '.codex', 'config.toml'), `
+[mcp_servers.docs]
+command = "npx"
+args = ["-y", "@example/docs-mcp"]
+[mcp_servers.docs.env]
+DOCS_SECRET = "synthetic-panel-secret-99"
+`);
+    const savedKeychain: Record<string, string> = {};
+    const localEditor = createPanelEditor({
+      configFile,
+      audit: (type, data) => { audits.push({ type, data }); },
+      restart: async () => {},
+      localMcpHome: fakeHome,
+      readKeychain: async () => null,
+      writeKeychain: async (name, value) => { savedKeychain[name] = value; },
+      probeTransport: () => ({
+        async listTools() {
+          return [
+            { name: 'search_docs', description: 'Search docs' },
+            { name: 'delete_doc', description: 'Delete doc' },
+          ];
+        },
+        async callTool() { return { content: [] }; },
+        async close() { /* noop */ },
+      }),
+    });
+
+    const scanned = await localEditor.scanLocalMcps({});
+    expect(scanned.items).toHaveLength(1);
+    expect(JSON.stringify(scanned)).not.toContain('synthetic-panel-secret-99');
+    expect(scanned.items[0]).toMatchObject({
+      suggestedId: 'docs',
+      source: 'codex',
+      secretEnvKeys: ['DOCS_SECRET'],
+      authNote: 'keychain-migrate',
+    });
+
+    await expect(localEditor.importLocalMcps({
+      version: versionOf('stale'),
+      sourceKeys: [scanned.items[0]!.sourceKey],
+    })).rejects.toMatchObject({ status: 409 });
+
+    const imported = await localEditor.importLocalMcps({
+      version: versionOf(config),
+      sourceKeys: [scanned.items[0]!.sourceKey],
+    });
+    expect(imported.imported).toHaveLength(1);
+    expect(imported.imported[0]?.tools).toEqual(['search_docs']);
+    expect(savedKeychain).toEqual({ DOCS_SECRET: 'synthetic-panel-secret-99' });
+    const nextCfg = parseConfig(readFileSync(configFile, 'utf8'));
+    expect(nextCfg.mcpServers.map((s) => s.id)).toEqual(['docs']);
+    expect(nextCfg.service.keychainEnv).toContain('DOCS_SECRET');
+    expect(audits).toContainEqual({
+      type: 'panel.mcp_imported',
+      data: { imported: ['docs'], needsOAuth: [], failed: 0 },
+    });
   });
 
   it('refuses malformed requests', async () => {

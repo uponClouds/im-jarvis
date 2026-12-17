@@ -51,6 +51,7 @@ import { cachedWorkerCapabilities } from './capabilitiesCatalog.ts';
 import { localGitSnapshot } from './git.ts';
 import { learnedPlaybookFile, playbookReader } from './playbook.ts';
 import { ConfigReloader } from './reload.ts';
+import { fillFromKeychain } from './service.ts';
 import { loadWorkflowsFromDir } from './workflows.ts';
 
 /** Platform-neutral forge capabilities; granted only when at least one forge repo is configured. */
@@ -239,6 +240,8 @@ export interface Components {
   workflows?: readonly WorkflowSpec[];
   /** Extra Hub capabilities (e.g. external allowlisted MCP tools) and their grants. */
   externalMcp?: { capabilities: readonly Capability[]; ownerGrants: readonly string[]; brainGrants: readonly string[] };
+  /** Internal hook for live hot-reload of external MCP capabilities on the Hub. */
+  onHub?: (hub: Hub) => void;
 }
 
 /**
@@ -383,6 +386,7 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
     mode: (ctx) => current().conversations.get(ctx.conversationId)?.mode ?? current().mode,
     audit: (type, taskId, data) => store.audit(type, taskId, data, now()),
   });
+  components.onHub?.(hub);
   return new Engine({
     store,
     channel: components.channel,
@@ -735,6 +739,10 @@ export async function runJarvis(input: {
   configFile?: string;
   /** Watches the config file: `text` is what `config` was parsed from, `read` re-reads it each tick. */
   reload?: { text: string; read: () => string; reconfigureChannel?: (config: JarvisConfig) => void };
+  /** Injectable Keychain loader for live reloads of `service.keychain_env` / `mcp_servers`. */
+  fillKeychain?: (names: readonly string[], env: NodeJS.ProcessEnv) => Promise<string[]>;
+  /** Injectable MCP transport factory for testing external MCP hot-reload without spawning processes. */
+  mcpTransportFactory?: (serverCfg: JarvisConfig['mcpServers'][number]) => McpToolTransport;
 }): Promise<void> {
   const { store, log, signal } = input;
   const holder = `${process.pid}-${randomUUID()}`;
@@ -758,9 +766,10 @@ export async function runJarvis(input: {
     for (const error of loaded.errors) log.error('workflow.config_error', { message: error });
     return loaded.workflows;
   };
-  const externalMcp = input.config.mcpServers.length === 0
+  let externalMcp = input.config.mcpServers.length === 0
     ? null
-    : await connectExternalMcpServers(input.config, log, signal);
+    : await connectExternalMcpServers(input.config, log, signal, input.mcpTransportFactory);
+  let hub: Hub | null = null;
   const playbookFile = input.configFile === undefined ? null : input.config.owner.playbookFile ?? join(dirname(input.configFile), 'playbook.md');
   const engine = createEngine(input.config, {
     store,
@@ -770,6 +779,7 @@ export async function runJarvis(input: {
     workers,
     workflows: loadWorkflows(input.config),
     ...(externalMcp === null ? {} : { externalMcp }),
+    onHub: (created) => { hub = created; },
     ...(input.workdirRoot === undefined ? {} : { workdirRoot: input.workdirRoot }),
     ...(input.attachmentRoot === undefined ? {} : { attachmentRoot: input.attachmentRoot }),
     currentConfig: () => current,
@@ -780,12 +790,24 @@ export async function runJarvis(input: {
     }),
   });
   const reload = input.reload;
+  const fillKeychain = input.fillKeychain ?? fillFromKeychain;
   const reloader = reload === undefined ? null : new ConfigReloader({
     text: reload.text,
     read: reload.read,
     running: () => current,
-    apply: (next) => {
+    apply: async (next, changes) => {
       current = next;
+      if (changes.live.includes('service') || changes.live.includes('mcp_servers')) {
+        const filled = await fillKeychain(next.service.keychainEnv, process.env);
+        if (filled.length > 0) log.info('keychain.filled', { names: filled });
+        const nextMcp = next.mcpServers.length === 0
+          ? null
+          : await connectExternalMcpServers(next, log, signal, input.mcpTransportFactory);
+        hub?.replaceByPrefix('mcp.', nextMcp?.capabilities ?? []);
+        const previousMcp = externalMcp;
+        externalMcp = nextMcp;
+        await previousMcp?.close();
+      }
       engine.reconfigure(engineConfig(
         next,
         loadWorkflows(next),

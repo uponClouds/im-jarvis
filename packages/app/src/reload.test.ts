@@ -70,12 +70,12 @@ conversations:
   - { id: oc_test_group, kind: group, name: 测试群 }
 `);
     expect(configChanges(before, extras)).toEqual({
-      live: [],
-      restart: ['owner.slack_user_id', 'slack', 'workers.antigravity', 'workers.default', 'workers.update_check', 'service'],
+      live: ['service'],
+      restart: ['owner.slack_user_id', 'slack', 'workers.antigravity', 'workers.default', 'workers.update_check'],
     });
     expect(configChanges(before, parseConfig(`${base}\nmcp_servers:\n  - { id: s1, command: /bin/true, tools: { t1: { risk: 0 } } }\n`))).toEqual({
-      live: [],
-      restart: ['mcp_servers'],
+      live: ['mcp_servers'],
+      restart: [],
     });
   });
 });

@@ -2195,7 +2195,7 @@ export class Engine {
       try {
         await editor.addMcpServer(saved.entry);
         store.audit('mcp.added', null, { id: saved.id }, now);
-        footnote = `已写入配置（外部 MCP「${saved.id}」），重启 Jarvis 后生效`;
+        footnote = `已写入配置（外部 MCP「${saved.id}」），几秒内热加载生效`;
         tone = 'success';
       } catch (error) {
         const reason = String(redact(error instanceof Error ? error.message : String(error)));

@@ -67,6 +67,20 @@ export function addMcpServer(text: string, entry: Record<string, unknown>): stri
   return next;
 }
 
+/** Appends env var names to `service.keychain_env` while preserving defaults and YAML comments. */
+export function addKeychainEnvVars(text: string, names: readonly string[]): string {
+  const uniqueNew = [...new Set(names.filter((n) => n.trim() !== ''))];
+  if (uniqueNew.length === 0) return text;
+  const current = parseConfig(text).service.keychainEnv;
+  const merged = [...new Set([...current, ...uniqueNew])];
+  if (merged.length === current.length) return text;
+  const doc = parseDocument(text);
+  doc.setIn(['service', 'keychain_env'], merged);
+  const next = doc.toString({ flowCollectionPadding: false });
+  parseConfig(next);
+  return next;
+}
+
 /** Reads, edits and atomically replaces the file, keeping its permissions; a failed edit writes nothing. */
 export async function editConfigFile(path: string, edit: (text: string) => string): Promise<void> {
   const text = await readFile(path, 'utf8');

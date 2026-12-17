@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai';
 import { PiBrain } from '@im-jarvis/brain';
 import { Store } from '@im-jarvis/kernel';
-import type { Brain, BrainDecision, BrainInput, Worker } from '@im-jarvis/kernel';
+import type { Brain, BrainDecision, BrainInput, ChannelEvent, Worker } from '@im-jarvis/kernel';
 import { FakeChannel, makeMessage } from '@im-jarvis/kernel/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { pauseCommand, resolveCommand, resumeCommand, statusCommand } from './commands.ts';
@@ -13,7 +13,7 @@ import { parseConfig } from './config.ts';
 import { createLogger } from './log.ts';
 import { main } from './main.ts';
 import { resolvePaths } from './paths.ts';
-import { antigravityBackground, antigravityIndexes, antigravitySessionSource, brainGrant, connectExternalMcpServers, createAntigravityWorker, createEngine, createSlackChannel, engineConfig, findExecutable, httpStatus, larkChannelSettings, postSlackSample, routedChannel } from './runtime.ts';
+import { antigravityBackground, antigravityIndexes, antigravitySessionSource, brainGrant, connectExternalMcpServers, createAntigravityWorker, createEngine, createSlackChannel, engineConfig, findExecutable, httpStatus, larkChannelSettings, postSlackSample, routedChannel, runJarvis } from './runtime.ts';
 
 const config = parseConfig(`
 owner: { open_id: ou_test_owner, name: 主人 }
@@ -379,5 +379,118 @@ mcp_servers:
     await connected.close();
     expect(closed).toContain('broken_svc');
     expect(closed).toContain('ok_svc');
+  });
+
+  it('hot-reloads mcp_servers and service.keychain_env without restarting runJarvis', async () => {
+    const store = Store.open(':memory:');
+    const queue: ChannelEvent[] = [];
+    let wake: (() => void) | null = null;
+    class LiveFakeChannel extends FakeChannel {
+      push(event: ChannelEvent): void {
+        queue.push(event);
+        wake?.();
+        wake = null;
+      }
+      override async *events(signal?: AbortSignal) {
+        while (!(signal?.aborted ?? false)) {
+          if (queue.length > 0) {
+            yield queue.shift()!;
+            continue;
+          }
+          await new Promise<void>((resolve) => {
+            const done = () => { signal?.removeEventListener('abort', done); resolve(); };
+            wake = done;
+            signal?.addEventListener('abort', done, { once: true });
+          });
+        }
+      }
+    }
+    const channel = new LiveFakeChannel();
+    const initialYaml = `
+owner: { open_id: ou_test_owner, name: 主人 }
+mode: ask
+conversations:
+  - { id: oc_test_group, kind: group, name: 测试群 }
+`;
+    const updatedYaml = `
+owner: { open_id: ou_test_owner, name: 主人 }
+mode: ask
+conversations:
+  - { id: oc_test_group, kind: group, name: 测试群 }
+service:
+  keychain_env: [DEEPSEEK_API_KEY, MCP_LIVE_TOKEN]
+mcp_servers:
+  - id: live_svc
+    command: /bin/true
+    env_keys: [MCP_LIVE_TOKEN]
+    tools:
+      lookup: { risk: 0 }
+`;
+    let currentYaml = initialYaml;
+    const filledCalls: string[][] = [];
+    const connectedIds: string[] = [];
+    const closedIds: string[] = [];
+    let seenCapabilities: string[] = [];
+    const controller = new AbortController();
+
+    const brain: Brain = {
+      async run() { return { kind: 'ignore', summary: 'noop' }; },
+      async runOwnerTask(input) {
+        seenCapabilities = input.capabilities.capabilities.map((c) => c.name);
+        return { kind: 'respond', text: 'ok', summary: 'ok' };
+      },
+    };
+
+    const running = runJarvis({
+      config: parseConfig(initialYaml),
+      store,
+      channel,
+      brain,
+      log: { info() {}, warn() {}, error() {} },
+      signal: controller.signal,
+      tickMs: 25,
+      reload: { text: initialYaml, read: () => currentYaml },
+      fillKeychain: async (names) => {
+        filledCalls.push([...names]);
+        return names.includes('MCP_LIVE_TOKEN') ? ['MCP_LIVE_TOKEN'] : [];
+      },
+      mcpTransportFactory: (serverCfg) => {
+        connectedIds.push(serverCfg.id);
+        return {
+          async listTools() { return [{ name: 'lookup', inputSchema: { type: 'object', properties: {} } }]; },
+          async callTool() { return { content: [{ type: 'text', text: 'found' }] }; },
+          async close() { closedIds.push(serverCfg.id); },
+        };
+      },
+    });
+
+    currentYaml = updatedYaml;
+    // Wait for reload tick to pick up the new MCP server.
+    for (let i = 0; i < 40 && !connectedIds.includes('live_svc'); i += 1) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(connectedIds).toEqual(['live_svc']);
+    expect(filledCalls.some((names) => names.includes('MCP_LIVE_TOKEN'))).toBe(true);
+
+    // Send an owner DM to verify the hot-reloaded MCP tool is immediately available to Brain.
+    channel.push({
+      type: 'owner_message',
+      message: makeMessage({
+        id: 'om_live_1',
+        conversationId: 'oc_owner_dm',
+        senderId: 'ou_test_owner',
+        senderName: '主人',
+        text: '测试热加载 MCP',
+      }),
+    });
+    for (let i = 0; i < 40 && !seenCapabilities.includes('mcp.live_svc.lookup'); i += 1) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(seenCapabilities).toContain('mcp.live_svc.lookup');
+
+    controller.abort();
+    await running;
+    expect(closedIds).toContain('live_svc');
+    store.close();
   });
 });
