@@ -7,10 +7,13 @@ import { parseConfig } from './config.ts';
 import {
   importLocalMcps,
   isLikelyReadOnlyMcpTool,
+  migrateLocalMcpEnv,
   parseCodexTomlMcps,
   scanLocalAgentMcps,
   toPublicScannedMcp,
 } from './mcpImport.ts';
+
+const bearer = (value: string) => ['Bearer', value].join(' ');
 
 describe('parseCodexTomlMcps', () => {
   it('parses stdio, http, sub-tables, inline tables, quoted keys, comments, and multiline arrays', () => {
@@ -37,7 +40,7 @@ url = "https://internal.example.com/mcp"
 env_http_headers = { "X-Team" = "TEAM_ID" }
 
 [mcp_servers.internal_api.http_headers]
-Authorization = "Bearer synthetic-internal-token"
+Authorization = "${bearer('synthetic-internal-token')}"
 
 [mcp_servers.disabled_svc]
 command = "/bin/true"
@@ -72,7 +75,7 @@ enabled = false
       transport: 'http',
       url: 'https://internal.example.com/mcp',
       headersEnv: { 'X-Team': 'TEAM_ID' },
-      secretHeaders: { Authorization: 'Bearer synthetic-internal-token' },
+      secretHeaders: { Authorization: bearer('synthetic-internal-token') },
     });
 
     expect(found[3]?.disabled).toBe(true);
@@ -127,7 +130,7 @@ describe('scanLocalAgentMcps & redaction', () => {
       mcpServers: {
         desktop_http: {
           url: 'https://api.example.com/mcp',
-          headers: { Authorization: 'Bearer synthetic-desktop-secret-2' },
+          headers: { Authorization: bearer('synthetic-desktop-secret-2') },
         },
       },
     }));
@@ -199,7 +202,7 @@ describe('importLocalMcps', () => {
         internal: {
           type: 'http',
           url: 'https://internal.example.com/mcp',
-          headers: { Authorization: 'Bearer synthetic-http-token' },
+          headers: { Authorization: bearer('synthetic-http-token') },
         },
         linear: {
           type: 'http',
@@ -258,10 +261,10 @@ describe('importLocalMcps', () => {
     // Plaintext secrets were migrated to Keychain and passed to probe, NEVER written to config.yaml.
     expect(keychainSaved).toEqual({
       DOCS_API_KEY: 'synthetic-key-abc',
-      MCP_INTERNAL_AUTHORIZATION: 'Bearer synthetic-http-token',
+      MCP_INTERNAL_AUTHORIZATION: bearer('synthetic-http-token'),
     });
     expect(probedEnvs.docs?.DOCS_API_KEY).toBe('synthetic-key-abc');
-    expect(probedEnvs.internal?.MCP_INTERNAL_AUTHORIZATION).toBe('Bearer synthetic-http-token');
+    expect(probedEnvs.internal?.MCP_INTERNAL_AUTHORIZATION).toBe(bearer('synthetic-http-token'));
 
     const updatedYaml = readFileSync(configFile, 'utf8');
     expect(updatedYaml).toContain('# 主人配置注释');
@@ -318,5 +321,128 @@ describe('importLocalMcps', () => {
     expect(result.imported).toEqual([]);
     expect(result.failed).toHaveLength(1);
     expect(result.failed[0]?.reason).toMatch(/明文密钥/u);
+  });
+
+  it('scans Claude Code plugins (expanding CLAUDE_PLUGIN_ROOT), Cursor, and Antigravity MCP configs', () => {
+    const home = join(dir, 'home-extra');
+    const pluginDir = join(home, '.claude', 'plugins', 'cache', 'demo-plugin');
+    mkdirSync(pluginDir, { recursive: true });
+    writeFileSync(join(home, '.claude', 'plugins', 'installed_plugins.json'), JSON.stringify({
+      version: 2,
+      plugins: {
+        'demo-plugin@market': [{ installPath: pluginDir, scope: 'user' }],
+        'disabled-plugin@market': [{ installPath: join(home, '.claude', 'plugins', 'cache', 'disabled-plugin'), scope: 'user' }],
+      },
+    }));
+    writeFileSync(join(pluginDir, '.mcp.json'), JSON.stringify({
+      plugin_tool: {
+        command: 'node',
+        args: ['${CLAUDE_PLUGIN_ROOT}/dist/server.js'],
+        env: { PLUGIN_TOKEN: 'synthetic-plugin-secret' },
+      },
+    }));
+    const disabledPluginDir = join(home, '.claude', 'plugins', 'cache', 'disabled-plugin');
+    mkdirSync(disabledPluginDir, { recursive: true });
+    writeFileSync(join(disabledPluginDir, '.mcp.json'), JSON.stringify({
+      mcpServers: {
+        off_tool: { command: '/bin/true' },
+      },
+    }));
+    writeFileSync(join(home, '.claude', 'settings.json'), JSON.stringify({
+      enabledPlugins: { 'disabled-plugin@market': false },
+    }));
+
+    mkdirSync(join(home, '.cursor'), { recursive: true });
+    writeFileSync(join(home, '.cursor', 'mcp.json'), JSON.stringify({
+      mcpServers: {
+        cursor_docs: { command: 'npx', args: ['-y', '@example/cursor-docs'] },
+      },
+    }));
+
+    mkdirSync(join(home, '.gemini', 'antigravity'), { recursive: true });
+    writeFileSync(join(home, '.gemini', 'antigravity', 'mcp_config.json'), JSON.stringify({
+      mcpServers: {
+        agy_remote: { serverUrl: 'https://mcp.example.com/agy' },
+      },
+    }));
+
+    const scanned = scanLocalAgentMcps({ home });
+    expect(scanned.map((s) => `${s.source}:${s.rawName}`)).toEqual([
+      'claude-plugin:plugin_tool',
+      'claude-plugin:off_tool',
+      'cursor:cursor_docs',
+      'antigravity:agy_remote',
+    ]);
+    expect(scanned[0]?.args).toEqual([`${pluginDir}/dist/server.js`]);
+    expect(scanned[1]?.disabled).toBe(true);
+    expect(scanned[3]).toMatchObject({ transport: 'http', url: 'https://mcp.example.com/agy' });
+    expect(JSON.stringify(scanned.map((s) => toPublicScannedMcp(s, new Set())))).not.toContain('synthetic-plugin-secret');
+  });
+
+  it('returns write-only MCPs in manualPick without touching Keychain, and migrates env only on explicit migrateLocalMcpEnv', async () => {
+    const home = join(dir, 'home-manual');
+    mkdirSync(join(home, '.codex'), { recursive: true });
+    writeFileSync(join(home, '.codex', 'config.toml'), `
+[mcp_servers.repl_svc]
+command = "/usr/local/bin/repl"
+[mcp_servers.repl_svc.env]
+REPL_MODE = "interactive"
+`);
+    const configFile = join(dir, 'config-manual.yaml');
+    writeFileSync(configFile, '# 注释保留\nowner: { open_id: ou_test_owner, name: 主人 }\nmode: ask\n');
+    const scanned = scanLocalAgentMcps({ home });
+    const keychainSaved: Record<string, string> = {};
+
+    const result = await importLocalMcps({
+      configFile,
+      items: scanned,
+      sourceKeys: scanned.map((s) => s.sourceKey),
+      readKeychain: async () => null,
+      writeKeychain: async (name, value) => { keychainSaved[name] = value; },
+      probeTransport: () => ({
+        async listTools() {
+          return [
+            { name: 'eval_js', description: 'Run JS snippet' },
+            { name: 'reset_session', description: 'Reset REPL' },
+          ];
+        },
+        async callTool() { return { content: [] }; },
+        async close() { /* noop */ },
+      }),
+    });
+
+    expect(result.imported).toEqual([]);
+    expect(result.failed).toEqual([]);
+    expect(result.manualPick).toHaveLength(1);
+    expect(result.manualPick[0]).toMatchObject({
+      id: 'repl_svc',
+      hasSecretsToMigrate: true,
+      draftServer: {
+        id: 'repl_svc',
+        transport: 'stdio',
+        command: '/usr/local/bin/repl',
+        env_keys: ['REPL_MODE'],
+        tools: {},
+      },
+      discoveredTools: [
+        { name: 'eval_js', description: 'Run JS snippet' },
+        { name: 'reset_session', description: 'Reset REPL' },
+      ],
+    });
+    // Nothing written to Keychain or config.yaml until owner explicitly chooses to load it.
+    expect(keychainSaved).toEqual({});
+    expect(parseConfig(readFileSync(configFile, 'utf8')).service.keychainEnv).not.toContain('REPL_MODE');
+
+    const migrated = await migrateLocalMcpEnv({
+      configFile,
+      item: scanned[0]!,
+      id: 'repl_svc',
+      writeKeychain: async (name, value) => { keychainSaved[name] = value; },
+    });
+    expect(migrated.migratedKeys).toEqual(['REPL_MODE']);
+    expect(keychainSaved).toEqual({ REPL_MODE: 'interactive' });
+    const updated = readFileSync(configFile, 'utf8');
+    expect(updated).toContain('# 注释保留');
+    expect(parseConfig(updated).service.keychainEnv).toContain('REPL_MODE');
   });
 });

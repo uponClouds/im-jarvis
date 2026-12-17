@@ -137,6 +137,7 @@ export async function main(argv: string[], output: Output): Promise<number> {
             '/api/mcp-probe': editor.probeMcp,
             '/api/mcp-import-scan': editor.scanLocalMcps,
             '/api/mcp-import-apply': editor.importLocalMcps,
+            '/api/mcp-import-migrate-env': editor.migrateLocalMcpEnv,
           },
           onError: (error) => { output.err(`面板读取失败：${error instanceof Error ? error.message : String(error)}`); },
         });
@@ -244,7 +245,7 @@ export async function main(argv: string[], output: Output): Promise<number> {
       const scanned = scanLocalAgentMcps();
       const pub = scanned.map((item) => toPublicScannedMcp(item, configuredIds));
       if (pub.length === 0) {
-        output.out('未在本地 Claude Code / Claude Desktop / Codex 配置中发现任何 MCP 服务器。');
+        output.out('未在本地 Claude / Claude 插件 / Codex / Cursor / Antigravity 配置中发现任何 MCP 服务器。');
         return 0;
       }
       if (args.length === 0) {
@@ -255,7 +256,12 @@ export async function main(argv: string[], output: Output): Promise<number> {
           if (item.alreadyConfigured) tags.push('已接入');
           if (item.disabled) tags.push('原配置已禁用');
           if (item.unsupportedReason !== undefined) tags.push(`不支持：${item.unsupportedReason}`);
-          else if (item.authNote === 'keychain-migrate') tags.push(`含 ${item.secretEnvKeys.length + item.secretHeaderNames.length} 项密钥→导入时自动转存钥匙串`);
+          else if (item.authNote === 'keychain-migrate') {
+            const envCount = item.secretEnvKeys.length;
+            const hdrCount = item.secretHeaderNames.length;
+            const label = envCount === 0 ? `${hdrCount} 项认证头` : `${envCount + hdrCount} 项环境变量`;
+            tags.push(`含 ${label}→导入时自动存钥匙串`);
+          }
           else if (item.authNote === 'possible-oauth') tags.push('可能需要 OAuth');
           output.out(`  - ${item.suggestedId}（${tags.join(' · ')}）${target === '' ? '' : ` — ${target}`}`);
         }
@@ -287,6 +293,10 @@ export async function main(argv: string[], output: Output): Promise<number> {
         output.out(`✓ 已导入 ${item.id}（自动启用 ${item.tools.length}/${item.totalDiscovered} 个只读工具${migrated}）`);
         for (const warn of item.warnings) output.out(`  ! ${warn}`);
       }
+      for (const item of result.manualPick) {
+        const names = item.discoveredTools.map((t) => t.name).slice(0, 6).join('、');
+        output.out(`! 需手动勾选工具：${item.id}（发现 ${item.discoveredTools.length} 个非只读工具：${names}${item.discoveredTools.length > 6 ? ' 等' : ''}）— 请运行 pnpm jarvis ui 在面板点「载入下方手动勾选」`);
+      }
       for (const item of result.needsOAuth) {
         output.out(`! 需要 OAuth 授权：${item.id}（${item.url}）— ${item.reason}`);
       }
@@ -296,7 +306,7 @@ export async function main(argv: string[], output: Output): Promise<number> {
       if (result.imported.length > 0) {
         output.out('运行中的 Jarvis 会在几秒内热加载上述 MCP（无需重启）。');
       }
-      return result.imported.length > 0 || result.needsOAuth.length > 0 ? 0 : 1;
+      return result.imported.length > 0 || result.manualPick.length > 0 || result.needsOAuth.length > 0 ? 0 : 1;
     }
     case 'selftest': {
       const config = loadConfig(paths);

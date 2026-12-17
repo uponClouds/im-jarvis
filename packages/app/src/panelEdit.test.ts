@@ -435,7 +435,24 @@ DOCS_SECRET = "synthetic-panel-secret-99"
     expect(nextCfg.service.keychainEnv).toContain('DOCS_SECRET');
     expect(audits).toContainEqual({
       type: 'panel.mcp_imported',
-      data: { imported: ['docs'], needsOAuth: [], failed: 0 },
+      data: { imported: ['docs'], manualPick: [], needsOAuth: [], failed: 0 },
+    });
+
+    const latestConfig = readFileSync(configFile, 'utf8');
+    await expect(localEditor.migrateLocalMcpEnv({
+      version: versionOf('stale'),
+      sourceKey: scanned.items[0]!.sourceKey,
+      id: 'docs',
+    })).rejects.toMatchObject({ status: 409 });
+    const migrated = await localEditor.migrateLocalMcpEnv({
+      version: versionOf(latestConfig),
+      sourceKey: scanned.items[0]!.sourceKey,
+      id: 'docs',
+    });
+    expect(migrated.migratedKeys).toEqual(['DOCS_SECRET']);
+    expect(audits).toContainEqual({
+      type: 'panel.mcp_env_migrated',
+      data: { id: 'docs', keys: ['DOCS_SECRET'] },
     });
   });
 

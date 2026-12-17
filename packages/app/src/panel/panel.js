@@ -743,7 +743,7 @@ function mcpServersControl(setting, shown) {
           .filter((item) => !item.alreadyConfigured && !item.disabled && !item.unsupportedReason)
           .map((item) => item.sourceKey),
       );
-      toast(items.length === 0 ? '未在本地 Claude / Codex 配置中发现 MCP' : `扫描到 ${items.length} 个本地 MCP（仅读取配置结构，未读取登录凭据）`);
+      toast(items.length === 0 ? '未在本地 Claude / Codex / Cursor / Antigravity 配置中发现 MCP' : `扫描到 ${items.length} 个本地 MCP（仅读取配置结构，未读取登录凭据）`);
     } catch (error) {
       localMcpState.error = error instanceof Error ? error.message : String(error);
       toast(localMcpState.error, true);
@@ -774,6 +774,7 @@ function mcpServersControl(setting, shown) {
       });
       localMcpState.result = {
         imported: Array.isArray(reply.imported) ? reply.imported : [],
+        manualPick: Array.isArray(reply.manualPick) ? reply.manualPick : [],
         needsOAuth: Array.isArray(reply.needsOAuth) ? reply.needsOAuth : [],
         failed: Array.isArray(reply.failed) ? reply.failed : [],
       };
@@ -787,6 +788,8 @@ function mcpServersControl(setting, shown) {
             .filter((item) => !item.alreadyConfigured && !item.disabled && !item.unsupportedReason)
             .map((item) => item.sourceKey),
         );
+      } else if (localMcpState.result.manualPick.length > 0) {
+        toast(`${localMcpState.result.manualPick.length} 个 MCP 连接成功但只有非只读工具，可点下方按钮载入后手动勾选`);
       } else if (localMcpState.result.needsOAuth.length > 0) {
         toast(`${localMcpState.result.needsOAuth.length} 个远程 MCP 需要独立 OAuth 授权`, true);
       } else {
@@ -801,13 +804,48 @@ function mcpServersControl(setting, shown) {
     }
   };
 
+  const handleLoadManualPick = async (item) => {
+    try {
+      let baseServers = cloneMcpServers(servers);
+      if (item.hasSecretsToMigrate) {
+        if (draft.size > 0) {
+          toast('同步环境变量到钥匙串前，请先保存或撤销当前未保存的配置修改', true);
+          return;
+        }
+        const migrated = await post('/api/mcp-import-migrate-env', {
+          version: data.versions.config,
+          sourceKey: item.sourceKey,
+          id: item.id,
+        });
+        await load();
+        const reloadedSetting = data.config.editable.find((s) => s.path === setting.path);
+        baseServers = cloneMcpServers(reloadedSetting ? (reloadedSetting.value ?? reloadedSetting.fallback ?? []) : []);
+        const keys = Array.isArray(migrated.migratedKeys) ? migrated.migratedKeys : [];
+        if (keys.length > 0) toast(`已同步 ${keys.length} 项环境变量到钥匙串，请在下方勾选要启用的工具后点保存`);
+      }
+      const existingIdx = baseServers.findIndex((s) => s.id === item.draftServer.id);
+      const targetIndex = existingIdx >= 0 ? existingIdx : baseServers.length;
+      if (existingIdx < 0) baseServers.push(item.draftServer);
+      mcpProbeState.set(targetIndex, { loading: false, tools: item.discoveredTools || [], error: null });
+      if (localMcpState.result?.manualPick) {
+        localMcpState.result.manualPick = localMcpState.result.manualPick.filter((m) => m.sourceKey !== item.sourceKey);
+      }
+      commit(baseServers);
+      if (!item.hasSecretsToMigrate) toast(`已将「${item.id}」载入下方，请勾选需要的工具后点保存`);
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), true);
+    }
+  };
+
   const renderLocalAuthBadge = (item) => {
     if (item.alreadyConfigured) return h('span', { class: 'mcp-tag ok' }, '已接入');
     if (item.unsupportedReason) return h('span', { class: 'mcp-tag bad' }, '不支持');
     if (item.disabled) return h('span', { class: 'mcp-tag' }, '原配置已禁用');
     if (item.authNote === 'keychain-migrate') {
-      const count = (item.secretEnvKeys?.length || 0) + (item.secretHeaderNames?.length || 0);
-      return h('span', { class: 'mcp-tag warn' }, `含 ${count} 项密钥→自动存钥匙串`);
+      const envCount = item.secretEnvKeys?.length || 0;
+      const hdrCount = item.secretHeaderNames?.length || 0;
+      const label = envCount === 0 ? `${hdrCount} 项认证头` : `${envCount + hdrCount} 项环境变量`;
+      return h('span', { class: 'mcp-tag warn' }, `含 ${label}→自动存钥匙串`);
     }
     if (item.authNote === 'possible-oauth') return h('span', { class: 'mcp-tag warn' }, '可能需要 OAuth');
     if (item.authNote === 'env') return h('span', { class: 'mcp-tag' }, '复用环境变量');
@@ -816,8 +854,8 @@ function mcpServersControl(setting, shown) {
 
   const renderLocalImportBox = () => h('div', { class: 'mcp-local-import' },
     h('div', { class: 'mcp-import-head' },
-      h('span', { class: 'mcp-tools-title' }, '从本地 Claude / Codex 一键导入（推荐）'),
-      h('span', { class: 'fine' }, '自动识别只读工具、将明文密钥转存到钥匙串，导入后热加载生效（无需重启）'),
+      h('span', { class: 'mcp-tools-title' }, '从本地 Agent 一键导入（推荐）'),
+      h('span', { class: 'fine' }, '扫描 Claude / Claude 插件 / Codex / Cursor / Antigravity；自动启用只读工具，热加载生效（无需重启）'),
     ),
     h('div', { class: 'mcp-import-actions' },
       h('button', {
@@ -825,7 +863,7 @@ function mcpServersControl(setting, shown) {
         class: 'btn primary small',
         disabled: localMcpState.scanning || localMcpState.importing,
         onclick: handleScanLocal,
-      }, localMcpState.scanning ? '正在扫描…' : (localMcpState.scanned ? '重新扫描本地 Claude / Codex' : '扫描本地 Claude / Codex')),
+      }, localMcpState.scanning ? '正在扫描…' : (localMcpState.scanned ? '重新扫描本地 Agent' : '扫描本地 Claude / Codex / Cursor')),
       localMcpState.scanned && localMcpState.items.length > 0 ? h('button', {
         type: 'button',
         class: 'btn ghost small',
@@ -835,7 +873,7 @@ function mcpServersControl(setting, shown) {
     ),
     localMcpState.error ? h('p', { class: 'banner bad mcp-probe-msg' }, localMcpState.error) : null,
     localMcpState.scanned && localMcpState.items.length === 0
-      ? h('p', { class: 'empty' }, '未在 ~/.claude.json、Claude Desktop 或 ~/.codex/config.toml 中发现 MCP 配置。')
+      ? h('p', { class: 'empty' }, '未在本地 Claude / Claude 插件 / Codex / Cursor / Antigravity 配置中发现 MCP。')
       : null,
     localMcpState.items.length > 0 ? h('div', { class: 'mcp-local-list' }, localMcpState.items.map((item) => {
       const blocked = item.alreadyConfigured || Boolean(item.unsupportedReason);
@@ -870,6 +908,14 @@ function mcpServersControl(setting, shown) {
         `✅ ${item.id}：已启用 ${item.tools.length}/${item.totalDiscovered} 个只读工具`
         + (item.migratedKeys.length > 0 ? `，已将 ${item.migratedKeys.join(', ')} 存入钥匙串` : '')
         + '（几秒内热生效）',
+      )),
+      ...(localMcpState.result.manualPick || []).map((item) => h('div', { class: 'banner warn mcp-manual-row' },
+        h('span', {}, `⚠ ${item.id}：${item.reason}（${(item.discoveredTools || []).map((t) => t.name).slice(0, 5).join('、')}${(item.discoveredTools || []).length > 5 ? ' 等' : ''}）`),
+        h('button', {
+          type: 'button',
+          class: 'btn ghost small',
+          onclick: () => handleLoadManualPick(item),
+        }, item.hasSecretsToMigrate ? '载入下方手动勾选（同步环境变量）' : '载入下方手动勾选'),
       )),
       ...localMcpState.result.needsOAuth.map((item) => h('p', { class: 'banner warn mcp-probe-msg' },
         `🔐 ${item.id}：${item.reason}`,

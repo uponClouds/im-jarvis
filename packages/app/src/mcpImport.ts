@@ -20,7 +20,7 @@ import { readKeychain, writeKeychain } from './service.ts';
  *   `service: im-jarvis` while writing only env var names into `config.yaml`.
  */
 
-export type LocalMcpSource = 'claude-code' | 'claude-desktop' | 'codex';
+export type LocalMcpSource = 'claude-code' | 'claude-desktop' | 'claude-plugin' | 'codex' | 'cursor' | 'antigravity';
 
 export interface InternalScannedMcp {
   sourceKey: string;
@@ -167,16 +167,41 @@ function extractHeadersMap(
   return { headersEnv, secretHeaders };
 }
 
+function substitutePluginRoot(value: unknown, pluginRoot: string | undefined): unknown {
+  if (pluginRoot === undefined) return value;
+  if (typeof value === 'string') return value.replaceAll('${CLAUDE_PLUGIN_ROOT}', pluginRoot);
+  if (Array.isArray(value)) return value.map((v) => substitutePluginRoot(v, pluginRoot));
+  if (isRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) out[k] = substitutePluginRoot(v, pluginRoot);
+    return out;
+  }
+  return value;
+}
+
+function extractMcpServersMap(raw: Record<string, unknown>): Record<string, unknown> | null {
+  if (isRecord(raw.mcpServers)) return raw.mcpServers;
+  const entries = Object.entries(raw).filter(([, v]) => isRecord(v) && (
+    typeof v.command === 'string' || typeof v.url === 'string' || typeof v.serverUrl === 'string'
+  ));
+  return entries.length > 0 ? Object.fromEntries(entries) : null;
+}
+
 function parseClaudeServerRecord(
   name: string,
-  spec: unknown,
-  meta: { source: LocalMcpSource; sourceLabel: string; sourceKeyPrefix: string },
+  rawSpec: unknown,
+  meta: { source: LocalMcpSource; sourceLabel: string; sourceKeyPrefix: string; pluginRoot?: string; forceDisabled?: boolean },
 ): InternalScannedMcp | null {
+  const spec = substitutePluginRoot(rawSpec, meta.pluginRoot);
   if (!isRecord(spec)) return null;
   const typeRaw = typeof spec.type === 'string' ? spec.type.trim().toLowerCase() : '';
-  const url = typeof spec.url === 'string' ? spec.url.trim() : '';
+  const url = typeof spec.url === 'string'
+    ? spec.url.trim()
+    : typeof spec.serverUrl === 'string'
+      ? spec.serverUrl.trim()
+      : '';
   const command = typeof spec.command === 'string' ? spec.command.trim() : '';
-  const disabled = spec.disabled === true || spec.enabled === false;
+  const disabled = meta.forceDisabled === true || spec.disabled === true || spec.enabled === false;
   const suggestedId = normalizeMcpId(name);
   const sourceKey = `${meta.sourceKeyPrefix}:${name}`;
 
@@ -639,6 +664,7 @@ export function scanLocalAgentMcps(options: { home?: string } = {}): InternalSca
 
   // 2) Claude Code settings: ~/.claude/settings.json
   const claudeSettings = readJsonOrNull(join(home, '.claude', 'settings.json'));
+  const enabledPlugins = claudeSettings !== null && isRecord(claudeSettings.enabledPlugins) ? claudeSettings.enabledPlugins : {};
   if (claudeSettings !== null && isRecord(claudeSettings.mcpServers)) {
     for (const [name, spec] of Object.entries(claudeSettings.mcpServers)) {
       push(parseClaudeServerRecord(name, spec, {
@@ -646,6 +672,43 @@ export function scanLocalAgentMcps(options: { home?: string } = {}): InternalSca
         sourceLabel: 'Claude Code (settings)',
         sourceKeyPrefix: 'claude-settings',
       }));
+    }
+  }
+
+  // 2b) Claude Code plugins: ~/.claude/plugins/installed_plugins.json -> .mcp.json / plugin.json
+  const installedPlugins = readJsonOrNull(join(home, '.claude', 'plugins', 'installed_plugins.json'));
+  if (installedPlugins !== null && isRecord(installedPlugins.plugins)) {
+    for (const [pluginKey, rawEntry] of Object.entries(installedPlugins.plugins)) {
+      const installs = Array.isArray(rawEntry) ? rawEntry : [rawEntry];
+      const pluginShortName = pluginKey.split('@')[0] || pluginKey;
+      const forceDisabled = enabledPlugins[pluginKey] === false;
+      for (const install of installs) {
+        if (!isRecord(install) || typeof install.installPath !== 'string' || install.installPath.trim() === '') continue;
+        const installPath = install.installPath.trim();
+        const addPluginServers = (serversObj: Record<string, unknown> | null) => {
+          if (serversObj === null) return;
+          for (const [name, spec] of Object.entries(serversObj)) {
+            push(parseClaudeServerRecord(name, spec, {
+              source: 'claude-plugin',
+              sourceLabel: `Claude 插件 (${pluginShortName})`,
+              sourceKeyPrefix: `claude-plugin:${pluginShortName}`,
+              pluginRoot: installPath,
+              forceDisabled,
+            }));
+          }
+        };
+        const dotMcp = readJsonOrNull(join(installPath, '.mcp.json'));
+        if (dotMcp !== null) addPluginServers(extractMcpServersMap(dotMcp));
+        const pluginManifest = readJsonOrNull(join(installPath, '.claude-plugin', 'plugin.json'));
+        if (pluginManifest !== null && pluginManifest.mcpServers !== undefined) {
+          if (isRecord(pluginManifest.mcpServers)) {
+            addPluginServers(extractMcpServersMap(pluginManifest.mcpServers));
+          } else if (typeof pluginManifest.mcpServers === 'string') {
+            const relFile = readJsonOrNull(join(installPath, pluginManifest.mcpServers));
+            if (relFile !== null) addPluginServers(extractMcpServersMap(relFile));
+          }
+        }
+      }
     }
   }
 
@@ -666,6 +729,36 @@ export function scanLocalAgentMcps(options: { home?: string } = {}): InternalSca
   if (codexToml !== null) {
     for (const item of parseCodexTomlMcps(codexToml)) {
       push(item);
+    }
+  }
+
+  // 5) Cursor: ~/.cursor/mcp.json
+  const cursorJson = readJsonOrNull(join(home, '.cursor', 'mcp.json'));
+  if (cursorJson !== null) {
+    const serversObj = extractMcpServersMap(cursorJson);
+    if (serversObj !== null) {
+      for (const [name, spec] of Object.entries(serversObj)) {
+        push(parseClaudeServerRecord(name, spec, {
+          source: 'cursor',
+          sourceLabel: 'Cursor',
+          sourceKeyPrefix: 'cursor',
+        }));
+      }
+    }
+  }
+
+  // 6) Antigravity: ~/.gemini/antigravity/mcp_config.json
+  const agyJson = readJsonOrNull(join(home, '.gemini', 'antigravity', 'mcp_config.json'));
+  if (agyJson !== null) {
+    const serversObj = extractMcpServersMap(agyJson);
+    if (serversObj !== null) {
+      for (const [name, spec] of Object.entries(serversObj)) {
+        push(parseClaudeServerRecord(name, spec, {
+          source: 'antigravity',
+          sourceLabel: 'Antigravity',
+          sourceKeyPrefix: 'antigravity',
+        }));
+      }
     }
   }
 
@@ -726,6 +819,27 @@ export interface OAuthNeededMcpSummary {
   reason: string;
 }
 
+export interface ManualPickDraftServer {
+  id: string;
+  transport: 'stdio' | 'http';
+  command?: string;
+  args?: string[];
+  env_keys?: string[];
+  url?: string;
+  headers_env?: Record<string, string>;
+  timeout_seconds?: number;
+  tools: Record<string, never>;
+}
+
+export interface ManualPickMcpSummary {
+  sourceKey: string;
+  id: string;
+  draftServer: ManualPickDraftServer;
+  discoveredTools: { name: string; description: string }[];
+  hasSecretsToMigrate: boolean;
+  reason: string;
+}
+
 export interface FailedMcpSummary {
   sourceKey: string;
   id: string;
@@ -734,6 +848,7 @@ export interface FailedMcpSummary {
 
 export interface ImportLocalMcpsResult {
   imported: ImportedMcpSummary[];
+  manualPick: ManualPickMcpSummary[];
   needsOAuth: OAuthNeededMcpSummary[];
   failed: FailedMcpSummary[];
 }
@@ -759,6 +874,145 @@ function looksLikeAuthFailure(message: string): boolean {
   return /\b401\b|unauthorized|oauth|authentication required|invalid_token/iu.test(message);
 }
 
+function clipSafe(text: string, max = 120): string {
+  const clean = String(redact(text)).replace(/\s+/gu, ' ').trim();
+  const chars = [...clean];
+  return chars.length > max ? `${chars.slice(0, max).join('')}…` : clean;
+}
+
+function prepareServerMigration(
+  item: InternalScannedMcp,
+  id: string,
+  probeEnv: NodeJS.ProcessEnv,
+): {
+  entry: Record<string, unknown>;
+  draftServer: ManualPickDraftServer;
+  transportCfg: ExternalMcpServerConfig['transport'];
+  secretsToPersist: { envName: string; value: string }[];
+  allKeychainVars: string[];
+  warnings: string[];
+} {
+  const warnings: string[] = [];
+  const secretsToPersist: { envName: string; value: string }[] = [];
+  if (item.transport === 'stdio') {
+    const envKeys = [...item.envRefs];
+    for (const [envName, secretVal] of Object.entries(item.secretEnv)) {
+      if (reservedKeychainNames.has(envName)) {
+        warnings.push(`跳过保留环境变量 ${envName}，请确认该服务是否需要它`);
+        continue;
+      }
+      secretsToPersist.push({ envName, value: secretVal });
+      probeEnv[envName] = secretVal;
+      if (!envKeys.includes(envName)) envKeys.push(envName);
+    }
+    const transportCfg: ExternalMcpServerConfig['transport'] = {
+      transport: 'stdio',
+      command: item.command ?? '',
+      args: item.args ?? [],
+      envKeys,
+    };
+    const entry: Record<string, unknown> = {
+      id,
+      command: item.command ?? '',
+      ...(item.args !== undefined && item.args.length > 0 ? { args: item.args } : {}),
+      ...(envKeys.length > 0 ? { env_keys: envKeys } : {}),
+    };
+    const draftServer: ManualPickDraftServer = {
+      id,
+      transport: 'stdio',
+      command: item.command ?? '',
+      ...(item.args !== undefined && item.args.length > 0 ? { args: item.args } : {}),
+      ...(envKeys.length > 0 ? { env_keys: envKeys } : {}),
+      tools: {},
+    };
+    return {
+      entry,
+      draftServer,
+      transportCfg,
+      secretsToPersist,
+      allKeychainVars: [...new Set([...secretsToPersist.map((s) => s.envName), ...item.envRefs])],
+      warnings,
+    };
+  }
+
+  const headersEnv: Record<string, string> = { ...item.headersEnv };
+  for (const [headerName, headerVal] of Object.entries(item.secretHeaders)) {
+    const envName = headerToKeychainVar(id, headerName);
+    secretsToPersist.push({ envName, value: headerVal });
+    probeEnv[envName] = headerVal;
+    headersEnv[headerName] = envName;
+  }
+  if (item.bearerTokenEnvVar !== undefined && !('Authorization' in headersEnv)) {
+    const rawToken = probeEnv[item.bearerTokenEnvVar];
+    if (rawToken !== undefined && rawToken.trim() !== '') {
+      const authVal = /^Bearer\s+/iu.test(rawToken.trim()) ? rawToken.trim() : `Bearer ${rawToken.trim()}`;
+      const envName = headerToKeychainVar(id, 'Authorization');
+      secretsToPersist.push({ envName, value: authVal });
+      probeEnv[envName] = authVal;
+      headersEnv.Authorization = envName;
+    } else {
+      warnings.push(`未在当前环境中找到 ${item.bearerTokenEnvVar}，请确认该服务是否需要 Bearer Token`);
+    }
+  }
+  const transportCfg: ExternalMcpServerConfig['transport'] = {
+    transport: 'http',
+    url: item.url ?? '',
+    headersEnv,
+  };
+  const entry: Record<string, unknown> = {
+    id,
+    url: item.url ?? '',
+    ...(Object.keys(headersEnv).length > 0 ? { headers_env: headersEnv } : {}),
+  };
+  const draftServer: ManualPickDraftServer = {
+    id,
+    transport: 'http',
+    url: item.url ?? '',
+    ...(Object.keys(headersEnv).length > 0 ? { headers_env: headersEnv } : {}),
+    tools: {},
+  };
+  return {
+    entry,
+    draftServer,
+    transportCfg,
+    secretsToPersist,
+    allKeychainVars: [...new Set([...secretsToPersist.map((s) => s.envName), ...Object.values(item.headersEnv)])],
+    warnings,
+  };
+}
+
+/**
+ * Migrates a single local MCP's env/headers into macOS Keychain and adds the var names
+ * to `service.keychain_env` in config.yaml, used when the owner explicitly loads a
+ * write-only (`manualPick`) MCP into the panel for manual tool selection.
+ */
+export async function migrateLocalMcpEnv(options: {
+  configFile: string;
+  item: InternalScannedMcp;
+  id: string;
+  baseEnv?: NodeJS.ProcessEnv;
+  readKeychain?: (name: string) => Promise<string | null>;
+  writeKeychain?: (name: string, value: string) => Promise<void>;
+}): Promise<{ migratedKeys: string[]; warnings: string[] }> {
+  const loadKeychain = options.readKeychain ?? readKeychain;
+  const saveKeychain = options.writeKeychain ?? writeKeychain;
+  const probeEnv: NodeJS.ProcessEnv = { ...(options.baseEnv ?? process.env) };
+  if (options.item.bearerTokenEnvVar !== undefined && (probeEnv[options.item.bearerTokenEnvVar] === undefined || probeEnv[options.item.bearerTokenEnvVar] === '')) {
+    const val = await loadKeychain(options.item.bearerTokenEnvVar);
+    if (val !== null) probeEnv[options.item.bearerTokenEnvVar] = val;
+  }
+  const prepared = prepareServerMigration(options.item, normalizeMcpId(options.id), probeEnv);
+  const migratedKeys: string[] = [];
+  for (const secret of prepared.secretsToPersist) {
+    await saveKeychain(secret.envName, secret.value);
+    migratedKeys.push(secret.envName);
+  }
+  if (prepared.allKeychainVars.length > 0) {
+    await editConfigFile(options.configFile, (text) => addKeychainEnvVars(text, prepared.allKeychainVars));
+  }
+  return { migratedKeys, warnings: prepared.warnings };
+}
+
 export async function importLocalMcps(options: {
   configFile: string;
   items: readonly InternalScannedMcp[];
@@ -780,6 +1034,7 @@ export async function importLocalMcps(options: {
   const baseEnv = options.baseEnv ?? process.env;
 
   const imported: ImportedMcpSummary[] = [];
+  const manualPick: ManualPickMcpSummary[] = [];
   const needsOAuth: OAuthNeededMcpSummary[] = [];
   const failed: FailedMcpSummary[] = [];
 
@@ -807,8 +1062,6 @@ export async function importLocalMcps(options: {
 
     const preferredId = options.idOverrides?.[item.sourceKey]?.trim() || item.suggestedId;
     const id = uniqueId(preferredId, usedIds);
-    const warnings: string[] = [];
-    const secretsToPersist: { envName: string; value: string }[] = [];
     const probeEnv: NodeJS.ProcessEnv = { ...baseEnv };
 
     // Fill referenced env vars from Keychain if absent in baseEnv (e.g. under `jarvis ui`).
@@ -824,68 +1077,12 @@ export async function importLocalMcps(options: {
       }
     }
 
-    let entry: Record<string, unknown>;
-    let transportCfg: ExternalMcpServerConfig['transport'];
-
-    if (item.transport === 'stdio') {
-      const envKeys = [...item.envRefs];
-      for (const [envName, secretVal] of Object.entries(item.secretEnv)) {
-        if (reservedKeychainNames.has(envName)) {
-          warnings.push(`跳过保留环境变量 ${envName}，请确认该服务是否需要它`);
-          continue;
-        }
-        secretsToPersist.push({ envName, value: secretVal });
-        probeEnv[envName] = secretVal;
-        if (!envKeys.includes(envName)) envKeys.push(envName);
-      }
-      transportCfg = {
-        transport: 'stdio',
-        command: item.command ?? '',
-        args: item.args ?? [],
-        envKeys,
-      };
-      entry = {
-        id,
-        command: item.command ?? '',
-        ...(item.args !== undefined && item.args.length > 0 ? { args: item.args } : {}),
-        ...(envKeys.length > 0 ? { env_keys: envKeys } : {}),
-      };
-    } else {
-      const headersEnv: Record<string, string> = { ...item.headersEnv };
-      for (const [headerName, headerVal] of Object.entries(item.secretHeaders)) {
-        const envName = headerToKeychainVar(id, headerName);
-        secretsToPersist.push({ envName, value: headerVal });
-        probeEnv[envName] = headerVal;
-        headersEnv[headerName] = envName;
-      }
-      if (item.bearerTokenEnvVar !== undefined && !('Authorization' in headersEnv)) {
-        const rawToken = probeEnv[item.bearerTokenEnvVar];
-        if (rawToken !== undefined && rawToken.trim() !== '') {
-          const authVal = /^Bearer\s+/iu.test(rawToken.trim()) ? rawToken.trim() : `Bearer ${rawToken.trim()}`;
-          const envName = headerToKeychainVar(id, 'Authorization');
-          secretsToPersist.push({ envName, value: authVal });
-          probeEnv[envName] = authVal;
-          headersEnv.Authorization = envName;
-        } else {
-          warnings.push(`未在当前环境中找到 ${item.bearerTokenEnvVar}，请确认该服务是否需要 Bearer Token`);
-        }
-      }
-      transportCfg = {
-        transport: 'http',
-        url: item.url ?? '',
-        headersEnv,
-      };
-      entry = {
-        id,
-        url: item.url ?? '',
-        ...(Object.keys(headersEnv).length > 0 ? { headers_env: headersEnv } : {}),
-      };
-    }
+    const { entry, draftServer, transportCfg, secretsToPersist, allKeychainVars, warnings } = prepareServerMigration(item, id, probeEnv);
 
     // Probe tools using in-memory env overlay BEFORE writing Keychain or config.yaml.
     const probeCfg: ExternalMcpServerConfig = { id, transport: transportCfg, tools: {}, timeoutMs };
     const transport = makeTransport(probeCfg, probeEnv);
-    let discovered: { name: string }[] = [];
+    let discovered: { name: string; description?: string }[] = [];
     try {
       discovered = await transport.listTools(AbortSignal.timeout(timeoutMs));
     } catch (error) {
@@ -920,13 +1117,21 @@ export async function importLocalMcps(options: {
     }
 
     if (readOnlyTools.length === 0) {
-      failed.push({
-        sourceKey: item.sourceKey,
-        id,
-        reason: discovered.length === 0
-          ? '该 MCP 未返回任何工具'
-          : `发现 ${discovered.length} 个工具但未识别出只读工具（出于安全不自动开放写操作，可在面板手动勾选）`,
-      });
+      if (discovered.length === 0) {
+        failed.push({ sourceKey: item.sourceKey, id, reason: '该 MCP 未返回任何工具' });
+      } else {
+        manualPick.push({
+          sourceKey: item.sourceKey,
+          id,
+          draftServer,
+          discoveredTools: discovered.slice(0, 100).map((t) => ({
+            name: clipSafe(t.name, 64),
+            description: t.description ? clipSafe(t.description, 120) : '',
+          })),
+          hasSecretsToMigrate: secretsToPersist.length > 0,
+          reason: `连接成功，发现 ${discovered.length} 个非只读工具（出于安全未自动启用，可点下方按钮载入后手动勾选）`,
+        });
+      }
       usedIds.delete(id);
       continue;
     }
@@ -951,11 +1156,6 @@ export async function importLocalMcps(options: {
     }
     entry.tools = toolsMap;
 
-    const allKeychainVars = [...new Set([
-      ...migratedKeys,
-      ...(item.transport === 'stdio' ? item.envRefs : Object.values(item.headersEnv)),
-    ])];
-
     try {
       await editConfigFile(options.configFile, (text) => {
         const withMcp = addMcpServer(text, entry);
@@ -978,5 +1178,5 @@ export async function importLocalMcps(options: {
     });
   }
 
-  return { imported, needsOAuth, failed };
+  return { imported, manualPick, needsOAuth, failed };
 }
