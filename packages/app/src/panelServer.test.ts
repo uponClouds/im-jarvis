@@ -48,6 +48,7 @@ describe('startPanel', () => {
     expect(page.status).toBe(200);
     expect(page.headers['content-type']).toMatch(/text\/html/u);
     expect(page.headers['content-security-policy']).toContain("default-src 'none'");
+    expect(page.headers['content-security-policy']).toContain("img-src 'self' https://sf3-ttcdn-tos.pstatp.com https://sf3-cn.feishucdn.com");
     expect(page.headers['x-frame-options']).toBe('DENY');
     expect(page.headers['cache-control']).toBe('no-store');
     expect(page.body).not.toContain(token);

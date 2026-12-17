@@ -71,54 +71,91 @@ const groupTogglePath = {
   'Antigravity': 'workers.antigravity.enabled',
 };
 
-/** Platform-native reaction emoji catalogs (Lark official emoji_type & Slack shortcodes — independent, no mapping). */
+/**
+ * Official Feishu (Lark) reaction emojis from Feishu Open Platform's `emojis-introduce` table.
+ * Rendered directly from Feishu's public read-only CDN (`referrerpolicy="no-referrer"`),
+ * with an offline fallback badge when unreachable.
+ */
+const larkCdnReaction = 'https://sf3-ttcdn-tos.pstatp.com/obj/lark-reaction-cn/';
+const larkCdnDoc = 'https://sf3-cn.feishucdn.com/obj/open-platform-opendoc/';
+const larkOfficialRaw = [
+  ['OK', 'emoji_ok_v2.png', 'OK'], ['THUMBSUP', 'emoji_thumbsup_v2.png', '赞'], ['THANKS', 'emoji_thanks_v2.png', '谢谢'],
+  ['MUSCLE', 'emoji_fighton_v2.png', '加油'], ['FINGERHEART', 'emoji_fingerheart_v2.png', '比心'], ['APPLAUSE', 'emoji_applaud_v2.png', '鼓掌'],
+  ['FISTBUMP', 'emoji_fistbump_v2.png', '碰拳'], ['JIAYI', 'emoji_plusone.png', '+1'], ['DONE', 'emoji_done.png', '完成'],
+  ['SMILE', 'emoji_smile.png', '微笑'], ['BLUSH', 'emoji_grin.png', '害羞'], ['LAUGH', 'emoji_laugh.png', '大笑'],
+  ['SMIRK', 'emoji_smirk.png', '坏笑'], ['LOL', 'emoji_lol.png', '笑哭'], ['FACEPALM', 'emoji_facepalm.png', '捂脸'],
+  ['LOVE', 'emoji_love.png', '比心爱'], ['WINK', 'emoji_wink.png', '眨眼'], ['PROUD', 'emoji_proud.png', '得意'],
+  ['WITTY', 'emoji_witty.png', '机智'], ['SMART', 'emoji_smart.png', '聪明'], ['SCOWL', 'emoji_scowl.png', '皱眉'],
+  ['THINKING', 'emoji_thinking.png', '思考'], ['SOB', 'emoji_sob.png', '大哭'], ['CRY', 'emoji_cry.png', '流泪'],
+  ['ERROR', 'emoji_errr.png', '出错'], ['NOSEPICK', 'emoji_nosepick.png', '抠鼻'], ['HAUGHTY', 'emoji_irritated_v2.png', '傲慢'],
+  ['SLAP', 'emoji_slap.png', '打脸'], ['SPITBLOOD', 'emoji_spitblood.png', '吐血'], ['TOASTED', 'emoji_toasted.png', '烤焦'],
+  ['GLANCE', 'emoji_glance.png', '瞥一眼'], ['DULL', 'emoji_dull.png', '呆住'], ['INNOCENTSMILE', 'emoji_innocentsmile.png', '无辜笑'],
+  ['JOYFUL', 'emoji_joyful.png', '开心'], ['WOW', 'emoji_wow.png', '哇'], ['TRICK', 'emoji_trick.png', '调皮'],
+  ['YEAH', 'emoji_yeah.png', '耶'], ['ENOUGH', 'emoji_enough.png', '够了'], ['TEARS', 'emoji_tears.png', '泪目'],
+  ['EMBARRASSED', 'emoji_embarrassed.png', '尴尬'], ['KISS', 'emoji_kiss.png', '亲亲'], ['SMOOCH', 'emoji_smooch.png', '么么哒'],
+  ['DROOL', 'emoji_drool.png', '流口水'], ['OBSESSED', 'emoji_obsessed.png', '花痴'], ['MONEY', 'emoji_dollar.png', '发财'],
+  ['TEASE', 'emoji_tease.png', '逗你'], ['SHOWOFF', 'emoji_showoff.png', '炫耀'], ['COMFORT', 'emoji_comfort.png', '安慰'],
+  ['CLAP', 'emoji_clap.png', '拍手'], ['PRAISE', 'emoji_praise.png', '夸奖'], ['STRIVE', 'emoji_strive.png', '奋斗'],
+  ['XBLUSH', 'emoji_blush.png', '脸红'], ['SILENT', 'emoji_silent.png', '闭嘴'], ['WAVE', 'emoji_wave.png', '挥手'],
+  ['WHAT', 'emoji_what.png', '啥'], ['FROWN', 'emoji_frown.png', '撇嘴'], ['SHY', 'emoji_shy.png', '害羞'],
+  ['DIZZY', 'emoji_dizzy.png', '晕'], ['LOOKDOWN', 'emoji_lookdown.png', '鄙视'], ['CHUCKLE', 'emoji_chuckle.png', '偷笑'],
+  ['WAIL', 'emoji_wail.png', '痛哭'], ['CRAZY', 'emoji_crazy.png', '抓狂'], ['WHIMPER', 'emoji_whimper.png', '委屈'],
+  ['HUG', 'emoji_hug.png', '拥抱'], ['BLUBBER', 'emoji_blubber.png', '嚎啕'], ['WRONGED', 'emoji_wronged.png', '受委屈'],
+  ['HUSKY', 'emoji_husky.png', '哈士奇'], ['SHHH', 'emoji_shhh.png', '嘘'], ['SMUG', 'emoji_smug.png', '偷着乐'],
+  ['ANGRY', 'emoji_angry.png', '生气'], ['HAMMER', 'doc:9f58ae35392bf5ef632ee1fc68aaaaa6_mLDLyug1S7.png', '敲打'], ['SHOCKED', 'emoji_shocked.png', '震惊'],
+  ['TERROR', 'emoji_terror.png', '惊恐'], ['PETRIFIED', 'emoji_petrified.png', '石化'], ['SKULL', 'emoji_skull.png', '骷髅'],
+  ['SWEAT', 'emoji_sweat.png', '流汗'], ['SPEECHLESS', 'emoji_speechless.png', '无语'], ['SLEEP', 'emoji_sleep.png', '睡觉'],
+  ['DROWSY', 'emoji_drowsy.png', '犯困'], ['YAWN', 'emoji_yawn.png', '打哈欠'], ['SICK', 'emoji_sick.png', '生病'],
+  ['PUKE', 'emoji_puke.png', '呕吐'], ['BETRAYED', 'emoji_betrayed.png', '扎心'], ['HEADSET', 'emoji_headset_v3.png', '戴耳机'],
+  ['EatingFood', 'emoji_eatingfood_v2.png', '干饭'], ['MeMeMe', 'emoji_mememe.png', '我我我'], ['Sigh', 'emoji_sigh.png', '叹气'],
+  ['Typing', 'emoji_typing.png', '正在输入'], ['Lemon', 'emoji_lemon_v2.png', '柠檬酸'], ['Get', 'emoji_get_v3.png', '收到'],
+  ['LGTM', 'emoji_lgtm_v3.png', 'LGTM'], ['OnIt', 'doc:e01b24ed3d58ad17a3e9d6b94dc73e4b_nXfu7jkz2H.png', '马上办'], ['OneSecond', 'emoji_onesecond.png', '稍等'],
+  ['VRHeadset', 'emoji_vrheadset_v1.png', 'VR'], ['YouAreTheBest', 'emoji_youarethebest.png', '你最棒'], ['SALUTE', 'emoji_salute_v2.png', '敬礼'],
+  ['SHAKE', 'emoji_shake_v2.png', '握手'], ['HIGHFIVE', 'emoji_highfive_v2.png', '击掌'], ['UPPERLEFT', 'emoji_click_v2.png', '点这里'],
+  ['ThumbsDown', 'emoji_thumbsdown_v2.png', '踩'], ['SLIGHT', 'emoji_slight.png', '呵呵'], ['TONGUE', 'emoji_tongue.png', '吐舌'],
+  ['EYESCLOSED', 'emoji_eyesclosed.png', '闭眼'], ['RoarForYou', 'emoji_roarforyou.png', '为你打call'], ['CALF', 'emoji_calf.png', '牛'],
+  ['BEAR', 'emoji_bear.png', '小熊'], ['BULL', 'emoji_bull.png', '牛气'], ['RAINBOWPUKE', 'emoji_rainbowpuke_v2.png', '彩虹吐'],
+  ['ROSE', 'emoji_rose.png', '玫瑰'], ['HEART', 'emoji_heart.png', '爱心'], ['PARTY', 'emoji_party.png', '撒花'],
+  ['LIPS', 'doc:2e220353409b385bc596177d02dd215e_vzI98bHVC4.png', '嘴唇'], ['BEER', 'emoji_beer.png', '干杯'], ['CAKE', 'emoji_cake_v2.png', '蛋糕'],
+  ['GIFT', 'emoji_gift_v3.png', '礼物'], ['CUCUMBER', 'emoji_cucumber_v3.png', '黄瓜'], ['Drumstick', 'emoji_drumstick.png', '鸡腿'],
+  ['Pepper', 'emoji_pepper.png', '辣椒'], ['CANDIEDHAWS', 'emoji_candiedhaws.png', '糖葫芦'], ['BubbleTea', 'emoji_bubbletea.png', '奶茶'],
+  ['Coffee', 'emoji_coffee_v2.png', '咖啡'], ['Yes', 'emoji_yes_v2.png', '是的'], ['No', 'emoji_no_v3.png', '不行'],
+  ['OKR', 'emoji_okr.png', 'OKR'], ['CheckMark', 'emoji_checkmark.png', '勾'], ['CrossMark', 'emoji_crossmark.png', '叉'],
+  ['MinusOne', 'emoji_minusone_v4.png', '-1'], ['Hundred', 'emoji_hundred.png', '100分'], ['AWESOMEN', 'emoji_socool_v2.png', '太酷了'],
+  ['Pin', 'emoji_pin.png', '置顶'], ['Alarm', 'emoji_alarm.png', '提醒'], ['Loudspeaker', 'emoji_loudspeaker.png', '喇叭'],
+  ['Trophy', 'emoji_trophy.png', '奖杯'], ['Fire', 'emoji_fire.png', '火'], ['BOMB', 'emoji_bomb.png', '炸弹'],
+  ['Music', 'emoji_music_v2.png', '音乐'], ['XmasTree', 'emoji_xmastree.png', '圣诞树'], ['Snowman', 'emoji_snowman.png', '雪人'],
+  ['XmasHat', 'emoji_xmashat.png', '圣诞帽'], ['FIREWORKS', 'emoji_fireworks_v2.png', '烟花'], ['2022', 'emoji_twentytwentytwo.png', '2022'],
+  ['REDPACKET', 'emoji_redpacket_v2.png', '红包'], ['FORTUNE', 'doc:147622203e2662bb52dd3579678e6d6a_tSa2ZaOgaS.png', '福'], ['LUCK', 'emoji_luck.png', '发'],
+  ['FIRECRACKER', 'emoji_firecracker_v3.png', '鞭炮'], ['StickyRiceBalls', 'emoji_stickyriceballs.png', '汤圆'], ['HEARTBROKEN', 'emoji_heartbroken.png', '心碎'],
+  ['POOP', 'emoji_poop.png', '便便'], ['StatusFlashOfInspiration', 'emoji_statusflashofInspiration.png', '灵感'], ['18X', 'emoji_eighteen.png', '18+'],
+  ['CLEAVER', 'doc:d920620f7b7a30fd2bf6cd565eae1d0a_I67ZCFoRsS.png', '菜刀'], ['Soccer', 'emoji_soccer_v3.png', '足球'], ['Basketball', 'emoji_basketball_v3.png', '篮球'],
+  ['GeneralDoNotDisturb', 'doc:742f3142e94afcd1cc4f4764d7c3174d_Xy8YMH6pha.png', '勿扰'], ['Status_PrivateMessage', 'emoji_status_privatemessage.png', '私聊'], ['GeneralInMeetingBusy', 'emoji_generalInmeetingbusy_v2.png', '开会中'],
+  ['StatusReading', 'emoji_statusreading.png', '阅读中'], ['StatusInFlight', 'emoji_statusinflight.png', '飞行中'], ['GeneralBusinessTrip', 'emoji_generalbusinesstrip_v2.png', '出差中'],
+  ['GeneralWorkFromHome', 'emoji_generalworkfromhome.png', '远程办公'], ['StatusEnjoyLife', 'emoji_statusenjoylife.png', '休假中'], ['GeneralTravellingCar', 'emoji_generaltravellingcar.png', '通勤中'],
+  ['StatusBus', 'emoji_statusbus.png', '乘车中'], ['GeneralSun', 'emoji_generalsun.png', '白天'], ['GeneralMoonRest', 'emoji_generalmoonrest_v2.png', '休息中'],
+  ['MoonRabbit', 'doc:dbfb263893cdc014f73685851b1352be_mBFyIx7ApY.png', '玉兔'], ['Mooncake', 'doc:87bc24c03541a1ced9dddfb24fdb1865_D716318HXN.png', '月饼'], ['JubilantRabbit', 'doc:45497d37d491c959a29a552c89b4d887_9YCTU0usnA.png', '喜兔'],
+  ['TV', 'doc:ab217b43ca7d0495cf46519271ffe7d6_S7JYKcnKVZ.png', '电视'], ['Movie', 'doc:b332964ff17528489d91d0760a2a4ed8_kxPGKVx0qY.png', '电影'], ['Pumpkin', 'doc:fa192c5f1bc49b4f51de7580a605af7a_2yFMrKG9ou.png', '南瓜'],
+  ['BeamingFace', 'doc:92daa29e246314a382ae764dfc87f641_BqicyGCojS.png', '笑嘻嘻'], ['Delighted', 'doc:a9fe96121ba5e39b68a9fd3993f80b01_M8cfYKkM9U.png', '欣喜'], ['ColdSweat', 'doc:06985ef8af8d8b8b4219e690bd4e989e_mTUTPYP5dY.png', '冷汗'],
+  ['FullMoonFace', 'doc:81e0b36d0fb3a9fcd9dec713e9750c1b_ciYC93YonW.png', '微笑月亮'], ['Partying', 'doc:9cfb7be26a970caae6d774498474988f_sQ3pgWOu31.png', '派对'], ['GoGoGo', 'doc:0a6df90764cd0d3f01d85bca6c814fb7_tvwAnSsTJS.png', '冲冲冲'],
+  ['ThanksFace', 'doc:a912450d9e0f85ad9455b3197634ee14_k46oc6Ok7K.png', '感谢'], ['SaluteFace', 'doc:c16a76d4e345b0d098bbf39eb1a1eb59_QA6zdwvDqi.png', '敬礼脸'], ['Shrug', 'doc:756651e468c367877deb996502e14408_QkZKDz5o5T.png', '耸肩'],
+  ['ClownFace', 'doc:860a4e71696cdcde0e218565ef5bf3b1_lOjQS7FSKS.png', '小丑'], ['HappyDragon', 'doc:e8f7bab6f3609283a80c8f15d83f5580_gL6Cwjsqnu.png', '龙年大吉'],
+];
+const larkEmojiUrl = (file) => (file.startsWith('doc:') ? `${larkCdnDoc}${file.slice(4)}` : `${larkCdnReaction}${file}`);
+const larkAllItems = larkOfficialRaw.map(([code, file, name]) => ({ code, img: larkEmojiUrl(file), name, group: '飞书默认表情' }));
+const larkByCode = new Map(larkAllItems.map((item) => [item.code, item]));
+const larkFrequentCodes = [
+  'Get', 'OK', 'THUMBSUP', 'DONE', 'Yes', 'JIAYI', 'THANKS',
+  'FISTBUMP', 'SALUTE', 'OnIt', 'OneSecond', 'Typing', 'LGTM', 'CheckMark',
+];
+const larkFrequentItems = larkFrequentCodes
+  .map((code) => larkByCode.get(code))
+  .filter(Boolean)
+  .map((item) => ({ ...item, group: '常用工作' }));
+
+/** Platform-native reaction emoji catalogs (Lark official 182 PNGs & Slack standard shortcodes — independent, no mapping). */
 const emojiCatalog = {
-  lark: [
-    // 常用工作（飞书特色）
-    { code: 'Get', svg: true, name: '收到', group: '常用工作' },
-    { code: 'OK', svg: true, name: 'OK', group: '常用工作' },
-    { code: 'THUMBSUP', icon: '👍', name: '赞', group: '常用工作' },
-    { code: 'DONE', svg: true, name: '完成', group: '常用工作' },
-    { code: 'Yes', svg: true, name: '是的', group: '常用工作' },
-    { code: 'JIAYI', svg: true, name: '+1', group: '常用工作' },
-    { code: 'THANKS', icon: '🙏', name: '谢谢', group: '常用工作' },
-    { code: 'FISTBUMP', svg: true, name: '碰拳', group: '常用工作' },
-    { code: 'SALUTE', icon: '🫡', name: '敬礼', group: '常用工作' },
-    { code: 'OnIt', svg: true, name: '马上办', group: '常用工作' },
-    { code: 'OneSecond', svg: true, name: '稍等', group: '常用工作' },
-    { code: 'Typing', svg: true, name: '处理中', group: '常用工作' },
-    { code: 'LGTM', svg: true, name: 'LGTM', group: '常用工作' },
-    { code: 'CheckMark', svg: true, name: '勾', group: '常用工作' },
-    { code: 'MUSCLE', icon: '💪', name: '加油', group: '常用工作' },
-    { code: 'FINGERHEART', icon: '🫰', name: '比心', group: '常用工作' },
-    { code: 'APPLAUSE', icon: '👏', name: '鼓掌', group: '常用工作' },
-    { code: 'OKR', svg: true, name: 'OKR', group: '常用工作' },
-    { code: 'No', svg: true, name: '不行', group: '常用工作' },
-    { code: 'CrossMark', svg: true, name: '叉', group: '常用工作' },
-    { code: 'Pin', icon: '📌', name: '置顶', group: '常用工作' },
-    { code: 'Alarm', icon: '⏰', name: '提醒', group: '常用工作' },
-    { code: 'Trophy', icon: '🏆', name: '奖杯', group: '常用工作' },
-    { code: 'Fire', icon: '🔥', name: '火', group: '常用工作' },
-    // 默认表情与符号
-    { code: 'SMILE', icon: '🙂', name: '微笑', group: '表情与符号' },
-    { code: 'BLUSH', icon: '😊', name: '害羞', group: '表情与符号' },
-    { code: 'LAUGH', icon: '😄', name: '大笑', group: '表情与符号' },
-    { code: 'LOL', icon: '😂', name: '笑哭', group: '表情与符号' },
-    { code: 'LOVE', icon: '🥰', name: '比心爱', group: '表情与符号' },
-    { code: 'WINK', icon: '😉', name: '眨眼', group: '表情与符号' },
-    { code: 'PROUD', icon: '😎', name: '得意', group: '表情与符号' },
-    { code: 'THINKING', icon: '🤔', name: '思考', group: '表情与符号' },
-    { code: 'WAVE', icon: '👋', name: '挥手', group: '表情与符号' },
-    { code: 'HUG', icon: '🤗', name: '拥抱', group: '表情与符号' },
-    { code: 'HEART', icon: '❤️', name: '爱心', group: '表情与符号' },
-    { code: 'ROSE', icon: '🌹', name: '玫瑰', group: '表情与符号' },
-    { code: 'PARTY', icon: '🎉', name: '撒花', group: '表情与符号' },
-    { code: 'Coffee', icon: '☕', name: '咖啡', group: '表情与符号' },
-    { code: 'BubbleTea', icon: '🧋', name: '奶茶', group: '表情与符号' },
-    { code: 'HUSKY', icon: '🐺', name: '哈士奇', group: '表情与符号' },
-    { code: 'StatusInFlight', icon: '✈️', name: '飞行中', group: '表情与符号' },
-    { code: 'GeneralWorkFromHome', icon: '🏠', name: '远程办公', group: '表情与符号' },
-  ],
+  lark: [...larkFrequentItems, ...larkAllItems],
   slack: [
     // 工作状态
     { code: 'eyes', icon: '👀', name: '查看中', group: '工作状态' },
@@ -139,6 +176,9 @@ const emojiCatalog = {
     { code: 'bulb', icon: '💡', name: '好主意', group: '工作状态' },
     { code: 'pushpin', icon: '📌', name: '已标记', group: '工作状态' },
     { code: 'stopwatch', icon: '⏱️', name: '马上', group: '工作状态' },
+    { code: 'heavy_check_mark', icon: '✔️', name: '已确认', group: '工作状态' },
+    { code: 'bell', icon: '🔔', name: '提醒', group: '工作状态' },
+    { code: 'zap', icon: '⚡', name: '快速', group: '工作状态' },
     // 常用表情
     { code: 'fire', icon: '🔥', name: '火', group: '常用表情' },
     { code: 'tada', icon: '🎉', name: '庆祝', group: '常用表情' },
@@ -147,104 +187,30 @@ const emojiCatalog = {
     { code: 'wave', icon: '👋', name: '打招呼', group: '常用表情' },
     { code: 'slightly_smiling_face', icon: '🙂', name: '微笑', group: '常用表情' },
     { code: 'grin', icon: '😁', name: '开心', group: '常用表情' },
+    { code: 'joy', icon: '😂', name: '笑哭', group: '常用表情' },
     { code: 'thinking_face', icon: '🤔', name: '思考', group: '常用表情' },
     { code: 'sunglasses', icon: '😎', name: '酷', group: '常用表情' },
+    { code: 'partying_face', icon: '🥳', name: '派对', group: '常用表情' },
     { code: 'coffee', icon: '☕', name: '咖啡', group: '常用表情' },
-    { code: 'bell', icon: '🔔', name: '提醒', group: '常用表情' },
-    { code: 'zap', icon: '⚡', name: '快速', group: '常用表情' },
+    { code: 'star', icon: '⭐', name: '标星', group: '常用表情' },
+    { code: 'trophy', icon: '🏆', name: '奖杯', group: '常用表情' },
   ],
 };
 
-function svgEl(tag, attrs, ...children) {
-  const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
-  for (const [k, v] of Object.entries(attrs || {})) {
-    if (v !== undefined && v !== null) node.setAttribute(k, String(v));
-  }
-  for (const child of children.flat()) {
-    if (child === null || child === undefined || child === false) continue;
-    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
-  }
-  return node;
-}
-
-/** Crisp offline Feishu-style SVG artwork for Lark's signature non-Unicode reaction stickers. */
-function renderLarkSticker(code) {
-  const signSticker = (bg, border, text, fontSize) => svgEl('svg', { viewBox: '0 0 32 32', class: 'lark-svg', 'aria-hidden': 'true' },
-    // Peeking yellow smiley head
-    svgEl('circle', { cx: 16, cy: 11.5, r: 8.5, fill: '#FFD54F', stroke: '#E59B1B', 'stroke-width': 1 }),
-    svgEl('circle', { cx: 13.2, cy: 9.8, r: 1.15, fill: '#4A2C00' }),
-    svgEl('circle', { cx: 18.8, cy: 9.8, r: 1.15, fill: '#4A2C00' }),
-    svgEl('circle', { cx: 10.7, cy: 11.7, r: 1.35, fill: '#FF8A65', opacity: 0.6 }),
-    svgEl('circle', { cx: 21.3, cy: 11.7, r: 1.35, fill: '#FF8A65', opacity: 0.6 }),
-    svgEl('path', { d: 'M13.6 12.6 Q16 14.3 18.4 12.6', fill: 'none', stroke: '#6B3E00', 'stroke-width': 1.1, 'stroke-linecap': 'round' }),
-    // Signboard held in front
-    svgEl('rect', { x: 2.5, y: 15, width: 27, height: 14, rx: 4, fill: bg, stroke: border, 'stroke-width': 1 }),
-    // Little hands on top edges
-    svgEl('circle', { cx: 7, cy: 15.3, r: 2.1, fill: '#FFD54F', stroke: '#E59B1B', 'stroke-width': 0.9 }),
-    svgEl('circle', { cx: 25, cy: 15.3, r: 2.1, fill: '#FFD54F', stroke: '#E59B1B', 'stroke-width': 0.9 }),
-    svgEl('text', { x: 16, y: 24.8, 'text-anchor': 'middle', fill: '#FFFFFF', 'font-size': fontSize, 'font-weight': 800, 'font-family': '-apple-system, BlinkMacSystemFont, sans-serif', 'letter-spacing': '-0.3' }, text),
-  );
-  const wordSticker = (color, text, fontSize, skew = -10) => svgEl('svg', { viewBox: '0 0 32 32', class: 'lark-svg', 'aria-hidden': 'true' },
-    svgEl('g', { transform: `translate(16 16) skewX(${skew}) translate(-16 -16)` },
-      svgEl('text', { x: 16, y: 21.5, 'text-anchor': 'middle', fill: color, 'font-size': fontSize, 'font-weight': 900, 'font-family': '-apple-system, BlinkMacSystemFont, sans-serif', 'letter-spacing': '-0.5' }, text),
-    ),
-    svgEl('circle', { cx: 26.5, cy: 7.5, r: 1.6, fill: color, opacity: 0.8 }),
-  );
-  const pillSticker = (bg, text, fontSize) => svgEl('svg', { viewBox: '0 0 32 32', class: 'lark-svg', 'aria-hidden': 'true' },
-    svgEl('rect', { x: 2, y: 7, width: 28, height: 18, rx: 6, fill: bg }),
-    svgEl('text', { x: 16, y: 19.3, 'text-anchor': 'middle', fill: '#FFFFFF', 'font-size': fontSize, 'font-weight': 800, 'font-family': '-apple-system, BlinkMacSystemFont, sans-serif' }, text),
-  );
-
-  if (code === 'Get') return signSticker('#FF7A00', '#E06200', 'GET', 9.5);
-  if (code === 'DONE') return signSticker('#2EA121', '#1F7F16', 'DONE', 8.2);
-  if (code === 'OK') return wordSticker('#FF6B00', 'OK', 16.5);
-  if (code === 'Yes') return wordSticker('#1E9E35', 'YES', 13.2);
-  if (code === 'No') return wordSticker('#E53935', 'NO', 15);
-  if (code === 'JIAYI') return wordSticker('#F04438', '+1', 16.5);
-  if (code === 'LGTM') return pillSticker('#2563EB', 'LGTM', 8.6);
-  if (code === 'OKR') return pillSticker('#4F46E5', 'OKR', 9.8);
-  if (code === 'OnIt') return signSticker('#F59E0B', '#D97706', 'ON IT', 7.4);
-  if (code === 'OneSecond') return pillSticker('#0EA5E9', '1s', 11.5);
-  if (code === 'Typing') {
-    return svgEl('svg', { viewBox: '0 0 32 32', class: 'lark-svg', 'aria-hidden': 'true' },
-      svgEl('rect', { x: 3, y: 6, width: 26, height: 18, rx: 9, fill: '#3B82F6' }),
-      svgEl('path', { d: 'M10 23 L7 28 L15 24 Z', fill: '#3B82F6' }),
-      svgEl('circle', { cx: 11, cy: 15, r: 2, fill: '#FFFFFF' }),
-      svgEl('circle', { cx: 16, cy: 15, r: 2, fill: '#FFFFFF' }),
-      svgEl('circle', { cx: 21, cy: 15, r: 2, fill: '#FFFFFF' }),
-    );
-  }
-  if (code === 'CheckMark') {
-    return svgEl('svg', { viewBox: '0 0 32 32', class: 'lark-svg', 'aria-hidden': 'true' },
-      svgEl('circle', { cx: 16, cy: 16, r: 12.5, fill: '#22C55E' }),
-      svgEl('path', { d: 'M10.5 16.3 L14.3 20.1 L22 12.2', fill: 'none', stroke: '#FFFFFF', 'stroke-width': 2.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }),
-    );
-  }
-  if (code === 'CrossMark') {
-    return svgEl('svg', { viewBox: '0 0 32 32', class: 'lark-svg', 'aria-hidden': 'true' },
-      svgEl('circle', { cx: 16, cy: 16, r: 12.5, fill: '#EF4444' }),
-      svgEl('path', { d: 'M11.5 11.5 L20.5 20.5 M20.5 11.5 L11.5 20.5', fill: 'none', stroke: '#FFFFFF', 'stroke-width': 2.8, 'stroke-linecap': 'round' }),
-    );
-  }
-  if (code === 'FISTBUMP') {
-    return svgEl('svg', { viewBox: '0 0 32 32', class: 'lark-svg', 'aria-hidden': 'true' },
-      // Impact sparks
-      svgEl('path', { d: 'M16 5 L16 9 M11.5 7 L13.5 10 M20.5 7 L18.5 10 M16 23 L16 27', stroke: '#3B82F6', 'stroke-width': 1.6, 'stroke-linecap': 'round' }),
-      // Left fist
-      svgEl('rect', { x: 3, y: 12.5, width: 12, height: 9.5, rx: 3.5, fill: '#FFCC99', stroke: '#C67B3E', 'stroke-width': 1.1 }),
-      svgEl('rect', { x: 1.5, y: 14, width: 3.5, height: 6.5, rx: 1.2, fill: '#DC4C3E' }),
-      // Right fist
-      svgEl('rect', { x: 17, y: 12.5, width: 12, height: 9.5, rx: 3.5, fill: '#FFCC99', stroke: '#C67B3E', 'stroke-width': 1.1 }),
-      svgEl('rect', { x: 27, y: 14, width: 3.5, height: 6.5, rx: 1.2, fill: '#DC4C3E' }),
-    );
-  }
-  return null;
-}
-
 function renderEmojiIcon(platform, item) {
-  if (platform === 'lark' && item && item.svg) {
-    const svg = renderLarkSticker(item.code);
-    if (svg) return h('span', { class: 'emoji-glyph svg' }, svg);
+  if (platform === 'lark' && item && item.img) {
+    return h('img', {
+      class: 'emoji-img',
+      src: item.img,
+      alt: item.name || item.code,
+      loading: 'lazy',
+      decoding: 'async',
+      referrerpolicy: 'no-referrer',
+      onerror: (e) => {
+        const fallback = h('span', { class: 'emoji-fallback' }, item.code);
+        e.target.replaceWith(fallback);
+      },
+    });
   }
   return h('span', { class: 'emoji-glyph' }, item && item.icon ? item.icon : '✨');
 }
@@ -968,13 +934,21 @@ function emojiControl(setting, shown) {
   const q = isOpen ? emojiSearch.trim().toLowerCase() : '';
   const filtered = q === ''
     ? options
-    : options.filter((item) => `${item.name} ${item.code} ${item.group}`.toLowerCase().includes(q));
+    : [...new Map(
+      options
+        .filter((item) => `${item.name} ${item.code}`.toLowerCase().includes(q))
+        .map((item) => [item.code, item]),
+    ).values()];
 
   const groups = [];
-  for (const item of filtered) {
-    let g = groups.find((x) => x.name === item.group);
-    if (!g) { g = { name: item.group, items: [] }; groups.push(g); }
-    g.items.push(item);
+  if (q !== '') {
+    if (filtered.length > 0) groups.push({ name: `搜索结果（${filtered.length}）`, items: filtered });
+  } else {
+    for (const item of filtered) {
+      let g = groups.find((x) => x.name === item.group);
+      if (!g) { g = { name: item.group, items: [] }; groups.push(g); }
+      g.items.push(item);
+    }
   }
 
   const previewNode = h('div', { class: 'emoji-preview' });
