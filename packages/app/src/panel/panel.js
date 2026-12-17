@@ -48,6 +48,8 @@ let configCategory = 'general';
 let configQuery = '';
 /** Setting path whose visual emoji picker popover is currently open, or null. */
 let openEmojiPicker = null;
+/** Filter query inside the currently open emoji picker popover. */
+let emojiSearch = '';
 /** Disabled toggle-groups manually expanded by the owner during this session. */
 const expandedGroups = new Set();
 
@@ -69,37 +71,183 @@ const groupTogglePath = {
   'Antigravity': 'workers.antigravity.enabled',
 };
 
-/** Platform-native reaction emoji options (Lark emoji_type & Slack shortcodes — independent, no mapping). */
+/** Platform-native reaction emoji catalogs (Lark official emoji_type & Slack shortcodes — independent, no mapping). */
 const emojiCatalog = {
   lark: [
-    { code: 'Get', icon: '👌', name: '收到' },
-    { code: 'OK', icon: '🆗', name: 'OK' },
-    { code: 'THUMBSUP', icon: '👍', name: '赞' },
-    { code: 'DONE', icon: '✅', name: '完成' },
-    { code: 'Typing', icon: '💬', name: '处理中' },
-    { code: 'SALUTE', icon: '🫡', name: '敬礼' },
-    { code: 'OnIt', icon: '🏃', name: '马上办' },
-    { code: 'APPLAUSE', icon: '👏', name: '鼓掌' },
-    { code: 'HEART', icon: '❤️', name: '爱心' },
-    { code: 'FINGERHEART', icon: '🫰', name: '比心' },
-    { code: 'SMILE', icon: '🙂', name: '微笑' },
-    { code: 'LOOK', icon: '👀', name: '看看' },
+    // 常用工作（飞书特色）
+    { code: 'Get', svg: true, name: '收到', group: '常用工作' },
+    { code: 'OK', svg: true, name: 'OK', group: '常用工作' },
+    { code: 'THUMBSUP', icon: '👍', name: '赞', group: '常用工作' },
+    { code: 'DONE', svg: true, name: '完成', group: '常用工作' },
+    { code: 'Yes', svg: true, name: '是的', group: '常用工作' },
+    { code: 'JIAYI', svg: true, name: '+1', group: '常用工作' },
+    { code: 'THANKS', icon: '🙏', name: '谢谢', group: '常用工作' },
+    { code: 'FISTBUMP', svg: true, name: '碰拳', group: '常用工作' },
+    { code: 'SALUTE', icon: '🫡', name: '敬礼', group: '常用工作' },
+    { code: 'OnIt', svg: true, name: '马上办', group: '常用工作' },
+    { code: 'OneSecond', svg: true, name: '稍等', group: '常用工作' },
+    { code: 'Typing', svg: true, name: '处理中', group: '常用工作' },
+    { code: 'LGTM', svg: true, name: 'LGTM', group: '常用工作' },
+    { code: 'CheckMark', svg: true, name: '勾', group: '常用工作' },
+    { code: 'MUSCLE', icon: '💪', name: '加油', group: '常用工作' },
+    { code: 'FINGERHEART', icon: '🫰', name: '比心', group: '常用工作' },
+    { code: 'APPLAUSE', icon: '👏', name: '鼓掌', group: '常用工作' },
+    { code: 'OKR', svg: true, name: 'OKR', group: '常用工作' },
+    { code: 'No', svg: true, name: '不行', group: '常用工作' },
+    { code: 'CrossMark', svg: true, name: '叉', group: '常用工作' },
+    { code: 'Pin', icon: '📌', name: '置顶', group: '常用工作' },
+    { code: 'Alarm', icon: '⏰', name: '提醒', group: '常用工作' },
+    { code: 'Trophy', icon: '🏆', name: '奖杯', group: '常用工作' },
+    { code: 'Fire', icon: '🔥', name: '火', group: '常用工作' },
+    // 默认表情与符号
+    { code: 'SMILE', icon: '🙂', name: '微笑', group: '表情与符号' },
+    { code: 'BLUSH', icon: '😊', name: '害羞', group: '表情与符号' },
+    { code: 'LAUGH', icon: '😄', name: '大笑', group: '表情与符号' },
+    { code: 'LOL', icon: '😂', name: '笑哭', group: '表情与符号' },
+    { code: 'LOVE', icon: '🥰', name: '比心爱', group: '表情与符号' },
+    { code: 'WINK', icon: '😉', name: '眨眼', group: '表情与符号' },
+    { code: 'PROUD', icon: '😎', name: '得意', group: '表情与符号' },
+    { code: 'THINKING', icon: '🤔', name: '思考', group: '表情与符号' },
+    { code: 'WAVE', icon: '👋', name: '挥手', group: '表情与符号' },
+    { code: 'HUG', icon: '🤗', name: '拥抱', group: '表情与符号' },
+    { code: 'HEART', icon: '❤️', name: '爱心', group: '表情与符号' },
+    { code: 'ROSE', icon: '🌹', name: '玫瑰', group: '表情与符号' },
+    { code: 'PARTY', icon: '🎉', name: '撒花', group: '表情与符号' },
+    { code: 'Coffee', icon: '☕', name: '咖啡', group: '表情与符号' },
+    { code: 'BubbleTea', icon: '🧋', name: '奶茶', group: '表情与符号' },
+    { code: 'HUSKY', icon: '🐺', name: '哈士奇', group: '表情与符号' },
+    { code: 'StatusInFlight', icon: '✈️', name: '飞行中', group: '表情与符号' },
+    { code: 'GeneralWorkFromHome', icon: '🏠', name: '远程办公', group: '表情与符号' },
   ],
   slack: [
-    { code: 'eyes', icon: '👀', name: '查看中' },
-    { code: 'ok_hand', icon: '👌', name: '收到' },
-    { code: 'white_check_mark', icon: '✅', name: '完成' },
-    { code: '+1', icon: '👍', name: '赞' },
-    { code: 'hourglass_flowing_sand', icon: '⏳', name: '处理中' },
-    { code: 'saluting_face', icon: '🫡', name: '敬礼' },
-    { code: 'rocket', icon: '🚀', name: '推进中' },
-    { code: 'clap', icon: '👏', name: '鼓掌' },
-    { code: 'heart', icon: '❤️', name: '爱心' },
-    { code: 'raised_hands', icon: '🙌', name: '太棒了' },
-    { code: 'pray', icon: '🙏', name: '感谢' },
-    { code: 'sparkles', icon: '✨', name: '搞定' },
+    // 工作状态
+    { code: 'eyes', icon: '👀', name: '查看中', group: '工作状态' },
+    { code: 'ok_hand', icon: '👌', name: '收到', group: '工作状态' },
+    { code: 'white_check_mark', icon: '✅', name: '完成', group: '工作状态' },
+    { code: '+1', icon: '👍', name: '赞', group: '工作状态' },
+    { code: 'hourglass_flowing_sand', icon: '⏳', name: '处理中', group: '工作状态' },
+    { code: 'saluting_face', icon: '🫡', name: '敬礼', group: '工作状态' },
+    { code: 'rocket', icon: '🚀', name: '推进中', group: '工作状态' },
+    { code: 'pray', icon: '🙏', name: '感谢', group: '工作状态' },
+    { code: 'clap', icon: '👏', name: '鼓掌', group: '工作状态' },
+    { code: 'raised_hands', icon: '🙌', name: '太棒了', group: '工作状态' },
+    { code: 'muscle', icon: '💪', name: '加油', group: '工作状态' },
+    { code: 'sparkles', icon: '✨', name: '搞定', group: '工作状态' },
+    { code: 'memo', icon: '📝', name: '记下了', group: '工作状态' },
+    { code: 'mag', icon: '🔍', name: '排查中', group: '工作状态' },
+    { code: 'wrench', icon: '🔧', name: '修复中', group: '工作状态' },
+    { code: 'bulb', icon: '💡', name: '好主意', group: '工作状态' },
+    { code: 'pushpin', icon: '📌', name: '已标记', group: '工作状态' },
+    { code: 'stopwatch', icon: '⏱️', name: '马上', group: '工作状态' },
+    // 常用表情
+    { code: 'fire', icon: '🔥', name: '火', group: '常用表情' },
+    { code: 'tada', icon: '🎉', name: '庆祝', group: '常用表情' },
+    { code: 'heart', icon: '❤️', name: '爱心', group: '常用表情' },
+    { code: '100', icon: '💯', name: '满分', group: '常用表情' },
+    { code: 'wave', icon: '👋', name: '打招呼', group: '常用表情' },
+    { code: 'slightly_smiling_face', icon: '🙂', name: '微笑', group: '常用表情' },
+    { code: 'grin', icon: '😁', name: '开心', group: '常用表情' },
+    { code: 'thinking_face', icon: '🤔', name: '思考', group: '常用表情' },
+    { code: 'sunglasses', icon: '😎', name: '酷', group: '常用表情' },
+    { code: 'coffee', icon: '☕', name: '咖啡', group: '常用表情' },
+    { code: 'bell', icon: '🔔', name: '提醒', group: '常用表情' },
+    { code: 'zap', icon: '⚡', name: '快速', group: '常用表情' },
   ],
 };
+
+function svgEl(tag, attrs, ...children) {
+  const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+  }
+  for (const child of children.flat()) {
+    if (child === null || child === undefined || child === false) continue;
+    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return node;
+}
+
+/** Crisp offline Feishu-style SVG artwork for Lark's signature non-Unicode reaction stickers. */
+function renderLarkSticker(code) {
+  const signSticker = (bg, border, text, fontSize) => svgEl('svg', { viewBox: '0 0 32 32', class: 'lark-svg', 'aria-hidden': 'true' },
+    // Peeking yellow smiley head
+    svgEl('circle', { cx: 16, cy: 11.5, r: 8.5, fill: '#FFD54F', stroke: '#E59B1B', 'stroke-width': 1 }),
+    svgEl('circle', { cx: 13.2, cy: 9.8, r: 1.15, fill: '#4A2C00' }),
+    svgEl('circle', { cx: 18.8, cy: 9.8, r: 1.15, fill: '#4A2C00' }),
+    svgEl('circle', { cx: 10.7, cy: 11.7, r: 1.35, fill: '#FF8A65', opacity: 0.6 }),
+    svgEl('circle', { cx: 21.3, cy: 11.7, r: 1.35, fill: '#FF8A65', opacity: 0.6 }),
+    svgEl('path', { d: 'M13.6 12.6 Q16 14.3 18.4 12.6', fill: 'none', stroke: '#6B3E00', 'stroke-width': 1.1, 'stroke-linecap': 'round' }),
+    // Signboard held in front
+    svgEl('rect', { x: 2.5, y: 15, width: 27, height: 14, rx: 4, fill: bg, stroke: border, 'stroke-width': 1 }),
+    // Little hands on top edges
+    svgEl('circle', { cx: 7, cy: 15.3, r: 2.1, fill: '#FFD54F', stroke: '#E59B1B', 'stroke-width': 0.9 }),
+    svgEl('circle', { cx: 25, cy: 15.3, r: 2.1, fill: '#FFD54F', stroke: '#E59B1B', 'stroke-width': 0.9 }),
+    svgEl('text', { x: 16, y: 24.8, 'text-anchor': 'middle', fill: '#FFFFFF', 'font-size': fontSize, 'font-weight': 800, 'font-family': '-apple-system, BlinkMacSystemFont, sans-serif', 'letter-spacing': '-0.3' }, text),
+  );
+  const wordSticker = (color, text, fontSize, skew = -10) => svgEl('svg', { viewBox: '0 0 32 32', class: 'lark-svg', 'aria-hidden': 'true' },
+    svgEl('g', { transform: `translate(16 16) skewX(${skew}) translate(-16 -16)` },
+      svgEl('text', { x: 16, y: 21.5, 'text-anchor': 'middle', fill: color, 'font-size': fontSize, 'font-weight': 900, 'font-family': '-apple-system, BlinkMacSystemFont, sans-serif', 'letter-spacing': '-0.5' }, text),
+    ),
+    svgEl('circle', { cx: 26.5, cy: 7.5, r: 1.6, fill: color, opacity: 0.8 }),
+  );
+  const pillSticker = (bg, text, fontSize) => svgEl('svg', { viewBox: '0 0 32 32', class: 'lark-svg', 'aria-hidden': 'true' },
+    svgEl('rect', { x: 2, y: 7, width: 28, height: 18, rx: 6, fill: bg }),
+    svgEl('text', { x: 16, y: 19.3, 'text-anchor': 'middle', fill: '#FFFFFF', 'font-size': fontSize, 'font-weight': 800, 'font-family': '-apple-system, BlinkMacSystemFont, sans-serif' }, text),
+  );
+
+  if (code === 'Get') return signSticker('#FF7A00', '#E06200', 'GET', 9.5);
+  if (code === 'DONE') return signSticker('#2EA121', '#1F7F16', 'DONE', 8.2);
+  if (code === 'OK') return wordSticker('#FF6B00', 'OK', 16.5);
+  if (code === 'Yes') return wordSticker('#1E9E35', 'YES', 13.2);
+  if (code === 'No') return wordSticker('#E53935', 'NO', 15);
+  if (code === 'JIAYI') return wordSticker('#F04438', '+1', 16.5);
+  if (code === 'LGTM') return pillSticker('#2563EB', 'LGTM', 8.6);
+  if (code === 'OKR') return pillSticker('#4F46E5', 'OKR', 9.8);
+  if (code === 'OnIt') return signSticker('#F59E0B', '#D97706', 'ON IT', 7.4);
+  if (code === 'OneSecond') return pillSticker('#0EA5E9', '1s', 11.5);
+  if (code === 'Typing') {
+    return svgEl('svg', { viewBox: '0 0 32 32', class: 'lark-svg', 'aria-hidden': 'true' },
+      svgEl('rect', { x: 3, y: 6, width: 26, height: 18, rx: 9, fill: '#3B82F6' }),
+      svgEl('path', { d: 'M10 23 L7 28 L15 24 Z', fill: '#3B82F6' }),
+      svgEl('circle', { cx: 11, cy: 15, r: 2, fill: '#FFFFFF' }),
+      svgEl('circle', { cx: 16, cy: 15, r: 2, fill: '#FFFFFF' }),
+      svgEl('circle', { cx: 21, cy: 15, r: 2, fill: '#FFFFFF' }),
+    );
+  }
+  if (code === 'CheckMark') {
+    return svgEl('svg', { viewBox: '0 0 32 32', class: 'lark-svg', 'aria-hidden': 'true' },
+      svgEl('circle', { cx: 16, cy: 16, r: 12.5, fill: '#22C55E' }),
+      svgEl('path', { d: 'M10.5 16.3 L14.3 20.1 L22 12.2', fill: 'none', stroke: '#FFFFFF', 'stroke-width': 2.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }),
+    );
+  }
+  if (code === 'CrossMark') {
+    return svgEl('svg', { viewBox: '0 0 32 32', class: 'lark-svg', 'aria-hidden': 'true' },
+      svgEl('circle', { cx: 16, cy: 16, r: 12.5, fill: '#EF4444' }),
+      svgEl('path', { d: 'M11.5 11.5 L20.5 20.5 M20.5 11.5 L11.5 20.5', fill: 'none', stroke: '#FFFFFF', 'stroke-width': 2.8, 'stroke-linecap': 'round' }),
+    );
+  }
+  if (code === 'FISTBUMP') {
+    return svgEl('svg', { viewBox: '0 0 32 32', class: 'lark-svg', 'aria-hidden': 'true' },
+      // Impact sparks
+      svgEl('path', { d: 'M16 5 L16 9 M11.5 7 L13.5 10 M20.5 7 L18.5 10 M16 23 L16 27', stroke: '#3B82F6', 'stroke-width': 1.6, 'stroke-linecap': 'round' }),
+      // Left fist
+      svgEl('rect', { x: 3, y: 12.5, width: 12, height: 9.5, rx: 3.5, fill: '#FFCC99', stroke: '#C67B3E', 'stroke-width': 1.1 }),
+      svgEl('rect', { x: 1.5, y: 14, width: 3.5, height: 6.5, rx: 1.2, fill: '#DC4C3E' }),
+      // Right fist
+      svgEl('rect', { x: 17, y: 12.5, width: 12, height: 9.5, rx: 3.5, fill: '#FFCC99', stroke: '#C67B3E', 'stroke-width': 1.1 }),
+      svgEl('rect', { x: 27, y: 14, width: 3.5, height: 6.5, rx: 1.2, fill: '#DC4C3E' }),
+    );
+  }
+  return null;
+}
+
+function renderEmojiIcon(platform, item) {
+  if (platform === 'lark' && item && item.svg) {
+    const svg = renderLarkSticker(item.code);
+    if (svg) return h('span', { class: 'emoji-glyph svg' }, svg);
+  }
+  return h('span', { class: 'emoji-glyph' }, item && item.icon ? item.icon : '✨');
+}
 
 const dirty = () => draft.size > 0 || playbookDraft !== null || editingNote !== null || [...mcpProbeState.values()].some((s) => s.loading);
 
@@ -817,11 +965,41 @@ function emojiControl(setting, shown) {
   const isOpen = openEmojiPicker === setting.path;
   const displayCode = platform === 'slack' ? `:${currentCode}:` : currentCode;
 
+  const q = isOpen ? emojiSearch.trim().toLowerCase() : '';
+  const filtered = q === ''
+    ? options
+    : options.filter((item) => `${item.name} ${item.code} ${item.group}`.toLowerCase().includes(q));
+
+  const groups = [];
+  for (const item of filtered) {
+    let g = groups.find((x) => x.name === item.group);
+    if (!g) { g = { name: item.group, items: [] }; groups.push(g); }
+    g.items.push(item);
+  }
+
+  const previewNode = h('div', { class: 'emoji-preview' });
+  const setPreview = (item) => {
+    if (!item) {
+      previewNode.replaceChildren(
+        renderEmojiIcon(platform, matched),
+        h('span', { class: 'emoji-preview-name' }, matched ? matched.name : '自定义'),
+        h('code', { class: 'emoji-code' }, displayCode),
+      );
+      return;
+    }
+    previewNode.replaceChildren(
+      renderEmojiIcon(platform, item),
+      h('span', { class: 'emoji-preview-name' }, item.name),
+      h('code', { class: 'emoji-code' }, platform === 'slack' ? `:${item.code}:` : item.code),
+    );
+  };
+  setPreview(null);
+
   const customInput = h('input', {
     type: 'text',
     class: 'mono',
     value: matched ? '' : currentCode,
-    placeholder: platform === 'slack' ? '自定义 shortcode（如 tada）' : '自定义飞书 emoji_type',
+    placeholder: platform === 'slack' ? '自定义 shortcode（如 tada）' : '其他飞书 emoji_type（如 CELEBRATE）',
     onkeydown: (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
@@ -833,6 +1011,7 @@ function emojiControl(setting, shown) {
     const clean = customInput.value.trim().replace(/^:+|:+$/gu, '');
     if (clean === '' || /\s/u.test(clean)) { toast('请填写不含空格的表情代码', true); return; }
     openEmojiPicker = null;
+    emojiSearch = '';
     setDraft(setting, clean);
   };
 
@@ -844,10 +1023,11 @@ function emojiControl(setting, shown) {
       onclick: (e) => {
         e.stopPropagation();
         openEmojiPicker = isOpen ? null : setting.path;
+        emojiSearch = '';
         render();
       },
     },
-      h('span', { class: 'emoji-glyph' }, matched ? matched.icon : '✨'),
+      renderEmojiIcon(platform, matched),
       h('span', { class: 'emoji-name' }, matched ? matched.name : '自定义'),
       h('code', { class: 'emoji-code' }, displayCode),
       h('span', { class: 'emoji-caret' }, isOpen ? '▴' : '▾'),
@@ -855,21 +1035,42 @@ function emojiControl(setting, shown) {
     isOpen
       ? h('div', { class: 'emoji-popover', onclick: (e) => e.stopPropagation() },
         h('div', { class: 'emoji-pop-head' },
-          h('span', {}, platform === 'lark' ? '选择飞书表情（emoji_type）' : '选择 Slack 表情（shortcode）'),
-          h('button', { type: 'button', class: 'link', onclick: () => { openEmojiPicker = null; render(); } }, '关闭'),
+          h('input', {
+            type: 'search',
+            id: 'emoji-search',
+            class: 'emoji-search',
+            value: emojiSearch,
+            placeholder: platform === 'lark' ? '搜索飞书表情（如 收到、OK、DONE）…' : '搜索 Slack 表情（如 eyes、rocket）…',
+            oninput: (e) => {
+              emojiSearch = e.target.value;
+              render();
+              const f = document.getElementById('emoji-search');
+              if (f) { f.focus(); f.setSelectionRange(f.value.length, f.value.length); }
+            },
+          }),
+          h('button', { type: 'button', class: 'link', onclick: () => { openEmojiPicker = null; emojiSearch = ''; render(); } }, '关闭'),
         ),
-        h('div', { class: 'emoji-grid' }, options.map((item) => h('button', {
-          type: 'button',
-          class: `emoji-opt ${item.code === currentCode ? 'on' : ''}`,
-          onclick: () => {
-            openEmojiPicker = null;
-            setDraft(setting, item.code);
-          },
-        },
-          h('span', { class: 'emoji-glyph' }, item.icon),
-          h('span', {}, item.name),
-          h('span', { class: 'emoji-opt-code' }, platform === 'slack' ? `:${item.code}:` : item.code),
-        ))),
+        h('div', { class: 'emoji-scroll' },
+          groups.length === 0
+            ? empty('没有匹配的内置表情，可在下方直接填自定义代码')
+            : groups.map((g) => h('div', { class: 'emoji-section' },
+              h('div', { class: 'emoji-section-title' }, g.name),
+              h('div', { class: 'emoji-grid' }, g.items.map((item) => h('button', {
+                type: 'button',
+                class: `emoji-opt ${item.code === currentCode ? 'on' : ''}`,
+                title: `${item.name} (${platform === 'slack' ? `:${item.code}:` : item.code})`,
+                onmouseenter: () => setPreview(item),
+                onfocus: () => setPreview(item),
+                onmouseleave: () => setPreview(null),
+                onclick: () => {
+                  openEmojiPicker = null;
+                  emojiSearch = '';
+                  setDraft(setting, item.code);
+                },
+              }, renderEmojiIcon(platform, item)))),
+            )),
+        ),
+        previewNode,
         h('div', { class: 'emoji-custom' },
           customInput,
           h('button', { type: 'button', class: 'btn ghost small', onclick: applyCustom }, '使用'),
@@ -1181,7 +1382,7 @@ function config(d) {
               h('span', {})),
           ),
         ),
-        toggleSetting.sensitive && toggleChanged ? h('div', { class: 'field-warn', style: 'margin-bottom:10px' }, toggleSetting.sensitive) : null,
+        toggleSetting.sensitive && toggleChanged ? h('div', { class: 'field-warn head-warn' }, toggleSetting.sensitive) : null,
         collapsed
           ? h('div', { class: 'sheet-collapsed-row' },
             h('span', {}, toggleSetting.hint || notes[g.name] || '当前未启用'),
@@ -1454,7 +1655,7 @@ function renderTabs() {
       event.preventDefault();
       if (id === current) return;
       if (dirty() && !window.confirm('有没保存的修改，确定离开？')) return;
-      draft = new Map(); playbookDraft = null; editingNote = null; mcpProbeState.clear(); openEmojiPicker = null;
+      draft = new Map(); playbookDraft = null; editingNote = null; mcpProbeState.clear(); openEmojiPicker = null; emojiSearch = '';
       current = id;
       history.replaceState(null, '', `#${id}`);
       render();
@@ -1518,10 +1719,10 @@ document.addEventListener('DOMContentLoaded', () => {
   const restartBtn = document.getElementById('restart-btn');
   if (restartBtn) restartBtn.addEventListener('click', () => { restartJarvis(); });
   document.addEventListener('click', () => {
-    if (openEmojiPicker !== null) { openEmojiPicker = null; render(); }
+    if (openEmojiPicker !== null) { openEmojiPicker = null; emojiSearch = ''; render(); }
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && openEmojiPicker !== null) { openEmojiPicker = null; render(); }
+    if (e.key === 'Escape' && openEmojiPicker !== null) { openEmojiPicker = null; emojiSearch = ''; render(); }
   });
   setInterval(() => {
     if (document.getElementById('auto').checked && document.visibilityState === 'visible') load(true);
