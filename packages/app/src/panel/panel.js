@@ -3,7 +3,7 @@
 
 const tabs = [
   ['overview', '概览', 'Jarvis 现在怎么样、有什么等你。'],
-  ['config', '配置', '在这里改 config.yaml。标着「实时生效」的保存后约 10 秒内生效；其余保存后点「重启 Jarvis」生效。'],
+  ['config', '配置', '在这里改 config.yaml。标着「实时生效」的保存后约 10 秒内生效；其余保存后点右上角「重启」生效。'],
   ['playbook', '手册', '告诉 Jarvis 去哪查什么。你的手册和它学到的条目，每一轮都会交给大脑。'],
   ['conversations', '会话', '监听哪些会话、每个会话用什么模式，以及最近 7 天的活跃度。'],
   ['rules', '规则', '你在 Bot 私聊里定下的主动规则，以及它们最近的触发。'],
@@ -42,6 +42,64 @@ let editingNote = null;
 const mcpProbeState = new Map();
 /** Unsubmitted text in the quick MCP paste-import box. */
 let mcpImportText = '';
+/** Active top-level category inside the Config tab. */
+let configCategory = 'general';
+/** Live search query inside the Config tab (empty = browse by category). */
+let configQuery = '';
+/** Setting path whose visual emoji picker popover is currently open, or null. */
+let openEmojiPicker = null;
+/** Disabled toggle-groups manually expanded by the owner during this session. */
+const expandedGroups = new Set();
+
+const configCategories = [
+  { id: 'general', label: '常规与回复', groups: ['你', '回复', '群聊'] },
+  { id: 'channels', label: '消息通道', groups: ['飞书', 'Slack'] },
+  { id: 'brain', label: '大脑与上下文', groups: ['大脑', '工作上下文'] },
+  { id: 'workers', label: '委派与助手', groups: ['委派', 'Codex', 'Claude', 'Antigravity'] },
+  { id: 'integrations', label: '外部连接', groups: ['GitHub', '外部 MCP'] },
+  { id: 'system', label: '系统与高级', groups: ['条件等待', '话题', '运行与日志'], extras: true },
+];
+
+/** Groups whose master enable switch sits in the sheet header and collapses sub-fields when off. */
+const groupTogglePath = {
+  'Slack': 'slack.enabled',
+  '工作上下文': 'work_context.enabled',
+  'Codex': 'workers.codex.enabled',
+  'Claude': 'workers.claude.enabled',
+  'Antigravity': 'workers.antigravity.enabled',
+};
+
+/** Platform-native reaction emoji options (Lark emoji_type & Slack shortcodes — independent, no mapping). */
+const emojiCatalog = {
+  lark: [
+    { code: 'Get', icon: '👌', name: '收到' },
+    { code: 'OK', icon: '🆗', name: 'OK' },
+    { code: 'THUMBSUP', icon: '👍', name: '赞' },
+    { code: 'DONE', icon: '✅', name: '完成' },
+    { code: 'Typing', icon: '💬', name: '处理中' },
+    { code: 'SALUTE', icon: '🫡', name: '敬礼' },
+    { code: 'OnIt', icon: '🏃', name: '马上办' },
+    { code: 'APPLAUSE', icon: '👏', name: '鼓掌' },
+    { code: 'HEART', icon: '❤️', name: '爱心' },
+    { code: 'FINGERHEART', icon: '🫰', name: '比心' },
+    { code: 'SMILE', icon: '🙂', name: '微笑' },
+    { code: 'LOOK', icon: '👀', name: '看看' },
+  ],
+  slack: [
+    { code: 'eyes', icon: '👀', name: '查看中' },
+    { code: 'ok_hand', icon: '👌', name: '收到' },
+    { code: 'white_check_mark', icon: '✅', name: '完成' },
+    { code: '+1', icon: '👍', name: '赞' },
+    { code: 'hourglass_flowing_sand', icon: '⏳', name: '处理中' },
+    { code: 'saluting_face', icon: '🫡', name: '敬礼' },
+    { code: 'rocket', icon: '🚀', name: '推进中' },
+    { code: 'clap', icon: '👏', name: '鼓掌' },
+    { code: 'heart', icon: '❤️', name: '爱心' },
+    { code: 'raised_hands', icon: '🙌', name: '太棒了' },
+    { code: 'pray', icon: '🙏', name: '感谢' },
+    { code: 'sparkles', icon: '✨', name: '搞定' },
+  ],
+};
 
 const dirty = () => draft.size > 0 || playbookDraft !== null || editingNote !== null || [...mcpProbeState.values()].some((s) => s.loading);
 
@@ -230,7 +288,7 @@ function parseText(setting, raw) {
   return kind === 'text' || kind === 'yaml' ? raw : text;
 }
 
-const wide = (setting) => ['text', 'map', 'yaml', 'mcp_servers'].includes(setting.type.kind) || (setting.type.kind === 'list' && (settingValue(setting) || setting.fallback || []).some((item) => String(item).length > 30));
+const wide = (setting) => ['text', 'list', 'map', 'yaml', 'mcp_servers'].includes(setting.type.kind);
 
 function cloneMcpServers(list) {
   return (Array.isArray(list) ? list : []).map((server) => ({
@@ -240,6 +298,7 @@ function cloneMcpServers(list) {
     ...(Array.isArray(server.args) ? { args: [...server.args] } : {}),
     ...(Array.isArray(server.env_keys) ? { env_keys: [...server.env_keys] } : {}),
     ...(server.url !== undefined ? { url: server.url } : {}),
+    ...(server.auth === 'oauth' ? { auth: 'oauth' } : {}),
     ...(server.headers_env && typeof server.headers_env === 'object' ? { headers_env: { ...server.headers_env } } : {}),
     ...(server.timeout_seconds !== undefined ? { timeout_seconds: server.timeout_seconds } : {}),
     tools: server.tools && typeof server.tools === 'object'
@@ -534,6 +593,7 @@ function mcpServersControl(setting, shown) {
               srv.transport = picked;
               if (picked === 'stdio') {
                 delete srv.url;
+                delete srv.auth;
                 delete srv.headers_env;
                 if (srv.command === undefined) srv.command = '';
               } else {
@@ -545,6 +605,7 @@ function mcpServersControl(setting, shown) {
             });
             mcpProbeState.delete(index);
           }),
+          server.auth === 'oauth' ? badge('OAuth 2.1 · 钥匙串', 'good') : null,
         ),
         h('div', { class: 'mcp-head-right' },
           h('button', {
@@ -722,7 +783,7 @@ function mcpServersControl(setting, shown) {
     h('div', { class: 'mcp-import' },
       h('div', { class: 'mcp-import-head' },
         h('span', { class: 'mcp-tools-title' }, '快速导入'),
-        h('span', { class: 'fine' }, '也可以直接在飞书私聊对 Jarvis 说「帮我接入 Linear / Notion / Sentry MCP」（自动 OAuth 授权并热生效）'),
+        h('span', { class: 'fine' }, '官方云端 MCP（Linear / Notion / Vercel / Sentry / Figma / Atlassian / Cloudflare / Supabase / Stripe）可直接在飞书私聊说「帮我接入 …」自动 OAuth 授权'),
       ),
       h('textarea', {
         class: 'small-area mono',
@@ -748,12 +809,206 @@ function mcpServersControl(setting, shown) {
   );
 }
 
+function emojiControl(setting, shown) {
+  const platform = setting.type.platform;
+  const options = emojiCatalog[platform] || [];
+  const currentCode = typeof shown === 'string' && shown.trim() !== '' ? shown.trim() : String(setting.fallback || '');
+  const matched = options.find((item) => item.code === currentCode);
+  const isOpen = openEmojiPicker === setting.path;
+  const displayCode = platform === 'slack' ? `:${currentCode}:` : currentCode;
+
+  const customInput = h('input', {
+    type: 'text',
+    class: 'mono',
+    value: matched ? '' : currentCode,
+    placeholder: platform === 'slack' ? '自定义 shortcode（如 tada）' : '自定义飞书 emoji_type',
+    onkeydown: (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        applyCustom();
+      }
+    },
+  });
+  const applyCustom = () => {
+    const clean = customInput.value.trim().replace(/^:+|:+$/gu, '');
+    if (clean === '' || /\s/u.test(clean)) { toast('请填写不含空格的表情代码', true); return; }
+    openEmojiPicker = null;
+    setDraft(setting, clean);
+  };
+
+  return h('div', { class: 'emoji-picker' },
+    h('button', {
+      type: 'button',
+      class: `emoji-trigger ${isOpen ? 'open' : ''}`,
+      'aria-expanded': isOpen ? 'true' : 'false',
+      onclick: (e) => {
+        e.stopPropagation();
+        openEmojiPicker = isOpen ? null : setting.path;
+        render();
+      },
+    },
+      h('span', { class: 'emoji-glyph' }, matched ? matched.icon : '✨'),
+      h('span', { class: 'emoji-name' }, matched ? matched.name : '自定义'),
+      h('code', { class: 'emoji-code' }, displayCode),
+      h('span', { class: 'emoji-caret' }, isOpen ? '▴' : '▾'),
+    ),
+    isOpen
+      ? h('div', { class: 'emoji-popover', onclick: (e) => e.stopPropagation() },
+        h('div', { class: 'emoji-pop-head' },
+          h('span', {}, platform === 'lark' ? '选择飞书表情（emoji_type）' : '选择 Slack 表情（shortcode）'),
+          h('button', { type: 'button', class: 'link', onclick: () => { openEmojiPicker = null; render(); } }, '关闭'),
+        ),
+        h('div', { class: 'emoji-grid' }, options.map((item) => h('button', {
+          type: 'button',
+          class: `emoji-opt ${item.code === currentCode ? 'on' : ''}`,
+          onclick: () => {
+            openEmojiPicker = null;
+            setDraft(setting, item.code);
+          },
+        },
+          h('span', { class: 'emoji-glyph' }, item.icon),
+          h('span', {}, item.name),
+          h('span', { class: 'emoji-opt-code' }, platform === 'slack' ? `:${item.code}:` : item.code),
+        ))),
+        h('div', { class: 'emoji-custom' },
+          customInput,
+          h('button', { type: 'button', class: 'btn ghost small', onclick: applyCustom }, '使用'),
+        ),
+      )
+      : null,
+  );
+}
+
+function listControl(setting, value) {
+  const effective = value === null ? (Array.isArray(setting.fallback) ? setting.fallback : []) : (Array.isArray(value) ? value : []);
+  const isDefault = value === null;
+  const commit = (next) => {
+    if (next.length === 0 && setting.optional && setting.fallback === null) setDraft(setting, null);
+    else setDraft(setting, next);
+  };
+  const input = h('input', {
+    type: 'text',
+    placeholder: '输入一项后按回车添加（可用逗号分隔多项）',
+    onkeydown: (e) => {
+      if (e.key === 'Enter' || e.key === ',' || e.key === '，') {
+        e.preventDefault();
+        addFromInput();
+      } else if (e.key === 'Backspace' && input.value === '' && effective.length > 0) {
+        commit(effective.slice(0, -1));
+      }
+    },
+  });
+  const addFromInput = () => {
+    const items = input.value.split(/[,，\n]/u).map((x) => x.trim()).filter(Boolean);
+    if (items.length === 0) return;
+    const merged = [...effective];
+    for (const item of items) {
+      if (!merged.includes(item)) merged.push(item);
+    }
+    input.value = '';
+    commit(merged);
+  };
+  return h('div', { class: 'tag-editor' },
+    effective.length > 0
+      ? h('div', { class: 'tag-list' }, effective.map((item, idx) => h('span', { class: 'tag-chip' },
+        h('span', {}, item),
+        h('button', {
+          type: 'button',
+          title: '移除',
+          onclick: () => commit(effective.filter((_, i) => i !== idx)),
+        }, '×'),
+      )))
+      : (isDefault && setting.fallback === null ? h('span', { class: 'empty' }, '留空使用默认') : null),
+    h('div', { class: 'tag-add' },
+      input,
+      h('button', { type: 'button', class: 'btn ghost small', onclick: addFromInput }, '+ 添加'),
+    ),
+  );
+}
+
+function mapControl(setting, value) {
+  const currentMap = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  const entries = Object.entries(currentMap);
+  const commitEntries = (nextEntries) => {
+    const out = {};
+    for (const [k, v] of nextEntries) {
+      const ck = k.trim();
+      const cv = v.trim();
+      if (ck !== '' && cv !== '') out[ck] = cv;
+    }
+    setDraft(setting, Object.keys(out).length === 0 && setting.optional ? null : out);
+  };
+  const keyInput = h('input', { type: 'text', class: 'mono', placeholder: 'owner/repo' });
+  const valInput = h('input', { type: 'text', class: 'mono', placeholder: '/本机绝对路径' });
+  const addRow = () => {
+    const k = keyInput.value.trim();
+    const v = valInput.value.trim();
+    if (k === '' || v === '') { toast('请同时填写仓库名和本机绝对路径', true); return; }
+    const next = entries.filter(([ek]) => ek !== k);
+    next.push([k, v]);
+    keyInput.value = '';
+    valInput.value = '';
+    commitEntries(next);
+  };
+  valInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addRow(); } });
+  return h('div', { class: 'kv-editor' },
+    entries.map(([k, v], idx) => h('div', { class: 'kv-row' },
+      h('input', {
+        type: 'text',
+        class: 'mono',
+        value: k,
+        placeholder: 'owner/repo',
+        onchange: (e) => {
+          const nk = e.target.value.trim();
+          if (nk === '') { render(); return; }
+          const next = entries.map((pair, i) => (i === idx ? [nk, pair[1]] : pair));
+          commitEntries(next);
+        },
+      }),
+      h('span', { class: 'kv-arrow' }, '→'),
+      h('input', {
+        type: 'text',
+        class: 'mono',
+        value: v,
+        placeholder: '/本机绝对路径',
+        onchange: (e) => {
+          const nv = e.target.value.trim();
+          if (nv === '') { render(); return; }
+          const next = entries.map((pair, i) => (i === idx ? [pair[0], nv] : pair));
+          commitEntries(next);
+        },
+      }),
+      h('button', {
+        type: 'button',
+        class: 'btn danger small',
+        title: '删除',
+        onclick: () => commitEntries(entries.filter((_, i) => i !== idx)),
+      }, '×'),
+    )),
+    h('div', { class: 'kv-row' },
+      keyInput,
+      h('span', { class: 'kv-arrow' }, '→'),
+      valInput,
+      h('button', { type: 'button', class: 'btn ghost small', onclick: addRow }, '+ 添加'),
+    ),
+  );
+}
+
 function control(setting) {
   const value = settingValue(setting);
   const shown = value === null ? setting.fallback : value;
   const type = setting.type;
   if (type.kind === 'mcp_servers') {
     return mcpServersControl(setting, shown);
+  }
+  if (type.kind === 'emoji') {
+    return emojiControl(setting, shown);
+  }
+  if (type.kind === 'list') {
+    return listControl(setting, value);
+  }
+  if (type.kind === 'map') {
+    return mapControl(setting, value);
   }
   if (type.kind === 'enum') {
     return seg(type.options.map((o) => [o, o]), shown, (picked) => {
@@ -765,13 +1020,17 @@ function control(setting) {
     return h('label', { class: 'switch' }, h('input', { type: 'checkbox', checked: Boolean(shown), onchange: (e) => setDraft(setting, e.target.checked) }), h('span', {}));
   }
   if (type.kind === 'number') {
-    return h('input', { type: 'number', step: 'any', min: type.min, max: type.max, value: shown === null ? '' : String(shown), onchange: (e) => {
+    const numInput = h('input', { type: 'number', step: 'any', min: type.min, max: type.max, value: shown === null ? '' : String(shown), onchange: (e) => {
+      if (e.target.value.trim() === '' && setting.optional) { setDraft(setting, null); return; }
       const n = Number(e.target.value);
       if (e.target.value.trim() === '' || !Number.isFinite(n)) { toast('请填数字', true); render(); return; }
       // The same range the config accepts: refused here, before anything is saved.
       if (n < type.min || n > type.max) { toast(`${setting.label}要在 ${type.min}–${type.max} 之间`, true); render(); return; }
       setDraft(setting, n);
     } });
+    return setting.unit
+      ? h('div', { class: 'num-unit' }, numInput, h('span', { class: 'num-unit-label' }, setting.unit))
+      : numInput;
   }
   const onchange = (e) => {
     try {
@@ -780,10 +1039,10 @@ function control(setting) {
       toast(error.message, true);
     }
   };
-  const text = textValue(setting, value === null ? (setting.type.kind === 'list' || setting.type.kind === 'map' ? null : setting.fallback) : value);
+  const text = textValue(setting, value === null ? setting.fallback : value);
   const placeholder = value === null && setting.fallback !== null ? `默认：${textValue(setting, setting.fallback) || '空'}` : setting.optional ? '留空为默认' : '';
   if (wide(setting)) {
-    return h('textarea', { class: `small-area ${setting.type.kind === 'yaml' || setting.type.kind === 'map' ? 'mono' : ''}`, value: text, placeholder, rows: Math.min(12, Math.max(3, text.split('\n').length + 1)), onchange });
+    return h('textarea', { class: `small-area ${setting.type.kind === 'yaml' ? 'mono' : ''}`, value: text, placeholder, rows: Math.min(12, Math.max(3, text.split('\n').length + 1)), onchange });
   }
   return h('input', { type: 'text', value: text, placeholder, onchange });
 }
@@ -823,7 +1082,7 @@ async function saveSettings(d) {
     if (again.trim() !== draft.get('owner.open_id')) { toast('两次输入的 open_id 不一致，没有保存', true); return; }
   }
   const restartPaths = edits.filter((e) => settings.get(e.path)?.applies === 'restart').map((e) => e.path);
-  const message = restartPaths.length > 0 ? '已保存。其中有需重启的设置，点「重启 Jarvis」后生效' : '已保存。Jarvis 约 10 秒内读取新配置，并在 Bot 私聊告诉你结果';
+  const message = restartPaths.length > 0 ? '已保存。其中有需重启的设置，点右上角「重启」后生效' : '已保存。Jarvis 约 10 秒内读取新配置，并在 Bot 私聊告诉你结果';
   if (await save('/api/config', { version: d.versions.config, edits }, message)) {
     if (restartPaths.length > 0) setPendingRestart([...new Set([...pendingRestart(), ...restartPaths])]);
     draft = new Map();
@@ -834,66 +1093,207 @@ async function saveSettings(d) {
 function config(d) {
   const c = d.config;
   const editable = c.editable;
+  const byPath = new Map(editable.map((s) => [s.path, s]));
+  const effective = (path) => {
+    const s = byPath.get(path);
+    if (!s) return undefined;
+    const v = settingValue(s);
+    return v === null ? s.fallback : v;
+  };
+  const query = configQuery.trim().toLowerCase();
+  const searching = query !== '';
+
+  const isFieldVisible = (setting) => {
+    if (searching || draft.has(setting.path)) return true;
+    if (setting.path === 'reply.auto_confidence_threshold' || setting.path === 'reply.owner_active_minutes') {
+      return effective('mode') === 'auto';
+    }
+    if (setting.path === 'reply.ack_emoji' || setting.path === 'slack.ack_emoji') {
+      return effective('reply.ack_reaction') === true;
+    }
+    if (setting.path === 'brain.router_model') {
+      return effective('brain.router') !== false;
+    }
+    return true;
+  };
+
+  const matchesQuery = (setting) => {
+    if (!searching) return true;
+    const haystack = `${setting.label} ${setting.hint || ''} ${setting.path} ${setting.group}`.toLowerCase();
+    return haystack.includes(query);
+  };
+
   const field = (setting) => {
     const value = settingValue(setting);
     const isDefault = value === null;
     const changed = draft.has(setting.path);
     return h('div', { class: `field ${changed ? 'dirty' : ''} ${wide(setting) ? 'block' : ''}` },
       h('div', {},
-        h('div', { class: 'field-label' }, setting.label),
+        h('div', { class: 'field-label-row' },
+          h('span', { class: 'field-label' }, setting.label),
+          setting.applies === 'live' ? badge('实时生效', 'good') : null,
+          setting.sensitive ? h('span', { class: 'badge warn', title: setting.sensitive }, '敏感') : null,
+        ),
         setting.hint ? h('div', { class: 'field-hint' }, setting.hint) : null,
         h('div', { class: 'field-path' },
           h('code', { class: 'id' }, setting.path),
-          // Most settings need a restart; the few that apply at once say so.
-          setting.applies === 'live' ? badge('实时生效', 'good') : null,
-          setting.sensitive ? h('span', { class: 'badge warn', title: setting.sensitive }, '敏感') : null,
-          isDefault ? badge('默认', '') : setting.optional ? h('button', { type: 'button', class: 'link', onclick: () => setDraft(setting, null) }, '恢复默认') : null),
-        // What a sensitive change means, once it is being changed (the save asks again for all of them).
+          !isDefault && setting.optional ? h('button', { type: 'button', class: 'link', onclick: () => setDraft(setting, null) }, '恢复默认') : null),
         setting.sensitive && changed ? h('div', { class: 'field-warn' }, setting.sensitive) : null),
       h('div', { class: 'field-control' }, control(setting)));
   };
+
   const groups = [];
   for (const setting of editable) {
     let group = groups.find((g) => g.name === setting.group);
     if (!group) { group = { name: setting.group, items: [] }; groups.push(group); }
     group.items.push(setting);
   }
-  // Rarely changed settings sit folded under each group; open while one of them is being changed.
-  const body = (g) => {
-    const everyday = g.items.filter((s) => !s.advanced);
-    const rare = g.items.filter((s) => s.advanced);
-    return [
-      ...everyday.map(field),
-      rare.length === 0 ? null : h('details', { class: 'advanced', open: rare.some((s) => draft.has(s.path)) || undefined },
-        h('summary', {}, `高级（${rare.length}）`), ...rare.map(field)),
-    ];
-  };
+  const groupByName = new Map(groups.map((g) => [g.name, g]));
+
   const notes = {
-    'Codex': 'Codex 的沙箱边界。改动前想清楚它能碰到什么。',
-    '委派': 'Codex 与 Claude 共用的设置。',
-    '外部 MCP': '按工具名白名单接入外部 MCP（未勾选的工具绝不暴露给大脑）；密钥请只填环境变量名，再在下方「运行与日志 → 从钥匙串读取的变量」补齐。',
+    'Codex': 'Codex 默认在隔离沙箱内运行；开启完整环境前请确认边界。',
+    '委派': 'Codex、Claude 与 Antigravity 共用的委派设置。',
   };
+
+  const renderGroup = (g) => {
+    const togglePath = groupTogglePath[g.name];
+    const toggleSetting = togglePath ? g.items.find((s) => s.path === togglePath) : null;
+    const allMatching = g.items.filter((s) => matchesQuery(s) && isFieldVisible(s));
+    if (searching && allMatching.length === 0) return null;
+
+    if (toggleSetting && !searching) {
+      const enabled = Boolean(effective(toggleSetting.path));
+      const toggleChanged = draft.has(toggleSetting.path);
+      const rest = g.items.filter((s) => s.path !== toggleSetting.path && isFieldVisible(s));
+      const hasDirtyRest = rest.some((s) => draft.has(s.path));
+      const collapsed = !enabled && !hasDirtyRest && !expandedGroups.has(g.name);
+      const everyday = rest.filter((s) => !s.advanced);
+      const rare = rest.filter((s) => s.advanced);
+      return h('section', { class: `sheet ${collapsed ? 'collapsed' : ''}` },
+        h('div', { class: 'sheet-head' },
+          h('h2', {}, g.name),
+          h('div', { class: 'sheet-head-actions' },
+            badge(enabled ? '已启用' : '未启用', enabled ? 'good' : ''),
+            toggleSetting.sensitive ? h('span', { class: 'badge warn', title: toggleSetting.sensitive }, '敏感') : null,
+            toggleChanged ? badge('已修改', 'warn') : null,
+            h('label', { class: 'switch', title: toggleSetting.label },
+              h('input', { type: 'checkbox', checked: enabled, onchange: (e) => setDraft(toggleSetting, e.target.checked) }),
+              h('span', {})),
+          ),
+        ),
+        toggleSetting.sensitive && toggleChanged ? h('div', { class: 'field-warn', style: 'margin-bottom:10px' }, toggleSetting.sensitive) : null,
+        collapsed
+          ? h('div', { class: 'sheet-collapsed-row' },
+            h('span', {}, toggleSetting.hint || notes[g.name] || '当前未启用'),
+            rest.length > 0 ? h('button', { type: 'button', class: 'link', onclick: () => { expandedGroups.add(g.name); render(); } }, `展开详细设置（${rest.length}）`) : null,
+          )
+          : [
+            toggleSetting.hint ? note(toggleSetting.hint) : (notes[g.name] ? note(notes[g.name]) : null),
+            !enabled ? h('div', { class: 'cfg-search-bar' },
+              h('span', {}, '当前未启用，以下参数在开启后生效'),
+              h('button', { type: 'button', class: 'link', onclick: () => { expandedGroups.delete(g.name); render(); } }, '收起'),
+            ) : null,
+            ...everyday.map(field),
+            rare.length === 0 ? null : h('details', { class: 'advanced', open: rare.some((s) => draft.has(s.path)) || undefined },
+              h('summary', {}, `高级（${rare.length}）`), ...rare.map(field)),
+          ],
+      );
+    }
+
+    const everyday = allMatching.filter((s) => !s.advanced);
+    const rare = allMatching.filter((s) => s.advanced);
+    const visibleItems = searching
+      ? allMatching.map(field)
+      : [
+        ...everyday.map(field),
+        rare.length === 0 ? null : h('details', { class: 'advanced', open: rare.some((s) => draft.has(s.path)) || undefined },
+          h('summary', {}, `高级（${rare.length}）`), ...rare.map(field)),
+      ];
+    return sheet(g.name, searching ? allMatching.length : null, !searching && notes[g.name] ? note(notes[g.name]) : null, visibleItems);
+  };
+
+  const dirtyCountForCategory = (cat) => {
+    const groupSet = new Set(cat.groups);
+    let n = 0;
+    for (const path of draft.keys()) {
+      const s = byPath.get(path);
+      if (s && groupSet.has(s.group)) n += 1;
+    }
+    return n;
+  };
+
+  const activeCategory = configCategories.find((cat) => cat.id === configCategory) || configCategories[0];
+  const categorizedNames = new Set(configCategories.flatMap((cat) => cat.groups));
+  const uncategorized = groups.filter((g) => !categorizedNames.has(g.name));
+
+  const visibleGroups = searching
+    ? groups
+    : [
+      ...activeCategory.groups.map((name) => groupByName.get(name)).filter(Boolean),
+      ...(activeCategory.extras ? uncategorized : []),
+    ];
+
+  const renderedGroups = visibleGroups.map(renderGroup).filter(Boolean);
+  const totalSearchMatches = searching ? editable.filter((s) => matchesQuery(s) && isFieldVisible(s)).length : 0;
+
+  const navBar = editable.length === 0 ? null : h('div', { class: 'cfg-nav' },
+    h('div', { class: 'cfg-tabs', role: 'tablist' }, configCategories.map((cat) => {
+      const dirtyN = dirtyCountForCategory(cat);
+      const isOn = !searching && cat.id === activeCategory.id;
+      return h('button', {
+        type: 'button',
+        role: 'tab',
+        class: `cfg-tab ${isOn ? 'on' : ''}`,
+        onclick: () => {
+          configCategory = cat.id;
+          configQuery = '';
+          openEmojiPicker = null;
+          render();
+        },
+      }, cat.label, dirtyN > 0 ? h('span', { class: 'cfg-dirty' }, String(dirtyN)) : null);
+    })),
+    h('div', { class: 'cfg-search-wrap' },
+      h('input', {
+        type: 'search',
+        id: 'cfg-search',
+        placeholder: '搜索设置…',
+        value: configQuery,
+        oninput: (e) => {
+          configQuery = e.target.value;
+          openEmojiPicker = null;
+          render();
+          const f = document.getElementById('cfg-search');
+          if (f) { f.focus(); f.setSelectionRange(f.value.length, f.value.length); }
+        },
+      }),
+    ),
+  );
+
   const bar = h('div', { class: 'bar', hidden: draft.size === 0 },
     h('span', {}, `${draft.size} 项改动未保存`),
     h('div', { class: 'bar-actions' },
-      h('button', { type: 'button', class: 'btn ghost small', onclick: () => { draft = new Map(); render(); } }, '放弃'),
+      h('button', { type: 'button', class: 'btn ghost small', onclick: () => { draft = new Map(); openEmojiPicker = null; render(); } }, '放弃'),
       h('button', { type: 'button', class: 'btn primary small', onclick: () => saveSettings(d) }, '保存')));
+
   const paths = editable.flatMap((s) => (s.legacyPath ? [s.path, s.legacyPath] : [s.path]));
   const editableSet = new Set(paths);
   const others = c.settings.filter((s) => !editableSet.has(s.path) && !paths.some((p) => s.path.startsWith(`${p}.`) || s.path.startsWith(`${p}[`)));
+  const showExtras = !searching && Boolean(activeCategory.extras);
+
   return [
     c.error ? h('div', { class: 'banner bad' }, `配置有问题：${c.error}`) : null,
     restartBanner(),
-    sheet('服务', null,
-      h('div', { class: 'service-row' },
-        h('div', {}, h('div', { class: 'field-label' }, '重启 Jarvis'), h('div', { class: 'note' }, '让没标「实时生效」的设置生效。只在 Jarvis 由 launchd 托管时可用（jarvis service install）。')),
-        h('button', { type: 'button', class: 'btn ghost', onclick: restartJarvis }, '重启'))),
+    navBar,
+    searching ? h('div', { class: 'cfg-search-bar' },
+      h('span', {}, `全部分类中找到 ${totalSearchMatches} 项匹配设置`),
+      h('button', { type: 'button', class: 'link', onclick: () => { configQuery = ''; render(); } }, '清空搜索'),
+    ) : null,
     editable.length === 0 ? sheet('设置', null, empty('配置文件读不了或有错误，先在文件里改对。')) : null,
-    groups.map((g) => sheet(g.name, g.items.length, notes[g.name] ? note(notes[g.name]) : null, body(g))),
-    others.length === 0 ? null : sheet('文件里的其他设置', others.length, table(['设置', '值'], others.map((s) => [h('code', {}, s.path), h('span', { class: 'wrap' }, s.value)]))),
-    c.raw === null ? null : sheet('原文', null,
+    renderedGroups.length === 0 && searching ? sheet('搜索结果', 0, empty(`没有匹配「${configQuery.trim()}」的设置`)) : renderedGroups,
+    showExtras && others.length > 0 ? sheet('文件里的其他设置', others.length, table(['设置', '值'], others.map((s) => [h('code', {}, s.path), h('span', { class: 'wrap' }, s.value)]))) : null,
+    showExtras && c.raw !== null ? sheet('原文', null,
       h('span', { class: 'path' }, c.file),
-      h('details', {}, h('summary', {}, '展开 config.yaml（像凭据的行已隐藏）'), h('pre', {}, c.raw))),
+      h('details', {}, h('summary', {}, '展开 config.yaml（像凭据的行已隐藏）'), h('pre', {}, c.raw))) : null,
     bar,
   ];
 }
@@ -1054,7 +1454,7 @@ function renderTabs() {
       event.preventDefault();
       if (id === current) return;
       if (dirty() && !window.confirm('有没保存的修改，确定离开？')) return;
-      draft = new Map(); playbookDraft = null; editingNote = null; mcpProbeState.clear();
+      draft = new Map(); playbookDraft = null; editingNote = null; mcpProbeState.clear(); openEmojiPicker = null;
       current = id;
       history.replaceState(null, '', `#${id}`);
       render();
@@ -1064,6 +1464,12 @@ function renderTabs() {
   const tab = tabs.find(([id]) => id === current);
   document.getElementById('title').textContent = tab[1];
   document.getElementById('subtitle').textContent = tab[2];
+  const restartBtn = document.getElementById('restart-btn');
+  if (restartBtn) {
+    const pendingN = pendingRestart().length;
+    restartBtn.className = pendingN > 0 ? 'btn primary' : 'btn ghost';
+    restartBtn.textContent = pendingN > 0 ? `重启（${pendingN}）` : '重启';
+  }
   if (data) {
     const health = document.getElementById('health');
     const status = data.overview.health.status;
@@ -1085,7 +1491,7 @@ async function load(auto) {
     status.textContent = '缺少令牌：请用终端里 jarvis ui 打印的地址打开';
     return;
   }
-  if (auto && dirty()) return;
+  if (auto && (dirty() || openEmojiPicker !== null)) return;
   try {
     const res = await fetch('/api/panel', { headers: { authorization: `Bearer ${token}` }, cache: 'no-store' });
     if (res.status === 401) {
@@ -1106,8 +1512,16 @@ async function load(auto) {
 document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('refresh').addEventListener('click', () => {
     if (dirty() && !window.confirm('刷新会丢掉没保存的修改，确定？')) return;
-    draft = new Map(); playbookDraft = null; editingNote = null;
+    draft = new Map(); playbookDraft = null; editingNote = null; openEmojiPicker = null;
     load();
+  });
+  const restartBtn = document.getElementById('restart-btn');
+  if (restartBtn) restartBtn.addEventListener('click', () => { restartJarvis(); });
+  document.addEventListener('click', () => {
+    if (openEmojiPicker !== null) { openEmojiPicker = null; render(); }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && openEmojiPicker !== null) { openEmojiPicker = null; render(); }
   });
   setInterval(() => {
     if (document.getElementById('auto').checked && document.visibilityState === 'visible') load(true);

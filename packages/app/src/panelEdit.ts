@@ -37,6 +37,8 @@ type SettingType =
   /** The same range the config accepts, so the panel can refuse a value before saving. */
   | { kind: 'number'; min: number; max: number }
   | { kind: 'string' }
+  /** Platform-native reaction emoji code (Lark `emoji_type` or Slack shortcode). */
+  | { kind: 'emoji'; platform: 'lark' | 'slack' }
   /** Several lines of text. */
   | { kind: 'text' }
   | { kind: 'list' }
@@ -53,6 +55,8 @@ export interface EditableSetting {
   label: string;
   /** What it does or how to fill it, shown under the label. */
   hint?: string;
+  /** Inline unit suffix shown next to numeric inputs (e.g. `分钟`, `秒`, `MB`). */
+  unit?: string;
   group: string;
   /** Rarely changed (program paths, login files, sandbox edges, folders): folded away in the panel. */
   advanced?: true;
@@ -82,29 +86,30 @@ const programWarning = '决定 Jarvis 运行哪个程序；指向别的程序，
 /** Settings the panel may change: all of the config except the watched-conversation list. */
 export const editableSettings: readonly EditableSetting[] = [
   { path: 'owner.name', group: '你', label: '你的名字', hint: '群里有人提到它，就算在找你', type: str, fallback: null, optional: false, applies: live },
-  { path: 'owner.aliases', group: '你', label: '别名', hint: '同事对你的其他称呼，提到也算找你；多个用逗号分隔', type: list, fallback: [], optional: true, applies: live },
+  { path: 'owner.aliases', group: '你', label: '别名', hint: '同事对你的其他称呼，提到也算找你', type: list, fallback: [], optional: true, applies: live },
   { path: 'owner.time_zone', group: '你', label: '时区', hint: 'IANA 名称，例如 Asia/Shanghai；空为本机时区', type: str, fallback: null, optional: true, applies: live },
   { path: 'owner.profile', group: '你', label: '你的简介', hint: '交给大脑，帮它理解你的工作和职责', type: { kind: 'text' }, fallback: '', optional: true, applies: restart },
   { path: 'owner.playbook_file', group: '你', label: '手册文件', hint: '绝对路径；空为配置旁的 playbook.md', advanced: true, type: str, fallback: null, optional: true, applies: restart, sensitive: '决定大脑读哪个文件作为可信手册' },
 
   { path: 'mode', group: '回复', label: '全局模式', hint: 'ask：每条回复都要你批准；auto：把握足够时以你的身份自动发送', type: { kind: 'enum', options: ['ask', 'auto'] }, fallback: 'ask', optional: true, applies: live },
   { path: 'reply.auto_confidence_threshold', group: '回复', label: '自动发送的把握下限', hint: 'auto 模式下，低于它的回复仍要你批准', type: num(0.5, 1), fallback: 0.85, optional: true, applies: live },
-  { path: 'reply.owner_active_minutes', group: '回复', label: '你刚发言后暂停自动发送', hint: '单位分钟：你在会话里说过话后，这段时间内的回复都要你批准', type: num(0, 1440), fallback: 15, optional: true, applies: live },
-  { path: 'reply.approval_ttl_minutes', group: '回复', label: '审批卡片有效期', hint: '单位分钟：过期没批的草稿作废', type: num(1, 1440), fallback: 60, optional: true, applies: live },
+  { path: 'reply.owner_active_minutes', group: '回复', label: '你刚发言后暂停自动发送', hint: '你在会话里说过话后，这段时间内的回复都要你批准', unit: '分钟', type: num(0, 1440), fallback: 15, optional: true, applies: live },
+  { path: 'reply.approval_ttl_minutes', group: '回复', label: '审批卡片有效期', hint: '过期没批的草稿作废', unit: '分钟', type: num(1, 1440), fallback: 60, optional: true, applies: live },
   { path: 'report_all_decisions', group: '回复', label: '每个决策都告诉你', hint: '包括不处理的消息，都在 Bot 私聊里记一笔', type: bool, fallback: false, optional: true, applies: live },
   { path: 'reply.ack_reaction', group: '回复', label: '接下请求时加表情', hint: '以你的身份给同事的消息加个表情，表示已收到', type: bool, fallback: false, optional: true, applies: live },
-  { path: 'reply.ack_emoji', group: '回复', label: '加的表情', hint: '飞书的表情名（emoji_type），Slack 会自动换成对应的', type: str, fallback: 'Get', optional: true, applies: live },
+  { path: 'reply.ack_emoji', group: '回复', label: '飞书收到表情', hint: '点击选择飞书表情，与 Slack 各自独立', type: { kind: 'emoji', platform: 'lark' }, fallback: 'Get', optional: true, applies: live },
+  { path: 'slack.ack_emoji', group: '回复', label: 'Slack 收到表情', hint: '点击选择 Slack 表情，与飞书各自独立', type: { kind: 'emoji', platform: 'slack' }, fallback: 'eyes', optional: true, applies: live },
 
-  { path: 'attachments.max_mb', group: '回复', label: '附件大小上限', hint: '单位 MB：助手交付的单个文件超过它就不收；飞书最多 30 MB，超出的文件不会发到飞书', type: num(1, 1024), fallback: 50, optional: true, applies: live },
-  { path: 'handoff.default_hours', group: '回复', label: '托管默认时长', hint: '单位小时：你让别的 Agent 盯某个会话、没说多久时，Jarvis 这么久不处理它', type: num(1, 168), fallback: 6, optional: true, applies: live },
-  { path: 'groups.follow_up_minutes', group: '群聊', label: '补充消息的时间窗', hint: '单位分钟：有人找你后，他这段时间内的补充也交给大脑判断', type: num(1, 120), fallback: 15, optional: true, applies: live },
-  { path: 'groups.debounce_seconds', group: '群聊', label: '群消息的等待时间', hint: '单位秒：群里安静这么久再处理，连发的几条一起看', type: num(0, 600), fallback: 30, optional: true, applies: live },
-  { path: 'groups.direct_debounce_seconds', group: '群聊', label: '直接 @ 你时的等待时间', hint: '单位秒：明确 @ 你、叫你名字或回复你时的更短等待时间', type: num(0, 600), fallback: 5, optional: true, applies: live },
-  { path: 'digest.interval_minutes', group: '群聊', label: '话题汇总间隔', hint: '单位分钟：没找你但涉及你话题的群消息，攒起来定时汇总；0 为关闭', type: num(0, 1440), fallback: 120, optional: true, applies: live },
+  { path: 'attachments.max_mb', group: '回复', label: '附件大小上限', hint: '助手交付的单个文件超过它就不收；飞书最多 30 MB，超出的文件不会发到飞书', unit: 'MB', type: num(1, 1024), fallback: 50, optional: true, applies: live },
+  { path: 'handoff.default_hours', group: '回复', label: '托管默认时长', hint: '你让别的 Agent 盯某个会话、没说多久时，Jarvis 这么久不处理它', unit: '小时', type: num(1, 168), fallback: 6, optional: true, applies: live },
+  { path: 'groups.follow_up_minutes', group: '群聊', label: '补充消息的时间窗', hint: '有人找你后，他这段时间内的补充也交给大脑判断', unit: '分钟', type: num(1, 120), fallback: 15, optional: true, applies: live },
+  { path: 'groups.debounce_seconds', group: '群聊', label: '群消息的等待时间', hint: '群里安静这么久再处理，连发的几条一起看', unit: '秒', type: num(0, 600), fallback: 30, optional: true, applies: live },
+  { path: 'groups.direct_debounce_seconds', group: '群聊', label: '直接 @ 你时的等待时间', hint: '明确 @ 你、叫你名字或回复你时的更短等待时间', unit: '秒', type: num(0, 600), fallback: 5, optional: true, applies: live },
+  { path: 'digest.interval_minutes', group: '群聊', label: '话题汇总间隔', hint: '没找你但涉及你话题的群消息，攒起来定时汇总；0 为关闭', unit: '分钟', type: num(0, 1440), fallback: 120, optional: true, applies: live },
 
   { path: 'owner.open_id', group: '飞书', label: '你的飞书 open_id', hint: 'ou_ 开头；Jarvis 认这个 ID 为主人', type: str, fallback: null, optional: false, applies: restart, sensitive: '决定谁是主人：填错会把 Jarvis 的控制权交给别人，你自己也会被锁在外面' },
   { path: 'reply.mark', group: '飞书', label: '飞书代发标识', hint: '飞书回复卡片右下角的小字', type: str, fallback: 'Agent Reply', optional: true, applies: live },
-  { path: 'lark.poll_interval_seconds', group: '飞书', label: '轮询间隔', hint: '单位秒', type: num(5, 600), fallback: 30, optional: true, applies: restart },
+  { path: 'lark.poll_interval_seconds', group: '飞书', label: '轮询间隔', unit: '秒', type: num(5, 600), fallback: 30, optional: true, applies: restart },
   { path: 'lark.reactions', group: '飞书', label: '用 👍 回答选项问题', hint: '对带选项的问题卡片，点 👍 表示选第一个', type: bool, fallback: false, optional: true, applies: restart },
   { path: 'lark.profile', group: '飞书', label: 'lark-cli 的 profile', hint: '空为默认 profile', advanced: true, type: str, fallback: null, optional: true, applies: restart, sensitive: '决定 Jarvis 用哪套飞书登录身份' },
   { path: 'lark.cli_path', group: '飞书', label: 'lark-cli 程序', advanced: true, type: str, fallback: 'lark-cli', optional: true, applies: restart, sensitive: programWarning },
@@ -116,12 +121,12 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'brain.model', group: '大脑', label: '模型', hint: 'provider/model，例如 deepseek/deepseek-flash', type: str, fallback: 'deepseek/deepseek-flash', optional: true, applies: restart },
   { path: 'brain.router', group: '大脑', label: '启用路由器', hint: '判断每批新消息属于哪件事、是不是找你；关闭后按会话归入', type: bool, fallback: true, optional: true, applies: restart },
   { path: 'brain.router_model', group: '大脑', label: '路由模型', hint: '空则用上面的大脑模型', type: str, fallback: null, optional: true, applies: restart },
-  { path: 'brain.max_turns', group: '大脑', label: '每轮最多步数', hint: '大脑每轮最多调用工具的次数；最后一步只能答复', type: num(1, 20), fallback: 6, optional: true, applies: restart },
-  { path: 'brain.timeout_seconds', group: '大脑', label: '每轮超时', hint: '单位秒', type: num(10, 900), fallback: 120, optional: true, applies: restart },
+  { path: 'brain.max_turns', group: '大脑', label: '每轮最多步数', hint: '大脑每轮最多调用工具的次数；最后一步只能答复', unit: '步', type: num(1, 20), fallback: 6, optional: true, applies: restart },
+  { path: 'brain.timeout_seconds', group: '大脑', label: '每轮超时', unit: '秒', type: num(10, 900), fallback: 120, optional: true, applies: restart },
 
   { path: 'workers.default', group: '委派', label: '默认助手', hint: '你没指定、也没有相关会话时，新开的委派交给它', type: { kind: 'enum', options: ['codex', 'claude', 'antigravity'] }, fallback: 'codex', optional: true, applies: restart },
-  { path: 'workers.max_delegations', group: '委派', label: '每个任务最多委派次数', hint: '同一件事最多连续委派助手的次数（默认 2）', type: num(1, 10), fallback: 2, optional: true, applies: live },
-  { path: 'workers.local_repos', group: '委派', label: '本地仓库', hint: '每行 owner/repo = 绝对路径；各助手优先用它，不再克隆', type: { kind: 'map' }, fallback: {}, optional: true, applies: restart, sensitive: '助手会读写你本机的这些仓库（修复时在它的 worktree 里）', legacyPath: 'workers.codex.owner_trusted.local_repos' },
+  { path: 'workers.max_delegations', group: '委派', label: '每个任务最多委派次数', hint: '同一件事最多连续委派助手的次数', unit: '次', type: num(1, 10), fallback: 2, optional: true, applies: live },
+  { path: 'workers.local_repos', group: '委派', label: '本地仓库', hint: '各助手优先使用本机路径，不再克隆', type: { kind: 'map' }, fallback: {}, optional: true, applies: restart, sensitive: '助手会读写你本机的这些仓库（修复时在它的 worktree 里）', legacyPath: 'workers.codex.owner_trusted.local_repos' },
   { path: 'workers.update_check', group: '委派', label: '每周检查新版本', hint: '检查 Codex 与 Claude Code，有更新时发卡片，你点「更新」才更新', type: bool, fallback: true, optional: true, applies: restart },
 
   { path: 'workers.codex.enabled', group: 'Codex', label: '启用 Codex', hint: '排查、修复、执行；默认在隔离沙箱里运行', type: bool, fallback: false, optional: true, applies: restart, sensitive: '允许 Jarvis 委派 Codex 读代码、改代码和执行' },
@@ -129,8 +134,8 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'workers.codex.auto_approve', group: 'Codex', label: '大脑判断能否用你的电脑', hint: '同事的委派要进完整环境时由大脑判断，不再逐次问你；运行中越界的命令由 Codex 自己的自动审查决定', type: bool, fallback: false, optional: true, applies: restart, sensitive: '修改 R4：同事的委派是否进你的完整环境改由大脑判断，不再逐次问你；这类任务的回复一律要你审批。被诱导时，大脑可能把有风险的委派判为无害' },
   { path: 'workers.codex.model', group: 'Codex', label: '模型', hint: '空则跟随你本机 Codex 客户端', type: str, fallback: null, optional: true, applies: restart },
   { path: 'workers.codex.reasoning_effort', group: 'Codex', label: '思考强度', hint: '空则跟随你本机 Codex 客户端', type: { kind: 'enum', options: ['minimal', 'low', 'medium', 'high', 'xhigh'] }, fallback: null, optional: true, applies: restart },
-  { path: 'workers.codex.timeout_minutes', group: 'Codex', label: '每次运行超时', hint: '单位分钟；修复、执行加倍', type: num(1, 120), fallback: 15, optional: true, applies: restart },
-  { path: 'workers.codex.daily_limit', group: 'Codex', label: '每天最多委派次数', hint: '空为不限', type: num(1, 1000), fallback: null, optional: true, applies: restart },
+  { path: 'workers.codex.timeout_minutes', group: 'Codex', label: '每次运行超时', hint: '修复、执行加倍', unit: '分钟', type: num(1, 120), fallback: 15, optional: true, applies: restart },
+  { path: 'workers.codex.daily_limit', group: 'Codex', label: '每天最多委派次数', hint: '空为不限', unit: '次', type: num(1, 1000), fallback: null, optional: true, applies: restart },
   { path: 'workers.codex.egress_hosts', group: 'Codex', label: '沙箱可访问的域名', hint: '空为默认', advanced: true, type: list, fallback: null, optional: true, applies: restart, sensitive: sandboxWarning },
   { path: 'workers.codex.package_registries', group: 'Codex', label: '沙箱可访问的包仓库', advanced: true, type: list, fallback: ['registry.npmjs.org'], optional: true, applies: restart, sensitive: sandboxWarning },
   { path: 'workers.codex.allow_fake_ip', group: 'Codex', label: '沙箱允许 Fake IP 代理', hint: '系统代理用 Fake IP（198.18.0.0/15）时打开', advanced: true, type: bool, fallback: false, optional: true, applies: restart, sensitive: sandboxWarning },
@@ -143,38 +148,38 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'workers.claude.auto_approve', group: 'Claude', label: '大脑判断能否用你的电脑', hint: '同事的委派由大脑判断能否用你的电脑；运行中越界的操作由 Claude Code 自己的自动审查决定', type: bool, fallback: false, optional: true, applies: restart, sensitive: '修改 R4：同事交给 Claude 的委派是否进你的电脑改由大脑判断，不再逐次问你；这类任务的回复一律要你审批' },
   { path: 'workers.claude.model', group: 'Claude', label: '模型', hint: '空则跟随你 Claude Code 的设置', type: str, fallback: null, optional: true, applies: restart },
   { path: 'workers.claude.reasoning_effort', group: 'Claude', label: '思考强度', hint: '空则用默认', type: { kind: 'enum', options: ['low', 'medium', 'high', 'xhigh', 'max'] }, fallback: null, optional: true, applies: restart },
-  { path: 'workers.claude.timeout_minutes', group: 'Claude', label: '每次运行超时', hint: '单位分钟；修复、执行加倍', type: num(1, 120), fallback: 20, optional: true, applies: restart },
-  { path: 'workers.claude.daily_limit', group: 'Claude', label: '每天最多委派次数', type: num(1, 500), fallback: 30, optional: true, applies: restart },
+  { path: 'workers.claude.timeout_minutes', group: 'Claude', label: '每次运行超时', hint: '修复、执行加倍', unit: '分钟', type: num(1, 120), fallback: 20, optional: true, applies: restart },
+  { path: 'workers.claude.daily_limit', group: 'Claude', label: '每天最多委派次数', unit: '次', type: num(1, 500), fallback: 30, optional: true, applies: restart },
   { path: 'workers.claude.binary', group: 'Claude', label: 'claude 程序', advanced: true, type: str, fallback: 'claude', optional: true, applies: restart, sensitive: programWarning },
 
   { path: 'workers.antigravity.enabled', group: 'Antigravity', label: '启用 Antigravity', hint: '在你本机用 agy 干活：在你相关会话的目录里带上下文新开，或你指定时新开；不写进你的会话', type: bool, fallback: false, optional: true, applies: restart, sensitive: '修改 R5：Antigravity 没有沙箱，在你本机、用你的登录运行；同事的事默认要你批准，回复一律要你审批；用量计入你的额度' },
   { path: 'workers.antigravity.auto_approve', group: 'Antigravity', label: '大脑判断能否用你的电脑', hint: '同事的委派由大脑判断能否用你的电脑；运行中的操作由 Antigravity 自己的审批决定', type: bool, fallback: false, optional: true, applies: restart, sensitive: '修改 R4：同事交给 Antigravity 的委派是否进你的电脑改由大脑判断，不再逐次问你；这类任务的回复一律要你审批' },
   { path: 'workers.antigravity.model', group: 'Antigravity', label: '模型', hint: '空则用 agy 自己的设置', type: str, fallback: null, optional: true, applies: restart },
   { path: 'workers.antigravity.reasoning_effort', group: 'Antigravity', label: '思考强度', hint: '空则用 agy 自己的设置', type: { kind: 'enum', options: ['low', 'medium', 'high', 'xhigh', 'max'] }, fallback: null, optional: true, applies: restart },
-  { path: 'workers.antigravity.timeout_minutes', group: 'Antigravity', label: '每次运行超时', hint: '单位分钟；修复、执行加倍', type: num(1, 120), fallback: 20, optional: true, applies: restart },
-  { path: 'workers.antigravity.daily_limit', group: 'Antigravity', label: '每天最多委派次数', type: num(1, 500), fallback: 30, optional: true, applies: restart },
+  { path: 'workers.antigravity.timeout_minutes', group: 'Antigravity', label: '每次运行超时', hint: '修复、执行加倍', unit: '分钟', type: num(1, 120), fallback: 20, optional: true, applies: restart },
+  { path: 'workers.antigravity.daily_limit', group: 'Antigravity', label: '每天最多委派次数', unit: '次', type: num(1, 500), fallback: 30, optional: true, applies: restart },
   { path: 'workers.antigravity.binary', group: 'Antigravity', label: 'agy 程序', advanced: true, type: str, fallback: 'agy', optional: true, applies: restart, sensitive: programWarning },
 
   { path: 'work_context.enabled', group: '工作上下文', label: '让大脑查你的工作记录', hint: '你在 Codex、Claude Code 和 Antigravity 里的会话；接着你的会话干活也要它', type: bool, fallback: false, optional: true, applies: restart, sensitive: '大脑会读你 Codex、Claude Code 与 Antigravity 会话里你说的话和助手的答复（不含工具输出，像凭据的行会隐藏）；用到它的回复一律要你审批' },
-  { path: 'work_context.days', group: '工作上下文', label: '只看最近几天', type: num(1, 30), fallback: 14, optional: true, applies: restart },
+  { path: 'work_context.days', group: '工作上下文', label: '只看最近几天', unit: '天', type: num(1, 30), fallback: 14, optional: true, applies: restart },
   { path: 'work_context.projects_dir', group: '工作上下文', label: 'Claude Code 记录目录', hint: '绝对路径；空为 ~/.claude/projects', advanced: true, type: str, fallback: null, optional: true, applies: restart },
   { path: 'work_context.codex_sessions_dir', group: '工作上下文', label: 'Codex 记录目录', hint: '绝对路径；空为 ~/.codex/sessions', advanced: true, type: str, fallback: null, optional: true, applies: restart },
 
-  { path: 'github.repos', group: 'GitHub', label: '可读的仓库', hint: 'owner/repo，owner/* 表示整个组织；多个用逗号分隔', type: list, fallback: [], optional: true, applies: restart, sensitive: '决定 Jarvis 能读哪些仓库' },
+  { path: 'github.repos', group: 'GitHub', label: '可读的仓库', hint: 'owner/repo，owner/* 表示整个组织', type: list, fallback: [], optional: true, applies: restart, sensitive: '决定 Jarvis 能读哪些仓库' },
   { path: 'github.auto_draft_repos', group: 'GitHub', label: '可自动开 Draft PR 的仓库', type: list, fallback: [], optional: true, applies: restart, sensitive: '决定 Jarvis 能在哪些仓库开 Draft PR' },
   { path: 'github.allow_merge_repos', group: 'GitHub', label: '允许审批后合并的仓库', hint: '默认空；仅列出的仓库允许在主人点卡批准后按 head_sha 合并 PR', type: list, fallback: [], optional: true, applies: restart, sensitive: '决定 Jarvis 经你批准后能合并哪些仓库的 PR' },
-  { path: 'github.watch_minutes', group: 'GitHub', label: 'GitHub 通知轮询间隔', hint: '单位分钟：把 GitHub 通知当消息来源；0 为关闭', type: num(0, 1440), fallback: 0, optional: true, applies: restart },
+  { path: 'github.watch_minutes', group: 'GitHub', label: 'GitHub 通知轮询间隔', hint: '把 GitHub 通知当消息来源；0 为关闭', unit: '分钟', type: num(0, 1440), fallback: 0, optional: true, applies: restart },
   { path: 'github.gh_path', group: 'GitHub', label: 'gh 程序', advanced: true, type: str, fallback: 'gh', optional: true, applies: restart, sensitive: programWarning },
 
-  { path: 'mcp_servers', group: '外部 MCP', label: '外部 MCP 服务器', hint: '按工具名白名单接入外部 MCP（stdio / HTTP），保存后热加载生效；未勾选的工具绝不暴露，密钥只填环境变量名并配合 service.keychain_env', type: { kind: 'mcp_servers' }, fallback: [], optional: true, applies: live, sensitive: '决定大脑可经 Hub 调用哪些外部 MCP 服务器与工具（stdio 会以你的身份运行对应命令，请确认命令可信）' },
+  { path: 'mcp_servers', group: '外部 MCP', label: '外部 MCP 服务器', hint: '按工具名白名单接入外部 MCP（stdio / HTTP），保存后热加载生效；未勾选的工具绝不暴露，密钥只填环境变量名并配合钥匙串', type: { kind: 'mcp_servers' }, fallback: [], optional: true, applies: live, sensitive: '决定大脑可经 Hub 调用哪些外部 MCP 服务器与工具（stdio 会以你的身份运行对应命令，请确认命令可信）' },
 
   { path: 'probes.http_urls', group: '条件等待', label: '可检查的地址', hint: '完整地址，或以 / 结尾的前缀', type: list, fallback: [], optional: true, applies: restart, sensitive: '决定条件等待能访问哪些地址' },
-  { path: 'probes.interval_minutes', group: '条件等待', label: '检查间隔', hint: '单位分钟', type: num(1, 60), fallback: 2, optional: true, applies: restart },
+  { path: 'probes.interval_minutes', group: '条件等待', label: '检查间隔', unit: '分钟', type: num(1, 60), fallback: 2, optional: true, applies: restart },
 
   { path: 'topics', group: '话题', label: '话题种子', hint: 'YAML：每项 name、conversations、repos、keywords', type: { kind: 'yaml' }, fallback: [], optional: true, applies: restart },
 
-  { path: 'retention_days', group: '运行与日志', label: '消息与草稿保留天数', type: num(1, 90), fallback: 7, optional: true, applies: live },
-  { path: 'log.retention_days', group: '运行与日志', label: '日志保留天数', type: num(1, 90), fallback: 7, optional: true, applies: restart },
+  { path: 'retention_days', group: '运行与日志', label: '消息与草稿保留天数', unit: '天', type: num(1, 90), fallback: 7, optional: true, applies: live },
+  { path: 'log.retention_days', group: '运行与日志', label: '日志保留天数', unit: '天', type: num(1, 90), fallback: 7, optional: true, applies: restart },
   { path: 'log.dir', group: '运行与日志', label: '日志目录', hint: '绝对路径；空为状态目录下的 logs', advanced: true, type: str, fallback: null, optional: true, applies: restart, sensitive: '决定日志写到哪里' },
   { path: 'service.keychain_env', group: '运行与日志', label: '从钥匙串读取的变量', hint: 'Jarvis 启动与热重载时从钥匙串补齐的环境变量名', advanced: true, type: list, fallback: ['DEEPSEEK_API_KEY'], optional: true, applies: live, sensitive: '决定 Jarvis 从钥匙串取出哪些密钥' },
 ];
@@ -262,6 +267,13 @@ function checkValue(setting: EditableSetting, value: unknown): unknown {
     if (typeof value !== 'string' || value.trim() === '' || /[\r\n]/u.test(value) || [...value].length > 300) throw bad(`${setting.path} 必须是一行非空文字（最多 300 字）`);
     if (looksLikeCredential(value)) throw credential(setting.path);
     return value.trim();
+  }
+  if (type.kind === 'emoji') {
+    if (typeof value !== 'string') throw bad(`${setting.path} 必须是表情代码`);
+    const clean = value.trim().replace(/^:+|:+$/gu, '');
+    if (clean === '' || /\s/u.test(clean) || [...clean].length > 64) throw bad(`${setting.path} 必须是不含空格的表情代码（最多 64 字）`);
+    if (looksLikeCredential(clean)) throw credential(setting.path);
+    return clean;
   }
   if (type.kind === 'text') {
     if (typeof value !== 'string' || [...value].length > 4_000) throw bad(`${setting.path} 最多 4000 字`);

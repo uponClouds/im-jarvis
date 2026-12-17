@@ -137,6 +137,8 @@ export interface EngineConfig {
   digestIntervalMs?: number;
   /** When set, a colleague's request gets this reaction (as the owner) until it is answered (off by default). */
   ackEmoji?: string;
+  /** Independent Slack reaction shortcode (no Lark-to-Slack mapping when set). */
+  slackAckEmoji?: string;
   /** The owner's time zone for follow-up times (default: this machine's). */
   timeZone?: string;
   /** An ended ticket on a private chat or a group's main timeline resumes within this window (default 24 h). */
@@ -4744,7 +4746,12 @@ export class Engine {
 
   /** «Got it» on a request (as the owner for colleagues, or as the bot in the owner chat). Best effort: a failure only logs. */
   async #ack(taskId: string, messageId: string, asBot = false): Promise<void> {
-    const emoji = this.#d.config.ackEmoji;
+    const task = this.#d.store.getTask(taskId);
+    const isSlack = !asBot && (
+      (task !== null && this.#d.config.conversations.get(task.conversationId)?.platform === 'slack')
+      || /^[CDG][A-Z0-9]{2,20}\/\d+\.\d+$/u.test(messageId)
+    );
+    const emoji = isSlack ? (this.#d.config.slackAckEmoji ?? this.#d.config.ackEmoji) : this.#d.config.ackEmoji;
     if (emoji === undefined || emoji === '') return;
     try {
       const { reactionId } = await this.#d.channel.addReaction({ messageId, emoji, ...(asBot ? { asBot: true } : {}), signal: this.#abort.signal });

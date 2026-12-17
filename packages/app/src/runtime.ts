@@ -190,6 +190,7 @@ export function engineConfig(
     historyWindowMs: 24 * 3_600_000,
     retentionMs: config.retentionMs,
     ...(config.reply.ackEmoji === null ? {} : { ackEmoji: config.reply.ackEmoji }),
+    ...(config.slack.ackEmoji === null ? {} : { slackAckEmoji: config.slack.ackEmoji }),
     groupFollowUpMs: config.groups.followUpMs,
     handoffDefaultMs: config.handoff.defaultMs,
     attachmentMaxBytes: config.attachments.maxBytes,

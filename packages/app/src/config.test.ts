@@ -115,10 +115,15 @@ conversations:
     expect(() => parseConfig(`${minimal}\nlog: { retention_days: 0 }\n`)).toThrow(/log.retention_days/);
   });
 
-  it('turns the ack reaction on only when asked, with Get as the default emoji', () => {
+  it('turns the ack reaction on only when asked, with independent Lark and Slack defaults', () => {
     expect(parseConfig(minimal).reply.ackEmoji).toBeNull();
-    expect(parseConfig(`${minimal}\nreply: { ack_reaction: true }\n`).reply.ackEmoji).toBe('Get');
-    expect(parseConfig(`${minimal}\nreply: { ack_reaction: true, ack_emoji: OK }\n`).reply.ackEmoji).toBe('OK');
+    expect(parseConfig(minimal).slack.ackEmoji).toBeNull();
+    const on = parseConfig(`${minimal}\nreply: { ack_reaction: true }\n`);
+    expect(on.reply.ackEmoji).toBe('Get');
+    expect(on.slack.ackEmoji).toBe('eyes');
+    const custom = parseConfig(`${minimal}\nreply: { ack_reaction: true, ack_emoji: OK }\nslack: { ack_emoji: rocket }\n`);
+    expect(custom.reply.ackEmoji).toBe('OK');
+    expect(custom.slack.ackEmoji).toBe('rocket');
   });
 
   it('digests held topic messages every 120 minutes by default, 0 turning it off', () => {

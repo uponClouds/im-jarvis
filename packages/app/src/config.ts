@@ -49,7 +49,7 @@ export interface JarvisConfig {
   /** Running as a launchd service (7.4): variables `jarvis run` fills from the Keychain when missing. */
   service: { keychainEnv: string[] };
   /** Slack beside Lark (DESIGN-SLACK.md); its tokens are SLACK_USER_TOKEN and SLACK_APP_TOKEN from the Keychain. */
-  slack: { enabled: boolean; replyMark: string };
+  slack: { enabled: boolean; replyMark: string; ackEmoji: string | null };
   /** Condition waits (M7): URLs a wait may check (exact, or prefixes ending in `/`), and how often. */
   probes: { httpUrls: string[]; intervalMs: number };
   /** Daily log files: `dir` null means `<state dir>/logs`. */
@@ -450,7 +450,11 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
         ...(slackEnabled ? ['SLACK_USER_TOKEN', 'SLACK_APP_TOKEN'] : []),
       ])],
     },
-    slack: { enabled: slackEnabled, replyMark: slackReplyMark },
+    slack: {
+      enabled: slackEnabled,
+      replyMark: slackReplyMark,
+      ackEmoji: r.boolean(reply, 'ack_reaction', 'reply.ack_reaction', false) ? r.string(slackSection, 'ack_emoji', 'slack.ack_emoji', 'eyes') : null,
+    },
     probes: {
       httpUrls: stringList(probes.http_urls, 'probes.http_urls', /^https?:\/\/[^\s@]+$/u, ' http(s) 地址（不含账号密码）'),
       intervalMs: r.number(probes, 'interval_minutes', 'probes.interval_minutes', 2, 1, 60) * minute,

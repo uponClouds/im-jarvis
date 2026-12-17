@@ -36,10 +36,11 @@ export interface SlackChannelOptions {
   sleep?: (ms: number) => Promise<void>;
 }
 
-/** Lark-style reaction names (what the kernel uses) as Slack's; anything else lower-cased. */
+/** Normalizes a Slack shortcode (strips optional surrounding colons); keeps legacy Lark fallbacks. */
 function slackEmoji(emoji: string): string {
-  const names: Record<string, string> = { Get: 'eyes', OK: 'ok_hand', DONE: 'white_check_mark', THUMBSUP: '+1', Typing: 'hourglass_flowing_sand' };
-  return names[emoji] ?? emoji.toLowerCase().replace(/[^a-z0-9_+-]/gu, '');
+  const cleaned = emoji.trim().replace(/^:+|:+$/gu, '');
+  const legacy: Record<string, string> = { Get: 'eyes', OK: 'ok_hand', DONE: 'white_check_mark', THUMBSUP: '+1', Typing: 'hourglass_flowing_sand' };
+  return legacy[cleaned] ?? cleaned.toLowerCase().replace(/[^a-z0-9_+-]/gu, '');
 }
 
 /** Waits `ms`, or less if `signal` aborts first. */

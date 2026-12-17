@@ -50,10 +50,16 @@ conversations:
   - { id: oc_test_dm, kind: p2p, name: 与同事甲的私聊 }
 `);
     expect(configChanges(before, after)).toEqual({
-      live: ['owner.aliases', 'owner.time_zone', 'mode', 'conversations', 'reply.mark', 'reply.ack_reaction', 'groups', 'digest'],
+      live: ['owner.aliases', 'owner.time_zone', 'mode', 'conversations', 'reply.mark', 'reply.ack_reaction', 'slack.ack_emoji', 'groups', 'digest'],
       restart: ['owner.profile', 'lark', 'github', 'log', 'topics', 'probes'],
     });
     expect(configChanges(before, parseConfig(base))).toEqual({ live: [], restart: [] });
+    // Changing slack.ack_emoji alone applies live without triggering a Slack restart.
+    const withAckOn = parseConfig(`${base}\nreply: { ack_reaction: true }\n`);
+    expect(configChanges(withAckOn, parseConfig(`${base}\nreply: { ack_reaction: true }\nslack: { ack_emoji: rocket }\n`))).toEqual({
+      live: ['slack.ack_emoji'],
+      restart: [],
+    });
     // The file size limit applies at once.
     expect(configChanges(before, parseConfig(`${base}\nattachments: { max_mb: 10 }\n`))).toEqual({ live: ['attachments'], restart: [] });
 

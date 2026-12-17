@@ -156,6 +156,25 @@ describe('applySettingEdits', () => {
     expect(editableSettings.some((setting) => setting.path.startsWith('conversations'))).toBe(false);
   });
 
+  it('edits Lark and Slack ack emojis independently with emoji picker metadata and strips optional colons', () => {
+    const larkEmoji = editableSettings.find((s) => s.path === 'reply.ack_emoji');
+    const slackEmoji = editableSettings.find((s) => s.path === 'slack.ack_emoji');
+    expect(larkEmoji).toMatchObject({ group: '回复', applies: 'live', fallback: 'Get', type: { kind: 'emoji', platform: 'lark' } });
+    expect(slackEmoji).toMatchObject({ group: '回复', applies: 'live', fallback: 'eyes', type: { kind: 'emoji', platform: 'slack' } });
+
+    const next = applySettingEdits(config, [
+      { path: 'reply.ack_reaction', value: true },
+      { path: 'reply.ack_emoji', value: 'SALUTE' },
+      { path: 'slack.ack_emoji', value: ':rocket:' },
+    ]);
+    const parsed = parseConfig(next);
+    expect(parsed.reply.ackEmoji).toBe('SALUTE');
+    expect(parsed.slack.ackEmoji).toBe('rocket');
+
+    expect(() => applySettingEdits(config, [{ path: 'slack.ack_emoji', value: 'bad emoji' }])).toThrow(PanelEditError);
+    expect(() => applySettingEdits(config, [{ path: 'reply.ack_emoji', value: '::' }])).toThrow(PanelEditError);
+  });
+
   it('allows changing the mode of both Lark and Slack watched conversations', () => {
     const withSlack = config.replace('brain:', '  - id: C0TESTSL\n    kind: group\n    platform: slack\n    name: release\nbrain:');
     const next = applySettingEdits(withSlack, [{ path: 'conversations.C0TESTSL.mode', value: 'auto' }]);

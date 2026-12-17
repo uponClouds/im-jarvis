@@ -4839,4 +4839,62 @@ describe('Engine Batch 2 smoothness & intelligence', () => {
     expect(cancelledCount).toBe(1);
     expect(channel.updates.at(-1)?.card.footnote).toBe('已取消');
   });
+
+  it('uses independent slackAckEmoji for Slack requests without mapping Lark ackEmoji', async () => {
+    const store = Store.open(':memory:');
+    const channel = new FakeChannel();
+    const brain: Brain = {
+      async run() { return { kind: 'ignore', summary: 'none' }; },
+    };
+    const engine = new Engine({
+      store,
+      channel,
+      brain,
+      hub: emptyHub,
+      now: () => 1_000_000,
+      newId: (() => { let n = 0; return () => `id-ack-${++n}`; })(),
+      log: { info() {}, warn() {}, error() {} },
+      config: {
+        owner: { id: owner, name: '主人', aliases: [] },
+        mode: 'ask',
+        conversations: new WatchedConversations(new Map([
+          ['oc_lark_dm', { kind: 'p2p', name: '飞书私聊', platform: 'lark' }],
+          ['D0SLACK1', { kind: 'p2p', name: 'Slack 私聊', platform: 'slack' }],
+        ])),
+        reportAllDecisions: false,
+        approvalTtlMs: 60_000,
+        autoConfidenceThreshold: 0.8,
+        ownerActiveWindowMs: 5_000,
+        historyWindowMs: 86_400_000,
+        retentionMs: 7 * 86_400_000,
+        maxClarifyRounds: 3,
+        replyMark: 'Agent Reply',
+        ackEmoji: 'SALUTE',
+        slackAckEmoji: 'rocket',
+        brainGrant: [],
+        ownerGrant: [],
+        concurrency: 2,
+        loopBreaker: { maxReplies: 4, windowMs: 600_000, pauseMs: 1_800_000 },
+        repos: [],
+        maxDelegations: 2,
+        workerTimeoutMs: 60_000,
+      },
+    });
+
+    await engine.handle({
+      type: 'message',
+      message: makeMessage({ id: 'om_lark_1', conversationId: 'oc_lark_dm', senderId: 'ou_colleague', text: '帮我看一下' }),
+    });
+    await engine.handle({
+      type: 'message',
+      message: makeMessage({ id: 'D0SLACK1/1700000100.000100', conversationId: 'D0SLACK1', senderId: 'U0COL', text: 'check this' }),
+    });
+    await engine.idle();
+
+    const adds = channel.reactions.filter((r) => r.op === 'add');
+    expect(adds).toEqual([
+      { op: 'add', messageId: 'om_lark_1', emoji: 'SALUTE' },
+      { op: 'add', messageId: 'D0SLACK1/1700000100.000100', emoji: 'rocket' },
+    ]);
+  });
 });
