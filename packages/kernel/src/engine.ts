@@ -1251,11 +1251,32 @@ export class Engine {
     return null;
   }
 
-  /** Without a router's answer: the matter in progress here, as before, else the thread rules. */
-  #fallbackTicket(message: Message, conversationId: string, now: number): TicketRecord {
+  /**
+   * Without a router's answer: reuses a matching active task, else falls back to thread rules.
+   * In a group chat, never dumps a new thread/person into an unrelated blocked task (clarify/read/worker),
+   * and when the router failed, only reuses an active task that actually owns this thread or parent message.
+   */
+  #fallbackTicket(message: Message, conversationId: string, now: number, routerFailed = false): TicketRecord {
     const { store, config } = this.#d;
-    const inProgress = store.activeTasks(conversationId).at(-1)?.ticketId ?? null;
-    return (inProgress === null ? null : store.getTicket(inProgress)) ?? this.#ticketFor(message, config.conversations.get(conversationId)?.kind ?? 'p2p', now);
+    const kind = config.conversations.get(conversationId)?.kind ?? 'p2p';
+    const key = this.#threadKeyOf(message, kind);
+    const parentId = message.parentId;
+    const active = store.activeTasks(conversationId);
+    const matchesMessage = (task: TaskRecord) =>
+      (parentId !== null && store.taskMessages(task.id).some((item) => item.id === parentId))
+      || (task.ticketId !== null && store.ticketSubscriptions(task.ticketId).includes(key));
+    const isBlocked = (task: TaskRecord) =>
+      store.workerRuns(task.id).some((run) => run.status === 'running')
+      || (task.state === 'waiting_owner' && store.pendingApprovals(task.id).some((approval) => approval.kind === 'clarify' || approval.kind === 'read'));
+    const candidate = kind === 'p2p'
+      ? active.at(-1)
+      : [...active].reverse().find((task) => {
+        if (matchesMessage(task)) return true;
+        if (routerFailed || isBlocked(task)) return false;
+        return true;
+      });
+    const inProgress = candidate?.ticketId ?? null;
+    return (inProgress === null ? null : store.getTicket(inProgress)) ?? this.#ticketFor(message, kind, now);
   }
 
   /**
@@ -1270,7 +1291,7 @@ export class Engine {
     const conversation = config.conversations.get(conversationId);
     const first = fresh[0];
     if (conversation === undefined || first === undefined) return [];
-    const fallback = (messages: Message[]): RoutedGroup[] => messages.length === 0 ? [] : [{ ticket: this.#fallbackTicket(first, conversationId, now), messages, asks: null }];
+    const fallback = (messages: Message[], routerFailed = false): RoutedGroup[] => messages.length === 0 ? [] : [{ ticket: this.#fallbackTicket(first, conversationId, now, routerFailed), messages, asks: null }];
     const route = brain.route;
     if (route === undefined) return fallback(fresh);
     const key = this.#threadKeyOf(first, conversation.kind);
@@ -1314,7 +1335,7 @@ export class Engine {
     } catch (error) {
       this.#d.log.warn('router.failed', { error: String(error) });
       store.audit('router.failed', null, {}, now);
-      return fallback(fresh);
+      return fallback(fresh, true);
     }
     const taken = new Set<string>();
     const groups: RoutedGroup[] = [];

@@ -481,6 +481,9 @@ export class PiBrain implements Brain {
     timeout.addEventListener('abort', stop, { once: true });
     try {
       await agent.prompt(routerUserPrompt(input));
+      if (decision === null && !input.signal.aborted && !timeout.aborted && agent.state.errorMessage === undefined) {
+        await agent.prompt('你还没有调用 route 工具。请立刻调用 route 工具给出路由决策，不要只输出文字。');
+      }
     } finally {
       input.signal.removeEventListener('abort', stop);
       timeout.removeEventListener('abort', stop);

@@ -109,6 +109,31 @@ describe('PiBrain router', () => {
     expect(request).toContain('[m1] 同事甲：群里那个 CI 怎么样了');
     expect(request).toContain('[m4] 同事乙（拿不准是否找主人）：午饭吃什么');
   });
+
+  it('reminds the router once when it replies in prose without calling the route tool', async () => {
+    const faux = fauxProvider();
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const streamFn = models.streamSimple.bind(models);
+    const brain = new PiBrain({ model: faux.getModel(), streamFn, router: { model: faux.getModel(), streamFn } });
+    faux.setResponses([
+      () => fauxAssistantMessage([{ type: 'text', text: '这是一条新问题，应该新建工单。' }], { stopReason: 'stop' }),
+      () => fauxAssistantMessage([fauxToolCall('route', {
+        items: [{ messages: ['m1'], to: 'new', title: '新问题' }],
+        reason: '新线程提问',
+      })], { stopReason: 'toolUse' }),
+    ]);
+    const decision = await brain.route?.({
+      messages: [{ ref: 'm1', from: '同事乙', text: '@主人 帮我看下' }],
+      conversation: { name: '测试群', kind: 'group' },
+      tickets: [],
+      signal: new AbortController().signal,
+    });
+    expect(decision).toEqual({
+      items: [{ refs: ['m1'], target: { kind: 'new', title: '新问题' } }],
+      reason: '新线程提问',
+    });
+  });
 });
 
 describe('PiBrain delegation to an owner session', () => {

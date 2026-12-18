@@ -681,6 +681,48 @@ describe('Engine router', () => {
     await t.receive('om_2', { text: '报销流程' });
     expect(t.brain.inputs).toHaveLength(2);
   });
+
+  it('does not hijack an unrelated waiting_owner group task when the router fails for a new thread', async () => {
+    const t = setup([
+      { kind: 'ask_owner', question: '旧问题需要确认什么？', summary: '问主人旧问题' },
+      { kind: 'reply', draft: '收到，马上帮你看', confidence: 0.9, riskHint: 1, summary: '回复新问题' },
+    ], { ackEmoji: 'Get' });
+    t.brain.routes = [
+      to({ kind: 'new', title: '旧话题' }),
+      new Error('router made no decision: no decision'),
+    ];
+    // Colleague A asks in the group and the task enters waiting_owner (clarify pending).
+    await t.receive('om_old', {
+      conversationId: group,
+      senderId: 'ou_colleague_a',
+      senderName: '同事甲',
+      text: '@主人 旧 MCP 还能用吗',
+      mentions: [{ id: owner, name: '主人' }],
+      createdAt: 10_000,
+    });
+    expect(t.store.pendingApprovals()).toHaveLength(1);
+    expect(t.store.pendingApprovals()[0]?.kind).toBe('clarify');
+    expect(t.brain.inputs).toHaveLength(1);
+
+    // Colleague B starts a brand-new thread and @s the owner, while the router fails.
+    await t.receive('om_new_1', {
+      conversationId: group,
+      senderId: 'ou_colleague_b',
+      senderName: '同事乙',
+      threadId: 'omt_new_thread',
+      rootId: 'om_new_root',
+      parentId: 'om_new_root',
+      text: '@主人 帮我看下这个新问题',
+      mentions: [{ id: owner, name: '主人' }],
+      createdAt: 20_000,
+    });
+    // Must open an independent ticket/task and invoke the brain instead of silently parking under Colleague A's clarify card.
+    expect(t.store.auditLog().some((entry) => entry.type === 'router.failed')).toBe(true);
+    expect(t.brain.inputs).toHaveLength(2);
+    expect(t.brain.inputs[1]?.requests.map((r) => r.text)).toEqual(['@主人 帮我看下这个新问题']);
+    expect(t.brain.inputs[1]?.taskId).not.toBe(t.brain.inputs[0]?.taskId);
+    expect(t.channel.reactions.some((r) => r.messageId === 'om_new_1' && r.emoji === 'Get')).toBe(true);
+  });
 });
 
 describe('Engine asks: replies name whom they answer', () => {
