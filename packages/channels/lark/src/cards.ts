@@ -175,7 +175,7 @@ export function renderOwnerCard(card: OwnerCard): Record<string, unknown> {
       if (rest.length > 0) {
         elements.push({
           tag: 'column_set',
-          flex_mode: 'bisect',
+          flex_mode: rest.length === 3 ? 'trisect' : 'bisect',
           columns: rest.map((spec) => ({ tag: 'column', elements: [button(spec, false)] })),
         });
       }

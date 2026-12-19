@@ -71,6 +71,21 @@ describe('verifyCardAction', () => {
     expect(check(action({ formValue: { [reviseInputName]: ' 语气柔和点，补充周五上线 ' } }, { verb: 'revise' })))
       .toEqual({ ok: true, verb: 'revise', answer: '语气柔和点，补充周五上线' });
   });
+
+  it('accepts run_only on a reply approval card only when payload carries a follow-up action', () => {
+    expect(check(action({}, { verb: 'run_only' }))).toEqual({ ok: false, reason: 'no_follow_action' });
+    const withThen = approval({
+      payload: {
+        draft: '收到，马上查',
+        replyToMessageId: null,
+        level: 1,
+        reasons: [],
+        summary: 's',
+        then: { worker: 'codex', mode: 'act', brief: '排查接口报错', repo: 'example/app' },
+      },
+    });
+    expect(check(action({}, { verb: 'run_only' }), withThen)).toEqual({ ok: true, verb: 'run_only', answer: null });
+  });
 });
 
 describe('cards', () => {
@@ -86,6 +101,21 @@ describe('cards', () => {
     expect(card.buttons[2]?.submit).toBe(true);
     expect(card.input?.name).toBe(reviseInputName);
     expect(card.tone).toBe('warning');
+
+    const withThen = buildReplyApprovalCard(approval(), {
+      draft: '收到，马上查',
+      replyToMessageId: null,
+      level: 1,
+      reasons: [],
+      summary: 's',
+      then: { worker: 'codex', mode: 'act', brief: '排查接口报错', repo: 'example/app' },
+    }, label);
+    expect(withThen.buttons.map((b) => ({ label: b.label, verb: b.value.verb }))).toEqual([
+      { label: '同意发送', verb: 'approve' },
+      { label: '不发送，直接去办', verb: 'run_only' },
+      { label: '不发送', verb: 'reject' },
+      { label: '按意见重拟', verb: 'revise' },
+    ]);
   });
 
   it('removes buttons and inputs once resolved', () => {

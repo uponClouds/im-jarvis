@@ -2,10 +2,10 @@ import { hashOf } from './canonical.ts';
 import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, ReadPayload, ReplyAttachment, ReplyPayload } from './store.ts';
 import type { CardAction, FollowAction, OwnerCard, RiskLevel } from './types.ts';
 
-export type CardVerb = 'approve' | 'approve_all' | 'reject' | 'answer' | 'cancel' | 'revise' | 'skip';
+export type CardVerb = 'approve' | 'approve_all' | 'run_only' | 'reject' | 'answer' | 'cancel' | 'revise' | 'skip';
 
 const verbsByKind: Record<ApprovalRecord['kind'], readonly CardVerb[]> = {
-  reply: ['approve', 'reject', 'revise'],
+  reply: ['approve', 'run_only', 'reject', 'revise'],
   clarify: ['answer', 'cancel'],
   action: ['approve', 'reject'],
   read: ['approve', 'reject'],
@@ -138,6 +138,7 @@ export function buildReplyApprovalCard(
     input: { name: reviseInputName, placeholder: '有修改意见？写在这里再点「按意见重拟」' },
     buttons: [
       { label: '同意发送', style: 'primary', value: buttonValue(approval, 'approve') },
+      ...(payload.then === undefined ? [] : [{ label: '不发送，直接去办', style: 'default' as const, value: buttonValue(approval, 'run_only') }]),
       { label: '不发送', style: 'default', value: buttonValue(approval, 'reject') },
       { label: '按意见重拟', style: 'default', value: buttonValue(approval, 'revise'), submit: true },
     ],
@@ -298,6 +299,9 @@ export function verifyCardAction(input: {
   if (input.now >= approval.expiresAt) return { ok: false, reason: 'expired' };
   const verb = action.value.verb as CardVerb;
   if (!verbsByKind[approval.kind].includes(verb)) return { ok: false, reason: 'invalid_verb' };
+  if (verb === 'run_only' && (approval.payload as ReplyPayload | null)?.then === undefined) {
+    return { ok: false, reason: 'no_follow_action' };
+  }
   if (verb === 'revise') {
     const note = (action.formValue[reviseInputName] ?? '').trim();
     if (note.length === 0) return { ok: false, reason: 'empty_answer' };

@@ -4255,6 +4255,39 @@ export class Engine {
         await this.#syncCard(store.getApproval(approval.id) ?? approval, result);
         return;
       }
+      case 'run_only': {
+        const payload = approval.payload as ReplyPayload | null;
+        const then = payload?.then;
+        if (payload === null || then === undefined || this.#replyHashOf(task, payload) !== approval.hash) {
+          store.audit('card.rejected', task.id, { reason: 'payload_mismatch' }, now);
+          return;
+        }
+        if (!store.resolveApproval(approval.id, 'approved', now)) return;
+        store.audit('approval.approved', task.id, { kind: approval.kind, skipReply: true }, now);
+        if (task.ticketId !== null && store.getSetting(`ticket.close_after.${task.ticketId}`) === task.id) {
+          store.setSetting(`ticket.close_after.${task.ticketId}`, '');
+        }
+        const watched = config.conversations.get(task.conversationId);
+        if (watched === undefined) {
+          store.updateTask(task.id, { state: 'done', outcome: 'unwatched' }, now);
+          await this.#unack(task.id);
+          await this.#syncCard(store.getApproval(approval.id) ?? approval, '会话已不在监听中，未发送也未执行');
+          return;
+        }
+        await this.#delegate(task, watched, this.#labelFor(task, store.taskMessages(task.id)), {
+          kind: 'delegate',
+          worker: then.worker,
+          mode: then.mode,
+          brief: then.brief,
+          repo: then.repo,
+          summary: payload.summary,
+          ...(then.session === undefined ? {} : { session: then.session }),
+        });
+        const refused = store.getTask(task.id)?.outcome === 'delegate_refused';
+        if (refused) await this.#unack(task.id);
+        await this.#syncCard(store.getApproval(approval.id) ?? approval, refused ? '未发送回复，委派未能启动' : '未发送回复，已转去执行');
+        return;
+      }
       case 'reject':
       case 'cancel': {
         if (!store.resolveApproval(approval.id, 'rejected', now)) return;

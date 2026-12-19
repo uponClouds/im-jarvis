@@ -4939,4 +4939,88 @@ describe('Engine Batch 2 smoothness & intelligence', () => {
       { op: 'add', messageId: 'D0SLACK1/1700000100.000100', emoji: 'rocket' },
     ]);
   });
+
+  it('runs the follow-up delegation without sending the reply when the owner clicks run_only, keeping ack and asks open', async () => {
+    const delegated: { brief: string; mode: string; repo: string | null }[] = [];
+    let unackedBeforeWorker = false;
+    let channelRef: FakeChannel | null = null;
+    const worker: Worker = {
+      name: 'codex',
+      description: 'Codex worker',
+      async run(input) {
+        unackedBeforeWorker = channelRef?.reactions.some((r) => r.op === 'remove') ?? false;
+        delegated.push({ brief: input.brief, mode: input.mode, repo: input.repo });
+        return { report: '已查明是超时阈值偏低' };
+      },
+    };
+    const t = setup([
+      {
+        kind: 'reply',
+        draft: '收到，我马上去查一下原因',
+        confidence: 0.9,
+        riskHint: 1,
+        summary: '先回复收到再去查',
+        then: { worker: 'codex', mode: 'act', brief: '排查接口超时原因', repo: 'example/app' },
+      },
+      { kind: 'notify_owner', notice: '已查明是超时阈值偏低', summary: '汇报结果' },
+    ], {
+      ackEmoji: 'Get',
+      repos: ['example/app'],
+      fullEnvironment: true,
+    }, [worker]);
+    channelRef = t.channel;
+
+    await t.receive('om_ask_1', { text: '接口刚刚超时了，帮忙看下' });
+    const card = t.channel.cards.find((c) => c.card.title.startsWith('回复审批'));
+    expect(card).toBeDefined();
+    const runOnlyBtn = card!.card.buttons.find((b) => b.value.verb === 'run_only');
+    expect(runOnlyBtn?.label).toBe('不发送，直接去办');
+    expect(t.channel.reactions).toEqual([{ op: 'add', messageId: 'om_ask_1', emoji: 'Get' }]);
+
+    await t.engine.handle({
+      type: 'card_action',
+      action: {
+        eventId: 'ev-run-only',
+        cardMessageId: card!.messageId,
+        operatorId: owner,
+        value: runOnlyBtn!.value,
+        formValue: {},
+      },
+    });
+    await t.engine.idle({ workers: false });
+
+    // R3/R5 full-environment gate still applies for colleague act delegations; approve it on the card.
+    const envCard = t.channel.cards.find((c) => c.card.title.startsWith('要以你的身份执行？'));
+    expect(envCard).toBeDefined();
+    const allowBtn = envCard!.card.buttons[0]!;
+    expect(allowBtn.label).toBe('同意执行');
+    await t.engine.handle({
+      type: 'card_action',
+      action: {
+        eventId: 'ev-env-allow',
+        cardMessageId: envCard!.messageId,
+        operatorId: owner,
+        value: allowBtn.value,
+        formValue: {},
+      },
+    });
+    await t.engine.idle();
+
+    // No reply sent to the colleague; worker ran with the exact follow-up brief while ack stayed on.
+    expect(unackedBeforeWorker).toBe(false);
+    expect(t.channel.replies).toHaveLength(0);
+    expect(delegated).toEqual([{ brief: '排查接口超时原因', mode: 'act', repo: 'example/app' }]);
+    expect(t.store.auditLog()).toContainEqual(expect.objectContaining({
+      type: 'approval.approved',
+      data: expect.objectContaining({ kind: 'reply', skipReply: true }),
+    }));
+    expect(t.channel.updates.some((u) => u.messageId === card!.messageId && (u.card.footnote ?? '').includes('未发送回复，已转去执行'))).toBe(true);
+    // Ask stays open until an actual reply goes out or brain explicitly closes it.
+    const [ticket] = t.store.openTickets();
+    expect(ticket).toBeDefined();
+    expect(t.store.openAsks(ticket!.id)).toHaveLength(1);
+    // Second brain round received the worker report.
+    expect(t.brain.inputs).toHaveLength(2);
+    expect(t.brain.inputs[1]?.workerReports?.[0]?.report).toBe('已查明是超时阈值偏低');
+  });
 });
