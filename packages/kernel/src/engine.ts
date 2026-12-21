@@ -1000,6 +1000,30 @@ export class Engine {
   }
 
   /**
+   * True when a message is directly addressed to the owner (not merely an @_all
+   * broadcast or an unsure follow-up): any p2p message, or a group message that
+   * @s the owner, names the owner in its own text, or replies to the owner.
+   */
+  #isDirectlyAddressed(message: Message, kind: ConversationKind): boolean {
+    if (kind === 'p2p') return true;
+    const { store, config } = this.#d;
+    const ownerId = config.owner.id;
+    if (message.mentions.some((mention) => mention.id === ownerId)) return true;
+    const own = (message.text ?? '').split('\n[引用 ')[0]?.toLocaleLowerCase() ?? '';
+    const names = [config.owner.name, ...config.owner.aliases].map((name) => name.trim().toLocaleLowerCase()).filter((name) => [...name].length >= 2);
+    if (names.some((name) => own.includes(name))) return true;
+    const parent = message.parentId === null ? null : store.getMessage(message.parentId);
+    return parent !== null && parent.senderId === ownerId;
+  }
+
+  /** True when a group message only mentions everyone (@_all / @所有人) without directly addressing the owner. */
+  #isBroadcastOnly(message: Message): boolean {
+    if (this.#isDirectlyAddressed(message, 'group')) return false;
+    const own = (message.text ?? '').split('\n[引用 ')[0]?.toLocaleLowerCase() ?? '';
+    return /@_all\b|@所有人/u.test(own);
+  }
+
+  /**
    * Whether a group message is for the owner (approved 2026-11-25: sure cases
    * here, unsure ones to the router). Yes: it @s the owner or everyone, names
    * the owner (name or alias) in its own text, or replies to the owner's
@@ -1013,20 +1037,16 @@ export class Engine {
   #groupAddressing(message: Message): 'yes' | 'no' | 'unsure' {
     const { store, config } = this.#d;
     const ownerId = config.owner.id;
-    if (message.mentions.some((mention) => mention.id === ownerId)) return 'yes';
-    // Only the message's own words: a quote appended by the channel does not count.
+    if (this.#isDirectlyAddressed(message, 'group')) return 'yes';
     const own = (message.text ?? '').split('\n[引用 ')[0]?.toLocaleLowerCase() ?? '';
     if (/@_all\b|@所有人/u.test(own)) return 'yes';
-    const names = [config.owner.name, ...config.owner.aliases].map((name) => name.trim().toLocaleLowerCase()).filter((name) => [...name].length >= 2);
-    if (names.some((name) => own.includes(name))) return 'yes';
-    const parent = message.parentId === null ? null : store.getMessage(message.parentId);
-    if (parent !== null && parent.senderId === ownerId) return 'yes';
     // Turned to someone else: not the owner's, whatever thread it sits in.
     if (message.mentions.length > 0) return 'no';
-    // A thread a live ticket follows: on the main timeline the thread is the requester, and only an open ticket counts.
+    // A thread a live ticket follows: on the main timeline the thread is the requester, and only an open non-broadcast ticket counts.
     const key = this.#threadKeyOf(message, 'group');
     const live = this.#liveTicket(key, this.#d.now());
-    if (live !== null && (message.threadId === null ? live.state === 'open' : true)) return 'unsure';
+    if (live !== null && (message.threadId === null ? (live.state === 'open' && live.basis.strength !== 'broadcast') : true)) return 'unsure';
+    const parent = message.parentId === null ? null : store.getMessage(message.parentId);
     if (parent !== null && store.isRequestMessage(parent.id)) return 'unsure';
     if (message.threadId !== null && store.ownerWroteInThread(message.threadId, ownerId)) return 'unsure';
     // A thread whose latest ticket the owner stopped takes nothing on follow-up grounds.
@@ -1199,7 +1219,9 @@ export class Engine {
       const events = store.takeTicketEvents(ticket.id);
       if (events.length > 0) store.updateTask(task.id, { events }, now);
       store.audit('task.created', task.id, { requests: messages.length, ticket: ticket.id }, now);
-      await this.#ack(task.id, first.id);
+      // Only ack messages that directly address the owner: never claim @_all broadcasts or unsure group follow-ups.
+      const ackTarget = messages.find((message) => this.#isDirectlyAddressed(message, kind));
+      if (ackTarget !== undefined) await this.#ack(task.id, ackTarget.id);
     }
     store.assignMessages(task.id, ids);
     return task.id;
@@ -1446,8 +1468,8 @@ export class Engine {
     const { store } = this.#d;
     const key = this.#threadKeyOf(request, kind);
     const live = this.#liveTicket(key, now);
-    // On a group's main timeline a new request is new work unless a ticket is still open there.
-    if (live !== null && (live.state === 'open' || !key.includes('@'))) {
+    // On a group's main timeline a new request is new work unless a non-broadcast ticket is still open there.
+    if (live !== null && (key.includes('@') ? (live.state === 'open' && live.basis.strength !== 'broadcast') : true)) {
       if (live.state !== 'open') {
         store.updateTicket(live.id, { state: 'open' }, now);
         store.audit('ticket.resumed', null, { ticket: live.id }, now);
@@ -1460,11 +1482,12 @@ export class Engine {
   /** A new ticket for a request, following its thread. */
   #openTicket(request: Message, key: string, now: number, title?: string): TicketRecord {
     const { store } = this.#d;
+    const strength = key.includes('@') && this.#isBroadcastOnly(request) ? 'broadcast' : 'explicit';
     const ticket = store.createTicket({
       id: this.#d.newId(),
       title: [...(title ?? request.text ?? '').replace(/\s+/gu, ' ').trim()].slice(0, 40).join('') || '（无标题）',
       topicId: this.#topicFor(request),
-      basis: { source: parseThreadKey(key)?.platform ?? 'lark', thread: key, requesterId: request.senderId, strength: 'explicit', requestedAt: request.createdAt },
+      basis: { source: parseThreadKey(key)?.platform ?? 'lark', thread: key, requesterId: request.senderId, strength, requestedAt: request.createdAt },
       createdAt: now,
     });
     store.subscribe(ticket.id, key, now);

@@ -467,7 +467,7 @@ export class PiBrain implements Brain {
       },
     }];
     const agent = new Agent({
-      initialState: { systemPrompt: routerSystemPrompt(), model: router.model, thinkingLevel: 'off', tools },
+      initialState: { systemPrompt: routerSystemPrompt(this.#options.ownerProfile ?? ''), model: router.model, thinkingLevel: 'off', tools },
       streamFn: router.streamFn,
       sessionId: `route-${Date.now()}`,
       identity: { attribution: null, userAgent: 'short' },

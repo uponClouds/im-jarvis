@@ -134,6 +134,38 @@ describe('PiBrain router', () => {
       reason: '新线程提问',
     });
   });
+
+  it('includes ownerProfile in the router system prompt so it knows what is outside the owner scope', async () => {
+    const faux = fauxProvider();
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const streamFn = models.streamSimple.bind(models);
+    const brain = new PiBrain({
+      model: faux.getModel(),
+      streamFn,
+      ownerProfile: '负责后端架构与 Agent 平台，不负责市场宣发与运营内容。',
+      router: { model: faux.getModel(), streamFn },
+    });
+    let seenSystem = '';
+    faux.setResponses([
+      (context) => {
+        seenSystem = JSON.stringify(context);
+        return fauxAssistantMessage([fauxToolCall('route', {
+          items: [{ messages: ['m1'], to: 'not_for_owner' }],
+          reason: '宣发配合与主人职责无关',
+        })], { stopReason: 'toolUse' });
+      },
+    ]);
+    const decision = await brain.route?.({
+      messages: [{ ref: 'm1', from: '同事甲', unsure: true, text: '下周有两项能力需要和宣发侧配合' }],
+      conversation: { name: '产品内容协作', kind: 'group' },
+      tickets: [],
+      signal: new AbortController().signal,
+    });
+    expect(seenSystem).toContain('负责后端架构与 Agent 平台，不负责市场宣发与运营内容');
+    expect(seenSystem).toContain('not_for_owner');
+    expect(decision?.items[0]?.target).toEqual({ kind: 'not_for_owner' });
+  });
 });
 
 describe('PiBrain delegation to an owner session', () => {

@@ -672,7 +672,8 @@ export interface TicketBasis {
   thread: string;
   requesterId: string;
   /** `explicit`: a request (or the owner's task); `followup`: reached the ticket through a subscription. */
-  strength: 'explicit' | 'followup';
+  /** Explicit request, follow-up, or a group @all broadcast (which does not capture later unmentioned posts). */
+  strength: 'explicit' | 'followup' | 'broadcast';
   requestedAt: number;
 }
 

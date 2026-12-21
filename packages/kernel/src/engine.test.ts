@@ -5023,4 +5023,44 @@ describe('Engine Batch 2 smoothness & intelligence', () => {
     expect(t.brain.inputs).toHaveLength(2);
     expect(t.brain.inputs[1]?.workerReports?.[0]?.report).toBe('已查明是超时阈值偏低');
   });
+
+  it('skips ack on @_all broadcasts and unsure group messages, and does not let an @_all ticket capture later unmentioned main-timeline posts', async () => {
+    const t = setup([
+      ignoreDecision(),
+      ignoreDecision(),
+      ignoreDecision(),
+    ], {
+      ackEmoji: 'Get',
+      groupFollowUpMs: 15 * 60_000,
+    });
+    const inGroup = (overrides: Partial<Message>) => ({ conversationId: group, senderId: 'ou_ethan', senderName: '同事甲', ...overrides });
+
+    // 1) @_all broadcast on main timeline: processed by brain, but MUST NOT slap Get reaction, and ticket is marked broadcast.
+    await t.receive('om_all_1', inGroup({ text: '@_all 新首页上线，大家一起验证下', createdAt: 10_000 }));
+    expect(t.brain.inputs).toHaveLength(1);
+    expect(t.channel.reactions).toEqual([]);
+    const [broadcastTicket] = t.store.openTickets();
+    expect(broadcastTicket?.basis.strength).toBe('broadcast');
+
+    // 2) Two hours later (past follow_up window), same colleague posts an unrelated unmentioned notice on main timeline:
+    // MUST NOT be pulled into routing/brain just because the @_all ticket is still open.
+    t.advance(2 * 60 * 60_000);
+    await t.receive('om_unrel_1', inGroup({ text: '下周还有2个能力需要和宣发侧配合', createdAt: 10_000 + 2 * 60 * 60_000 }));
+    expect(t.brain.inputs).toHaveLength(1);
+    expect(t.channel.reactions).toEqual([]);
+
+    // 3) Unmentioned follow-up in a thread the owner wrote in (unsure -> routed): brain sees it, still NO Get reaction.
+    await t.engine.handle({
+      type: 'message',
+      message: makeMessage({ id: 'om_owner_t', conversationId: group, senderId: owner, senderName: '主人', text: '我来看', threadId: 'omt_sub', rootId: 'om_root_s', parentId: 'om_root_s', createdAt: 10_000 + 2 * 60 * 60_000 + 1_000 }),
+    });
+    await t.receive('om_unsure_1', inGroup({ text: '补充一个背景信息', threadId: 'omt_sub', rootId: 'om_root_s', parentId: 'om_root_s', createdAt: 10_000 + 2 * 60 * 60_000 + 2_000 }));
+    expect(t.brain.inputs).toHaveLength(2);
+    expect(t.channel.reactions).toEqual([]);
+
+    // 4) Direct @owner message in group: DOES get the Get reaction on that exact message.
+    await t.receive('om_direct_1', inGroup({ text: '@主人 这个报错能帮看下吗', mentions: [{ id: owner, name: '主人' }], createdAt: 10_000 + 2 * 60 * 60_000 + 3_000 }));
+    expect(t.brain.inputs).toHaveLength(3);
+    expect(t.channel.reactions.some((r) => r.op === 'add' && r.messageId === 'om_direct_1' && r.emoji === 'Get')).toBe(true);
+  });
 });
