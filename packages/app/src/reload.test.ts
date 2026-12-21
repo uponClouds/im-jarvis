@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { JarvisConfig } from './config.ts';
 import { parseConfig } from './config.ts';
-import { ConfigReloader, configChanges } from './reload.ts';
+import { ConfigReloader, configChanges, formatConfigChangeLines } from './reload.ts';
 
 const base = `
 owner: { open_id: ou_test_owner, name: 主人 }
@@ -102,7 +102,14 @@ describe('ConfigReloader', () => {
     expect(t.running().mode).toBe('auto');
     expect(t.running().lark.pollIntervalMs).toBe(30_000);
     expect(t.audits).toEqual([{ type: 'config.reloaded', data: { live: ['mode'], restart: ['lark'] } }]);
-    expect(t.notices).toEqual([{ title: '配置已更新', lines: ['已生效：mode', '需重启 Jarvis 才生效：lark'], tone: 'warning' }]);
+    expect(t.notices).toEqual([{
+      title: '配置已更新',
+      lines: [
+        '**已生效**\n- **全局模式**（`mode`）：`ask` → `auto`',
+        '**需重启 Jarvis 才生效**\n- **飞书**（`lark`）：轮询间隔 30 秒 → 45 秒',
+      ],
+      tone: 'warning',
+    }]);
   });
 
   it('keeps newer restart-only settings (slack, work_context, claude, antigravity, defaultWorker, updateCheck) untouched during live reloads', async () => {
@@ -145,7 +152,11 @@ conversations:
     t.write(`${base}\nbrain: { max_turns: 8 }\n`);
     await t.instance.check();
     expect(t.applied).toEqual([]);
-    expect(t.notices).toEqual([{ title: '配置已更新', lines: ['需重启 Jarvis 才生效：brain'], tone: 'warning' }]);
+    expect(t.notices).toEqual([{
+      title: '配置已更新',
+      lines: ['**需重启 Jarvis 才生效**\n- **大脑**（`brain`）：每轮最多步数 6 步 → 8 步'],
+      tone: 'warning',
+    }]);
   });
 
   it('keeps the running config when the new file is invalid, and reports each broken version once', async () => {
@@ -183,5 +194,51 @@ conversations:
     readable = true;
     await instance.check();
     expect(running.mode).toBe('auto');
+  });
+
+  it('includes readable before/after details for profile, conversations, mcp_servers, groups, and redacts secret-like text', () => {
+    const before = parseConfig(`
+owner: { open_id: ou_test_owner, name: 主人, profile: 负责后端。 }
+mode: ask
+reply: { ack_reaction: true }
+groups: { debounce_seconds: 30, direct_debounce_seconds: 5 }
+conversations:
+  - { id: oc_test_group, kind: group, name: 测试群 }
+mcp_servers:
+  - { id: docs, command: /bin/true, tools: { search: { risk: 0 } } }
+`);
+    const fakeSecret = ['sk', 'secret1234567890abcdef'].join('-');
+    const longProfile = `全栈研发，负责语音与实时通话、开放平台与网关、画布多人协作与会议纪要、计费与模型服务等核心工程链路；明确不负责市场宣发与运营物料制作，${fakeSecret} 不该明文出现。`;
+    const after = parseConfig(`
+owner: { open_id: ou_test_owner, name: 主人, profile: "${longProfile}" }
+mode: ask
+reply: { ack_reaction: true, ack_emoji: DONE }
+slack: { ack_emoji: rocket }
+groups: { debounce_seconds: 15, direct_debounce_seconds: 5 }
+conversations:
+  - { id: oc_test_group, kind: group, name: 测试群, mode: auto }
+  - { id: oc_new_group, kind: group, name: 新项目群 }
+  - { id: '*', kind: p2p }
+mcp_servers:
+  - { id: docs, command: /bin/true, tools: { search: { risk: 0 }, read: { risk: 0 } } }
+  - { id: linear, url: https://mcp.example.com/v1, tools: { list_issues: { risk: 0 } } }
+`);
+    const changes = configChanges(before, after);
+    const lines = formatConfigChangeLines(before, after, changes);
+    expect(lines).toHaveLength(1);
+    const live = lines[0] ?? '';
+    expect(live).toContain('**你的简介**（`owner.profile`）：「负责后端。」 → 「全栈研发');
+    expect(live).not.toContain(fakeSecret);
+    expect(live).toContain('**监听会话**（`conversations`）：新增 新项目群；更新 测试群；飞书全部私聊：关 → 开');
+    expect(live).toContain('**飞书收到表情**（`reply.ack_reaction`）：`Get` → `DONE`');
+    expect(live).toContain('**Slack 收到表情**（`slack.ack_emoji`）：`eyes` → `rocket`');
+    expect(live).toContain('**群聊设置**（`groups`）：群消息等待 30 秒 → 15 秒');
+    expect(live).toContain('**外部 MCP 服务器**（`mcp_servers`）：新增 linear（1 个工具）；更新 docs（工具 1 → 2）');
+
+    // Short text containing a secret token is scrubbed in-place before rendering.
+    const withShortSecret = parseConfig(`${base}\nowner: { open_id: ou_test_owner, name: 主人, profile: "测试 ${fakeSecret} 结束" }\n`.replace('owner: { open_id: ou_test_owner, name: 主人 }\n', ''));
+    const secretLines = formatConfigChangeLines(before, withShortSecret, configChanges(before, withShortSecret));
+    expect(secretLines.join('\n')).toContain('测试 [已脱敏] 结束');
+    expect(secretLines.join('\n')).not.toContain(fakeSecret);
   });
 });
