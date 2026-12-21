@@ -65,7 +65,7 @@ export async function main(argv: string[], output: Output): Promise<number> {
           store,
           log,
           channel: routedChannel(channel, store, () => current, createSlackChannel(config, store, log, () => current), log),
-          brain: createBrain(config),
+          brain: createBrain(config, () => current),
           signal: controller.signal,
           workdirRoot: join(paths.stateDir, 'workdirs'),
           attachmentRoot: join(paths.stateDir, 'attachments'),

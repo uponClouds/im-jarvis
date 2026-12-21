@@ -50,8 +50,8 @@ conversations:
   - { id: oc_test_dm, kind: p2p, name: 与同事甲的私聊 }
 `);
     expect(configChanges(before, after)).toEqual({
-      live: ['owner.aliases', 'owner.time_zone', 'mode', 'conversations', 'reply.mark', 'reply.ack_reaction', 'slack.ack_emoji', 'groups', 'digest'],
-      restart: ['owner.profile', 'lark', 'github', 'log', 'topics', 'probes'],
+      live: ['owner.aliases', 'owner.profile', 'owner.time_zone', 'mode', 'conversations', 'reply.mark', 'reply.ack_reaction', 'slack.ack_emoji', 'groups', 'digest'],
+      restart: ['lark', 'github', 'log', 'topics', 'probes'],
     });
     expect(configChanges(before, parseConfig(base))).toEqual({ live: [], restart: [] });
     // Changing slack.ack_emoji alone applies live without triggering a Slack restart.

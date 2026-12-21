@@ -166,6 +166,49 @@ describe('PiBrain router', () => {
     expect(seenSystem).toContain('not_for_owner');
     expect(decision?.items[0]?.target).toEqual({ kind: 'not_for_owner' });
   });
+
+  it('reads ownerProfile dynamically via getter and includes recentProjects in the router prompt', async () => {
+    const faux = fauxProvider();
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const streamFn = models.streamSimple.bind(models);
+    let profile = '初始职责：语音服务';
+    const brain = new PiBrain({
+      model: faux.getModel(),
+      streamFn,
+      ownerProfile: () => profile,
+      router: { model: faux.getModel(), streamFn },
+    });
+    const seen: string[] = [];
+    faux.setResponses([
+      (context) => {
+        seen.push(JSON.stringify(context));
+        return fauxAssistantMessage([fauxToolCall('route', { items: [{ messages: ['m1'], to: 'new', title: 't' }], reason: 'r' })], { stopReason: 'toolUse' });
+      },
+      (context) => {
+        seen.push(JSON.stringify(context));
+        return fauxAssistantMessage([fauxToolCall('route', { items: [{ messages: ['m1'], to: 'new', title: 't' }], reason: 'r' })], { stopReason: 'toolUse' });
+      },
+    ]);
+    await brain.route?.({
+      messages: [{ ref: 'm1', from: '同事甲', text: '测试' }],
+      conversation: { name: '测试群', kind: 'group' },
+      tickets: [],
+      recentProjects: ['voice-service', 'tapnow-open-platform'],
+      signal: new AbortController().signal,
+    });
+    profile = '更新后职责：开放平台与计费';
+    await brain.route?.({
+      messages: [{ ref: 'm1', from: '同事甲', text: '测试2' }],
+      conversation: { name: '测试群', kind: 'group' },
+      tickets: [],
+      signal: new AbortController().signal,
+    });
+    expect(seen[0]).toContain('初始职责：语音服务');
+    expect(seen[0]).toContain('voice-service');
+    expect(seen[0]).toContain('tapnow-open-platform');
+    expect(seen[1]).toContain('更新后职责：开放平台与计费');
+  });
 });
 
 describe('PiBrain delegation to an owner session', () => {

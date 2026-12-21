@@ -529,8 +529,10 @@ export function routerSystemPrompt(ownerProfile = ''): string {
 
 export function routerUserPrompt(input: RouteInput): string {
   const kind = input.conversation.kind === 'p2p' ? '私聊' : '群聊';
+  const projects = (input.recentProjects ?? []).map((name) => name.trim()).filter((name) => name !== '');
   return [
     `会话：${input.conversation.name}（${kind}）`,
+    ...(projects.length === 0 ? [] : ['', `<recent_projects>（主人近期在本机活跃开发的项目，自动提取，仅作职责范围参考）\n${projects.join('、')}\n</recent_projects>`]),
     '',
     '<tickets>（正在跟的事；here 表示已在这个对话里；下面缩进的是还在等主人回应的诉求）',
     ...input.tickets.flatMap((ticket) => [

@@ -5063,4 +5063,16 @@ describe('Engine Batch 2 smoothness & intelligence', () => {
     expect(t.brain.inputs).toHaveLength(3);
     expect(t.channel.reactions.some((r) => r.op === 'add' && r.messageId === 'om_direct_1' && r.emoji === 'Get')).toBe(true);
   });
+
+  it('passes recentProjects from workSessions into the router input', async () => {
+    const t = setup([ignoreDecision()], {}, [], emptyHub, undefined, undefined, undefined, {
+      workSessions: {
+        find: () => null,
+        recentProjects: () => ['voice-service', 'tapnow-open-platform'],
+      },
+    });
+    t.brain.routes = [{ items: [{ refs: ['m1'], target: { kind: 'new', title: '语音问题' } }], reason: 'test' }];
+    await t.receive('om_rp_1', { text: 'voice-service 延迟高了' });
+    expect(t.brain.routeInputs[0]?.recentProjects).toEqual(['voice-service', 'tapnow-open-platform']);
+  });
 });

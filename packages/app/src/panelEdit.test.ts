@@ -148,6 +148,7 @@ describe('applySettingEdits', () => {
   it('knows which settings need a restart and which are sensitive', () => {
     const find = (path: string) => editableSettings.find((setting) => setting.path === path);
     expect(find('mode')?.applies).toBe('live');
+    expect(find('owner.profile')?.applies).toBe('live');
     expect(find('brain.model')?.applies).toBe('restart');
     expect(find('brain.model')?.sensitive).toBeUndefined();
     expect(find('owner.open_id')?.sensitive).toBeDefined();

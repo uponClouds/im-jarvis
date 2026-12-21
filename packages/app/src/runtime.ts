@@ -51,7 +51,7 @@ import type {
   WorkflowSpec,
 } from '@im-jarvis/kernel';
 import { GhCli, GitHubForge } from '@im-jarvis/provider-github';
-import { antigravitySessions, claudeSessions, codexSessions, combineSessions, recentTurns, workSearchCapability } from '@im-jarvis/provider-work';
+import { antigravitySessions, claudeSessions, codexSessions, combineSessions, recentTurns, recentWorkProjects, workSearchCapability } from '@im-jarvis/provider-work';
 import type { WorkSession } from '@im-jarvis/provider-work';
 import { AntigravityWorker, jarvisConversations } from '@im-jarvis/worker-antigravity';
 import { ClaudeWorker } from '@im-jarvis/worker-claude';
@@ -426,6 +426,14 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
     audit: (type, taskId, data) => store.audit(type, taskId, data, now()),
   });
   components.onHub?.(hub);
+  let cachedProjects: { at: number; names: string[] } | null = null;
+  const recentProjects = (): readonly string[] => {
+    const t = now();
+    if (cachedProjects !== null && t - cachedProjects.at < 60_000) return cachedProjects.names;
+    const names = recentWorkProjects(workSessions(t - config.workContext.days * 86_400_000));
+    cachedProjects = { at: t, names };
+    return names;
+  };
   return new Engine({
     store,
     channel: components.channel,
@@ -438,6 +446,7 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
           const session = workSessions(now() - config.workContext.days * 86_400_000).find((candidate) => candidate.id === id);
           return session === undefined ? null : { source: session.source, cwd: session.cwd, title: session.title };
         },
+        recentProjects,
       },
     } : {}),
     ...(forge === undefined ? {} : { forge }),
@@ -819,14 +828,14 @@ export function createCodexWorker(config: JarvisConfig, log: Logger, store: Stor
   });
 }
 
-export function createBrain(config: JarvisConfig): Brain {
+export function createBrain(config: JarvisConfig, currentConfig: () => JarvisConfig = () => config): Brain {
   const { model, streamFn } = resolveModel(config.brain.model);
   const router = config.brain.routerModel === null ? undefined : resolveModel(config.brain.routerModel);
   return new PiBrain({
     model,
     streamFn,
     ...(router === undefined ? {} : { router: { model: router.model, streamFn: router.streamFn } }),
-    ownerProfile: config.owner.profile,
+    ownerProfile: () => currentConfig().owner.profile,
     maxTurns: config.brain.maxTurns,
     timeoutMs: config.brain.timeoutMs,
   });

@@ -88,7 +88,7 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'owner.name', group: '你', label: '你的名字', hint: '群里有人提到它，就算在找你', type: str, fallback: null, optional: false, applies: live },
   { path: 'owner.aliases', group: '你', label: '别名', hint: '同事对你的其他称呼，提到也算找你', type: list, fallback: [], optional: true, applies: live },
   { path: 'owner.time_zone', group: '你', label: '时区', hint: 'IANA 名称，例如 Asia/Shanghai；空为本机时区', type: str, fallback: null, optional: true, applies: live },
-  { path: 'owner.profile', group: '你', label: '你的简介', hint: '交给大脑，帮它理解你的工作和职责', type: { kind: 'text' }, fallback: '', optional: true, applies: restart },
+  { path: 'owner.profile', group: '你', label: '你的简介', hint: '交给大脑与路由器，帮它理解你的工作和职责', type: { kind: 'text' }, fallback: '', optional: true, applies: live },
   { path: 'owner.playbook_file', group: '你', label: '手册文件', hint: '绝对路径；空为配置旁的 playbook.md', advanced: true, type: str, fallback: null, optional: true, applies: restart, sensitive: '决定大脑读哪个文件作为可信手册' },
 
   { path: 'mode', group: '回复', label: '全局模式', hint: 'ask：每条回复都要你批准；auto：把握足够时以你的身份自动发送', type: { kind: 'enum', options: ['ask', 'auto'] }, fallback: 'ask', optional: true, applies: live },

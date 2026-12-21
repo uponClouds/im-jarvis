@@ -15,7 +15,8 @@ export interface PiBrainOptions {
   model: Model<Api>;
   streamFn: StreamFn;
   /** Free-form notes about the owner: team, responsibilities, tone. */
-  ownerProfile?: string;
+  /** Who the owner is and what they handle (or a live getter for hot reloads). */
+  ownerProfile?: string | (() => string);
   /** A fast model for routing requests to tickets; without it the brain has no `route`. */
   router?: { model: Model<Api>; streamFn: StreamFn };
   /** Provider round-trips allowed per run. */
@@ -440,6 +441,11 @@ export class PiBrain implements Brain {
     if (router !== undefined) this.route = async (input) => await this.#route(input, router);
   }
 
+  #ownerProfile(): string {
+    const profile = this.#options.ownerProfile;
+    return (typeof profile === 'function' ? profile() : profile) ?? '';
+  }
+
   async #route(input: RouteInput, router: NonNullable<PiBrainOptions['router']>): Promise<RouteDecision> {
     let decision: RouteDecision | null = null;
     const tools: AgentTool[] = [{
@@ -467,7 +473,7 @@ export class PiBrain implements Brain {
       },
     }];
     const agent = new Agent({
-      initialState: { systemPrompt: routerSystemPrompt(this.#options.ownerProfile ?? ''), model: router.model, thinkingLevel: 'off', tools },
+      initialState: { systemPrompt: routerSystemPrompt(this.#ownerProfile()), model: router.model, thinkingLevel: 'off', tools },
       streamFn: router.streamFn,
       sessionId: `route-${Date.now()}`,
       identity: { attribution: null, userAgent: 'short' },
@@ -666,7 +672,7 @@ export class PiBrain implements Brain {
     let transcript: readonly unknown[];
     const lastTurnTools = new Set([...Object.keys(decisionTools), ...(asks.length > 0 ? ['close_ask'] : [])]);
     try {
-      transcript = (await this.#runAgent(input.taskId, systemPrompt(input.owner, this.#options.ownerProfile ?? ''), `${userPrompt(input)}${imagesNote(input.images, canSee)}`, tools, input.signal, () => decision !== null, lastTurnTools, canSee ? input.images ?? [] : [])).messages;
+      transcript = (await this.#runAgent(input.taskId, systemPrompt(input.owner, this.#ownerProfile()), `${userPrompt(input)}${imagesNote(input.images, canSee)}`, tools, input.signal, () => decision !== null, lastTurnTools, canSee ? input.images ?? [] : [])).messages;
     } catch (error) {
       // What the model tried, rejected decision calls included, so a failed round can be explained afterwards.
       if (error instanceof NoDecisionError && input.record !== undefined) {
@@ -933,7 +939,7 @@ export class PiBrain implements Brain {
 
     const pass1 = await this.#runAgent(
       input.taskId,
-      ownerSystemPrompt(input.owner, this.#options.ownerProfile ?? '', { adminEnabled: initialAdmin, isRule: input.rule !== undefined }),
+      ownerSystemPrompt(input.owner, this.#ownerProfile(), { adminEnabled: initialAdmin, isRule: input.rule !== undefined }),
       basePrompt,
       pass1Tools,
       input.signal,
@@ -969,7 +975,7 @@ export class PiBrain implements Brain {
       continuation.push('Jarvis 运维管理工具已加载，请继续完成主人的请求。');
       await this.#runAgent(
         `${input.taskId}-admin`,
-        ownerSystemPrompt(input.owner, this.#options.ownerProfile ?? '', { adminEnabled: true, isRule: false }),
+        ownerSystemPrompt(input.owner, this.#ownerProfile(), { adminEnabled: true, isRule: false }),
         `${basePrompt}\n\n${continuation.join('\n')}`,
         pass2Tools,
         input.signal,

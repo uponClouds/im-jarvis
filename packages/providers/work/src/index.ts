@@ -503,6 +503,42 @@ function formatWorkTime(ms: number, timeZone?: string): string {
   return `${part('year')}-${part('month')}-${part('day')} ${part('hour')}:${part('minute')}`;
 }
 
+const genericProjectDirs = new Set([
+  'code', 'desktop', 'downloads', 'documents', 'tmp', 'temp', 'var', 'work',
+  'workspace', 'workspaces', 'projects', 'worktrees', 'home', 'users', 'root',
+]);
+const uuidLike = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
+/**
+ * Unique project/repository names the owner worked in recently (most recent first).
+ * Normalizes `.claude/worktrees/<branch>` back to the repo root, skips missing cwds,
+ * generic folders, UUIDs, and anything that looks like a credential.
+ */
+export function recentWorkProjects(
+  sessions: readonly WorkSession[],
+  options: { limit?: number; home?: string } = {},
+): string[] {
+  const limit = Math.max(1, options.limit ?? 12);
+  const home = (options.home ?? process.env.HOME ?? '').replace(/\/+$/u, '');
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const session of [...sessions].sort((a, b) => b.lastAt - a.lastAt)) {
+    if (session.cwd === null) continue;
+    const cleaned = session.cwd.replace(/\/+$/u, '');
+    if (cleaned === '' || cleaned === '/' || (home !== '' && cleaned === home)) continue;
+    const wt = cleaned.indexOf('/.claude/worktrees/');
+    const root = wt > 0 ? cleaned.slice(0, wt) : cleaned;
+    const name = basename(root).trim();
+    const key = name.toLocaleLowerCase();
+    if (name === '' || name.startsWith('.') || genericProjectDirs.has(key) || uuidLike.test(name) || looksLikeCredential(name)) continue;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(name);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
 /** `work.sessions.search`: what the owner has been doing in Claude Code, read-only (L0). */
 export function workSearchCapability(options: {
   sessions: (sinceMs: number) => WorkSession[];

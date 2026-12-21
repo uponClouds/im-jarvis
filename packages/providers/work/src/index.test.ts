@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Check } from 'typebox/value';
-import { antigravitySessions, claudeSessions, codexSessions, combineSessions, recentTurns, searchSessions, workSearchCapability } from './index.ts';
+import { antigravitySessions, claudeSessions, codexSessions, combineSessions, recentTurns, recentWorkProjects, searchSessions, workSearchCapability } from './index.ts';
 
 const day = 86_400_000;
 const now = Date.parse('2026-11-10T12:00:00Z');
@@ -324,5 +324,31 @@ describe('antigravity sessions', () => {
     } finally {
       chmodSync(filteredDbPath, 0o600);
     }
+  });
+});
+
+describe('recentWorkProjects', () => {
+  it('extracts unique project names by recency, normalizes .claude/worktrees paths, and skips noise/missing cwd', () => {
+    const mk = (id: string, cwd: string | null, lastAt: number) => ({
+      source: 'codex' as const,
+      id,
+      project: cwd === null ? id : cwd.split('/').at(-1) ?? '',
+      title: null,
+      cwd,
+      branch: null,
+      lastAt,
+      texts: [],
+    });
+    const projects = recentWorkProjects([
+      mk('s1', '/work/voice-service', 100),
+      mk('s2', '/work/fe-app-tapnow/.claude/worktrees/to-test-492', 300),
+      mk('s3', '/work/voice-service', 250),
+      mk('s4', null, 400),
+      mk('s5', '/Users/example', 350),
+      mk('s6', '/Users/example/Code', 340),
+      mk('s7', '/work/tapnow-open-platform', 200),
+      mk('s8', `/work/${fakeKey}`, 500),
+    ], { limit: 10, home: '/Users/example' });
+    expect(projects).toEqual(['fe-app-tapnow', 'voice-service', 'tapnow-open-platform']);
   });
 });

@@ -276,7 +276,11 @@ export interface EngineDeps {
   workers?: readonly Worker[];
   /** The owner's own assistant sessions (from the owner's desktop apps), to check a session a delegation names. */
   /** The owner's Codex / Claude sessions; `title` is shown to the owner when one is continued (never sent to anyone). */
-  workSessions?: { find(id: string): { source: string; cwd: string | null; title?: string | null } | null };
+  workSessions?: {
+    find(id: string): { source: string; cwd: string | null; title?: string | null } | null;
+    /** Recently active project/repo names extracted from the owner's local coding sessions. */
+    recentProjects?(): readonly string[];
+  };
   /** Platform-neutral routed code forge source (preferred over legacy `github`). */
   forge?: RoutedForge;
   /** Legacy read-only GitHub source; wrapped into a `RoutedForge` when `forge` is absent. */
@@ -1336,6 +1340,10 @@ export class Engine {
     });
     // A group request not surely for the owner (a follow-up, a reply in a chain): the router says whether it is.
     const unsure = new Set(conversation.kind === 'group' ? fresh.filter((message) => this.#groupAddressing(message) !== 'yes').map((message) => message.id) : []);
+    let recentProjects: readonly string[] = [];
+    try {
+      recentProjects = this.#d.workSessions?.recentProjects?.() ?? [];
+    } catch { /* work session scan is best-effort context for routing */ }
     let decision: RouteDecision;
     try {
       decision = await this.#retrying('router', null, this.#abort.signal, async () => await route({
@@ -1352,6 +1360,7 @@ export class Engine {
           here: ticket.id === usableLive?.id || store.ticketSubscriptions(ticket.id).includes(key),
           asks: store.openAsks(ticket.id).map((ask) => ({ id: ask.id, from: ask.askerName ?? '对方', summary: ask.summary })),
         })),
+        ...(recentProjects.length === 0 ? {} : { recentProjects }),
         signal: this.#abort.signal,
       }));
     } catch (error) {

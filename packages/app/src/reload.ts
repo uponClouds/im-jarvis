@@ -23,6 +23,7 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
   const live: [string, unknown, unknown][] = [
     ['owner.name', running.owner.name, next.owner.name],
     ['owner.aliases', running.owner.aliases, next.owner.aliases],
+    ['owner.profile', running.owner.profile, next.owner.profile],
     ['owner.time_zone', running.owner.timeZone, next.owner.timeZone],
     ['mode', running.mode, next.mode],
     ['report_all_decisions', running.reportAllDecisions, next.reportAllDecisions],
@@ -45,7 +46,6 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
   const restart: [string, unknown, unknown][] = [
     ['owner.open_id', running.owner.openId, next.owner.openId],
     ['owner.slack_user_id', running.owner.slackUserId, next.owner.slackUserId],
-    ['owner.profile', running.owner.profile, next.owner.profile],
     ['owner.playbook_file', running.owner.playbookFile, next.owner.playbookFile],
     ['brain', running.brain, next.brain],
     ['lark', running.lark, next.lark],
@@ -75,7 +75,6 @@ function withRunningRestartSettings(running: JarvisConfig, next: JarvisConfig): 
       ...next.owner,
       openId: running.owner.openId,
       slackUserId: running.owner.slackUserId,
-      profile: running.owner.profile,
       playbookFile: running.owner.playbookFile,
     },
     brain: running.brain,

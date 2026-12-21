@@ -646,6 +646,8 @@ export interface RouteInput {
   conversation: { name: string; kind: ConversationKind };
   /** `here`: the ticket already follows this thread. `asks`: who still waits on the owner there, and for what. */
   tickets: { id: string; title: string; notes: string | null; where: string[]; here: boolean; asks: { id: string; from: string; summary: string }[] }[];
+  /** Repository/project names the owner actively worked on recently (auto-extracted from local work sessions, read-only hint). */
+  recentProjects?: readonly string[];
   signal: AbortSignal;
 }
 
