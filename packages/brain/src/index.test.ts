@@ -1153,6 +1153,55 @@ describe('PiBrain answers asks by name', () => {
       expect(lastTurnTools).toContain('close_ask');
       expect(decision).toMatchObject({ kind: 'ignore', asks: [{ id: 'ask-1', status: 'owner_answered' }] });
     });
+
+    const closeFirst = () => fauxAssistantMessage([
+      fauxToolCall('close_ask', { ask_id: 'ask-1', status: 'owner_answered', why: '主人已答' }),
+    ], { stopReason: 'toolUse' });
+    const ignoreCall = () => fauxAssistantMessage([fauxToolCall('ignore', { summary: '不用回' })], { stopReason: 'toolUse' });
+
+    it('gives one more turn, only to decide, when the last one only closed an ask', async () => {
+      const look = vi.fn(async () => ({ status: 'ok' as const, data: '没有' }));
+      const { faux, brain } = harness({ maxTurns: 2 });
+      let extraTools: string[] = [];
+      let extraContext = '';
+      faux.setResponses([
+        () => fauxAssistantMessage([fauxToolCall('im_messages_search', { query: '发版' })], { stopReason: 'toolUse' }),
+        closeFirst,
+        (context) => {
+          extraTools = availableTools(context.messages);
+          extraContext = JSON.stringify(context.messages.at(-1));
+          return ignoreCall();
+        },
+      ]);
+      const decision = await brain.run({
+        ...toCheck(),
+        capabilities: { capabilities: [{ name: 'im.messages.search', description: '搜索', parameters: Type.Object({ query: Type.String() }) }], invoke: look },
+      });
+      expect(decision).toMatchObject({ kind: 'ignore', asks: [{ id: 'ask-1', status: 'owner_answered' }] });
+      expect(extraTools).toContain('ignore');
+      expect(extraTools).not.toContain('im_messages_search');
+      expect(extraContext).toContain('还没有做出决策');
+      expect(look).toHaveBeenCalledTimes(1);
+    });
+
+    it('gives one more turn when the decision of the last one was sent back', async () => {
+      const { faux, brain } = harness({ maxTurns: 1 });
+      faux.setResponses([
+        ignoreCall,
+        () => fauxAssistantMessage([
+          fauxToolCall('close_ask', { ask_id: 'ask-1', status: 'owner_answered', why: '主人已答' }),
+          fauxToolCall('ignore', { summary: '不用回' }),
+        ], { stopReason: 'toolUse' }),
+      ]);
+      expect(await brain.run(toCheck())).toMatchObject({ kind: 'ignore', asks: [{ id: 'ask-1', status: 'owner_answered' }] });
+    });
+
+    it('gives that turn once: a round that still decides nothing fails', async () => {
+      const { faux, brain } = harness({ maxTurns: 1 });
+      faux.setResponses([closeFirst, closeFirst, ignoreCall]);
+      await expect(brain.run(toCheck())).rejects.toThrow('no decision after 2 turns');
+      expect(faux.state.callCount).toBe(2);
+    });
   });
 
   it('surfaces stream errorMessage from route and judgeLocal so transient network errors can be retried', async () => {

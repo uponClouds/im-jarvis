@@ -311,6 +311,9 @@ const composableOwnerTools: ReadonlySet<string> = new Set([
 /** Said before the last turn, when only decision tools are left. */
 const lastTurnNote = '这是最后一轮：查询工具已收起，现在必须用已有的信息调用一个决策工具。没找到的东西，就在答复里如实说明找了哪里、没找到什么（例如某个群不在监听列表里），不要再去查。';
 
+/** Said before the one extra turn: the last one closed an ask or had its decision sent back, and nothing is decided yet. */
+const extraTurnNote = '还没有做出决策：close_ask 只是标记诉求，被退回的决策也不算数。这是最后一次机会，现在按上面的结果调用一个决策工具；不需要主人回应的就用 ignore。';
+
 const ownerDecisionDescriptions: Record<keyof typeof ownerDecisionTools, string> = {
   respond_to_owner: '在你与主人的私聊里答复主人。',
   propose_message: '替主人起草一条发到某个监听会话的消息；一定会先发审批卡片，主人同意后才以主人身份发送。',
@@ -747,8 +750,12 @@ export class PiBrain implements Brain {
     const canSee = this.#canSeeImages;
     let transcript: readonly unknown[];
     const lastTurnTools = new Set([...Object.keys(decisionTools), ...(asks.length > 0 ? ['close_ask'] : [])]);
+    // close_ask promises a decision after it, and a decision sent back says what to change: neither may be the end of the budget.
+    // A draft the check sent back is already held for that case, so it needs no extra turn.
+    const oneMoreTurn = (names: string[]) => names.length > 0 && names.every((name) => lastTurnTools.has(name))
+      && (held === null || names.includes('close_ask'));
     try {
-      transcript = (await this.#runAgent(input.taskId, systemPrompt(input.owner, this.#ownerProfile()), `${userPrompt(input)}${imagesNote(input.images, canSee)}`, tools, input.signal, () => decision !== null, lastTurnTools, canSee ? input.images ?? [] : [])).messages;
+      transcript = (await this.#runAgent(input.taskId, systemPrompt(input.owner, this.#ownerProfile()), `${userPrompt(input)}${imagesNote(input.images, canSee)}`, tools, input.signal, () => decision !== null, lastTurnTools, canSee ? input.images ?? [] : [], { oneMoreTurn })).messages;
     } catch (error) {
       const fallback = held as { decision: BrainDecision; problem: string | null } | null;
       if (error instanceof NoDecisionError && fallback !== null) {
@@ -1092,6 +1099,8 @@ export class PiBrain implements Brain {
     hooks: {
       onBeforeCall?: (laterToolNames: string[]) => void;
       onTurnFinish?: (noTools: boolean, budgetExhausted: boolean) => boolean;
+      /** Whether a last turn that called these tools and decided nothing gets one more, only to decide. */
+      oneMoreTurn?: (toolNames: string[]) => boolean;
     } = {},
     budget?: { maxTurns?: number; deadlineMs?: number },
   ): Promise<{ messages: readonly unknown[]; turns: number }> {
@@ -1105,6 +1114,8 @@ export class PiBrain implements Brain {
     const timeout = AbortSignal.timeout(timeoutMs);
     let turns = 0;
     let lastTurn = false;
+    // Set once, when the last turn only prepared a decision (or had it sent back) and gets one more to make it.
+    let extraTurn = false;
     const agent = new Agent({
       initialState: {
         systemPrompt: system,
@@ -1131,15 +1142,19 @@ export class PiBrain implements Brain {
         if (!failed && !decided() && hooks.onTurnFinish?.(turn.toolResults.length === 0, turns >= maxTurns) === true) {
           return { action: 'end' };
         }
-        return decided() || turns >= maxTurns ? { action: 'end' } : undefined;
+        if (decided()) return { action: 'end' };
+        if (turns < maxTurns) return undefined;
+        if (failed || extraTurn || hooks.oneMoreTurn?.(turn.toolResults.map((result) => result.toolName)) !== true) return { action: 'end' };
+        extraTurn = true;
+        return undefined;
       },
       // The last turn may only decide: reading cannot use up the budget, and what was not found is said, not failed on.
       prepareNextTurnWithContext: (turn) => {
-        if (lastTurn || decided() || turns < maxTurns - 1) return undefined;
+        if (decided() || (!extraTurn && (lastTurn || turns < maxTurns - 1))) return undefined;
         lastTurn = true;
         return {
           context: { ...turn.context, tools: tools.filter((tool) => decisionNames.has(tool.name)) },
-          messages: [{ role: 'user', content: lastTurnNote, timestamp: Date.now() }],
+          messages: [{ role: 'user', content: extraTurn ? extraTurnNote : lastTurnNote, timestamp: Date.now() }],
         };
       },
     });
