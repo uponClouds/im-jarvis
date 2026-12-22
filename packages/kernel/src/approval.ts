@@ -256,6 +256,46 @@ export function buildResolvedCard(original: OwnerCard, status: Exclude<ApprovalS
   };
 }
 
+/** What the owner can say was wrong with a draft, by one tap; only the code is stored. */
+export const feedbackReasons: readonly { code: string; label: string }[] = [
+  { code: 'no_reply_needed', label: '不用回' },
+  { code: 'empty', label: '没内容' },
+  { code: 'too_long', label: '太长' },
+  { code: 'wrong_facts', label: '事实不对' },
+  { code: 'wrong_tone', label: '语气不对' },
+];
+
+export function feedbackLabel(code: string): string {
+  return feedbackReasons.find((reason) => reason.code === code)?.label ?? code;
+}
+
+/** A turned-down reply's card: asks why until the owner says, then shows it. The buttons only record a reason. */
+export function withFeedback(card: OwnerCard, approval: Pick<ApprovalRecord, 'nonce' | 'feedback'>): OwnerCard {
+  if (approval.feedback !== null) return { ...card, footnote: `${card.footnote ?? ''} · 原因：${feedbackLabel(approval.feedback)}` };
+  return {
+    ...card,
+    buttons: feedbackReasons.map((reason, index) => ({
+      label: reason.label,
+      style: 'default' as const,
+      value: { verb: 'feedback', nonce: approval.nonce, option: String(index) },
+    })),
+    footnote: `${card.footnote ?? ''} · 哪里不合适？点一下，之后起草会参考（可不选）`,
+  };
+}
+
+/** Checks that a feedback tap is the owner's, on this rejected reply's own card (R2). It can never send anything. */
+export function verifyFeedback(input: { action: CardAction; approval: ApprovalRecord; ownerId: string }): { ok: true; code: string } | { ok: false; reason: string } {
+  const { action, approval } = input;
+  if (action.operatorId !== input.ownerId) return { ok: false, reason: 'not_owner' };
+  if (approval.cardMessageId === null || action.cardMessageId !== approval.cardMessageId) return { ok: false, reason: 'card_mismatch' };
+  if (action.value.nonce !== approval.nonce) return { ok: false, reason: 'binding_mismatch' };
+  if (approval.kind !== 'reply' || approval.status !== 'rejected') return { ok: false, reason: 'invalid_verb' };
+  if (approval.feedback !== null) return { ok: false, reason: 'already_given' };
+  const option = action.value.option ?? '';
+  const reason = /^[0-9]$/u.test(option) ? feedbackReasons[Number(option)] : undefined;
+  return reason === undefined ? { ok: false, reason: 'invalid_option' } : { ok: true, code: reason.code };
+}
+
 /** The owner's remote kill switch. Its button carries a nonce that changes whenever a new card is issued. */
 export function buildControlCard(paused: boolean, nonce: string): OwnerCard {
   return {

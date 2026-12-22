@@ -20,6 +20,9 @@ export interface ForgeConfig {
   watchMs: number;
 }
 
+const brainThinkingLevels = ['off', 'low', 'medium', 'high', 'max'] as const;
+export type BrainThinking = (typeof brainThinkingLevels)[number];
+
 export interface JarvisConfig {
   /** `timeZone`: IANA name for follow-up times; null means this machine's zone. */
   /** `playbookFile`: the owner's playbook (where to find what); null means `playbook.md` next to the config file. */
@@ -27,8 +30,11 @@ export interface JarvisConfig {
   owner: { openId: string; slackUserId: string | null; name: string; aliases: string[]; profile: string; timeZone: string | null; playbookFile: string | null };
   mode: Mode;
   reportAllDecisions: boolean;
-  /** `routerModel`: the model that routes new messages to matters (5.1); the brain's model unless set, null when `off`. */
-  brain: { model: string; maxTurns: number; timeoutMs: number; routerModel: string | null };
+  /**
+   * `routerModel`: the model that routes new messages to matters (5.1); the brain's model unless set, null when `off`.
+   * `thinking`: how hard the brain thinks, raised to a level the model has. `reviewDrafts`: check a draft before its card.
+   */
+  brain: { model: string; maxTurns: number; timeoutMs: number; routerModel: string | null; thinking: BrainThinking; reviewDrafts: boolean };
   /** `reactions`: answer questions with 👍 (needs the reaction event enabled in the Lark console). */
   lark: { cliPath: string; profile?: string; pollIntervalMs: number; reactions: boolean };
   /** Listed conversations, plus every private chat when a `'*'` p2p entry is present. */
@@ -316,6 +322,9 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
   if (codexDirRaw !== undefined && (typeof codexDirRaw !== 'string' || !codexDirRaw.startsWith('/'))) r.errors.push('work_context.codex_sessions_dir 必须是绝对路径');
   const claudeWorker = r.section(r.section(raw, 'workers'), 'claude');
   if (r.section(raw, 'brain').router !== undefined && typeof r.section(raw, 'brain').router !== 'boolean') r.errors.push('brain.router 必须是 true 或 false');
+  const thinkingRaw = brain.thinking === false ? 'off' : brain.thinking ?? 'low';
+  const thinking = brainThinkingLevels.find((level) => level === thinkingRaw);
+  if (thinking === undefined) r.errors.push(`brain.thinking 只能是 ${brainThinkingLevels.join('、')}`);
   const defaultWorkerRaw = r.section(raw, 'workers').default ?? 'codex';
   if (defaultWorkerRaw !== 'codex' && defaultWorkerRaw !== 'claude' && defaultWorkerRaw !== 'antigravity') r.errors.push('workers.default 只能是 codex、claude 或 antigravity');
   const agyWorker = r.section(r.section(raw, 'workers'), 'antigravity');
@@ -420,6 +429,8 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       model: r.string(brain, 'model', 'brain.model', 'deepseek/deepseek-flash'),
       maxTurns: r.number(brain, 'max_turns', 'brain.max_turns', 6, 1, 20),
       timeoutMs: r.number(brain, 'timeout_seconds', 'brain.timeout_seconds', 120, 10, 900) * 1_000,
+      thinking: thinking ?? 'low',
+      reviewDrafts: r.boolean(brain, 'review_drafts', 'brain.review_drafts', true),
       // Every new batch of messages is routed to its matter (design: matters and asks), so the router is on by
       // default with the brain's model; `off` turns it off and messages then follow the conversation rules.
       routerModel: brain.router === false || brain.router_model === 'off' ? null : brain.router_model === undefined || brain.router_model === null ? r.string(brain, 'model', 'brain.model', 'deepseek/deepseek-flash') : r.string(brain, 'router_model', 'brain.router_model'),

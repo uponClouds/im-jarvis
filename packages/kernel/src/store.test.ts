@@ -68,6 +68,35 @@ describe('Store', () => {
     expect(store.getApproval('a1')?.status).toBe('approved');
   });
 
+  it('gives as decided replies only this conversation\'s, really sent or turned down, with text still kept', () => {
+    const store = Store.open(':memory:');
+    store.createTask('t1', 'oc_test_dm', 0);
+    store.createTask('t2', 'oc_test_group', 0);
+    const draft = (id: string, taskId = 't1', extra: { conversationId?: string } = {}) => store.insertApproval({
+      id, taskId, kind: 'reply', hash: 'h', nonce: id, payload: { draft: id, replyToMessageId: null, level: 1, reasons: [], summary: 's', ...extra }, createdAt: 0, expiresAt: 10,
+    });
+    const send = (id: string, status: 'sent' | 'failed') => {
+      store.insertOutbox({ id: `o-${id}`, taskId: 't1', approvalId: id, conversationId: 'oc_test_dm', idempotencyKey: id, createdAt: 1 });
+      store.finishOutbox(`o-${id}`, status, status === 'sent' ? `om_${id}` : null, 2);
+    };
+    for (const id of ['sent', 'failed', 'work_only']) { draft(id); store.resolveApproval(id, 'approved', 1); }
+    send('sent', 'sent');
+    send('failed', 'failed');
+    draft('no'); draft('elsewhere', 't2'); draft('proposed', 't1', { conversationId: 'oc_test_other' });
+    for (const id of ['no', 'elsewhere', 'proposed']) store.resolveApproval(id, 'rejected', 3);
+    expect(store.decidedReplies('oc_test_dm', 'approved', 9).map((approval) => approval.id)).toEqual(['sent']);
+    expect(store.decidedReplies('oc_test_dm', 'rejected', 9).map((approval) => approval.id)).toEqual(['no']);
+
+    expect(store.setApprovalFeedback('sent', 'empty')).toBe(false);
+    expect(store.setApprovalFeedback('no', 'empty')).toBe(true);
+    expect(store.setApprovalFeedback('no', 'too_long')).toBe(false);
+    // The text goes with retention; the reason, a code, stays countable.
+    store.purgeBefore(5);
+    expect(store.decidedReplies('oc_test_dm', 'rejected', 9)).toEqual([]);
+    expect(store.feedbackCounts(0)).toEqual([{ code: 'empty', count: 1 }]);
+    expect(store.feedbackCounts(4)).toEqual([]);
+  });
+
   it('claims each callback event once', () => {
     const store = Store.open(':memory:');
     expect(store.claimEvent('e1', 0)).toBe(true);
@@ -270,8 +299,8 @@ describe('Store asks (who waits on the owner for what)', () => {
       store.close();
       const raw = new DatabaseSync(path);
       const version = (raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-      raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events; DROP TABLE attachments; DROP TABLE workflow_runs; ALTER TABLE waits DROP COLUMN workflow_run_id;');
-      raw.exec(`PRAGMA user_version = ${version - 5}`);
+      raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events; DROP TABLE attachments; DROP TABLE workflow_runs; ALTER TABLE waits DROP COLUMN workflow_run_id; ALTER TABLE approvals DROP COLUMN feedback;');
+      raw.exec(`PRAGMA user_version = ${version - 6}`);
       raw.close();
       const upgraded = Store.open(path);
       expect(upgraded.openAsks('k1')).toMatchObject([{ askerId: 'ou_test_a', summary: '事情 k1', messageIds: [] }]);
@@ -295,8 +324,8 @@ describe('Store asks (who waits on the owner for what)', () => {
       store.close();
       const raw = new DatabaseSync(path);
       const version = (raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-      raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events; DROP TABLE attachments; DROP TABLE workflow_runs; ALTER TABLE waits DROP COLUMN workflow_run_id;');
-      raw.exec(`PRAGMA user_version = ${version - 5}`);
+      raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events; DROP TABLE attachments; DROP TABLE workflow_runs; ALTER TABLE waits DROP COLUMN workflow_run_id; ALTER TABLE approvals DROP COLUMN feedback;');
+      raw.exec(`PRAGMA user_version = ${version - 6}`);
       raw.close();
       const upgraded = Store.open(path);
       expect(['k1', 'k2', 'k3', 'k4'].map((id) => upgraded.asks(id).map((ask) => ask.status))).toEqual([['answered'], ['withdrawn'], ['open'], ['answered']]);

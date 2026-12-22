@@ -149,12 +149,12 @@ conversations:
 
   it('only notifies when nothing but restart-only settings changed', async () => {
     const t = reloader(base);
-    t.write(`${base}\nbrain: { max_turns: 8 }\n`);
+    t.write(`${base}\nbrain: { max_turns: 8, thinking: high, review_drafts: false }\n`);
     await t.instance.check();
     expect(t.applied).toEqual([]);
     expect(t.notices).toEqual([{
       title: '配置已更新',
-      lines: ['**需重启 Jarvis 才生效**\n- **大脑**（`brain`）：每轮最多步数 6 步 → 8 步'],
+      lines: ['**需重启 Jarvis 才生效**\n- **大脑**（`brain`）：每轮最多步数 6 步 → 8 步；思考强度 `low` → `high`；草稿自查 开 → 关'],
       tone: 'warning',
     }]);
   });

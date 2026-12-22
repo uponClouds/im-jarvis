@@ -9,14 +9,17 @@ import {
   buildResolvedCard,
   clarifyHash,
   describeReasons,
+  feedbackLabel,
   readHash,
   replyHash,
   verifyCardAction,
+  verifyFeedback,
+  withFeedback,
 } from './approval.ts';
 import type { ConversationLabel } from './approval.ts';
 import { hashOf } from './canonical.ts';
 import type { AttachmentArchive, AttachmentRejection } from './attachments.ts';
-import { addressees, buildContext } from './context.ts';
+import { addressees, buildContext, splitQuote } from './context.ts';
 import { findConversation, formatConversationName, parseConversationQuery, pickWatchCandidates, platformLabel } from './conversations.ts';
 import { buildFollowUpCard, formatLocalTime, localNow, parseDueAt, snoozeMs } from './followups.ts';
 import { describeTicketReport, ticketReport } from './tickets.ts';
@@ -72,6 +75,7 @@ import type {
   Channel,
   ChannelEvent,
   ConversationKind,
+  OwnerVoice,
   Message,
   Mode,
   OwnerAction,
@@ -3187,6 +3191,7 @@ export class Engine {
         ...await this.#imagesOf(requests, context.refs),
         ...this.#playbookInput(),
         ...this.#learnedInput(),
+        ...this.#voiceInput(task.conversationId),
         ...this.#workflowListInput(task.ticketId),
         ...(readable.length === 0 ? {} : { readable: readable.map((entry) => entry.name) }),
         record: (entry: string) => {
@@ -4111,7 +4116,7 @@ export class Engine {
   ): Promise<string> {
     const { store, config } = this.#d;
     const now = this.#d.now();
-    const approval: Omit<ApprovalRecord, 'cardMessageId' | 'cardSynced' | 'decidedAt' | 'status'> = {
+    const approval: Omit<ApprovalRecord, 'cardMessageId' | 'cardSynced' | 'decidedAt' | 'status' | 'feedback'> = {
       id: this.#d.newId(),
       taskId: task.id,
       kind,
@@ -4243,6 +4248,17 @@ export class Engine {
     const approval = store.approvalByCard(action.cardMessageId);
     if (approval === null) {
       store.audit('card.unknown', null, {}, now);
+      return;
+    }
+    if (action.value.verb === 'feedback') {
+      const given = verifyFeedback({ action, approval, ownerId: config.owner.id });
+      if (!given.ok) {
+        store.audit('card.rejected', approval.taskId, { reason: given.reason }, now);
+        return;
+      }
+      if (!store.setApprovalFeedback(approval.id, given.code)) return;
+      store.audit('reply.feedback', approval.taskId, { reason: given.code }, now);
+      await this.#syncCard(store.getApproval(approval.id) ?? approval);
       return;
     }
     const verdict = verifyCardAction({ action, approval, ownerId: config.owner.id, now });
@@ -4722,6 +4738,38 @@ export class Engine {
     return payload.conversationId ?? task.conversationId;
   }
 
+  /**
+   * How the owner writes in this conversation and what they made of earlier
+   * drafts here. Texts never cross conversations; only reason counts do.
+   */
+  #voiceInput(conversationId: string): { voice?: OwnerVoice } {
+    const { store, config } = this.#d;
+    const clip = (value: string, max: number) => {
+      const chars = [...value.replace(/\s+/gu, ' ').trim()];
+      return chars.length > max ? `${chars.slice(0, max).join('')}…` : chars.join('');
+    };
+    const samples: string[] = [];
+    for (const message of store.ownerMessages(conversationId, config.owner.id, 40)) {
+      if (samples.length >= 8) break;
+      const raw = message.text ?? '';
+      // Sent by Jarvis though not in the outbox (another install, an earlier database): it carries the mark.
+      if (raw.includes(config.replyMark) || looksLikeCredential(raw)) continue;
+      const own = clip(splitQuote(raw).own, 200);
+      if ([...own].length < 4 || /^(?:\[[^\]]*\]\s*)+$/u.test(own) || samples.includes(own)) continue;
+      samples.push(own);
+    }
+    const decided = (['approved', 'rejected'] as const)
+      .flatMap((status) => store.decidedReplies(conversationId, status, 4).map((approval) => ({ approval, status })))
+      .sort((a, b) => (a.approval.decidedAt ?? 0) - (b.approval.decidedAt ?? 0));
+    const drafts = decided.map(({ approval, status }) => ({
+      verdict: status,
+      ...(approval.feedback === null ? {} : { reason: feedbackLabel(approval.feedback) }),
+      draft: clip((approval.payload as ReplyPayload).draft.replaceAll(config.replyMark, ''), 200),
+    }));
+    const rejected = store.feedbackCounts(this.#d.now() - 30 * 24 * 60 * 60_000).map((entry) => ({ reason: feedbackLabel(entry.code), count: entry.count }));
+    return samples.length + drafts.length + rejected.length === 0 ? {} : { voice: { samples: samples.reverse(), drafts, rejected } };
+  }
+
   async #syncCard(approval: ApprovalRecord, detail?: string): Promise<void> {
     const { store } = this.#d;
     if (approval.status === 'pending' || approval.cardMessageId === null) return;
@@ -4740,10 +4788,14 @@ export class Engine {
             : approval.kind === 'workflow'
               ? this.#workflowCardForApproval(approval)
               : buildActionApprovalCard(approval, approval.payload as ActionPayload, label);
+    const resolved = buildResolvedCard(original, approval.status as Exclude<ApprovalStatus, 'pending'>, detail);
+    // A draft for a colleague that the owner turned down: one tap says why, for later drafts.
+    const asksWhy = approval.kind === 'reply' && approval.status === 'rejected'
+      && approval.payload !== null && (approval.payload as ReplyPayload).conversationId === undefined;
     try {
       await this.#d.channel.updateOwnerCard({
         messageId: approval.cardMessageId,
-        card: buildResolvedCard(original, approval.status as Exclude<ApprovalStatus, 'pending'>, detail),
+        card: asksWhy ? withFeedback(resolved, approval) : resolved,
         signal: this.#abort.signal,
       });
       store.markApprovalSynced(approval.id);
@@ -5653,7 +5705,7 @@ export class Engine {
       ...(bundledStageIds === undefined ? {} : { bundledStageIds }),
       summary: run.context.summary,
     };
-    const approval: Omit<ApprovalRecord, 'cardMessageId' | 'cardSynced' | 'decidedAt' | 'status'> = {
+    const approval: Omit<ApprovalRecord, 'cardMessageId' | 'cardSynced' | 'decidedAt' | 'status' | 'feedback'> = {
       id: this.#d.newId(),
       taskId: run.taskId,
       kind: 'workflow',

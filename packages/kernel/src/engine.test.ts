@@ -2351,6 +2351,52 @@ describe('Engine in ask mode', () => {
     expect(t.store.activeTask(dm)).toBeNull();
   });
 
+  it('asks why a draft was turned down and shows later rounds here, but not elsewhere, what the owner made of it', async () => {
+    const t = setup([reply('收到，我看一下'), reply('三点发版'), reply('群里的答复')]);
+    await t.receive('om_1');
+    await t.click(0, 1);
+    const resolved = t.channel.updates.at(-1)?.card;
+    expect(resolved?.buttons.map((button) => button.label)).toEqual(['不用回', '没内容', '太长', '事实不对', '语气不对']);
+    const value = resolved?.buttons[1]?.value ?? {};
+
+    // Only the owner, on this card, with its nonce (R2).
+    await t.click(0, 1, { value, operatorId: 'ou_test_someone' });
+    await t.click(0, 1, { value: { ...value, nonce: 'other' } });
+    await t.click(0, 1, { value: { ...value, option: '9' } });
+    const approvalOf = () => t.store.approvalByCard(t.channel.cards[0]?.messageId ?? '');
+    expect(approvalOf()?.feedback).toBeNull();
+
+    await t.click(0, 1, { value });
+    expect(approvalOf()?.feedback).toBe('empty');
+    expect(t.channel.updates.at(-1)?.card.buttons).toEqual([]);
+    expect(t.channel.updates.at(-1)?.card.footnote).toContain('没内容');
+    // Said once; it never sends anything.
+    await t.click(0, 1, { value: { ...value, option: '2' } });
+    expect(approvalOf()?.feedback).toBe('empty');
+    expect(t.channel.replies).toEqual([]);
+    expect(t.store.auditLog().filter((entry) => entry.type === 'reply.feedback').map((entry) => entry.data)).toEqual([{ reason: 'empty' }]);
+
+    await t.receive('om_2', { text: '几点发版？' });
+    expect(t.brain.inputs[1]?.voice).toMatchObject({ drafts: [{ verdict: 'rejected', reason: '没内容', draft: '收到，我看一下' }], rejected: [{ reason: '没内容', count: 1 }] });
+    // Another conversation gets the count only: what was written here stays here.
+    await t.receive('om_3', { conversationId: group, text: '@主人 在吗', mentions: [{ id: owner, name: '主人' }] });
+    expect(t.brain.inputs[2]?.voice).toEqual({ samples: [], drafts: [], rejected: [{ reason: '没内容', count: 1 }] });
+  });
+
+  it('shows the brain how the owner writes in this conversation, without what Jarvis sent or anything like a credential', async () => {
+    const t = setup([reply('Jarvis 代发的一句'), reply('b'), reply('c')]);
+    await t.receive('om_1');
+    await t.click(0, 0);
+    const sentId = t.channel.replies.length === 1 ? 'om_reply_1' : '';
+    await t.receive(sentId, { senderId: owner, text: 'Jarvis 代发的一句' });
+    await t.receive('om_o1', { senderId: owner, text: '今晚发，不等了' });
+    await t.receive('om_o2', { senderId: owner, text: `令牌 ${fakeSecrets.githubToken}` });
+    await t.receive('om_o3', { senderId: owner, conversationId: group, text: '群里说的另一句' });
+    await t.receive('om_2', { text: '那明天呢？' });
+    expect(t.brain.inputs.at(-1)?.voice?.samples).toEqual(['今晚发，不等了']);
+    expect(t.brain.inputs.at(-1)?.voice?.drafts).toEqual([{ verdict: 'approved', draft: 'Jarvis 代发的一句' }]);
+  });
+
   it('refuses drafts with secrets without offering approval (R4 L3)', async () => {
     const t = setup([reply(`key 是 ${fakeSecrets.openAiKey}`)]);
     await t.receive('om_1');

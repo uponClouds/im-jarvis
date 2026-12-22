@@ -121,6 +121,8 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'brain.model', group: '大脑', label: '模型', hint: 'provider/model，例如 deepseek/deepseek-flash', type: str, fallback: 'deepseek/deepseek-flash', optional: true, applies: restart },
   { path: 'brain.router', group: '大脑', label: '启用路由器', hint: '判断每批新消息属于哪件事、是不是找你；关闭后按会话归入', type: bool, fallback: true, optional: true, applies: restart },
   { path: 'brain.router_model', group: '大脑', label: '路由模型', hint: '空则用上面的大脑模型', type: str, fallback: null, optional: true, applies: restart },
+  { path: 'brain.thinking', group: '大脑', label: '思考强度', hint: '越高想得越久、越贵；模型没有这一档时用更高的一档', type: { kind: 'enum', options: ['off', 'low', 'medium', 'high', 'max'] }, fallback: 'low', optional: true, applies: restart },
+  { path: 'brain.review_drafts', group: '大脑', label: '发卡片前自查草稿', hint: '没内容、不用回、太长或不像你的草稿，先退回重写一次；每条回复多调用一次模型', type: bool, fallback: true, optional: true, applies: restart },
   { path: 'brain.max_turns', group: '大脑', label: '每轮最多步数', hint: '大脑每轮最多调用工具的次数；最后一步只能答复', unit: '步', type: num(1, 20), fallback: 6, optional: true, applies: restart },
   { path: 'brain.timeout_seconds', group: '大脑', label: '每轮超时', unit: '秒', type: num(10, 900), fallback: 120, optional: true, applies: restart },
 

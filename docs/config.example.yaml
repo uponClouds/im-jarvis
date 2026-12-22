@@ -19,6 +19,8 @@ brain:
   model: deepseek/deepseek-flash   # provider/model；换模型只改这里。凭据用 DEEPSEEK_API_KEY
   max_turns: 6
   timeout_seconds: 120
+  # thinking: low                  # 思考强度：off / low / medium / high / max；模型没有这一档时用更高的一档
+  # review_drafts: true            # 发审批卡片前先自查草稿，没内容、不用回、太长或不像你的退回重写一次
 
 lark:
   cli_path: lark-cli

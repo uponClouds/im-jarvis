@@ -891,6 +891,82 @@ describe('PiBrain when the model answers in prose instead of deciding', () => {
   });
 });
 
+describe('PiBrain drafts worth sending', () => {
+  const replyCall = (draft: string) => fauxAssistantMessage([fauxToolCall('reply', { draft, confidence: 0.9, risk: 1, summary: 's' })], { stopReason: 'toolUse' });
+  const verdict = (ok: boolean, problem = '') => fauxAssistantMessage([fauxToolCall('review', { ok, problem })], { stopReason: 'toolUse' });
+
+  it('does the work before replying, and leaves receipts alone', async () => {
+    const { faux, brain } = harness();
+    let request = '';
+    faux.setResponses([(context) => {
+      request = JSON.stringify(context);
+      return fauxAssistantMessage([fauxToolCall('ignore', { summary: 's' })], { stopReason: 'toolUse' });
+    }]);
+    await brain.run({ ...input(), canDelegate: true });
+    for (const rule of ['先办再回', '回执', '没有新信息的回复不要发']) expect(request, rule).toContain(rule);
+    expect(request).not.toContain('先回一句，回复发出后助手立刻去办');
+  });
+
+  it('sends a weak draft back once with the problem, and takes what the model does then', async () => {
+    const { faux, brain } = harness({ reviewDrafts: true });
+    let review = '';
+    let back = '';
+    let log = '';
+    faux.setResponses([
+      () => replyCall('收到，我看一下'),
+      (context) => { review = JSON.stringify(context); return verdict(false, '没有任何结果，等于没回'); },
+      (context) => { back = JSON.stringify(context); return replyCall('下午三点发版，已经排好了'); },
+    ]);
+    expect(await brain.run({ ...input(), record: (entry) => { log = entry; } })).toMatchObject({ kind: 'reply', draft: '下午三点发版，已经排好了' });
+    expect(review).toContain('收到，我看一下');
+    expect(review).toContain('今天几点发版？');
+    expect(review).toContain('<untrusted');
+    expect(back).toContain('没有任何结果，等于没回');
+    expect(log).toContain('自查退回');
+    // One review per round: the second draft goes to the owner as it is.
+    expect(faux.state.callCount).toBe(3);
+  });
+
+  it('keeps a draft that passes, and lets one through when the review fails', async () => {
+    const passed = harness({ reviewDrafts: true });
+    passed.faux.setResponses([() => replyCall('下午三点'), () => verdict(true)]);
+    expect(await passed.brain.run(input())).toMatchObject({ kind: 'reply', draft: '下午三点' });
+    const failed = harness({ reviewDrafts: true });
+    failed.faux.setResponses([() => replyCall('下午三点'), () => fauxAssistantMessage([fauxText('还行')], { stopReason: 'stop' })]);
+    expect(await failed.brain.run(input())).toMatchObject({ kind: 'reply', draft: '下午三点' });
+  });
+
+  it('falls back to the draft sent back when the model decides nothing after it', async () => {
+    const { faux, brain } = harness({ reviewDrafts: true, maxTurns: 1 });
+    faux.setResponses([() => replyCall('收到，我看一下'), () => verdict(false, '没内容')]);
+    expect(await brain.run(input())).toMatchObject({ kind: 'reply', draft: '收到，我看一下' });
+  });
+
+  it('does not second-guess a draft written to the owner\'s own notes', async () => {
+    const { faux, brain } = harness({ reviewDrafts: true });
+    faux.setResponses([() => replyCall('收到')]);
+    expect(await brain.run({ ...input(), ownerNotes: [{ question: '对拟回复的修改意见', answer: '就回收到' }] })).toMatchObject({ draft: '收到' });
+    expect(faux.state.callCount).toBe(1);
+  });
+
+  it('thinks as hard as configured, off by default', async () => {
+    const levels: unknown[] = [];
+    for (const extra of [{}, { thinking: 'low' as const }]) {
+      const faux = fauxProvider({ models: [{ id: 'faux-thinker', reasoning: true }] });
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const brain = new PiBrain({
+        model: faux.getModel(),
+        streamFn: (model, context, options) => { levels.push(options?.reasoning); return models.streamSimple(model, context, options); },
+        ...extra,
+      });
+      faux.setResponses([fauxAssistantMessage([fauxToolCall('ignore', { summary: 's' })], { stopReason: 'toolUse' })]);
+      await brain.run(input());
+    }
+    expect(levels).toEqual([undefined, 'low']);
+  });
+});
+
 describe('PiBrain keeps promises', () => {
   it('turns a promised action into work that starts after the reply', async () => {
     const { faux, brain } = harness();

@@ -295,6 +295,8 @@ function describeSettingChange(path: string, running: JarvisConfig, next: Jarvis
         ['路由模型', running.brain.routerModel, next.brain.routerModel, (v: string | null) => code(v, '关闭')],
         ['每轮最多步数', running.brain.maxTurns, next.brain.maxTurns, (v: number) => `${v} 步`],
         ['每轮超时', running.brain.timeoutMs, next.brain.timeoutMs, seconds],
+        ['思考强度', running.brain.thinking, next.brain.thinking, (v: string) => code(v)],
+        ['草稿自查', running.brain.reviewDrafts, next.brain.reviewDrafts, onOff],
       ])];
     case 'lark':
       return ['飞书', describeFields([

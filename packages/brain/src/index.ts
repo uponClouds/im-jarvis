@@ -1,11 +1,12 @@
 import { Agent } from '@earendil-works/pi-agent-core';
 import type { AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
-import type { Api, Model } from '@earendil-works/pi-ai';
+import { clampThinkingLevel } from '@earendil-works/pi-ai';
+import type { Api, Model, ModelThinkingLevel } from '@earendil-works/pi-ai';
 import { capabilityToolName } from '@im-jarvis/kernel';
 import type { AskClosure, Brain, BrainDecision, BrainFile, BrainInput, CapabilityDescriptor, LocalActionCheck, LocalActionVerdict, CapabilitySession, OwnerAction, OwnerDecision, OwnerTaskInput, PlaybookEdit, RiskLevel, RouteDecision, RouteInput, TicketUpdate, WaitSpec } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 import type { Static } from 'typebox';
-import { imagesNote, judgeSystemPrompt, judgeUserPrompt, ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
+import { imagesNote, judgeSystemPrompt, judgeUserPrompt, ownerSystemPrompt, ownerUserPrompt, reviewSystemPrompt, reviewUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
 import { CORE_OWNER_TOOL_NAMES, ENABLE_JARVIS_ADMIN_TOOL, enableJarvisAdminDescription, enableJarvisAdminParameters, JARVIS_ADMIN_CAPABILITY_NAMES, needsJarvisAdmin } from './ownerTools.ts';
 
 export { ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
@@ -22,6 +23,10 @@ export interface PiBrainOptions {
   /** Provider round-trips allowed per run. */
   maxTurns?: number;
   timeoutMs?: number;
+  /** How hard the main model thinks; raised to the nearest level it supports. Routing and the local-action judge never think. */
+  thinking?: ModelThinkingLevel;
+  /** Check a reply draft before it becomes an approval card, sending a weak one back once. */
+  reviewDrafts?: boolean;
 }
 
 const summary = Type.String({ minLength: 1, maxLength: 500, description: '一句话：你对请求的理解与决定理由' });
@@ -331,9 +336,9 @@ const ownerDecisionDescriptions: Record<keyof typeof ownerDecisionTools, string>
 
 const decisionDescriptions: Record<keyof typeof decisionTools, string> = {
   request_read: '这件事需要的信息在主人的另一个会话里（例如主人说「在我和某人的私聊里」）时，申请读取那个会话；主人在卡片上允许后你会被再次唤醒，并可用 im_granted_read 读取。',
-  reply: '起草一条以主人身份发出的回复（发送前会经过审核）；答应要做的事时必须填 then 交给助手去办。',
+  reply: '起草一条以主人身份发出的回复（发送前会经过审核）。要能给对方新的信息；能查能办的先 delegate，拿到结果再回。答应要做的事时必须填 then 交给助手去办。',
   ask_owner: '私下向主人提一个问题。只用于真正需要主人决定的事（要不要接、取舍、以主人名义承诺、钱/人事/权限、凭据处置）；查得到的事实先查或委派，要动手的事交给助手办。问时写清已查到的事实并给出建议选项。',
-  notify_owner: '只告诉主人一声，不回复对方；消息带着要办的事时不要只通知，去办（delegate act 或 reply+then）。',
+  notify_owner: '只告诉主人一声，不回复对方；消息带着要办的事时不要只通知，去办（delegate 的 act 模式）。',
   ignore: '与主人无关，不处理。',
   delegate: '交给助手去查（investigate）、修（fix）或办（act）。助手完成后你会收到它的报告，再决定如何回复。',
   start_workflow: '启动一条 <workflows> 里定义的多阶段工作流（由内核按阶段推进并在写操作前请主人审批）。',
@@ -428,6 +433,11 @@ const routeTool = Type.Object({
 const verdictTool = Type.Object({
   safe: Type.Boolean({ description: '确定无害才为 true；不确定为 false' }),
   reason: Type.String({ minLength: 1, maxLength: 300, description: '一句话理由' }),
+}, { additionalProperties: false });
+
+const reviewTool = Type.Object({
+  ok: Type.Boolean({ description: '主人多半会同意发出时为 true' }),
+  problem: Type.String({ maxLength: 300, description: 'ok 为 false 时：问题是什么、该怎么办；ok 时留空' }),
 }, { additionalProperties: false });
 
 export class PiBrain implements Brain {
@@ -544,8 +554,59 @@ export class PiBrain implements Brain {
     return verdict;
   };
 
+  get #thinking(): ModelThinkingLevel {
+    return clampThinkingLevel(this.#options.model, this.#options.thinking ?? 'off');
+  }
+
+  /** What is wrong with a draft, or null when it is fine. A check that fails lets it through: the owner still decides. */
+  async #reviewDraft(input: BrainInput, draft: { draft: string; then?: string }): Promise<string | null> {
+    let problem: string | null = null;
+    const agent = new Agent({
+      initialState: {
+        systemPrompt: reviewSystemPrompt(input.owner),
+        model: this.#options.model,
+        thinkingLevel: this.#thinking,
+        tools: [{
+          name: 'review',
+          label: 'review',
+          description: '给出判断：ok 与问题。',
+          parameters: reviewTool,
+          executionMode: 'sequential',
+          execute: async (_id, params) => {
+            const args = params as Static<typeof reviewTool>;
+            const said = args.problem.trim();
+            problem = args.ok || said === '' ? null : said;
+            return { ...text('已记录'), terminate: true };
+          },
+        }],
+      },
+      streamFn: this.#options.streamFn,
+      sessionId: `review-${input.taskId}`,
+      identity: { attribution: null, userAgent: 'short' },
+      toolExecution: 'sequential',
+      finishTurn: async () => ({ action: 'end' }),
+    });
+    if (input.signal.aborted) return null;
+    const timeout = AbortSignal.timeout(30_000);
+    const stop = () => agent.abort();
+    input.signal.addEventListener('abort', stop, { once: true });
+    timeout.addEventListener('abort', stop, { once: true });
+    try {
+      await agent.prompt(reviewUserPrompt(input, draft));
+    } catch {
+      return null;
+    } finally {
+      input.signal.removeEventListener('abort', stop);
+      timeout.removeEventListener('abort', stop);
+    }
+    return problem;
+  }
+
   async run(input: BrainInput): Promise<BrainDecision> {
     let decision: BrainDecision | null = null;
+    // A draft the check sent back, kept in case the round then ends without anything better.
+    let held: { decision: BrainDecision; problem: string | null } | null = null;
+    let reviewed = false;
     const asks = input.ticket?.asks ?? [];
     const closures: AskClosure[] = [];
     const decide = (next: BrainDecision) => {
@@ -597,7 +658,7 @@ export class PiBrain implements Brain {
         if (args.then !== undefined && !input.canDelegate) {
           return { ...text('当前任务已不能再委派（已达委派次数上限或无可用助手），不能在 reply 中附带 then 承诺马上去办；请如实说明现状或改用 ask_owner。'), terminate: false };
         }
-        return decide({
+        const next: BrainDecision = {
         kind: 'reply',
         draft: args.draft,
         confidence: args.confidence,
@@ -618,7 +679,22 @@ export class PiBrain implements Brain {
         ...(files.length === 0 ? {} : { attachments: files }),
         ...ticketUpdate(args),
         ...playbookField(args.playbook),
-      });
+      };
+        // Once a round, and never against what the owner asked for in their own notes.
+        if (this.#options.reviewDrafts === true && !reviewed && input.ownerNotes.length === 0) {
+          reviewed = true;
+          // Held before the check too: running out of time during it must not lose the draft.
+          held = { decision: next, problem: null };
+          const problem = await this.#reviewDraft(input, { draft: args.draft, ...(args.then === undefined ? {} : { then: args.then.brief }) });
+          if (problem !== null) {
+            held = { decision: next, problem };
+            return {
+              ...text(`这条草稿先没有交给主人，自查发现：${problem}\n请重新决定：能查能办的先查或委派，不需要回的就 ignore（有诉求先 close_ask），要回就改好再调用 reply。你确信原稿没问题时，可以原样再交一次。`),
+              terminate: false,
+            };
+          }
+        }
+        return decide(next);
       }),
       this.#decisionTool('ask_owner', async (args) => decide({
         kind: 'ask_owner',
@@ -674,6 +750,12 @@ export class PiBrain implements Brain {
     try {
       transcript = (await this.#runAgent(input.taskId, systemPrompt(input.owner, this.#ownerProfile()), `${userPrompt(input)}${imagesNote(input.images, canSee)}`, tools, input.signal, () => decision !== null, lastTurnTools, canSee ? input.images ?? [] : [])).messages;
     } catch (error) {
+      const fallback = held as { decision: BrainDecision; problem: string | null } | null;
+      if (error instanceof NoDecisionError && fallback !== null) {
+        // Better the draft as it was than a failed round: the owner still decides on it.
+        input.record?.(workingLog(error.transcript, new Set(Object.keys(decisionTools)), `决定：reply（${fallback.decision.summary}）${fallback.problem === null ? '；自查没来得及做完' : `；自查退回过（${fallback.problem}），之后没有新的决定，沿用原稿`}`));
+        return closures.length === 0 ? fallback.decision : { ...fallback.decision, asks: [...closures] };
+      }
       // What the model tried, rejected decision calls included, so a failed round can be explained afterwards.
       if (error instanceof NoDecisionError && input.record !== undefined) {
         const log = [...workingLog(error.transcript, new Set(), `没有做出决策：${error.message.replace(/^brain made no decision: /u, '')}`)];
@@ -686,7 +768,8 @@ export class PiBrain implements Brain {
     const made = decision as BrainDecision | null;
     if (made === null) throw new Error('brain made no decision');
     if (input.record !== undefined) {
-      const log = workingLog(transcript, new Set(Object.keys(decisionTools)), `决定：${made.kind}（${made.summary}）`);
+      const problem = (held as { problem: string | null } | null)?.problem ?? null;
+      const log = workingLog(transcript, new Set(Object.keys(decisionTools)), `${problem === null ? '' : `草稿自查退回过一次：${problem}\n`}决定：${made.kind}（${made.summary}）`);
       if (log.length > 0) input.record(log);
     }
     return made;
@@ -1026,7 +1109,7 @@ export class PiBrain implements Brain {
       initialState: {
         systemPrompt: system,
         model: this.#options.model,
-        thinkingLevel: 'off',
+        thinkingLevel: this.#thinking,
         tools,
       },
       streamFn: this.#options.streamFn,

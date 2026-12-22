@@ -225,6 +225,13 @@ conversations:
     expect(parseConfig(`${minimal}\nbrain: { router: true, router_model: other }\n`).brain.routerModel).toBe('other');
   });
 
+  it('thinks a little and checks drafts by default, both adjustable', () => {
+    expect(parseConfig(minimal).brain).toMatchObject({ thinking: 'low', reviewDrafts: true });
+    expect(parseConfig(`${minimal}\nbrain: { thinking: high, review_drafts: false }\n`).brain).toMatchObject({ thinking: 'high', reviewDrafts: false });
+    for (const off of ['off', 'false']) expect(parseConfig(`${minimal}\nbrain: { thinking: ${off} }\n`).brain.thinking).toBe('off');
+    expect(() => parseConfig(`${minimal}\nbrain: { thinking: hard }\n`)).toThrow(/brain.thinking/u);
+  });
+
   it('starts fresh work with Codex unless another default worker is named', () => {
     expect(parseConfig(minimal).defaultWorker).toBe('codex');
     expect(parseConfig(`${minimal}\nworkers: { default: claude }\n`).defaultWorker).toBe('claude');

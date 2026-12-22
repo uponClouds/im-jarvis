@@ -127,6 +127,8 @@ export interface ApprovalRecord {
   createdAt: number;
   expiresAt: number;
   decidedAt: number | null;
+  /** Why the owner turned a reply down: a code of `feedbackReasons`, never text. */
+  feedback: string | null;
 }
 
 export type OutboxStatus = 'sending' | 'sent' | 'failed' | 'uncertain';
@@ -440,6 +442,9 @@ const migrations: readonly string[] = [
   CREATE INDEX workflow_runs_ticket ON workflow_runs (ticket_id, state);
   CREATE INDEX workflow_runs_state ON workflow_runs (state, updated_at);
   ALTER TABLE waits ADD COLUMN workflow_run_id TEXT;
+  `,
+  `
+  ALTER TABLE approvals ADD COLUMN feedback TEXT;
   `,
 ];
 
@@ -845,6 +850,7 @@ function toApproval(row: Row): ApprovalRecord {
     createdAt: num(row, 'created_at'),
     expiresAt: num(row, 'expires_at'),
     decidedAt: numOrNull(row, 'decided_at'),
+    feedback: strOrNull(row, 'feedback'),
   };
 }
 
@@ -1681,7 +1687,7 @@ export class Store {
 
   // -- approvals -------------------------------------------------------------
 
-  insertApproval(record: Omit<ApprovalRecord, 'cardMessageId' | 'cardSynced' | 'decidedAt' | 'status'>): void {
+  insertApproval(record: Omit<ApprovalRecord, 'cardMessageId' | 'cardSynced' | 'decidedAt' | 'status' | 'feedback'>): void {
     this.#run(
       `INSERT INTO approvals (id, task_id, kind, status, hash, nonce, payload, created_at, expires_at)
        VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
@@ -1739,6 +1745,46 @@ export class Store {
       now,
       id,
     ) === 1;
+  }
+
+  /** Records why a rejected reply was turned down, once; the card is due for a refresh. */
+  setApprovalFeedback(id: string, code: string): boolean {
+    return this.#run(
+      "UPDATE approvals SET feedback = ?, card_synced = 0 WHERE id = ? AND kind = 'reply' AND status = 'rejected' AND feedback IS NULL",
+      code, id,
+    ) === 1;
+  }
+
+  /** The owner's latest messages in a conversation, newest first, without what Jarvis sent for them. */
+  ownerMessages(conversationId: string, ownerId: string, limit: number): Message[] {
+    return this.#all(
+      `SELECT * FROM messages WHERE conversation_id = ? AND sender_id = ? AND sender_is_bot = 0 AND recalled = 0 AND text IS NOT NULL
+         AND id NOT IN (SELECT message_id FROM outbox WHERE message_id IS NOT NULL)
+       ORDER BY created_at DESC, id DESC LIMIT ?`,
+      conversationId, ownerId, limit,
+    ).map(toMessage);
+  }
+
+  /**
+   * A conversation's latest reply approvals the owner turned down, or agreed to
+   * and that were really sent (doing only the work leaves nothing sent), newest
+   * first. Messages the owner had drafted for another conversation are left out.
+   */
+  decidedReplies(conversationId: string, status: 'approved' | 'rejected', limit: number): ApprovalRecord[] {
+    return this.#all(
+      `SELECT a.* FROM approvals a JOIN tasks t ON t.id = a.task_id
+       WHERE t.conversation_id = ? AND a.kind = 'reply' AND a.status = ? AND a.payload IS NOT NULL
+         AND json_extract(a.payload, '$.conversationId') IS NULL
+         ${status === 'approved' ? "AND EXISTS (SELECT 1 FROM outbox o WHERE o.approval_id = a.id AND o.status = 'sent')" : ''}
+       ORDER BY a.decided_at DESC, a.id DESC LIMIT ?`,
+      conversationId, status, limit,
+    ).map(toApproval);
+  }
+
+  /** How often each reason was given since `sinceMs`, most frequent first. */
+  feedbackCounts(sinceMs: number): { code: string; count: number }[] {
+    return this.#all('SELECT feedback, COUNT(*) AS n FROM approvals WHERE feedback IS NOT NULL AND decided_at >= ? GROUP BY feedback ORDER BY n DESC, feedback', sinceMs)
+      .map((row) => ({ code: str(row, 'feedback'), count: num(row, 'n') }));
   }
 
   /** Records a callback event; false if it was seen before. */

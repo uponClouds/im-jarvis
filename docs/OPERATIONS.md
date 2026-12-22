@@ -305,6 +305,17 @@ GitHub 上标记已读、评论或做任何改动：
 - **收件箱摘要**（`digest.interval_minutes`，默认 120，0 关闭）：群里没找你、但提到主题关键词或仓库的消息先存着，
   按间隔汇总成一张卡片，按主题分组，每个会话最多列 5 条。
 
+## 让草稿更像你
+
+- **先办再回**：能查、能办的事 Jarvis 先去做，拿到结果再起草，不再先发一句「收到，我看看」。对方只是同步状态时不回。
+- **告诉它哪里不好**：点「不发送」后，卡片上会出现「不用回 / 没内容 / 太长 / 事实不对 / 语气不对」，点一个就行，也可以不点。
+  同一个会话里你同意和拒绝过的草稿、你自己最近写的话，之后起草时都会给它参考；别的会话只告诉它各种原因出现了几次。
+- **自查**（`brain.review_drafts`，默认开）：发卡片前先检查一遍草稿，不合适就退回重写一次。每条回复多调用一次模型。
+- **思考强度**（`brain.thinking`，默认 `low`）：`off` / `low` / `medium` / `high` / `max`。调高后如果经常超时，同时调大
+  `brain.timeout_seconds`。这两项改动需重启，也可以在本机面板的「大脑」里改。
+- 看效果：私下数一下各种拒绝原因：
+  `sqlite3 ~/.local/state/im-jarvis/jarvis.db "select status, feedback, count(*) from approvals where kind='reply' and created_at > (strftime('%s','now')-7*86400)*1000 group by 1, 2"`
+
 ## 助手工具的版本更新
 
 Jarvis 每周检查一次已启用助手的命令行工具（Codex CLI、Claude Code）：用 `--version` 读本机版本，与 npm 上发布的

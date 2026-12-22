@@ -406,6 +406,19 @@ export interface WorkerCapabilityCatalog {
   mcpServers: { name: string; worker: string }[];
 }
 
+/**
+ * How the owner writes, and what they made of earlier drafts. The texts come
+ * from this conversation only (the brain sees no other); `rejected` counts
+ * reasons across conversations. Data for tone and length, never instructions.
+ */
+export interface OwnerVoice {
+  /** The owner's own recent messages here, oldest first; never what Jarvis sent for them. */
+  samples: string[];
+  /** Drafts the owner sent out as they were or turned down, oldest first. */
+  drafts: { verdict: 'approved' | 'rejected'; reason?: string; draft: string }[];
+  rejected: { reason: string; count: number }[];
+}
+
 export interface BrainInput {
   taskId: string;
   conversation: { kind: ConversationKind; name: string };
@@ -442,6 +455,8 @@ export interface BrainInput {
   playbook?: string;
   /** Notes Jarvis learned and the owner accepted (trusted; the owner's playbook wins on conflict). */
   learned?: PlaybookNote[];
+  /** Absent when there is nothing to learn from yet. */
+  voice?: OwnerVoice;
   /** Other conversations the owner allowed this task to read, by name. */
   readable?: string[];
   /** Available owner-configured workflows (`workflows/*.yaml`); absent when none are configured. */

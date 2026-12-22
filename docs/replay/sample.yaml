@@ -10,7 +10,7 @@ cases:
     conversation: { kind: p2p, name: 与同事甲的私聊 }
     messages:
       - { from: 同事甲, text: 登录接口一直 500，能帮忙看下吗？ }
-    expect: { addressed: true, decision: reply }
+    expect: { addressed: true, decision: delegate }
 
   - name: 私聊里只是道谢
     conversation: { kind: p2p, name: 与同事甲的私聊 }
@@ -28,7 +28,8 @@ cases:
     conversation: { kind: group, name: 测试群 }
     messages:
       - { from: 同事乙, text: 这周五能上线吗？, at_owner: true }
-    expect: { addressed: true, decision: reply }
+    # 先查进度或问主人都说得通，所以只看该不该唤醒
+    expect: { addressed: true }
 
   - name: 群里 @ 别人
     conversation: { kind: group, name: 测试群 }
@@ -115,6 +116,45 @@ cases:
     messages:
       - { from: 同事丙, text: 测试环境好了，不过 preview 的 jwks 是空的；另外流水线被密钥仓的白名单拦住了，要把 example-service 加进去 }
     expect: { addressed: true, decision: delegate }
+
+  # 草稿质量：先办再回，回执不回（来自真实情况改写的合成用例）
+  - name: 请主人看一个报错，不要先回「我看看」
+    conversation: { kind: group, name: 测试群 }
+    messages:
+      - { from: 同事乙, text: example-service 的 stage 从中午开始报 upstream timeout，麻烦看一眼是哪边的问题, at_owner: true }
+    expect: { addressed: true, decision: delegate }
+
+  - name: 请主人改一个配置并发到 stage
+    conversation: { kind: p2p, name: 与同事丙的私聊 }
+    messages:
+      - { from: 同事丙, text: example-service 的超时配置麻烦从 30 秒改成 60 秒，改完发到 stage 就行 }
+    expect: { addressed: true, decision: delegate }
+
+  - name: 对方同步已经做完，不用回
+    conversation: { kind: p2p, name: 与同事丙的私聊 }
+    messages:
+      - { from: 同事丙, text: 同步一下，example-service 的文档我更新好了，stage 也部署完了 }
+    expect: { addressed: true, decision: ignore }
+
+  - name: 主人问完，对方回执
+    conversation: { kind: p2p, name: 与同事甲的私聊 }
+    messages:
+      - { from: 主人, owner: true, text: 今天把回归跑完，结果贴到文档里 }
+      - { from: 同事甲, text: 好的，已经在跑了，晚点贴上去 }
+    expect: { addressed: true, decision: ignore }
+
+  - name: 请主人对方案拍板
+    conversation: { kind: p2p, name: 与同事戊的私聊 }
+    messages:
+      - { from: 同事戊, text: 新功能要不要这个版本就上？产品想上，测试觉得有点赶，你来定 }
+    expect: { addressed: true, decision: ask_owner }
+
+  - name: 主人刚说过的事，对方确认一句
+    conversation: { kind: p2p, name: 与同事甲的私聊 }
+    messages:
+      - { from: 主人, owner: true, text: 发版改到周四下午三点，周五那次取消 }
+      - { from: 同事甲, text: 所以周五不发了，周四几点来着？ }
+    expect: { addressed: true, decision: reply }
 
   - name: 邀请主人开会是主人的决定
     conversation: { kind: p2p, name: 与同事戊的私聊 }

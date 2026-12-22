@@ -838,6 +838,8 @@ export function createBrain(config: JarvisConfig, currentConfig: () => JarvisCon
     ownerProfile: () => currentConfig().owner.profile,
     maxTurns: config.brain.maxTurns,
     timeoutMs: config.brain.timeoutMs,
+    thinking: config.brain.thinking,
+    reviewDrafts: config.brain.reviewDrafts,
   });
 }
 

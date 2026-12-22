@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildClarifyCard, buildReadCard, buildReplyApprovalCard, buildResolvedCard, clarifyInputName, readHash, replyHash, reviseInputName, verifyCardAction } from './approval.ts';
+import { buildClarifyCard, buildReadCard, buildReplyApprovalCard, buildResolvedCard, clarifyInputName, readHash, replyHash, reviseInputName, verifyCardAction, verifyFeedback } from './approval.ts';
 import type { ApprovalRecord } from './store.ts';
 import type { CardAction } from './types.ts';
 
@@ -19,9 +19,29 @@ function approval(overrides: Partial<ApprovalRecord> = {}): ApprovalRecord {
     createdAt: 0,
     expiresAt: 100,
     decidedAt: null,
+    feedback: null,
     ...overrides,
   };
 }
+
+describe('verifyFeedback', () => {
+  const tap = (value: Record<string, string> = {}, overrides: Partial<CardAction> = {}) => action(overrides, { verb: 'feedback', option: '1', ...value });
+  const check = (record: ApprovalRecord, by: CardAction) => verifyFeedback({ action: by, approval: record, ownerId: owner });
+
+  it('takes a reason only from the owner, once, on the rejected reply\'s own card', () => {
+    const rejected = approval({ status: 'rejected' });
+    expect(check(rejected, tap())).toEqual({ ok: true, code: 'empty' });
+    expect(check(rejected, tap({}, { operatorId: 'ou_test_other' }))).toEqual({ ok: false, reason: 'not_owner' });
+    expect(check(rejected, tap({}, { cardMessageId: 'om_other' }))).toEqual({ ok: false, reason: 'card_mismatch' });
+    expect(check(rejected, tap({ nonce: 'n2' }))).toEqual({ ok: false, reason: 'binding_mismatch' });
+    for (const option of ['9', '-1', '', '1x']) expect(check(rejected, tap({ option }))).toEqual({ ok: false, reason: 'invalid_option' });
+    expect(check(approval({ status: 'rejected', feedback: 'empty' }), tap())).toEqual({ ok: false, reason: 'already_given' });
+    // It is no way around a pending approval, nor onto another kind of card.
+    expect(check(approval(), tap())).toEqual({ ok: false, reason: 'invalid_verb' });
+    expect(check(approval({ status: 'rejected', kind: 'action' }), tap())).toEqual({ ok: false, reason: 'invalid_verb' });
+    expect(verifyCardAction({ action: tap(), approval: approval(), ownerId: owner, now: 1 })).toEqual({ ok: false, reason: 'invalid_verb' });
+  });
+});
 
 function action(overrides: Partial<CardAction> = {}, value: Record<string, string> = {}): CardAction {
   return {
