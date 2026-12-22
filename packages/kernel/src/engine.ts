@@ -319,6 +319,11 @@ const pausedKey = 'jarvis.paused';
 const ownerChatKey = 'jarvis.owner_chat';
 /** How long an ask stays to check (待核对) after the owner spoke before it counts as answered by the owner. */
 const askCheckMs = 24 * 3_600_000;
+/**
+ * How long an open task may sit in a conversation that is not watched before it is closed. Not at once: after a
+ * restart, private chats under the wildcard are watched again only when the channel finds them.
+ */
+const unwatchedGraceMs = 10 * 60_000;
 /** Longest hand-off (托管) the owner can ask for: a week. */
 const maxHandoffHours = 168;
 /** Set once the asks opened before 待核对 existed were checked for the owner having spoken after them. */
@@ -517,6 +522,14 @@ function workerReportOf(run: { worker: string; brief: string | null; status: str
   }];
 }
 
+/** The latest report among these runs, clipped for a card to the owner; none when no run succeeded. */
+function reportSections(runs: readonly { worker: string; status: string; report: string | null }[]): { label: string; text: string }[] {
+  return runs.filter((run) => run.status === 'succeeded' && run.report !== null).slice(-1).map((run) => {
+    const chars = [...(run.report ?? '').trim()];
+    return { label: `${workerTitle(run.worker)} 的报告`, text: chars.length > 1_500 ? `${chars.slice(0, 1_500).join('')}…` : chars.join('') };
+  });
+}
+
 function clipTitle(text: string): string {
   const chars = [...text.replace(/\s+/gu, ' ').trim()];
   return chars.length > 80 ? `${chars.slice(0, 80).join('')}…` : chars.join('');
@@ -582,6 +595,8 @@ export class Engine {
   readonly #workerApprovals = new Map<string, { nonce: string; deadline: number; settle: (approved: boolean, via: 'owner' | 'timeout' | 'stopped') => void }>();
   /** Active MCP OAuth onboarding sessions keyed by their Lark card message ID. */
   readonly #activeOAuthFlows = new Map<string, { nonce: string; id: string; label: string; card: OwnerCard; cancel(): void; cancelled: boolean }>();
+  /** Open tasks in conversations not watched now, with when this process first saw them so (a restart counts afresh). */
+  readonly #unwatchedSince = new Map<string, number>();
   /** Exact wakeup timers for debounced group conversations. */
   readonly #debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Serialized async card-action pipelines per card message ID so slow deliveries never block the event loop. */
@@ -857,6 +872,7 @@ export class Engine {
     this.#expireWorkerApprovals(now);
     await this.#checkLogin(now);
     if (!isPaused(store)) await this.#checkWaits(now);
+    if (!isPaused(store)) await this.#closeUnwatched(now);
     if (!isPaused(store)) this.#dailyRules(now);
     this.#startRuleRuns();
     const idleMs = this.#d.config.ticketIdleMs ?? 3 * 86_400_000;
@@ -1093,6 +1109,34 @@ export class Engine {
       const name = config.conversations.get(handoff.conversationId)?.name;
       if (name === undefined) continue;
       await this.#notify(`已接回 · ${name}`, [{ text: '托管时间到了，Jarvis 重新处理这个会话里找你的新消息；托管期间的消息只作为上下文，不逐条补处理。' }], 'neutral');
+    }
+  }
+
+  /**
+   * Open tasks whose conversation is no longer watched (the owner stopped it while a worker ran, say) never run
+   * again: the brain may not read there. They are closed after a grace period, and the owner gets what was found.
+   */
+  async #closeUnwatched(now: number): Promise<void> {
+    const { store, config } = this.#d;
+    const ownerChat = store.getSetting(ownerChatKey);
+    const stranded = store.tasksInState('open').filter((task) => task.conversationId !== ownerChat && !config.conversations.has(task.conversationId));
+    const ids = new Set(stranded.map((task) => task.id));
+    for (const id of this.#unwatchedSince.keys()) if (!ids.has(id)) this.#unwatchedSince.delete(id);
+    for (const task of stranded) {
+      const since = this.#unwatchedSince.get(task.id);
+      if (since === undefined) this.#unwatchedSince.set(task.id, now);
+      if (since === undefined || now - since < unwatchedGraceMs) continue;
+      this.#unwatchedSince.delete(task.id);
+      const reports = reportSections(store.workerRuns(task.id));
+      store.updateTask(task.id, { state: 'done', outcome: 'unwatched' }, now);
+      store.audit('task.unwatched', task.id, { reports: reports.length }, now);
+      await this.#unack(task.id);
+      const title = task.ticketId === null ? undefined : store.getTicket(task.ticketId)?.title;
+      await this.#notify(`会话已不在监听${title === undefined ? '' : ` · ${title}`}`, [
+        { label: '请求', text: preview(store.taskMessages(task.id)) },
+        ...reports,
+        { text: '这个会话已不在监听范围，Jarvis 没有继续处理，也没有回复对方。需要的话请你亲自回复。' },
+      ], 'warning');
     }
   }
 
@@ -3212,10 +3256,7 @@ export class Engine {
       store.audit('brain.failed', task.id, {}, this.#d.now());
       await this.#unack(task.id);
       // What a worker already found is not lost with the round: the owner can answer from it.
-      const reports = runs.filter((run) => run.status === 'succeeded' && run.report !== null).slice(-1).map((run) => {
-        const chars = [...(run.report ?? '').trim()];
-        return { label: `${workerTitle(run.worker)} 的报告`, text: chars.length > 1_500 ? `${chars.slice(0, 1_500).join('')}…` : chars.join('') };
-      });
+      const reports = reportSections(runs);
       await this.#notify(`Jarvis 处理失败 · ${conversation.name}`, [
         { label: '请求', text: preview(requests) },
         ...reports,

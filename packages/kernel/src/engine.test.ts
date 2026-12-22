@@ -2897,6 +2897,90 @@ describe('Engine delegation', () => {
     expect(JSON.stringify(t.store.auditLog())).not.toContain('未判空');
   });
 
+  describe('when the conversation is no longer watched once the worker is done', () => {
+    const closing = '会话已不在监听';
+    const only = (...ids: string[]) => new Map([
+      [dm, { kind: 'p2p' as const, name: '与同事甲的私聊' }],
+      [group, { kind: 'group' as const, name: '测试群' }],
+    ].filter(([id]) => ids.includes(id as string)) as [string, { kind: 'p2p' | 'group'; name: string }][]);
+    /** A group's delegation whose worker reports after the owner stopped watching the group. */
+    async function unwatchedMidRun(decisions: BrainDecision[] = []) {
+      const worker = new FakeWorker();
+      const t = setup([delegate(), ...decisions], {}, [worker]);
+      await t.receive('om_1', { conversationId: group, text: '@主人 登录接口 500 了', mentions: [{ id: owner }] });
+      const taskId = t.brain.inputs[0]?.taskId ?? '';
+      t.engine.reconfigure({ ...t.engine.config, conversations: only(dm) });
+      worker.finish({ report: 'src/login.ts:42 未判空' });
+      await t.engine.idle();
+      const notices = () => t.channel.cards.filter((c) => c.card.title.startsWith(closing));
+      const tick = async () => { await t.engine.tick(); await t.engine.idle(); };
+      return { t, taskId, notices, tick };
+    }
+
+    it('closes the task after a grace period and gives the owner the report, sending nothing to the conversation', async () => {
+      const { t, taskId, notices, tick } = await unwatchedMidRun();
+      await tick();
+      expect(t.store.getTask(taskId)?.state).toBe('open');
+      expect(notices()).toEqual([]);
+
+      t.advance(10 * 60_000);
+      await tick();
+      expect(t.store.getTask(taskId)).toMatchObject({ state: 'done', outcome: 'unwatched' });
+      expect(notices()).toHaveLength(1);
+      const sections = notices()[0]?.card.sections ?? [];
+      expect(sections.find((s) => s.label === '请求')?.text).toContain('登录接口 500 了');
+      expect(sections.find((s) => s.label === 'Codex 的报告')?.text).toContain('src/login.ts:42 未判空');
+      // The owner stopped the watch: no new brain round reads it, and nothing is sent or drafted there.
+      expect(t.brain.inputs).toHaveLength(1);
+      expect(t.channel.replies).toEqual([]);
+      expect(t.store.pendingApprovals()).toEqual([]);
+      expect(t.store.auditLog().filter((a) => a.type === 'task.unwatched')).toMatchObject([{ taskId, data: { reports: 1 } }]);
+      expect(JSON.stringify(t.store.auditLog())).not.toContain('未判空');
+
+      t.advance(10 * 60_000);
+      await tick();
+      expect(notices()).toHaveLength(1);
+    });
+
+    it('goes on as usual when the conversation is watched again within the grace period', async () => {
+      const { t, notices, tick } = await unwatchedMidRun([reply('是空指针，已经在修')]);
+      await tick();
+      t.advance(9 * 60_000);
+      t.engine.reconfigure({ ...t.engine.config, conversations: only(dm, group) });
+      await tick();
+      expect(t.brain.inputs[1]?.workerReports).toHaveLength(1);
+      expect(t.channel.cards.at(-1)?.card.title).toContain('回复审批');
+      t.advance(10 * 60_000);
+      await tick();
+      expect(notices()).toEqual([]);
+    });
+
+    it('waits out the grace period afresh after a restart, so a private chat found again by polling is not closed', async () => {
+      const store = Store.open(':memory:');
+      store.createTask('t1', dm, 1);
+      const conversations = new WatchedConversations(new Map(), { exclude: [] });
+      const t = setup([ignoreDecision()], { conversations }, [], emptyHub, store);
+      t.advance(3 * 86_400_000);
+      await t.engine.tick();
+      expect(store.getTask('t1')?.state).toBe('open');
+      conversations.discover(dm, '与同事甲的私聊');
+      await t.engine.tick();
+      await t.engine.idle();
+      expect(store.getTask('t1')).toMatchObject({ state: 'done', outcome: 'ignored' });
+      expect(t.channel.cards.some((c) => c.card.title.startsWith(closing))).toBe(false);
+    });
+
+    it('leaves the task alone while paused', async () => {
+      const { t, taskId, notices, tick } = await unwatchedMidRun();
+      await tick();
+      pause(t.store, 10_000);
+      t.advance(20 * 60_000);
+      await tick();
+      expect(t.store.getTask(taskId)?.state).toBe('open');
+      expect(notices()).toEqual([]);
+    });
+  });
+
   it('puts the worker\'s report on the failure card when the brain cannot decide after it', async () => {
     const worker = new FakeWorker();
     const t = setup([delegate(), new Error('brain made no decision: no decision after 6 turns')], {}, [worker]);
