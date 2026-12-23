@@ -372,7 +372,8 @@ const autoLocalKey = 'worker.auto_local.';
 /**
  * Tasks that saw what the other side may not know, so their replies need the
  * owner's yes even in auto: the owner's private material (value: the approval
- * capability's name) or a topic fact from another conversation (`topic_facts`).
+ * capability's name), a topic fact from another conversation (`topic_facts`),
+ * or what an earlier round of the same matter saw (`earlier_round`).
  */
 const privateUseKey = 'task.private_read.';
 /** Tasks whose brain was refused a GitHub read (outside the allowlist). */
@@ -3614,7 +3615,10 @@ export class Engine {
     const recent = store.recentMessages(task.conversationId, now - config.historyWindowMs, 200);
     // Earlier rounds of the same ticket stay in view even past the history window; what is under way is listed apart.
     const ticket = task.ticketId === null ? null : store.getTicket(task.ticketId);
-    const earlierTasks = ticket === null ? [] : store.ticketTasks(ticket.id)
+    const rounds = ticket === null ? [] : store.ticketTasks(ticket.id);
+    // Whatever any of them saw may come along in their logs, their summaries and the ticket's notes: so does the limit on replies.
+    if (!this.#sawPrivate(root.id) && rounds.some((other) => this.#sawPrivate(rootId(other)))) store.setSetting(`${privateUseKey}${root.id}`, 'earlier_round');
+    const earlierTasks = rounds
       .filter((other) => other.id !== task.id && other.outcome !== 'merged' && other.outcome !== 'replaced' && !(rootId(other) === root.id && unfinished(other)))
       .slice(-5);
     const earlierMessages = earlierTasks.flatMap((other) => store.taskMessages(other.id));
@@ -3771,8 +3775,8 @@ export class Engine {
     }
     const fact = decision.ticket?.remember?.trim();
     if (topic !== null && fact !== undefined && fact.length > 0) {
-      // Learned here, unless this round read from elsewhere: then the fact may carry that, and its origin is not known.
-      const mixed = this.#readable(root.id).length > 0 || store.getSetting(`${privateUseKey}${root.id}`) !== null || expired !== undefined;
+      // Learned here, unless this round or an earlier one read from elsewhere: then the fact may carry that, and its origin is not known.
+      const mixed = this.#sawPrivate(root.id) || expired !== undefined;
       store.addTopicFact(topic.id, [...fact].slice(0, 500).join(''), this.#d.now(), mixed ? null : task.conversationId);
       store.audit('topic.remembered', task.id, { topic: topic.id }, this.#d.now());
     }
@@ -3957,9 +3961,9 @@ export class Engine {
           confidence: decision.confidence,
           threshold: config.autoConfidenceThreshold,
           ownerActive: lastOwnerAt !== null && lastOwnerAt >= now - config.ownerActiveWindowMs,
-          // After reading another conversation, or on a second look at what expired, nothing goes out without the owner's approval.
-          // Whatever part of the round it was that did.
-          ownerClarified: root.ownerNotes.length > 0 || this.#readable(root.id).length > 0 || store.getSetting(`${privateUseKey}${root.id}`) !== null || again,
+          // After reading another conversation or private material, or on a second look at what expired, nothing goes out without
+          // the owner's approval. Whatever part of the round, or earlier round of the matter, it was that did.
+          ownerClarified: root.ownerNotes.length > 0 || this.#sawPrivate(root.id) || again,
           ownerSpokeAfter: spokeAfter,
         });
         store.audit('reply.assessed', task.id, { level: assessment.level, reasons: assessment.reasons, verdict, mode, ...(spokeAfter ? { ownerSpoke: true } : {}) }, now);
@@ -5078,6 +5082,16 @@ export class Engine {
       const watched = this.#d.config.conversations.get(id);
       return watched === undefined ? [] : [{ id, name: this.#label(id) }];
     });
+  }
+
+  /**
+   * Whether a round (by its origin) saw what the other side may not know: a
+   * mark, or any conversation the owner let it read. By the record of that:
+   * what was read stays known once the conversation is no longer watched.
+   */
+  #sawPrivate(originId: string): boolean {
+    const { store } = this.#d;
+    return store.getSetting(`${privateUseKey}${originId}`) !== null || (store.getSetting(`read.grant.${originId}`) ?? '') !== '';
   }
 
   /** The owner's answer on a read card: grants exactly the bound conversation to this task, then the task thinks again. */

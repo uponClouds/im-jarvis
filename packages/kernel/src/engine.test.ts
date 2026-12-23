@@ -2162,6 +2162,44 @@ describe('Engine reading another conversation on the owner\'s approval', () => {
     expect(t.brain.inputs[1]?.events?.join('\n')).toContain('没有找到');
     expect(t.brain.inputs[1]?.events?.join('\n')).not.toContain('测试群');
   });
+
+  describe('replies once it was read', () => {
+    const sure = { confidence: 0.99 };
+    /** The owner stops watching the conversation that was read. */
+    const unwatch = (t: ReturnType<typeof setup>) => {
+      t.engine.reconfigure({ ...t.engine.config, conversations: new Map([[dm, { kind: 'p2p', name: '与同事甲的私聊' }]]) });
+    };
+
+    it.each([['still watched', false], ['no longer watched', true]])('need approval in the next round of the same matter too, with that conversation %s', async (_, gone) => {
+      const t = setup([request('测试'), reply('主人会直接发给你', sure), reply('在他和同事乙的群里', sure)], { mode: 'auto' });
+      await t.receive('om_1', { text: '给我一个只读令牌' });
+      await t.click(readCard(t), 0);
+      await t.click(t.channel.cards.length - 1, 0);
+      expect(t.channel.replies).toHaveLength(1);
+
+      if (gone) unwatch(t);
+      t.advance(60_000);
+      await t.receive('om_2', { text: '令牌在哪' });
+      const [first, , next] = t.brain.inputs.map((input) => t.store.getTask(input.taskId));
+      expect(next?.id).not.toBe(first?.id);
+      expect(next?.ticketId).toBe(first?.ticketId);
+      // The permission itself stays with the round it was given to.
+      expect(t.brain.inputs[2]?.readable).toBeUndefined();
+      expect(t.channel.replies).toHaveLength(1);
+      expect(t.store.pendingApprovals().map((approval) => approval.kind)).toEqual(['reply']);
+    });
+
+    it('need approval in the round that read it, though the owner stopped watching it meanwhile', async () => {
+      const t: ReturnType<typeof setup> = setup([request('测试'), () => {
+        unwatch(t);
+        return reply('主人会直接发给你', sure);
+      }], { mode: 'auto' });
+      await t.receive('om_1', { text: '给我一个只读令牌' });
+      await t.click(readCard(t), 0);
+      expect(t.channel.replies).toEqual([]);
+      expect(t.store.pendingApprovals().map((approval) => approval.kind)).toEqual(['reply']);
+    });
+  });
 });
 
 describe('Engine guards replies that drew on the owner\'s work context', () => {
@@ -2183,6 +2221,79 @@ describe('Engine guards replies that drew on the owner\'s work context', () => {
     t.brain.calls = ['im.history.read'];
     await t.receive('om_1');
     expect(t.channel.replies).toHaveLength(1);
+  });
+
+  describe('in later rounds of the same matter', () => {
+    const sure = { confidence: 0.99 };
+    const ticketOf = (t: ReturnType<typeof setup>, round: number) => t.store.getTask(t.brain.inputs[round]?.taskId ?? '')?.ticketId;
+    /** A first round that calls a capability, leaves it in its log and answers; the calls stop there. */
+    const firstRound = async (call: string, decisions: BrainDecision[], routes: RouteDecision[] | null = null) => {
+      const t = setup([
+        (input) => {
+          input.record?.(`${call} → KEDA 已改为按连接数扩容`);
+          return reply('KEDA 改过了', sure);
+        },
+        ...decisions,
+      ], { mode: 'auto', approvalCapabilities: ['work.sessions.search'] }, [], hub);
+      t.brain.routes = routes;
+      t.brain.calls = [call];
+      await t.receive('om_1', { text: 'KEDA 改了吗' });
+      t.brain.calls = [];
+      const next = async (id: string, text: string) => {
+        t.advance(60_000);
+        await t.receive(id, { text });
+      };
+      return { t, next };
+    };
+
+    it('still needs the owner\'s approval: what the first one read comes along in its log', async () => {
+      const { t, next } = await firstRound('work.sessions.search', [reply('按连接数扩容', sure), reply('上周改的', sure)]);
+      await t.click(t.channel.cards.length - 1, 0);
+      expect(t.channel.replies.map((sent) => sent.text)).toEqual([expect.stringContaining('KEDA 改过了')]);
+
+      await next('om_2', '具体怎么改的');
+      expect(ticketOf(t, 1)).toBe(ticketOf(t, 0));
+      expect(t.brain.inputs[1]?.taskId).not.toBe(t.brain.inputs[0]?.taskId);
+      expect(t.brain.inputs[1]?.session?.join('\n')).toContain('按连接数扩容');
+      expect(t.channel.replies).toHaveLength(1);
+      expect(t.store.pendingApprovals().map((approval) => approval.kind)).toEqual(['reply']);
+
+      // And so on, however many rounds later.
+      await t.click(t.channel.cards.length - 1, 0);
+      expect(t.channel.replies).toHaveLength(2);
+      await next('om_3', '什么时候改的');
+      expect(t.channel.replies).toHaveLength(2);
+      expect(t.store.pendingApprovals().map((approval) => approval.kind)).toEqual(['reply']);
+    });
+
+    it('keeps no conversation as the origin of a fact such a round remembers', async () => {
+      const { t, next } = await firstRound('work.sessions.search', [{ ...ignoreDecision(), ticket: { remember: 'KEDA 按连接数扩容' } }]);
+      t.store.upsertTopic({ id: 'p1', name: '扩容', conversations: [dm], repos: [], keywords: [] }, 1);
+      t.store.updateTicket(ticketOf(t, 0) ?? '', { topicId: 'p1' }, 1);
+      await t.click(t.channel.cards.length - 1, 0);
+      await next('om_2', '好的');
+      expect(t.brain.inputs[1]?.taskId).not.toBe(t.brain.inputs[0]?.taskId);
+      expect(t.store.topicFacts('p1')).toMatchObject([{ text: 'KEDA 按连接数扩容', source: null }]);
+    });
+
+    it('sends on its own as before when no round of the matter read anything private', async () => {
+      const { t, next } = await firstRound('im.history.read', [reply('按连接数扩容', sure)]);
+      expect(t.channel.replies).toHaveLength(1);
+      await next('om_2', '具体怎么改的');
+      expect(ticketOf(t, 1)).toBe(ticketOf(t, 0));
+      expect(t.brain.inputs[1]?.session?.join('\n')).toContain('按连接数扩容');
+      expect(t.channel.replies).toHaveLength(2);
+      expect(t.store.pendingApprovals()).toEqual([]);
+    });
+
+    it('leaves another matter in the same conversation alone', async () => {
+      const separate = (title: string): RouteDecision => ({ items: [{ refs: ['m1'], target: { kind: 'new', title } }], reason: '另一件事' });
+      const { t, next } = await firstRound('work.sessions.search', [reply('下午三点', sure)], [separate('KEDA'), separate('发版时间')]);
+      await next('om_2', '今天几点发版');
+      expect(ticketOf(t, 1)).not.toBe(ticketOf(t, 0));
+      expect(t.brain.inputs[1]?.session).toBeUndefined();
+      expect(t.channel.replies.map((sent) => sent.text)).toEqual([expect.stringContaining('下午三点')]);
+    });
   });
 });
 
