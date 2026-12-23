@@ -109,6 +109,9 @@ export interface ConversationLabel {
   matter?: string;
 }
 
+/** On a card made on a second look (重看). */
+const againNote = '上一份过期了、没有发出；这是你回来后重新看过这件事拟的，再过期就不会再提。';
+
 export function buildReplyApprovalCard(
   approval: Pick<ApprovalRecord, 'id' | 'nonce'>,
   payload: ReplyPayload,
@@ -119,6 +122,7 @@ export function buildReplyApprovalCard(
     title: `回复审批 · ${label.name}${label.matter === undefined ? '' : ` · ${label.matter}`}`,
     tone: level >= 2 ? 'warning' : 'info',
     sections: [
+      ...(payload.again === true ? [{ text: againNote }] : []),
       { label: `${label.requester} 的请求`, text: label.requestPreview },
       { label: 'Jarvis 的理解', text: payload.summary },
       ...(payload.answers === undefined || payload.answers.length === 0 ? [] : [{ label: '回应', text: payload.answers.map((answer) => `${answer.from}：${answer.summary}`).join('\n') }]),
@@ -155,6 +159,7 @@ export function buildClarifyCard(
     title: `需要你补充信息 · ${label.name}`,
     tone: 'info',
     sections: [
+      ...(payload.again === true ? [{ text: againNote }] : []),
       { label: `${label.requester} 的请求`, text: label.requestPreview },
       { label: 'Jarvis 的理解', text: payload.summary },
       { label: '问题', text: payload.question },
@@ -253,6 +258,18 @@ export function buildResolvedCard(original: OwnerCard, status: Exclude<ApprovalS
     tone: status === 'approved' ? 'success' : 'neutral',
     buttons: [],
     footnote: detail === undefined ? statusText[status] : `${statusText[status]} · ${detail}`,
+  };
+}
+
+/** An expired card and its second look (重看): while one is due, the owner can say it is not wanted. It can never send anything. */
+export function withRelook(card: OwnerCard, approval: Pick<ApprovalRecord, 'kind' | 'nonce' | 'relook'>): OwnerCard {
+  const say = (text: string) => ({ ...card, footnote: `${card.footnote ?? ''} · ${text}` });
+  if (approval.relook === 'done') return say('已重新看这件事');
+  if (approval.relook === 'dropped') return say('不再重看');
+  if (approval.relook === null) return card;
+  return {
+    ...say('等你回来后会重新看一遍；有想法可以直接引用本卡回复'),
+    buttons: [{ label: '不用再看', style: 'default', value: buttonValue(approval, approval.kind === 'clarify' ? 'cancel' : 'reject') }],
   };
 }
 

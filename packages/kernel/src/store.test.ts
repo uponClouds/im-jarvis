@@ -10,6 +10,7 @@ const owner = 'ou_test_owner';
 
 /** What undoes each migration since the asks table, newest first: a new migration adds its line at the top. */
 const undoSinceAsks = [
+  'ALTER TABLE approvals DROP COLUMN relook',
   'ALTER TABLE topics DROP COLUMN description; ALTER TABLE topic_facts DROP COLUMN source',
   'ALTER TABLE approvals DROP COLUMN feedback',
   'DROP TABLE workflow_runs; ALTER TABLE waits DROP COLUMN workflow_run_id',
@@ -117,6 +118,51 @@ describe('Store', () => {
     expect(store.feedbackCounts(4)).toEqual([]);
   });
 
+  it('keeps which expired approvals wait for a second look; ones that expired before it existed do not', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jarvis-relook-'));
+    try {
+      const path = join(dir, 'state.db');
+      const older = Store.open(path);
+      older.createTask('t1', 'oc_test_dm', 0);
+      const draft = (store: Store, id: string, createdAt: number) => store.insertApproval({
+        id, taskId: 't1', kind: 'reply', hash: 'h', nonce: id, payload: { draft: id, replyToMessageId: null, level: 1, reasons: [], summary: 's' }, createdAt, expiresAt: createdAt + 10,
+      });
+      draft(older, 'old', 0);
+      older.resolveApproval('old', 'expired', 10);
+      older.close();
+      rewind(path, 1);
+
+      const store = Store.open(path);
+      expect(store.getApproval('old')).toMatchObject({ status: 'expired', relook: null });
+      expect(store.approvalsToRelook()).toEqual([]);
+      draft(store, 'b', 30);
+      draft(store, 'a', 20);
+      for (const id of ['a', 'b']) { store.resolveApproval(id, 'expired', 40); store.setRelook(id, 'waiting'); }
+      expect(store.approvalsToRelook().map((approval) => approval.id)).toEqual(['a', 'b']);
+      store.setRelook('a', 'done');
+      store.setRelook('b', 'dropped');
+      expect(store.approvalsToRelook()).toEqual([]);
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('tells whether the owner was around between two moments: decided a card or wrote, not what Jarvis sent for them', () => {
+    const store = Store.open(':memory:');
+    const said = (id: string, createdAt: number, senderId = 'ou_test_owner') => store.upsertMessage(makeMessage({ id, conversationId: 'oc_test_dm', senderId, createdAt }), createdAt, false);
+    store.createTask('t1', 'oc_test_dm', 0);
+    store.insertApproval({ id: 'a1', taskId: 't1', kind: 'clarify', hash: 'h', nonce: 'n', payload: null, createdAt: 0, expiresAt: 100 });
+    store.resolveApproval('a1', 'approved', 5);
+    said('om_own', 15);
+    said('om_other', 25, 'ou_test_colleague');
+    said('om_sent', 35);
+    store.insertOutbox({ id: 'o1', taskId: 't1', approvalId: null, conversationId: 'oc_test_dm', idempotencyKey: 'k', createdAt: 34 });
+    store.finishOutbox('o1', 'sent', 'om_sent', 35);
+    const around = ([[0, 10], [10, 20], [20, 30], [30, 40]] as const).map(([from, to]) => store.ownerAroundBetween('ou_test_owner', from, to));
+    expect(around).toEqual([true, true, false, false]);
+  });
+
   it('claims each callback event once', () => {
     const store = Store.open(':memory:');
     expect(store.claimEvent('e1', 0)).toBe(true);
@@ -148,7 +194,7 @@ describe('Store', () => {
       older.upsertTopic({ id: 'p1', name: '发布', conversations: [], repos: [], keywords: [] }, 1);
       older.addTopicFact('p1', '发版要走灰度', 1);
       older.close();
-      rewind(path, 1);
+      rewind(path, 2);
 
       const store = Store.open(path);
       expect(store.getTopic('p1')?.description).toBeNull();

@@ -425,6 +425,19 @@ export interface DelegationBudget {
   limit: number;
 }
 
+/**
+ * Drafts and questions of a matter nobody decided in time: void, never sent.
+ * The owner is back, and the round looks at the matter again (重看, once).
+ */
+export interface ExpiredWork {
+  /** Oldest first. `then`: what was to be done once a draft was out. */
+  items: { kind: 'reply' | 'clarify'; text: string; then?: string; at: number; expiredAt: number }[];
+  /** Whether the owner was around (decided another card, or wrote somewhere) while any of them waited. */
+  ownerAround: boolean;
+  /** When this second look happens: words like 今天下午 in the old text may be long past. */
+  now: number;
+}
+
 export interface BrainInput {
   taskId: string;
   conversation: { kind: ConversationKind; name: string };
@@ -461,6 +474,8 @@ export interface BrainInput {
   record?: (entry: string) => void;
   /** What happened outside the chat since the last round, e.g. a followed pull request was merged (M7; untrusted data). */
   events?: string[];
+  /** Set on a second look (重看): this matter's drafts and questions that expired undecided. */
+  expired?: ExpiredWork;
   /** Images of the messages to handle (at most a few); absent when there are none or they could not be fetched. */
   images?: BrainImage[];
   /** The owner's playbook: where to find what, working conventions (owner-written, trusted). */

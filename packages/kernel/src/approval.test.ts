@@ -20,6 +20,7 @@ function approval(overrides: Partial<ApprovalRecord> = {}): ApprovalRecord {
     expiresAt: 100,
     decidedAt: null,
     feedback: null,
+    relook: null,
     ...overrides,
   };
 }
@@ -156,6 +157,14 @@ describe('cards', () => {
     expect(replyHash({ ...base, askIds: ['ask-1'] })).not.toBe(replyHash({ ...base, askIds: ['ask-2'] }));
     expect(replyHash(base)).not.toBe(replyHash({ ...base, mentions: ['ou_test_a'] }));
     expect(replyHash(base)).toBe(replyHash({ ...base, askIds: [], mentions: [] }));
+  });
+
+  it('says first when it was made on a second look, on both kinds of card', () => {
+    const reply = { draft: 'ok', replyToMessageId: null, level: 1, reasons: [], summary: 's' };
+    const clarify = { question: '周五能上线吗？', summary: 's' };
+    expect(buildReplyApprovalCard(approval(), { ...reply, again: true }, label).sections[0]?.text).toContain('上一份过期了、没有发出');
+    expect(buildClarifyCard(approval({ kind: 'clarify' }), { ...clarify, again: true }, label).sections[0]?.text).toContain('上一份过期了、没有发出');
+    expect(JSON.stringify([buildReplyApprovalCard(approval(), reply, label), buildClarifyCard(approval({ kind: 'clarify' }), clarify, label)])).not.toContain('过期');
   });
 
   it('shows which matter, whom the reply answers and whom it will @', () => {

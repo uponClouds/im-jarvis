@@ -87,6 +87,36 @@ describe('prompt', () => {
     expect(userPrompt(input)).not.toContain('<owner_voice>');
   });
 
+  it('shows what expired and asks for a fresh look, not a resend', () => {
+    const at = Date.parse('2026-12-14T02:00:00Z');
+    const relook = (ownerAround: boolean) => userPrompt({
+      ...input,
+      timeZone: 'Asia/Shanghai',
+      expired: {
+        items: [
+          { kind: 'reply', text: '今天下午给你结果', then: '跑一遍压测', at, expiredAt: at + 3_600_000 },
+          { kind: 'clarify', text: '周五能上线吗？', at: at + 60_000, expiredAt: at + 3_660_000 },
+        ],
+        ownerAround,
+        now: at + 24 * 3_600_000,
+      },
+    });
+    const away = relook(false);
+    expect(away).toContain('<expired>');
+    expect(away).toContain('现在是 2026-12-15 10:00');
+    expect(away).toContain('- 拟回复（2026-12-14 10:00 拟，2026-12-14 11:00 过期）：今天下午给你结果｜发出后接着去办：跑一遍压测');
+    expect(away).toContain('- 问主人的问题（2026-12-14 10:01 拟，2026-12-14 11:01 过期）：周五能上线吗？');
+    // Nothing went out, the wording is stale by now, and doing nothing is a fine answer.
+    expect(away).toContain('都没有发出');
+    expect(away).toContain('不要照抄');
+    expect(away).toContain('`close_ask`');
+    expect(away).toContain('多半没看到');
+    expect(away).not.toContain('多半看到了');
+    expect(relook(true)).toContain('多半看到了');
+    expect(relook(true)).not.toContain('多半没看到');
+    expect(userPrompt(input)).not.toContain('<expired>');
+  });
+
   it('labels what the owner said in the conversation as said to the others, not as background', () => {
     const at = Date.UTC(2026, 10, 15, 17, 21);
     const lines = userPrompt({

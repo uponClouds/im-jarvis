@@ -51,6 +51,8 @@ export interface ReplyPayload {
   stillNeeded?: string;
   /** Files sent after the text, in its topic or thread (DESIGN-FILES.md); bound by the hash (all but the preview). */
   attachments?: ReplyAttachment[];
+  /** Written on a second look, after an earlier one expired (card only). */
+  again?: true;
   level: number;
   reasons: string[];
   summary: string;
@@ -72,6 +74,8 @@ export interface ClarifyPayload {
   question: string;
   /** One-tap answers offered on the card; bound by the approval hash. */
   options?: string[];
+  /** Asked on a second look, after an earlier one expired (card only). */
+  again?: true;
   summary: string;
 }
 
@@ -129,7 +133,12 @@ export interface ApprovalRecord {
   decidedAt: number | null;
   /** Why the owner turned a reply down: a code of `feedbackReasons`, never text. */
   feedback: string | null;
+  /** An expired draft or question's second look (重看): waits for the owner to be back, was had, or is not to be. Null: none due. */
+  relook: 'waiting' | 'done' | 'dropped' | null;
 }
+
+/** What a new approval is made of; the rest is set as it goes. */
+export type NewApproval = Omit<ApprovalRecord, 'cardMessageId' | 'cardSynced' | 'decidedAt' | 'status' | 'feedback' | 'relook'>;
 
 export type OutboxStatus = 'sending' | 'sent' | 'failed' | 'uncertain';
 
@@ -450,6 +459,11 @@ const migrations: readonly string[] = [
   -- What a topic is about, and the conversation each fact was learned in (null: not known, as for facts from before).
   ALTER TABLE topics ADD COLUMN description TEXT;
   ALTER TABLE topic_facts ADD COLUMN source TEXT;
+  `,
+  `
+  -- Whether an expired draft or question waits for a second look ('waiting'), had it ('done') or is not to have it
+  -- ('dropped'); null for all that expired before this, so an upgrade brings nothing back.
+  ALTER TABLE approvals ADD COLUMN relook TEXT;
   `,
 ];
 
@@ -859,6 +873,7 @@ function toApproval(row: Row): ApprovalRecord {
     expiresAt: num(row, 'expires_at'),
     decidedAt: numOrNull(row, 'decided_at'),
     feedback: strOrNull(row, 'feedback'),
+    relook: strOrNull(row, 'relook') as ApprovalRecord['relook'],
   };
 }
 
@@ -1697,7 +1712,7 @@ export class Store {
 
   // -- approvals -------------------------------------------------------------
 
-  insertApproval(record: Omit<ApprovalRecord, 'cardMessageId' | 'cardSynced' | 'decidedAt' | 'status' | 'feedback'>): void {
+  insertApproval(record: NewApproval): void {
     this.#run(
       `INSERT INTO approvals (id, task_id, kind, status, hash, nonce, payload, created_at, expires_at)
        VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
@@ -1755,6 +1770,28 @@ export class Store {
       now,
       id,
     ) === 1;
+  }
+
+  /** Notes where an expired approval's second look stands; its card is due for a refresh. */
+  setRelook(id: string, relook: NonNullable<ApprovalRecord['relook']>): void {
+    this.#run("UPDATE approvals SET relook = ?, card_synced = 0 WHERE id = ? AND status = 'expired'", relook, id);
+  }
+
+  /** Expired drafts and questions waiting for a second look, oldest first. */
+  approvalsToRelook(): ApprovalRecord[] {
+    return this.#all("SELECT * FROM approvals WHERE relook = 'waiting' ORDER BY created_at ASC, id ASC").map(toApproval);
+  }
+
+  /** Whether the owner decided a card or wrote anything (what Jarvis sent for them left out) after `from`, up to `to`. */
+  ownerAroundBetween(ownerId: string, from: number, to: number): boolean {
+    return this.#get(
+      `SELECT 1 AS hit FROM approvals WHERE status IN ('approved', 'rejected') AND decided_at > ? AND decided_at <= ?
+       UNION ALL
+       SELECT 1 AS hit FROM messages WHERE sender_id = ? AND sender_is_bot = 0 AND created_at > ? AND created_at <= ?
+         AND id NOT IN (SELECT message_id FROM outbox WHERE message_id IS NOT NULL)
+       LIMIT 1`,
+      from, to, ownerId, from, to,
+    ) !== undefined;
   }
 
   /** Records why a rejected reply was turned down, once; the card is due for a refresh. */

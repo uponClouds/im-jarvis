@@ -2937,7 +2937,252 @@ describe('Engine edge cases', () => {
     t.advance(60_000);
     await t.click(0, 0);
     expect(t.channel.replies).toEqual([]);
+    expect(t.channel.updates.at(-1)?.card.footnote).toBe('已过期 · 已重新看这件事');
+  });
+});
+
+describe('Engine second look at expired drafts (重看)', () => {
+  const ttl = 60_000;
+  const day = 86_400_000;
+  const ask = (question: string, options?: string[]): BrainDecision => ({ kind: 'ask_owner', question, ...(options === undefined ? {} : { options }), summary: '缺信息' });
+  const ownerSays = async (t: ReturnType<typeof setup>, id: string, overrides: Partial<Message> = {}) =>
+    await t.receive(id, { conversationId: group, senderId: owner, senderName: '主人', text: '我回来了', ...overrides });
+  const expire = async (t: ReturnType<typeof setup>) => {
+    t.advance(ttl);
+    await t.engine.tick();
+    await t.engine.idle();
+  };
+  const audits = (t: ReturnType<typeof setup>, type: string) => t.store.auditLog().filter((entry) => entry.type === type);
+
+  it('looks at an expired draft again once the owner is back, and even in auto sends nothing without their yes', async () => {
+    const t = setup([reply('大概要 3 天', { riskHint: 2 }), reply('改到周五了')], { mode: 'auto' });
+    await t.receive('om_1', { text: '什么时候能好' });
+    await expire(t);
+    expect(t.brain.inputs).toHaveLength(1);
+    expect(t.channel.updates.at(-1)?.card.footnote).toContain('已过期 · 等你回来后会重新看一遍');
+
+    t.advance(3_600_000);
+    await ownerSays(t, 'om_own');
+    expect(t.brain.inputs).toHaveLength(2);
+    expect(t.brain.inputs[1]?.taskId).toBe(t.brain.inputs[0]?.taskId);
+    expect(t.brain.inputs[1]?.requests.map((m) => m.text)).toEqual(['什么时候能好']);
+    expect(t.brain.inputs[1]?.expired).toEqual({ items: [{ kind: 'reply', text: '大概要 3 天', at: 10_000, expiredAt: 70_000 }], ownerAround: false, now: 3_670_000 });
+    expect(t.brain.inputs[0]?.expired).toBeUndefined();
+    expect(t.channel.replies).toEqual([]);
+
+    const again = t.channel.cards.at(-1);
+    expect(again?.card.title).toContain('回复审批');
+    expect(again?.card.sections.map((section) => section.text).join('\n')).toContain('上一份过期了');
+    await t.click(t.channel.cards.length - 1, 0);
+    expect(t.channel.replies.map((sent) => sent.text)).toEqual([expect.stringContaining('改到周五了')]);
+    expect(audits(t, 'relook.started')).toHaveLength(1);
+  });
+
+  it('does so once: what expires again stays expired', async () => {
+    const t = setup([reply('第一版'), reply('第二版')]);
+    await t.receive('om_1');
+    await expire(t);
+    await ownerSays(t, 'om_own1');
+    await expire(t);
+    t.advance(1_000);
+    await ownerSays(t, 'om_own2');
+    await t.engine.tick();
+    await t.engine.idle();
+    expect(t.brain.inputs).toHaveLength(2);
+    expect(t.channel.replies).toEqual([]);
     expect(t.channel.updates.at(-1)?.card.footnote).toBe('已过期');
+  });
+
+  it('takes the owner\'s own signs only: a word in a watched chat or to the bot, or a tap on a card, after it expired', async () => {
+    const waiting = async () => {
+      const t = setup([reply('第一版'), ignoreDecision(), ignoreDecision()]);
+      await t.receive('om_1');
+      await expire(t);
+      t.advance(1_000);
+      return t;
+    };
+    // Someone else writes; an owner message from before the expiry arrives late; a stranger taps the card.
+    const quiet = await waiting();
+    await quiet.receive('om_2', { conversationId: group, senderName: '乙', text: '闲聊' });
+    await ownerSays(quiet, 'om_early', { createdAt: 20_000 });
+    await quiet.click(0, 0, { operatorId: 'ou_test_other' });
+    await quiet.engine.tick();
+    await quiet.engine.idle();
+    expect(quiet.brain.inputs).toHaveLength(1);
+
+    const toBot = await waiting();
+    await toBot.engine.handle({ type: 'owner_message', message: makeMessage({ id: 'om_bot', conversationId: ownerChat, senderId: owner, text: '看板', createdAt: 80_000 }) });
+    await toBot.engine.idle();
+    expect(toBot.brain.inputs).toHaveLength(2);
+
+    const tapped = await waiting();
+    await tapped.click(0, 0);
+    expect(tapped.brain.inputs).toHaveLength(2);
+    expect(tapped.channel.replies).toEqual([]);
+  });
+
+  it('does not miss the owner coming back before the expiry was noticed, or while paused', async () => {
+    const early = setup([reply('第一版'), ignoreDecision()]);
+    await early.receive('om_1');
+    early.advance(ttl + 1_000);
+    await ownerSays(early, 'om_own');
+    expect(early.brain.inputs).toHaveLength(1);
+    await early.engine.tick();
+    await early.engine.idle();
+    expect(early.brain.inputs).toHaveLength(2);
+
+    const paused = setup([reply('第一版'), ignoreDecision()]);
+    await paused.receive('om_1');
+    await expire(paused);
+    // Pausing cancels only what is pending; what expired before it still waits.
+    pause(paused.store, 70_000);
+    paused.advance(1_000);
+    await ownerSays(paused, 'om_own');
+    await paused.engine.tick();
+    await paused.engine.idle();
+    expect(paused.brain.inputs).toHaveLength(1);
+    resume(paused.store, 72_000);
+    await paused.engine.tick();
+    await paused.engine.idle();
+    expect(paused.brain.inputs).toHaveLength(2);
+  });
+
+  it('gives the owner\'s late answer or correction to the second look, and none after a late no', async () => {
+    const t = setup([ask('接口归谁？'), reply('归乙')]);
+    await t.receive('om_1', { text: '找谁对接' });
+    t.advance(ttl);
+    await t.click(0, 0, { formValue: { [clarifyInputName]: '归乙' } });
+    expect(t.brain.inputs[1]?.ownerNotes).toEqual([{ question: '接口归谁？', answer: '归乙' }]);
+    expect(t.brain.inputs[1]?.expired?.items).toEqual([{ kind: 'clarify', text: '接口归谁？', at: 10_000, expiredAt: 70_000 }]);
+    expect(t.store.approvalByCard(t.channel.cards[0]?.messageId ?? '')?.status).toBe('expired');
+
+    // Quoting the expired draft in the bot chat, before or after the tick notices.
+    for (const noticed of [false, true]) {
+      const quoted = setup([reply('明天发版'), reply('周六发版')]);
+      await quoted.receive('om_1');
+      if (noticed) await expire(quoted);
+      else quoted.advance(ttl);
+      await quoted.engine.handle({ type: 'owner_message', message: makeMessage({ id: 'om_q', conversationId: ownerChat, senderId: owner, parentId: quoted.channel.cards[0]?.messageId ?? null, text: '改到周六', createdAt: 70_000 }) });
+      await quoted.engine.idle();
+      expect(quoted.brain.inputs[1]?.ownerNotes).toEqual([{ question: '对拟回复的修改意见', answer: '改到周六' }]);
+      expect(quoted.channel.replies).toEqual([]);
+    }
+
+    const secret = setup([ask('密钥是？'), ignoreDecision()]);
+    await secret.receive('om_1');
+    secret.advance(ttl);
+    await secret.click(0, 0, { formValue: { [clarifyInputName]: fakeSecrets.openAiKey } });
+    expect(secret.brain.inputs[1]?.ownerNotes).toEqual([]);
+
+    const declined = setup([reply('第一版')]);
+    await declined.receive('om_1');
+    declined.advance(ttl);
+    const no = declined.channel.cards[0]?.card.buttons.findIndex((button) => button.value.verb === 'reject') ?? -1;
+    await declined.click(0, no);
+    expect(declined.brain.inputs).toHaveLength(1);
+    expect(declined.store.getTask(declined.brain.inputs[0]?.taskId ?? '')).toMatchObject({ state: 'done', outcome: 'owner_rejected' });
+  });
+
+  it('leaves one button on an expired card, to say no second look is wanted, and keeps the card up to date', async () => {
+    for (const [first, verb] of [[reply('第一版'), 'reject'], [ask('接口归谁？'), 'cancel']] as const) {
+      const t = setup([first, reply('第二版')]);
+      await t.receive('om_1');
+      await expire(t);
+      const shown = t.channel.updates.at(-1);
+      expect(shown?.card.input).toBeUndefined();
+      expect(shown?.card.buttons.map((button) => [button.label, button.value.verb])).toEqual([['不用再看', verb]]);
+      await t.engine.handle({
+        type: 'card_action',
+        action: { eventId: 'ev_no', operatorId: owner, cardMessageId: t.channel.cards[0]?.messageId ?? '', value: shown?.card.buttons[0]?.value ?? {}, formValue: {} },
+      });
+      await t.engine.idle();
+      expect(t.channel.updates.at(-1)?.card).toMatchObject({ footnote: '已过期 · 不再重看', buttons: [] });
+      await ownerSays(t, 'om_own');
+      expect(t.brain.inputs).toHaveLength(1);
+      expect(t.channel.replies).toEqual([]);
+    }
+
+    // Looked at again, or given up on: the old card says so, and has nothing left to tap.
+    const seen = setup([reply('第一版'), reply('第二版')]);
+    await seen.receive('om_1');
+    await expire(seen);
+    await ownerSays(seen, 'om_own');
+    await seen.engine.tick();
+    const first = (t: ReturnType<typeof setup>) => t.channel.updates.filter((update) => update.messageId === t.channel.cards[0]?.messageId).at(-1)?.card;
+    expect(first(seen)).toMatchObject({ footnote: '已过期 · 已重新看这件事', buttons: [] });
+    const over = setup([reply('第一版')]);
+    await over.receive('om_1');
+    await expire(over);
+    over.advance(3 * day);
+    await over.engine.tick();
+    await over.engine.tick();
+    expect(first(over)).toMatchObject({ footnote: '已过期 · 不再重看', buttons: [] });
+  });
+
+  it('says whether the owner was around while it waited', async () => {
+    const t = setup([reply('第一版'), ignoreDecision()]);
+    await t.receive('om_1');
+    t.advance(30_000);
+    await ownerSays(t, 'om_own1');
+    t.advance(ttl);
+    await t.engine.tick();
+    await ownerSays(t, 'om_own2');
+    expect(t.brain.inputs[1]?.expired?.ownerAround).toBe(true);
+  });
+
+  it('leaves alone what has moved on, closed, left its hands or waited three days', async () => {
+    const cases: Record<string, (t: ReturnType<typeof setup>) => Promise<void> | void> = {
+      moved_on: async (t) => { await t.receive('om_2', { text: '不用了，换个问题' }); },
+      ticket_closed: (t) => t.store.updateTicket(t.store.openTickets()[0]?.id ?? '', { state: 'stopped' }, 70_000),
+      handed_off: (t) => { t.store.setHandoff(dm, 10 * day); },
+      unwatched: (t) => { (t.engine.config.conversations as Map<string, unknown>).delete(dm); },
+      timeout: (t) => {
+        t.advance(3 * day);
+        t.store.updateTicket(t.store.openTickets()[0]?.id ?? '', {}, 10_000 + 3 * day);
+      },
+    };
+    for (const [reason, happen] of Object.entries(cases)) {
+      const t = setup([reply('第一版'), reply('新一轮')]);
+      await t.receive('om_1');
+      await expire(t);
+      await happen(t);
+      const before = t.brain.inputs.length;
+      await ownerSays(t, 'om_own', { createdAt: 20 * day });
+      await t.engine.tick();
+      await t.engine.idle();
+      expect(t.brain.inputs, reason).toHaveLength(before);
+      expect(audits(t, 'relook.dropped').map((entry) => (entry.data as { reason: string }).reason), reason).toEqual([reason]);
+      expect(t.store.approvalsToRelook(), reason).toEqual([]);
+    }
+  });
+
+  it('looks once at several that expired in one matter, with what the owner had said in any of them', async () => {
+    const t = setup([ask('接口归谁？'), reply('归乙，周五好'), reply('周五前给你'), ignoreDecision()]);
+    await t.receive('om_1', { text: '找谁对接' });
+    await t.click(0, 0, { formValue: { [clarifyInputName]: '归乙' } });
+    await expire(t);
+    await t.receive('om_2', { text: '最晚什么时候' });
+    await expire(t);
+    expect(t.brain.inputs).toHaveLength(3);
+    // A thank-you filed by the router is no new round of the matter.
+    t.brain.routes = [{ items: [{ refs: ['m1'], target: { kind: 'ignore' } }], reason: '道谢' }];
+    await t.receive('om_3', { text: '好的' });
+    t.advance(1_000);
+    await ownerSays(t, 'om_own');
+    expect(t.brain.inputs).toHaveLength(4);
+    expect(t.brain.inputs[3]?.taskId).toBe(t.brain.inputs[2]?.taskId);
+    expect(t.brain.inputs[3]?.expired?.items.map((item) => item.text)).toEqual(['归乙，周五好', '周五前给你']);
+    expect(t.brain.inputs[3]?.ownerNotes).toEqual([{ question: '接口归谁？', answer: '归乙' }]);
+  });
+
+  it('never looks again at a message the owner had asked to send', async () => {
+    const o = ownerSetup([{ kind: 'propose_message', conversation: '测试群', text: '今晚发版', summary: '通知' }], { config: { approvalTtlMs: 0 } });
+    await o.send('om_o1', { text: '跟测试群说今晚发版' });
+    const card = o.store.pendingApprovals()[0];
+    expect(card?.kind).toBe('reply');
+    await o.engine.tick();
+    expect(o.store.getApproval(card?.id ?? '')).toMatchObject({ status: 'expired', relook: null });
+    expect(o.channel.updates.at(-1)?.card.footnote).toBe('已过期');
   });
 });
 
@@ -4644,11 +4889,12 @@ describe('Engine Batch 2 smoothness & intelligence', () => {
     await t.engine.idle();
     expect(t.channel.cards.some((c) => c.card.title === '修改意见未生效')).toBe(true);
 
-    // Expired quote revision resolves approval as expired and notifies owner.
+    // Expired quote revision resolves approval as expired and, where the matter gets no second look, notifies owner.
     const t2 = setup([reply('明天发版')]);
     await t2.receive('om_1');
     const card2 = t2.channel.cards.find((c) => c.card.title.startsWith('回复审批'));
     t2.advance(100_000);
+    t2.store.updateTicket(t2.store.openTickets()[0]?.id ?? '', { state: 'stopped' }, 110_000);
     await t2.engine.handle({
       type: 'owner_message',
       message: makeMessage({ id: 'om_q_exp', conversationId: ownerChat, senderId: owner, parentId: card2?.messageId ?? null, text: '改到周六' }),

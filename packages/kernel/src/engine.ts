@@ -15,6 +15,7 @@ import {
   verifyCardAction,
   verifyFeedback,
   withFeedback,
+  withRelook,
 } from './approval.ts';
 import type { ConversationLabel } from './approval.ts';
 import { hashOf } from './canonical.ts';
@@ -50,7 +51,7 @@ import type { ConversationDirectory, NamedConversation } from './conversations.t
 import { assessReply, createTaintTracker, decideReply, looksLikeCredential, maxRisk, sanitizeDraft } from './policy.ts';
 import { KeyedRunner } from './queue.ts';
 import { redact } from './redact.ts';
-import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, FollowUpRecord, ReadPayload, ReplyAttachment, ReplyPayload, Store, TaskRecord, TicketRecord, TopicRecord, WaitRecord, WorkflowApprovalPayload, WorkflowRunRecord } from './store.ts';
+import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, FollowUpRecord, NewApproval, ReadPayload, ReplyAttachment, ReplyPayload, Store, TaskRecord, TicketRecord, TopicRecord, WaitRecord, WorkflowApprovalPayload, WorkflowRunRecord } from './store.ts';
 import {
   buildStageBrief,
   buildWorkflowStageCard,
@@ -76,6 +77,7 @@ import type {
   ChannelEvent,
   ConversationKind,
   DelegationBudget,
+  ExpiredWork,
   OwnerVoice,
   Message,
   Mode,
@@ -331,6 +333,11 @@ const unwatchedGraceMs = 10 * 60_000;
 const maxHandoffHours = 168;
 /** Set once the asks opened before 待核对 existed were checked for the owner having spoken after them. */
 const ownerSaidBackfillKey = 'asks.owner_said_backfill';
+/** When the owner last did something themself: wrote in a watched chat or to the bot, tapped a card. */
+const ownerSeenKey = 'owner.seen_at';
+/** Rounds on their second look (重看), with the expired approvals (IDs, as JSON) they look at again. */
+const relookKey = 'task.relook.';
+const reviseQuestion = '对拟回复的修改意见';
 const controlCardKey = 'jarvis.control.card';
 const controlNonceKey = 'jarvis.control.nonce';
 const controlStateKey = 'jarvis.control.state';
@@ -821,29 +828,9 @@ export class Engine {
       return;
     }
     if (event.type === 'owner_message') {
-      // A quote-reply to a question or reply-approval card acts on that card rather than starting an owner task.
-      const quoted = event.message.parentId === null ? null : this.#d.store.approvalByCard(event.message.parentId);
-      const own = event.message.senderId === this.#d.config.owner.id && !event.message.senderIsBot;
-      const trimmed = (event.message.text ?? '').trim();
-      if (own && quoted !== null && quoted.status === 'pending' && trimmed.length > 0) {
-        const note = [...trimmed].slice(0, 1_000).join('');
-        if (quoted.kind === 'clarify') {
-          this.#d.store.upsertMessage(event.message, this.#d.now(), false);
-          await this.#answerClarify(quoted, note, 'quote', this.#d.now());
-          return;
-        }
-        if (quoted.kind === 'reply') {
-          this.#d.store.upsertMessage(event.message, this.#d.now(), false);
-          await this.#reviseReply(quoted, note, 'quote', this.#d.now());
-          return;
-        }
-        if (quoted.kind === 'workflow') {
-          this.#d.store.upsertMessage(event.message, this.#d.now(), false);
-          await this.#handleWorkflowQuote(quoted, note, this.#d.now());
-          return;
-        }
-      }
-      this.#ingestOwner(event.message);
+      const { message } = event;
+      await this.#handleOwnerMessage(message);
+      if (message.senderId === this.#d.config.owner.id && !message.senderIsBot) this.#ownerSeen(message.createdAt, this.#d.now());
       return;
     }
     if (event.type === 'reaction') {
@@ -851,6 +838,38 @@ export class Engine {
       return;
     }
     this.#ingest(event.message);
+  }
+
+  async #handleOwnerMessage(message: Message): Promise<void> {
+    const { store, config } = this.#d;
+    // A quote-reply to a question or reply-approval card acts on that card rather than starting an owner task.
+    const quoted = message.parentId === null ? null : store.approvalByCard(message.parentId);
+    const own = message.senderId === config.owner.id && !message.senderIsBot;
+    const trimmed = (message.text ?? '').trim();
+    if (own && quoted !== null && trimmed.length > 0) {
+      const note = [...trimmed].slice(0, 1_000).join('');
+      if (quoted.status === 'expired' && quoted.relook === 'waiting') {
+        store.upsertMessage(message, this.#d.now(), false);
+        await this.#actedLate(quoted, { question: this.#askedOn(quoted), answer: note }, this.#d.now());
+        return;
+      }
+      if (quoted.status === 'pending' && quoted.kind === 'clarify') {
+        store.upsertMessage(message, this.#d.now(), false);
+        await this.#answerClarify(quoted, note, 'quote', this.#d.now());
+        return;
+      }
+      if (quoted.status === 'pending' && quoted.kind === 'reply') {
+        store.upsertMessage(message, this.#d.now(), false);
+        await this.#reviseReply(quoted, note, 'quote', this.#d.now());
+        return;
+      }
+      if (quoted.status === 'pending' && quoted.kind === 'workflow') {
+        store.upsertMessage(message, this.#d.now(), false);
+        await this.#handleWorkflowQuote(quoted, note, this.#d.now());
+        return;
+      }
+    }
+    this.#ingestOwner(message);
   }
 
   /** Schedules every conversation that has work. */
@@ -871,24 +890,10 @@ export class Engine {
     // The heartbeat `jarvis health` reads to tell a hung process from a working one (7.4).
     store.setSetting('jarvis.tick_at', String(now));
     for (const approval of store.pendingApprovals()) {
-      if (now < approval.expiresAt) continue;
-      if (store.resolveApproval(approval.id, 'expired', now)) {
-        store.audit('approval.expired', approval.taskId, { kind: approval.kind }, now);
-        if (approval.kind === 'workflow') {
-          const wp = approval.payload as WorkflowApprovalPayload | null;
-          if (wp !== null) {
-            store.updateWorkflowRun(wp.runId, { state: 'cancelled' }, now);
-            store.audit('workflow.expired', approval.taskId, { runId: wp.runId, stage: wp.stageId }, now);
-            await this.#unack(approval.taskId);
-          }
-        } else if (approval.kind !== 'action') {
-          store.updateTask(approval.taskId, { state: 'done', outcome: 'approval_expired' }, now);
-        } else {
-          this.#actionDecided(approval, `[未批准] 主人没有在有效期内批准：${(approval.payload as ActionPayload | null)?.description ?? '操作'}`);
-        }
-      }
+      if (now >= approval.expiresAt) await this.#expire(approval, now);
     }
     for (const approval of store.unsyncedApprovals()) await this.#syncCard(approval);
+    this.#relookExpired(now);
     await this.#endHandoffs(now);
     this.#backfillOwnerSaid(now);
     // Asks still to check a day after the owner spoke are taken as answered by the owner.
@@ -994,6 +999,158 @@ export class Engine {
       rethink = true;
     }
     if (rethink && !isPaused(store)) this.#runner.request(message.conversationId);
+    this.#ownerSeen(message.createdAt, now);
+  }
+
+  // -- expired drafts and questions ------------------------------------------
+
+  /**
+   * An approval nobody decided in time is void for good. A draft to a
+   * colleague, or a question about one, may wait for a second look (重看)
+   * once the owner is back; its round has at most one.
+   */
+  async #expire(approval: ApprovalRecord, now: number): Promise<void> {
+    const { store, config } = this.#d;
+    if (!store.resolveApproval(approval.id, 'expired', now)) return;
+    store.audit('approval.expired', approval.taskId, { kind: approval.kind }, now);
+    if (approval.kind === 'workflow') {
+      const wp = approval.payload as WorkflowApprovalPayload | null;
+      if (wp === null) return;
+      store.updateWorkflowRun(wp.runId, { state: 'cancelled' }, now);
+      store.audit('workflow.expired', approval.taskId, { runId: wp.runId, stage: wp.stageId }, now);
+      await this.#unack(approval.taskId);
+      return;
+    }
+    if (approval.kind === 'action') {
+      this.#actionDecided(approval, `[未批准] 主人没有在有效期内批准：${(approval.payload as ActionPayload | null)?.description ?? '操作'}`);
+      return;
+    }
+    store.updateTask(approval.taskId, { state: 'done', outcome: 'approval_expired' }, now);
+    // What the owner asked to have sent, or to have read, is theirs to ask again.
+    const task = store.getTask(approval.taskId);
+    if (approval.kind === 'read' || (approval.payload as ReplyPayload | null)?.conversationId !== undefined) return;
+    if (task === null || task.ticketId === null || !config.conversations.has(task.conversationId)) return;
+    if (store.getSetting(`${relookKey}${task.id}`) === null) store.setRelook(approval.id, 'waiting');
+  }
+
+  /**
+   * The owner acts on a draft or question that has expired. It stays void and
+   * nothing is sent; what they say with it goes to the second look, and a no
+   * means none is wanted.
+   */
+  async #actedLate(approval: ApprovalRecord, word: { question: string; answer: string } | 'no' | null, now: number): Promise<void> {
+    const { store } = this.#d;
+    store.audit('card.rejected', approval.taskId, { reason: 'expired' }, now);
+    await this.#expire(approval, now);
+    const task = store.getTask(approval.taskId);
+    if (task !== null && store.getApproval(approval.id)?.relook === 'waiting') {
+      if (word === 'no') {
+        store.setRelook(approval.id, 'dropped');
+        store.updateTask(task.id, { outcome: 'owner_rejected' }, now);
+        store.audit('relook.dropped', task.id, { reason: 'declined', approvals: 1 }, now);
+        await this.#unack(task.id);
+      } else if (word !== null && looksLikeCredential(word.answer)) {
+        // Credentials never go into the store or the model.
+        store.audit(approval.kind === 'clarify' ? 'clarify.secret_refused' : 'reply.revision_secret_refused', task.id, { via: 'late' }, now);
+        await this.#notify('补充没有收下 · 疑似凭据', [
+          { text: '你补充的内容像是密钥或令牌，Jarvis 没有收下，也没有交给模型。凭据请你直接私下发给对方。' },
+        ], 'warning');
+      } else if (word !== null) {
+        store.updateTask(task.id, { ownerNotes: [...task.ownerNotes, word] }, now);
+      }
+      this.#ownerSeen(now, now);
+    }
+    await this.#syncCard(store.getApproval(approval.id) ?? approval);
+  }
+
+  /** What an approval asked of the owner, as their note to it is kept. */
+  #askedOn(approval: ApprovalRecord): string {
+    return approval.kind === 'clarify' ? (approval.payload as ClarifyPayload | null)?.question ?? '' : reviseQuestion;
+  }
+
+  /** The owner did something themself at `at`: what expired before that can be looked at again. */
+  #ownerSeen(at: number, now: number): void {
+    const { store } = this.#d;
+    if (at > Number(store.getSetting(ownerSeenKey) ?? 0)) store.setSetting(ownerSeenKey, String(at));
+    this.#relookExpired(now);
+  }
+
+  /**
+   * Gives matters whose draft or question expired undecided a second look
+   * (重看) once the owner is back. Their round is opened again, so everything
+   * that limits it still does, and its reply always needs the owner's yes.
+   * Several expired in one matter are looked at once, by its latest round.
+   */
+  #relookExpired(now: number): void {
+    const { store } = this.#d;
+    if (isPaused(store)) return;
+    const seen = Number(store.getSetting(ownerSeenKey) ?? 0);
+    const matters = new Map<string, { task: TaskRecord; approval: ApprovalRecord }[]>();
+    for (const approval of store.approvalsToRelook()) {
+      const task = store.getTask(approval.taskId);
+      if (task === null) continue;
+      const key = `${task.ticketId ?? task.id} ${task.conversationId}`;
+      matters.set(key, [...matters.get(key) ?? [], { task, approval }]);
+    }
+    for (const waiting of matters.values()) {
+      const tasks = [...new Map(waiting.map(({ task }) => [task.id, task])).values()].sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
+      const task = tasks.at(-1);
+      if (task === undefined) continue;
+      const approvals = waiting.map(({ approval }) => approval);
+      const lastExpiry = Math.max(...approvals.map((approval) => approval.expiresAt));
+      const over = this.#relookOver(task, tasks, approvals, now);
+      if (over !== null) {
+        for (const approval of approvals) store.setRelook(approval.id, 'dropped');
+        store.audit('relook.dropped', task.id, { reason: over, approvals: approvals.length }, now);
+        continue;
+      }
+      if (seen < lastExpiry) continue;
+      store.transaction(() => {
+        for (const approval of approvals) store.setRelook(approval.id, 'done');
+        store.setSetting(`${relookKey}${task.id}`, JSON.stringify(approvals.map((approval) => approval.id)));
+        // The expired draft's word that this finishes the matter went with it.
+        if (store.getSetting(`ticket.close_after.${task.ticketId ?? ''}`) === task.id) store.setSetting(`ticket.close_after.${task.ticketId ?? ''}`, '');
+        store.updateTask(task.id, { state: 'open', outcome: null, ownerNotes: tasks.flatMap((round) => round.ownerNotes) }, now);
+      });
+      store.audit('relook.started', task.id, { approvals: approvals.length, waitedMs: now - lastExpiry }, now);
+      this.#runner.request(task.conversationId, 'background');
+    }
+  }
+
+  /** Why expired drafts are not to be looked at again, or null while they may be. */
+  #relookOver(task: TaskRecord, waiting: readonly TaskRecord[], approvals: readonly ApprovalRecord[], now: number): string | null {
+    const { store, config } = this.#d;
+    if (now >= Math.max(...approvals.map((approval) => approval.expiresAt)) + (config.ticketIdleMs ?? 3 * 86_400_000)) return 'timeout';
+    if (!config.conversations.has(task.conversationId)) return 'unwatched';
+    if (this.#handedOff(task.conversationId)) return 'handed_off';
+    const ticket = task.ticketId === null ? null : store.getTicket(task.ticketId);
+    if (ticket === null || ticket.state !== 'open') return 'ticket_closed';
+    // A later round here took the matter up; one that only passed over a thank-you did not.
+    const rounds = store.ticketTasks(ticket.id).filter((round) => round.conversationId === task.conversationId);
+    const later = rounds.slice(rounds.findIndex((round) => round.id === task.id) + 1)
+      .some((round) => !waiting.some((other) => other.id === round.id) && round.outcome !== 'ignored' && round.outcome !== 'router_ignored');
+    if (later || task.state !== 'done' || task.outcome !== 'approval_expired') return 'moved_on';
+    if (approvals.every((approval) => approval.payload === null) || store.taskMessages(task.id).length === 0) return 'purged';
+    return null;
+  }
+
+  /** What a second look is told about what expired; undefined for any other round. */
+  #expiredWork(taskId: string): ExpiredWork | undefined {
+    const { store, config } = this.#d;
+    const saved = store.getSetting(`${relookKey}${taskId}`);
+    if (saved === null) return undefined;
+    const approvals = (JSON.parse(saved) as string[]).flatMap((id) => store.getApproval(id) ?? []);
+    return {
+      items: approvals.flatMap((approval): ExpiredWork['items'] => {
+        const common = { at: approval.createdAt, expiredAt: approval.expiresAt };
+        if (approval.payload === null) return [];
+        if (approval.kind === 'clarify') return [{ kind: 'clarify' as const, text: (approval.payload as ClarifyPayload).question, ...common }];
+        const { draft, then } = approval.payload as ReplyPayload;
+        return [{ kind: 'reply' as const, text: draft, ...(then === undefined ? {} : { then: then.brief }), ...common }];
+      }),
+      ownerAround: approvals.some((approval) => store.ownerAroundBetween(config.owner.id, approval.createdAt, approval.expiresAt)),
+      now: this.#d.now(),
+    };
   }
 
   /**
@@ -3382,6 +3539,7 @@ export class Engine {
     };
 
     const runs = store.workerRuns(task.id);
+    const expired = this.#expiredWork(task.id);
     let decision: BrainDecision;
     try {
       decision = await this.#retrying('brain', task.id, signal, async () => await this.#d.brain.run({
@@ -3402,6 +3560,7 @@ export class Engine {
         ...(topic === null || memory === null ? {} : { topic: { name: topic.name, ...(topic.description === null ? {} : { description: topic.description }), facts: memory.facts } }),
         ...(session.length === 0 ? {} : { session }),
         ...(task.events.length === 0 ? {} : { events: task.events }),
+        ...(expired === undefined ? {} : { expired }),
         ...await this.#imagesOf(requests, context.refs),
         ...this.#playbookInput(),
         ...this.#learnedInput(),
@@ -3447,7 +3606,7 @@ export class Engine {
     const fact = decision.ticket?.remember?.trim();
     if (topic !== null && fact !== undefined && fact.length > 0) {
       // Learned here, unless this round read from elsewhere: then the fact may carry that, and its origin is not known.
-      const mixed = this.#readable(task.id).length > 0 || store.getSetting(`${privateUseKey}${task.id}`) !== null;
+      const mixed = this.#readable(task.id).length > 0 || store.getSetting(`${privateUseKey}${task.id}`) !== null || expired !== undefined;
       store.addTopicFact(topic.id, [...fact].slice(0, 500).join(''), this.#d.now(), mixed ? null : task.conversationId);
       store.audit('topic.remembered', task.id, { topic: topic.id }, this.#d.now());
     }
@@ -3511,6 +3670,7 @@ export class Engine {
     const now = this.#d.now();
     const mode = conversation.mode ?? config.mode;
     const label = this.#labelFor(task, requests);
+    const again = store.getSetting(`${relookKey}${task.id}`) !== null;
 
     switch (decision.kind) {
       case 'delegate': {
@@ -3579,7 +3739,7 @@ export class Engine {
           return;
         }
         const options = (decision.options ?? []).map((option) => option.trim()).filter((option) => option.length > 0).slice(0, 4);
-        const payload: ClarifyPayload = { question: decision.question, ...(options.length >= 2 ? { options } : {}), summary: decision.summary };
+        const payload: ClarifyPayload = { question: decision.question, ...(options.length >= 2 ? { options } : {}), ...(again ? { again } : {}), summary: decision.summary };
         await this.#requestApproval(task, 'clarify', clarifyHash({ taskId: task.id, question: decision.question, ...(payload.options === undefined ? {} : { options: payload.options }) }), payload, label);
         await this.#report(label, '向你提问', decision.summary);
         return;
@@ -3615,8 +3775,8 @@ export class Engine {
           confidence: decision.confidence,
           threshold: config.autoConfidenceThreshold,
           ownerActive: lastOwnerAt !== null && lastOwnerAt >= now - config.ownerActiveWindowMs,
-          // After reading another conversation, nothing goes out without the owner's approval.
-          ownerClarified: task.ownerNotes.length > 0 || this.#readable(task.id).length > 0 || store.getSetting(`${privateUseKey}${task.id}`) !== null,
+          // After reading another conversation, or on a second look at what expired, nothing goes out without the owner's approval.
+          ownerClarified: task.ownerNotes.length > 0 || this.#readable(task.id).length > 0 || store.getSetting(`${privateUseKey}${task.id}`) !== null || again,
           ownerSpokeAfter: spokeAfter,
         });
         store.audit('reply.assessed', task.id, { level: assessment.level, reasons: assessment.reasons, verdict, mode, ...(spokeAfter ? { ownerSpoke: true } : {}) }, now);
@@ -3648,6 +3808,7 @@ export class Engine {
           ...(mentions.length === 0 ? {} : { mentions }),
           ...(spokeAfter ? { stillNeeded: [...(decision.stillNeeded ?? '').trim()].slice(0, 300).join('') || '（未说明）' } : {}),
           ...(attached.files.length === 0 ? {} : { attachments: attached.files }),
+          ...(again ? { again } : {}),
         };
         if (verdict === 'deny') {
           store.updateTask(task.id, { state: 'done', outcome: 'reply_denied' }, now);
@@ -4341,7 +4502,7 @@ export class Engine {
   ): Promise<string> {
     const { store, config } = this.#d;
     const now = this.#d.now();
-    const approval: Omit<ApprovalRecord, 'cardMessageId' | 'cardSynced' | 'decidedAt' | 'status' | 'feedback'> = {
+    const approval: NewApproval = {
       id: this.#d.newId(),
       taskId: task.id,
       kind,
@@ -4403,6 +4564,9 @@ export class Engine {
     const work = (previous === undefined
       ? this.#handleCardActionBody(action, now)
       : previous.then(() => this.#handleCardActionBody(action, now)))
+      .then(() => {
+        if (action.operatorId === this.#d.config.owner.id) this.#ownerSeen(now, this.#d.now());
+      })
       .catch((error) => {
         this.#d.log.error('card.action_failed', { error: String(error) });
       });
@@ -4498,11 +4662,17 @@ export class Engine {
     }
     const verdict = verifyCardAction({ action, approval, ownerId: config.owner.id, now });
     if (!verdict.ok) {
-      store.audit('card.rejected', approval.taskId, { reason: verdict.reason }, now);
-      if (verdict.reason === 'expired' && store.resolveApproval(approval.id, 'expired', now)) {
-        store.updateTask(approval.taskId, { state: 'done', outcome: 'approval_expired' }, now);
+      if (verdict.reason === 'expired' || (verdict.reason === 'already_expired' && approval.relook === 'waiting')) {
+        // The owner's own tap on this card, only too late: read what it said as if in time.
+        const late = verifyCardAction({ action, approval: { ...approval, status: 'pending' }, ownerId: config.owner.id, now: approval.createdAt });
+        const said = !late.ok ? null
+          : late.verb === 'reject' || late.verb === 'cancel' ? 'no'
+            : late.answer === null ? null : { question: this.#askedOn(approval), answer: late.answer };
+        await this.#actedLate(approval, said, now);
+        return;
       }
-      if (verdict.reason.startsWith('already_') || verdict.reason === 'expired') await this.#syncCard(store.getApproval(approval.id) ?? approval);
+      store.audit('card.rejected', approval.taskId, { reason: verdict.reason }, now);
+      if (verdict.reason.startsWith('already_')) await this.#syncCard(store.getApproval(approval.id) ?? approval);
       return;
     }
     if (isPaused(store)) {
@@ -4613,12 +4783,9 @@ export class Engine {
       return;
     }
     if (now >= approval.expiresAt) {
-      store.audit('card.rejected', task.id, { reason: 'expired' }, now);
-      if (store.resolveApproval(approval.id, 'expired', now)) {
-        store.updateTask(task.id, { state: 'done', outcome: 'approval_expired' }, now);
-      }
-      await this.#syncCard(store.getApproval(approval.id) ?? approval);
-      if (via === 'quote') await this.#notify('修改意见未生效', [{ text: '这张回复审批卡片已过期，请直接处理或重新发起。' }], 'warning');
+      await this.#actedLate(approval, { question: reviseQuestion, answer: note }, now);
+      const relook = store.getApproval(approval.id)?.relook ?? null;
+      if (via === 'quote' && (relook === null || relook === 'dropped')) await this.#notify('修改意见未生效', [{ text: '这张回复审批卡片已过期，请直接处理或重新发起。' }], 'warning');
       return;
     }
     if (looksLikeCredential(note)) {
@@ -4632,7 +4799,7 @@ export class Engine {
     if (!store.resolveApproval(approval.id, 'superseded', now)) return;
     store.updateTask(task.id, {
       state: 'open',
-      ownerNotes: [...task.ownerNotes, { question: '对拟回复的修改意见', answer: note }],
+      ownerNotes: [...task.ownerNotes, { question: reviseQuestion, answer: note }],
     }, now);
     store.audit('reply.revised', task.id, { via }, now);
     await this.#syncCard(store.getApproval(approval.id) ?? approval, '已收到你的修改意见，正在重拟');
@@ -4652,7 +4819,10 @@ export class Engine {
       store.audit('card.rejected', task.id, { reason: 'payload_mismatch' }, now);
       return;
     }
-    if (now >= approval.expiresAt) return;
+    if (now >= approval.expiresAt) {
+      await this.#actedLate(approval, { question: payload.question, answer }, now);
+      return;
+    }
     if (looksLikeCredential(answer)) {
       // Credentials never go into the store or the model: the question stays open for another answer.
       store.audit('clarify.secret_refused', task.id, { via }, now);
@@ -4681,11 +4851,13 @@ export class Engine {
     const { store, config } = this.#d;
     const now = this.#d.now();
     if (!store.claimEvent(reaction.eventId, now)) return;
-    if (reaction.operatorId !== config.owner.id || reaction.emoji !== 'THUMBSUP') return;
+    if (reaction.operatorId !== config.owner.id) return;
     const approval = store.approvalByCard(reaction.messageId);
     const first = (approval?.payload as ClarifyPayload | null | undefined)?.options?.[0];
-    if (approval === null || approval.kind !== 'clarify' || first === undefined) return;
-    await this.#answerClarify(approval, first, 'reaction', now);
+    if (reaction.emoji === 'THUMBSUP' && approval !== null && approval.kind === 'clarify' && first !== undefined) {
+      await this.#answerClarify(approval, first, 'reaction', now);
+    }
+    this.#ownerSeen(now, now);
   }
 
   /** Conversations the owner allowed this task to read that are still watched, with their current names. */
@@ -5023,7 +5195,7 @@ export class Engine {
             : approval.kind === 'workflow'
               ? this.#workflowCardForApproval(approval)
               : buildActionApprovalCard(approval, approval.payload as ActionPayload, label);
-    const resolved = buildResolvedCard(original, approval.status as Exclude<ApprovalStatus, 'pending'>, detail);
+    const resolved = withRelook(buildResolvedCard(original, approval.status as Exclude<ApprovalStatus, 'pending'>, detail), approval);
     // A draft for a colleague that the owner turned down: one tap says why, for later drafts.
     const asksWhy = approval.kind === 'reply' && approval.status === 'rejected'
       && approval.payload !== null && (approval.payload as ReplyPayload).conversationId === undefined;
@@ -5940,7 +6112,7 @@ export class Engine {
       ...(bundledStageIds === undefined ? {} : { bundledStageIds }),
       summary: run.context.summary,
     };
-    const approval: Omit<ApprovalRecord, 'cardMessageId' | 'cardSynced' | 'decidedAt' | 'status' | 'feedback'> = {
+    const approval: NewApproval = {
       id: this.#d.newId(),
       taskId: run.taskId,
       kind: 'workflow',
