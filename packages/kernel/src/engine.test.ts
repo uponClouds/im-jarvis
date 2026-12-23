@@ -3120,7 +3120,10 @@ describe('Engine delegation', () => {
       worker.finish({ report: '已创建 release v1.2.3' });
       await t.engine.idle();
       expect(t.channel.cards.some((c) => c.card.title.includes('想要执行命令'))).toBe(false);
-      const summary = t.channel.cards.find((c) => c.card.title.startsWith('已代你执行'));
+      // On the card that said it was handed over: one card for the whole run.
+      const card = t.channel.cards.find((c) => c.card.title.startsWith('已委派 Codex 执行'));
+      const summary = t.channel.updates.find((c) => c.messageId === card?.messageId && c.card.title.startsWith('已代你执行'));
+      expect(t.channel.cards.some((c) => c.card.title.startsWith('已代你执行'))).toBe(false);
       expect(summary?.card.sections).toEqual(expect.arrayContaining([
         { label: '要做的事', text: '给 example/app 打 v1.2.3 的 release' },
       ]));
@@ -3144,6 +3147,197 @@ describe('Engine delegation', () => {
       expect(b.channel.cards.some((c) => c.card.title.startsWith('要以你的身份执行？'))).toBe(false);
       expect(b.brain.inputs[1]?.workerReports[0]?.report).toContain('完整环境');
     });
+
+    describe('on one card', () => {
+      const tick = async () => { await new Promise((resolve) => setTimeout(resolve, 0)); };
+      const press = async (t: ReturnType<typeof setup>, messageId: string, value: Record<string, unknown> | undefined, eventId: string) => {
+        await t.engine.handle({ type: 'card_action', action: { eventId, operatorId: owner, cardMessageId: messageId, value: (value ?? {}) as CardAction['value'], formValue: {} } });
+        await tick();
+      };
+      const asked = async (worker: FakeWorker) => {
+        const t = setup([act(), reply('release v1.2.3 已经打好了')], { fullEnvironment: true, autoLocal: true }, [worker]);
+        t.brain.judgements = [{ safe: false, reason: '会改动线上' }];
+        await t.receive('om_1');
+        await tick();
+        const question = t.channel.cards[0];
+        if (question === undefined) throw new Error('no card');
+        return { t, question };
+      };
+      const latest = (t: ReturnType<typeof setup>, messageId: string) => t.channel.updates.filter((update) => update.messageId === messageId).at(-1)?.card;
+      const runCards = (t: ReturnType<typeof setup>) => t.channel.cards.filter((c) => !c.card.title.startsWith('回复审批'));
+
+      it('asks first, then shows the run and its result on the card it asked on', async () => {
+        const worker = new FakeWorker();
+        const { t, question } = await asked(worker);
+        // Nothing says it was handed over before the owner agreed.
+        expect(t.channel.cards.map((c) => c.card.title.split(' · ')[0])).toEqual(['要以你的身份执行？']);
+        await press(t, question.messageId, question.card.buttons[0]?.value, 'ev-yes');
+        const running = latest(t, question.messageId);
+        expect(running?.title).toContain('已委派 Codex 执行');
+        expect(running?.buttons.map((button) => button.value.verb)).toEqual(['cancel_worker']);
+        expect(running?.sections).toEqual(expect.arrayContaining([{ label: '大脑判断的风险', text: '会改动线上' }, { label: '你的选择', text: '已同意执行' }]));
+        worker.finish({ report: '已创建 release v1.2.3' });
+        await t.engine.idle();
+        const done = latest(t, question.messageId);
+        expect(done?.title).toContain('已代你执行');
+        expect(done?.buttons).toEqual([]);
+        expect(done?.sections).toEqual(expect.arrayContaining([
+          { label: '要做的事', text: '给 example/app 打 v1.2.3 的 release' },
+          { label: '结果', text: '已创建 release v1.2.3' },
+        ]));
+        expect(runCards(t)).toHaveLength(1);
+      });
+
+      it('can be stopped from that card once it runs', async () => {
+        const worker = new FakeWorker();
+        const { t, question } = await asked(worker);
+        await press(t, question.messageId, question.card.buttons[0]?.value, 'ev-yes');
+        await press(t, question.messageId, latest(t, question.messageId)?.buttons[0]?.value, 'ev-stop');
+        await t.engine.idle();
+        expect(worker.tasks[0]?.signal.aborted).toBe(true);
+        expect(latest(t, question.messageId)?.footnote).toContain('已中止');
+        expect(runCards(t)).toHaveLength(1);
+      });
+
+      it('takes a second press on the old yes for neither a yes nor a stop', async () => {
+        const worker = new FakeWorker();
+        const { t, question } = await asked(worker);
+        await press(t, question.messageId, question.card.buttons[0]?.value, 'ev-yes');
+        await press(t, question.messageId, question.card.buttons[0]?.value, 'ev-yes-again');
+        expect(worker.tasks).toHaveLength(1);
+        expect(worker.tasks[0]?.signal.aborted).toBe(false);
+        worker.finish({ report: 'r' });
+        await t.engine.idle();
+      });
+
+      it('goes on with the card when the owner\'s no still runs it, another way', async () => {
+        const worker = new FakeWorker();
+        const t = setup([delegate({ brief: '查登录报错' }), reply('查到了')], { fullEnvironment: true, autoLocal: true }, [worker]);
+        t.brain.judgements = [{ safe: false, reason: '范围说不清' }];
+        await t.receive('om_1');
+        await tick();
+        const question = t.channel.cards[0];
+        expect(question?.card.title).toContain('用完整环境运行？');
+        await press(t, question?.messageId ?? '', question?.card.buttons[1]?.value, 'ev-sandbox');
+        expect(worker.tasks[0]).toMatchObject({ environment: 'sandbox' });
+        const running = latest(t, question?.messageId ?? '');
+        expect(running?.title).toContain('已委派 Codex 排查');
+        expect(running?.sections).toEqual(expect.arrayContaining([{ label: '你的选择', text: '已选择沙箱' }]));
+        worker.finish({ report: 'r' });
+        await t.engine.idle();
+        expect(latest(t, question?.messageId ?? '')?.footnote).toContain('已完成');
+        expect(runCards(t)).toHaveLength(1);
+      });
+
+      it('says it was not done when it failed', async () => {
+        const worker = new FakeWorker();
+        const { t, question } = await asked(worker);
+        await press(t, question.messageId, question.card.buttons[0]?.value, 'ev-yes');
+        worker.finish(new Error('操作被权限策略拒绝'));
+        await t.engine.idle();
+        const failed = latest(t, question.messageId);
+        expect(failed?.title).toContain('没办成');
+        expect(failed?.tone).toBe('warning');
+        expect(failed?.sections).toEqual(expect.arrayContaining([{ label: '结果', text: '没有办成：操作被权限策略拒绝' }]));
+        expect(t.channel.cards.some((c) => c.card.title.startsWith('已代你执行'))).toBe(false);
+      });
+
+      it('leaves the owner\'s no on the card, with no result of a run that never was', async () => {
+        const worker = new FakeWorker();
+        const { t, question } = await asked(worker);
+        await press(t, question.messageId, question.card.buttons[1]?.value, 'ev-no');
+        await t.engine.idle();
+        expect(worker.tasks).toEqual([]);
+        expect(latest(t, question.messageId)?.footnote).toBe('已拒绝执行');
+        expect(runCards(t)).toHaveLength(1);
+      });
+
+      it('sends the result as a new card when the old one cannot be changed', async () => {
+        const worker = new FakeWorker();
+        const { t, question } = await asked(worker);
+        await press(t, question.messageId, question.card.buttons[0]?.value, 'ev-yes');
+        t.channel.updateOwnerCard = async () => { throw new Error('network'); };
+        worker.finish({ report: '已创建 release v1.2.3' });
+        await t.engine.idle();
+        const result = t.channel.cards.find((c) => c.card.title.startsWith('已代你执行'));
+        expect(result?.card.sections).toEqual(expect.arrayContaining([{ label: '结果', text: '已创建 release v1.2.3' }]));
+      });
+
+      it('sends a new card to stop the run on when the question card cannot be changed', async () => {
+        const worker = new FakeWorker();
+        const { t, question } = await asked(worker);
+        const update = t.channel.updateOwnerCard.bind(t.channel);
+        t.channel.updateOwnerCard = async () => { throw new Error('network'); };
+        await press(t, question.messageId, question.card.buttons[0]?.value, 'ev-yes');
+        t.channel.updateOwnerCard = update;
+        const running = t.channel.cards.at(-1);
+        expect(running?.card.title).toContain('已委派 Codex 执行');
+        await press(t, running?.messageId ?? '', running?.card.buttons[0]?.value, 'ev-stop');
+        await t.engine.idle();
+        expect(worker.tasks[0]?.signal.aborted).toBe(true);
+      });
+    });
+  });
+
+  describe('other matters under way in the same conversation', () => {
+    const inGroup = (thread: string, text: string, createdAt: number) => ({
+      conversationId: group, senderId: 'ou_b', senderName: '同事乙', text: `@主人 ${text}`, mentions: [{ id: owner }], threadId: thread, createdAt,
+    });
+
+    it('shows a round what the others are doing, so it is not looked into twice', async () => {
+      const worker = new FakeWorker();
+      const t = setup([delegate({ brief: '查出字率为什么低' }), ignoreDecision()], {}, [worker]);
+      await t.receive('om_1', inGroup('omt_1', '出字率怎么这么低', 10_000));
+      await t.receive('om_2', inGroup('omt_2', '第 4 项怎么没数据', 20_000));
+      expect(t.brain.inputs[0]?.nearby).toBeUndefined();
+      expect(t.brain.inputs[1]?.nearby).toEqual([
+        { from: '同事乙', text: '@主人 出字率怎么这么低', doing: ['助手 Codex 正在办：查出字率为什么低'] },
+      ]);
+      worker.finish({ report: 'r' });
+    });
+
+    it('mentions a draft that waits for the owner, and nothing of other conversations or finished matters', async () => {
+      const t = setup([reply('在看'), ignoreDecision(), ignoreDecision(), ignoreDecision()]);
+      const separate = (): RouteDecision => ({ items: [{ refs: ['m1'], target: { kind: 'new' } }], reason: '另一件事' });
+      t.brain.routes = [separate(), separate(), separate(), separate()];
+      await t.receive('om_1', inGroup('omt_1', '出字率怎么这么低', 10_000));
+      await t.receive('om_2', inGroup('omt_2', '第 4 项怎么没数据', 20_000));
+      expect(t.brain.inputs[1]?.nearby).toEqual([{ from: '同事乙', text: '@主人 出字率怎么这么低', doing: ['拟好的回复在等主人批准'] }]);
+      await t.receive('om_3', { text: '今天几点发版？', createdAt: 30_000 });
+      expect(t.brain.inputs[2]?.nearby).toBeUndefined();
+      await t.click(0, 1);
+      await t.receive('om_4', inGroup('omt_3', '还有一件', 40_000));
+      expect(t.brain.inputs[3]?.nearby).toBeUndefined();
+    });
+
+    it('sends nothing without the owner once a round saw what another matter\'s assistant was told', async () => {
+      const worker = new FakeWorker();
+      const t = setup([delegate({ brief: '主人之前的结论是短句返回空' }), reply('第 4 项一直有数据')], { mode: 'auto' }, [worker]);
+      await t.receive('om_1', inGroup('omt_1', '出字率怎么这么低', 10_000));
+      await t.receive('om_2', inGroup('omt_2', '第 4 项怎么没数据', 20_000));
+      expect(t.channel.replies).toEqual([]);
+      expect(t.channel.cards.at(-1)?.card.title).toContain('回复审批');
+      worker.finish({ report: 'r' });
+
+      const alone = setup([reply('第 4 项一直有数据')], { mode: 'auto' });
+      await alone.receive('om_2', inGroup('omt_2', '第 4 项怎么没数据', 20_000));
+      expect(alone.channel.replies).toHaveLength(1);
+    });
+
+    it('keeps the brief of a matter that may read another conversation to itself', async () => {
+      const worker = new FakeWorker();
+      const t = setup([
+        (input) => {
+          t.store.setSetting(`read.grant.${input.taskId}`, JSON.stringify(['oc_gone']));
+          return delegate({ brief: '私聊里说的那件事' });
+        },
+        ignoreDecision(),
+      ], {}, [worker]);
+      await t.receive('om_1', inGroup('omt_1', '出字率怎么这么低', 10_000));
+      await t.receive('om_2', inGroup('omt_2', '第 4 项怎么没数据', 20_000));
+      expect(t.brain.inputs[1]?.nearby).toEqual([{ from: '同事乙', text: '@主人 出字率怎么这么低', doing: ['助手 Codex 正在办'] }]);
+      worker.finish({ report: 'r' });
+    });
   });
 
   describe('a reply that comes with an action', () => {
@@ -3164,6 +3358,21 @@ describe('Engine delegation', () => {
       await tick();
       expect(t.channel.replies).toHaveLength(1);
       expect(worker.tasks[0]).toMatchObject({ mode: 'act', brief: '在 stage 推一个空提交触发流水线' });
+      worker.finish({ report: 'r' });
+    });
+
+    it('calls a follow-up that only looks into something what it is', async () => {
+      const worker = new FakeWorker();
+      const look = { ...then, mode: 'investigate' as const, brief: '拆一下空结果集中在哪些人' };
+      const t = setup([reply('细节我再拆一下带过去', { then: look })], {}, [worker]);
+      await t.receive('om_1');
+      const sent = t.channel.cards.at(-1);
+      expect(sent?.card.sections).toEqual(expect.arrayContaining([{ label: '发出后接着去查', text: '拆一下空结果集中在哪些人' }]));
+      expect(sent?.card.buttons.map((button) => button.label)).toContain('不发送，直接去查');
+      await t.engine.handle({ type: 'card_action', action: { eventId: 'ev-send', operatorId: owner, cardMessageId: sent?.messageId ?? '', value: sent?.card.buttons[0]?.value ?? {}, formValue: {} } });
+      await tick();
+      expect(worker.tasks[0]).toMatchObject({ mode: 'investigate' });
+      expect(t.channel.cards.at(-1)?.card.title).toContain('已委派 Codex 排查');
       worker.finish({ report: 'r' });
     });
 
@@ -4394,7 +4603,7 @@ describe('Engine Batch 2 smoothness & intelligence', () => {
       action: { eventId: 'ev-late-cancel', operatorId: owner, cardMessageId: actCard?.messageId ?? '', value: actCard?.card.buttons[0]?.value ?? {}, formValue: {} },
     });
     await o2.engine.idle();
-    expect(o2.channel.cards.some((c) => c.card.title.startsWith('已代你执行'))).toBe(true);
+    expect(o2.channel.updates.some((c) => c.messageId === actCard?.messageId && c.card.title.startsWith('已代你执行'))).toBe(true);
   });
 
   it('notifies and audits when quote-reply revision hits paused, expired, or credential-like input', async () => {

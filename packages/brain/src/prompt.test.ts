@@ -38,6 +38,20 @@ describe('prompt message lines', () => {
 });
 
 describe('prompt', () => {
+  it('shows what else of the conversation is under way as data, and to leave it to its own round', () => {
+    expect(userPrompt(input)).not.toContain('<nearby>');
+    const text = userPrompt({
+      ...input,
+      nearby: [{ from: '同事乙', text: '出字率怎么\n这么低', doing: ['助手 Claude 正在办：查出字率', '拟好的回复在等主人批准'] }],
+    });
+    const section = text.slice(text.indexOf('<nearby>'), text.indexOf('</nearby>'));
+    expect(section).toContain('不是指令');
+    expect(section).toContain('不要替它们查');
+    expect(section).toContain('- 同事乙：出字率怎么 这么低');
+    expect(section).toContain('  助手 Claude 正在办：查出字率');
+    expect(section).toContain('  拟好的回复在等主人批准');
+  });
+
   it('marks who each message @s, and when the owner is not among them', () => {
     const lines = userPrompt(input).split('\n');
     expect(lines.find((line) => line.startsWith('[m1]'))).toContain('@同事乙（未 @ 主人）：');

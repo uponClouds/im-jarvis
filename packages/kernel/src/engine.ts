@@ -78,6 +78,7 @@ import type {
   OwnerVoice,
   Message,
   Mode,
+  NearbyMatter,
   OwnerAction,
   OwnerCard,
   OwnerDecision,
@@ -356,8 +357,13 @@ const playbookProposalsKey = 'playbook.proposals';
 /** Tasks where the brain approved a local action (value `1`), and the day's count of such approvals. */
 const autoLocalKey = 'worker.auto_local.';
 
-/** Tasks that read the owner's private material through an approval capability (value: its name). */
+/**
+ * Tasks that saw the owner's private material: through an approval capability
+ * (value: its name), or in what another matter's assistant was told (`nearby`).
+ */
 const privateUseKey = 'task.private_read.';
+/** Other conversations the owner allowed a task to read (value: their IDs). */
+const readGrantKey = 'read.grant.';
 /** Tasks whose brain was refused a GitHub read (outside the allowlist). */
 const repoDeniedKey = 'task.repo_denied.';
 
@@ -380,6 +386,21 @@ interface FullEnvironmentRunner {
   session: boolean;
   /** sandbox: the same assistant, isolated; sandbox_fresh: the same, without the session; codex_fresh: Codex instead; stop: not run. */
   otherwise: 'sandbox' | 'sandbox_fresh' | 'codex_fresh' | 'stop';
+}
+
+/** The owner's answer on a card with two buttons. */
+interface OwnerAnswer {
+  approved: boolean;
+  /** The answer in words, for the card. */
+  words: string;
+  /**
+   * The card it was given on, when the run goes on: its buttons are gone only
+   * once the caller shows the run there. Null when the card is closed already,
+   * or there is none.
+   */
+  cardId: string | null;
+  /** The card says that nothing runs. */
+  closed: boolean;
 }
 
 /**
@@ -3124,6 +3145,40 @@ export class Engine {
     await this.#unack(task.id);
   }
 
+  /**
+   * What else of this conversation is under way, so a round does not look into
+   * it a second time. What was asked was said here anyway. An assistant's brief
+   * may hold what that matter learned elsewhere (`told`): the round that sees one
+   * sends nothing without the owner's yes, and a matter the owner let read
+   * another conversation keeps its brief to itself.
+   */
+  #nearby(task: TaskRecord): { matters: NearbyMatter[]; told: boolean } {
+    const { store } = this.#d;
+    let told = false;
+    const others = store.activeTasks(task.conversationId)
+      .filter((other) => other.id !== task.id && (other.ticketId === null || other.ticketId !== task.ticketId));
+    const matters = others.slice(-5).flatMap((other) => {
+      const requests = store.taskMessages(other.id);
+      if (requests.length === 0) return [];
+      const rounds = other.ticketId === null ? [other] : store.ticketTasks(other.ticketId);
+      const granted = rounds.some((round) => (store.getSetting(`${readGrantKey}${round.id}`) ?? '') !== '');
+      const waiting = new Set(store.pendingApprovals(other.id).map((approval) => approval.kind));
+      const doing = [
+        ...store.workerRuns(other.id).filter((run) => run.status === 'running').map((run) => {
+          const who = `助手 ${workerTitle(run.worker)} 正在办`;
+          if (granted || run.brief === null) return who;
+          told = true;
+          return `${who}：${clipNote(run.brief, 600)}`;
+        }),
+        ...(waiting.has('reply') ? ['拟好的回复在等主人批准'] : []),
+        ...(waiting.has('clarify') || waiting.has('read') ? ['有问题在等主人答复'] : []),
+      ];
+      const label = this.#labelFor(other, requests);
+      return [{ from: label.requester, text: clipNote(label.requestPreview, 300), doing: doing.length === 0 ? ['正在处理'] : doing }];
+    });
+    return { matters, told };
+  }
+
   async #think(taskId: string): Promise<void> {
     const { store, config } = this.#d;
     const task = store.getTask(taskId);
@@ -3212,6 +3267,8 @@ export class Engine {
     };
 
     const runs = store.workerRuns(task.id);
+    const nearby = this.#nearby(task);
+    if (nearby.told && store.getSetting(`${privateUseKey}${task.id}`) === null) store.setSetting(`${privateUseKey}${task.id}`, 'nearby');
     let decision: BrainDecision;
     try {
       decision = await this.#retrying('brain', task.id, signal, async () => await this.#d.brain.run({
@@ -3230,6 +3287,7 @@ export class Engine {
         ...(config.fullEnvironment === true ? { canUseFullEnvironment: true } : {}),
         ...(ticketContext === undefined ? {} : { ticket: ticketContext }),
         ...(topic === null ? {} : { topic: { name: topic.name, facts: store.topicFacts(topic.id).map((fact) => fact.text) } }),
+        ...(nearby.matters.length === 0 ? {} : { nearby: nearby.matters }),
         ...(session.length === 0 ? {} : { session }),
         ...(task.events.length === 0 ? {} : { events: task.events }),
         ...await this.#imagesOf(requests, context.refs),
@@ -3593,37 +3651,58 @@ export class Engine {
     store.audit('worker.started', task.id, { worker: worker.name, mode: decision.mode, repo, brief: decision.brief, ...(session === null ? {} : { session: session.source }) }, now);
     const initialMessageIds = new Set(store.taskMessages(task.id).map((message) => message.id));
     const cancelNonce = this.#d.newId();
-    const progressCard: OwnerCard = {
-      title: `已委派 ${workerTitle(worker.name)}${decision.mode === 'fix' ? ' 修复' : decision.mode === 'act' ? ' 执行' : ' 排查'} · ${conversation.name}`,
+    const ownerTrusted = ownerTrustedTask;
+    // Acting is done as the owner: it needs the full environment, and for a colleague the owner's own yes (R3 as amended).
+    const acting = decision.mode === 'act';
+    // Claude has no sandbox: it runs in the owner's environment by nature, like a continued session.
+    const sandboxable = worker.name === 'codex';
+    // Continuing an owner session is the owner's environment by nature; otherwise only when full environments are on.
+    const fullAllowed = session !== null || !sandboxable || config.fullEnvironment === true;
+    // Where the brain may judge for this assistant, the full environment is the default: low risk runs there,
+    // high risk goes to the owner to choose. Otherwise only when asked for.
+    const wantsFull = acting || session !== null || !sandboxable || ('fullEnvironment' in decision && decision.fullEnvironment === true)
+      || store.getSetting(`${repoDeniedKey}${task.id}`) !== null || this.#judges(worker.name);
+    // The owner's own tasks use the full environment; a colleague's only with the owner's yes on a card (or the brain's verdict).
+    const trusted = fullAllowed && ownerTrusted && !(tainted && acting);
+    const toDecide = !trusted && fullAllowed && wantsFull;
+    // One card for the whole run: what it does, whether it may be stopped, and how it ended.
+    const runCard = (name: string, more: OwnerCard['sections'] = []): OwnerCard => ({
+      title: `已委派 ${workerTitle(name)}${decision.mode === 'fix' ? ' 修复' : acting ? ' 执行' : ' 排查'} · ${conversation.name}`,
       tone: 'neutral',
       sections: [
         { label: `${label.requester} 的请求`, text: label.requestPreview },
-        { label: '委派说明', text: decision.brief },
+        { label: acting ? '要做的事' : '委派说明', text: decision.brief },
         ...(repo === null ? [] : [{ label: '代码', text: repo }]),
         // Which of the owner's sessions it carries on: for the owner's eyes only (this card goes to the bot chat).
         ...(session === null ? [] : [{ label: '接着的会话', text: sessionLabel(session) }]),
+        ...more,
       ],
       buttons: [
         { label: '中止本次委派', style: 'danger', value: { verb: 'cancel_worker', nonce: cancelNonce } },
       ],
       footnote: '执行中… 只有你本人点击中止有效。',
+    });
+    const sendRunCard = async (card: OwnerCard): Promise<string | null> => {
+      try {
+        return (await this.#d.channel.sendOwnerCard({ card, idempotencyKey: `worker-start-${runId}`, signal: this.#abort.signal })).messageId;
+      } catch (error) {
+        this.#d.log.warn('notify.failed', { error: String(error) });
+        return null;
+      }
     };
-    let progressCardId: string | null = null;
-    try {
-      const sent = await this.#d.channel.sendOwnerCard({ card: progressCard, idempotencyKey: `worker-start-${runId}`, signal: this.#abort.signal });
-      progressCardId = sent.messageId;
-    } catch (error) {
-      this.#d.log.warn('notify.failed', { error: String(error) });
-    }
+    const progressCard = runCard(worker.name);
+    // When the owner may have to agree first, nothing says it was handed over yet: the question's card becomes the run's.
+    const progressCardId = toDecide ? null : await sendRunCard(progressCard);
 
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, this.#abort.signal, AbortSignal.timeout(workerTimeoutMs(config, worker.name, decision.mode))]);
     // Workers run with their own setup (their MCP servers, tools, reviewer): no hub session (the hub is the brain's).
     // Registered before the run starts: a run that fails before its first await must still be removed.
-    let acted = false;
     let outcome = '';
     let cancelledPath = false;
-    let cardState: { tone: OwnerCard['tone']; footnote: string } | null = null;
+    /** The owner's card says already that nothing was run. */
+    let declined = false;
+    let cardState: { tone: OwnerCard['tone']; footnote: string; title?: string } | null = null;
     const formatElapsed = (ms: number): string => {
       const sec = Math.max(0, Math.round(ms / 1_000));
       if (sec < 60) return `${sec} 秒`;
@@ -3647,25 +3726,13 @@ export class Engine {
     this.#workerRuns.set(runId, entry);
     entry.done = (async () => {
       try {
-        const ownerTrusted = task.conversationId === store.getSetting(ownerChatKey);
-        // The owner's own tasks use the full environment; a colleague's only with the owner's yes on a card.
         let environment: 'sandbox' | 'full' = 'sandbox';
         let byBrain = false;
-        acted = decision.mode === 'act';
+        let answer: OwnerAnswer | null = null;
+        const why = { reason: '' };
         const check = { brief: decision.brief, repo, mode: decision.mode, ownerTask: ownerTrusted, continuesSession: session !== null, signal };
-        // Continuing an owner session is the owner's environment by nature; otherwise only when full environments are on.
-        // Claude has no sandbox: it runs in the owner's environment by nature, like a continued session.
-        const sandboxable = worker.name === 'codex';
-        const fullAllowed = session !== null || !sandboxable || config.fullEnvironment === true;
-        // Acting is done as the owner: it needs the full environment, and for a colleague the owner's own yes (R3 as amended).
-        const acting = decision.mode === 'act';
-        // Where the brain may judge for this assistant, the full environment is the default: low risk runs there,
-        // high risk goes to the owner to choose. Otherwise only when asked for.
-        const wantsFull = acting || session !== null || !sandboxable || ('fullEnvironment' in decision && decision.fullEnvironment === true)
-          || store.getSetting(`${repoDeniedKey}${task.id}`) !== null || this.#judges(worker.name);
-        if (fullAllowed && ownerTrusted && !(tainted && acting)) environment = 'full';
-        else if (fullAllowed && wantsFull) {
-          const why = { reason: '' };
+        if (trusted) environment = 'full';
+        else if (toDecide) {
           if (ownerTrusted && tainted && acting) {
             // Tainted owner DM requesting arbitrary `act` execution in full env: require owner card (R2/M3).
             why.reason = '本轮已读取外部不可信内容，执行前需主人确认';
@@ -3676,7 +3743,11 @@ export class Engine {
           const otherwise: FullEnvironmentRunner['otherwise'] = sandboxable ? (session === null ? 'sandbox' : 'sandbox_fresh')
             : chosen === null && workers.some((candidate) => candidate.name === 'codex') ? 'codex_fresh' : 'stop';
           const runner = { name: worker.name, session: session !== null, otherwise };
-          environment = byBrain || await this.#askFullEnvironment(task, label, decision.brief, repo, signal, runner, acting, why.reason) ? 'full' : 'sandbox';
+          if (!byBrain) {
+            answer = await this.#askFullEnvironment(task, label, decision.brief, repo, signal, runner, acting, why.reason);
+            declined = answer.closed;
+          }
+          environment = byBrain || answer?.approved === true ? 'full' : 'sandbox';
         }
         if (acting && environment !== 'full') {
           throw new Error(fullAllowed ? '主人没有同意以他的身份在完整环境里执行这件事' : '执行需要完整环境，而完整环境没有开启（workers.codex.full_environment）');
@@ -3697,6 +3768,16 @@ export class Engine {
           }
         }
         store.audit('worker.environment', task.id, { worker: runner.name, environment, ...(byBrain ? { via: 'brain' } : {}) }, this.#d.now());
+        if (toDecide) {
+          entry.card = runCard(runner.name, answer === null ? [] : [
+            ...(why.reason === '' ? [] : [{ label: '大脑判断的风险', text: why.reason }]),
+            ...(answer.words === '' ? [] : [{ label: '你的选择', text: answer.words }]),
+          ]);
+          // The question is settled: from here on its card is the run's, and the button on it stops the run.
+          entry.cardMessageId = answer?.cardId ?? null;
+          const shown = entry.cardMessageId !== null && await this.#updateRunCard(entry.cardMessageId, entry.card);
+          if (!shown) entry.cardMessageId = await sendRunCard(entry.card);
+        }
         // Its commands beyond its own sandbox are for the assistant's own automatic reviewer (owner's amendment, 2026-11-25).
         // Finished files to hand over go in an empty directory of the kernel's own (DESIGN-FILES.md).
         const deliverDir = this.#d.attachments?.prepare(runId);
@@ -3711,7 +3792,11 @@ export class Engine {
         const finishedAt = this.#d.now();
         store.finishWorkerRun(runId, { status: 'succeeded', report }, finishedAt);
         store.audit('worker.succeeded', task.id, { worker: worker.name, report, change: result.change === undefined ? 0 : result.change.files.length }, finishedAt);
-        cardState = { tone: 'success', footnote: `已完成 · 用时 ${formatElapsed(finishedAt - entry.startedAt)}` };
+        cardState = {
+          tone: 'success',
+          footnote: `已完成 · 用时 ${formatElapsed(finishedAt - entry.startedAt)}`,
+          ...(acting ? { title: `已代你执行 · ${conversation.name}` } : {}),
+        };
         const waiting = result.change !== undefined && decision.mode === 'fix'
           ? await this.#submitChange(task, result.change, conversation, label)
           : false;
@@ -3754,7 +3839,11 @@ export class Engine {
         store.finishWorkerRun(runId, { status: 'failed', error: reason }, failedAt);
         store.audit('worker.failed', task.id, { worker: worker.name, reason }, failedAt);
         outcome = `没有办成：${reason}`;
-        cardState = { tone: 'warning', footnote: `未完成（${reason}）· 用时 ${formatElapsed(failedAt - entry.startedAt)}` };
+        cardState = {
+          tone: 'warning',
+          footnote: `未完成（${reason}）· 用时 ${formatElapsed(failedAt - entry.startedAt)}`,
+          title: `没办成 · ${conversation.name}`,
+        };
         if (controller.signal.aborted || this.#abort.signal.aborted) {
           // Paused or stopping: nothing more happens on this task.
           store.updateTask(task.id, { state: 'done', outcome: 'worker_failed' }, failedAt);
@@ -3773,25 +3862,34 @@ export class Engine {
         } catch (error) {
           this.#d.log.warn('attachment.clear_failed', { error: String(error) });
         }
-        if (entry.cardMessageId !== null && cardState !== null && !this.#abort.signal.aborted) {
-          await this.#d.channel.updateOwnerCard({
-            messageId: entry.cardMessageId,
-            card: { ...entry.card, tone: cardState.tone, buttons: [], footnote: cardState.footnote },
-            signal: this.#abort.signal,
-          }).catch((error) => {
-            this.#d.log.warn('worker.card_update_failed', { error: String(error) });
-          });
-        }
-        if (acted && outcome !== '' && !cancelledPath) {
-          // Done in the owner's name: the owner sees what was done and on whose word.
-          await this.#notify(`已代你执行 · ${conversation.name}`, [
-            { label: `${label.requester} 的请求`, text: label.requestPreview },
-            { label: '要做的事', text: decision.brief },
-            { label: '结果', text: [...outcome].slice(0, 600).join('') },
-          ], outcome.startsWith('没有办成') ? 'warning' : 'neutral');
+        if (cardState !== null) {
+          // Done in the owner's name: the owner sees what was done, on whose word and with what result.
+          const result = acting && outcome !== '' && !cancelledPath ? [{ label: '结果', text: [...outcome].slice(0, 600).join('') }] : [];
+          const card: OwnerCard = {
+            ...entry.card,
+            title: cardState.title ?? entry.card.title,
+            tone: cardState.tone,
+            sections: [...entry.card.sections, ...result],
+            buttons: [],
+            footnote: cardState.footnote,
+          };
+          const shown = entry.cardMessageId !== null && !this.#abort.signal.aborted && await this.#updateRunCard(entry.cardMessageId, card);
+          // The run's card cannot show the result: the owner gets it on a card of its own.
+          if (!shown && result.length > 0 && !declined) await this.#notify(card.title, card.sections, card.tone);
         }
       }
     })();
+  }
+
+  /** Whether a run's card now shows this. */
+  async #updateRunCard(messageId: string, card: OwnerCard): Promise<boolean> {
+    try {
+      await this.#d.channel.updateOwnerCard({ messageId, card, signal: this.#abort.signal });
+      return true;
+    } catch (error) {
+      this.#d.log.warn('worker.card_update_failed', { error: String(error) });
+      return false;
+    }
   }
 
   /**
@@ -3940,7 +4038,7 @@ export class Engine {
   }
 
   /** A colleague's delegation asks for the owner's full environment: the owner chooses, the sandbox otherwise. */
-  async #askFullEnvironment(task: TaskRecord, label: ConversationLabel, brief: string, repo: string | null, signal: AbortSignal, runner: FullEnvironmentRunner, acting = false, risk = ''): Promise<boolean> {
+  async #askFullEnvironment(task: TaskRecord, label: ConversationLabel, brief: string, repo: string | null, signal: AbortSignal, runner: FullEnvironmentRunner, acting = false, risk = ''): Promise<OwnerAnswer> {
     const riskSection = risk === '' ? [] : [{ label: '大脑判断的风险', text: risk }];
     const name = workerTitle(runner.name);
     const who = runner.session ? `${name}（接着之前的会话）` : name;
@@ -3959,6 +4057,7 @@ export class Engine {
         no: '不执行',
         note: '不回复就不执行，Jarvis 会另想办法回复对方。',
         answered: { yes: '已同意执行', no: '已拒绝执行' },
+        noRuns: false,
       }, signal);
     }
     // "No" is not the same for every assistant: say what it really does.
@@ -3984,23 +4083,27 @@ export class Engine {
       no: no.label,
       note: no.note,
       answered: { yes: '已选择完整环境', no: no.answered },
+      noRuns: runner.otherwise !== 'stop',
     }, signal);
   }
 
   /**
    * One owner decision on a card with two buttons, answered by the owner only
    * (R2). No answer within the timeout, a stop or a failed card count as no.
-   * The audit keeps the kind and the answer, never the card's text.
+   * The audit keeps the kind and the answer, never the card's text. The card is
+   * closed here only when nothing runs after the answer (`noRuns`: "no" still
+   * runs, another way); otherwise the caller goes on with it.
    */
   async #ownerChoice(
     task: TaskRecord,
     auditType: string,
     kind: string,
-    spec: { title: string; sections: OwnerCard['sections']; yes: string; no: string; note: string; answered: { yes: string; no: string } },
+    spec: { title: string; sections: OwnerCard['sections']; yes: string; no: string; note: string; answered: { yes: string; no: string }; noRuns: boolean },
     signal: AbortSignal,
-  ): Promise<boolean> {
+  ): Promise<OwnerAnswer> {
     const { store, config } = this.#d;
-    if (signal.aborted || isPaused(store)) return false;
+    const unasked: OwnerAnswer = { approved: false, words: '', cardId: null, closed: false };
+    if (signal.aborted || isPaused(store)) return unasked;
     const now = this.#d.now();
     const timeout = config.workerApprovalTimeoutMs ?? 10 * 60_000;
     const nonce = this.#d.newId();
@@ -4021,15 +4124,17 @@ export class Engine {
     } catch (error) {
       this.#d.log.error('owner_choice.card_failed', { error: String(error) });
       store.audit(auditType, task.id, { kind, approved: false, via: 'card_failed' }, this.#d.now());
-      return false;
+      return unasked;
     }
-    return await new Promise<boolean>((resolve) => {
+    return await new Promise<OwnerAnswer>((resolve) => {
       const settle = (approved: boolean, via: 'owner' | 'timeout' | 'stopped') => {
         if (!this.#workerApprovals.delete(messageId)) return;
         store.audit(auditType, task.id, { kind, approved, via }, this.#d.now());
-        resolve(approved);
         const footnote = via === 'owner' ? (approved ? spec.answered.yes : spec.answered.no) : via === 'timeout' ? `超时，按「${spec.no}」处理` : '任务已结束';
-        void this.#d.channel.updateOwnerCard({ messageId, card: { ...card, buttons: [], tone: approved ? 'success' : 'neutral', footnote }, signal: this.#abort.signal })
+        const runs = via !== 'stopped' && (approved || spec.noRuns);
+        resolve({ approved, words: footnote, cardId: runs ? messageId : null, closed: !runs });
+        if (runs) return;
+        void this.#d.channel.updateOwnerCard({ messageId, card: { ...card, buttons: [], tone: 'neutral', footnote }, signal: this.#abort.signal })
           .catch((error: unknown) => this.#d.log.warn('owner_choice.card_update_failed', { error: String(error) }));
       };
       this.#workerApprovals.set(messageId, { nonce, deadline: now + timeout, settle });
@@ -4496,7 +4601,7 @@ export class Engine {
 
   /** Conversations the owner allowed this task to read that are still watched, with their current names. */
   #readable(taskId: string): { id: string; name: string }[] {
-    const saved = this.#d.store.getSetting(`read.grant.${taskId}`);
+    const saved = this.#d.store.getSetting(`${readGrantKey}${taskId}`);
     if (saved === null || saved === '') return [];
     return (JSON.parse(saved) as string[]).flatMap((id) => {
       const watched = this.#d.config.conversations.get(id);
@@ -4516,9 +4621,9 @@ export class Engine {
     }
     if (!store.resolveApproval(approval.id, approved ? 'approved' : 'rejected', now)) return;
     if (approved) {
-      const saved = store.getSetting(`read.grant.${task.id}`);
+      const saved = store.getSetting(`${readGrantKey}${task.id}`);
       const ids = saved === null || saved === '' ? [] : JSON.parse(saved) as string[];
-      if (!ids.includes(payload.conversationId)) store.setSetting(`read.grant.${task.id}`, JSON.stringify([...ids, payload.conversationId]));
+      if (!ids.includes(payload.conversationId)) store.setSetting(`${readGrantKey}${task.id}`, JSON.stringify([...ids, payload.conversationId]));
       store.updateTask(task.id, { state: 'open' }, now);
       store.audit('read.granted', task.id, { conversation: payload.conversationId }, now);
     } else {

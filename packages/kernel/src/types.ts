@@ -419,6 +419,13 @@ export interface OwnerVoice {
   rejected: { reason: string; count: number }[];
 }
 
+/** Another matter of the same conversation that is under way: what was asked, and what is being done about it. */
+export interface NearbyMatter {
+  from: string;
+  text: string;
+  doing: string[];
+}
+
 export interface BrainInput {
   taskId: string;
   conversation: { kind: ConversationKind; name: string };
@@ -443,6 +450,8 @@ export interface BrainInput {
   ticket?: TicketContext;
   /** The ticket's topic and what is remembered about it. */
   topic?: { name: string; facts: string[] };
+  /** Other matters of this conversation under way now, each handled by a round of its own (untrusted data); absent when there are none. */
+  nearby?: NearbyMatter[];
   /** Working logs of this ticket's latest earlier rounds, oldest first (5.2). */
   session?: string[];
   /** Hands the kernel this round's working log (tool calls, short results, decision) to keep. */

@@ -109,6 +109,11 @@ export interface ConversationLabel {
   matter?: string;
 }
 
+/** What the follow-up does, in the card's words: only look into something, or get it done. */
+function followVerb(then: { mode: string }): string {
+  return then.mode === 'investigate' ? '查' : '办';
+}
+
 export function buildReplyApprovalCard(
   approval: Pick<ApprovalRecord, 'id' | 'nonce'>,
   payload: ReplyPayload,
@@ -129,7 +134,7 @@ export function buildReplyApprovalCard(
         text: `${attachmentsText(payload.attachments)}\n\n（文件已经由 Bot 发到这里，可以先打开看）`,
       }]),
       ...(payload.mentions === undefined || payload.mentions.length === 0 ? [] : [{ label: '同时 @', text: payload.mentions.map((mention) => mention.name ?? '对方').join('、') }]),
-      ...(payload.then === undefined ? [] : [{ label: '发出后接着去办', text: payload.then.brief }]),
+      ...(payload.then === undefined ? [] : [{ label: `发出后接着去${followVerb(payload.then)}`, text: payload.then.brief }]),
       {
         label: '风险',
         text: payload.reasons.length === 0 ? riskLabel[level] : `${riskLabel[level]}（${describeReasons(payload.reasons)}）`,
@@ -138,7 +143,7 @@ export function buildReplyApprovalCard(
     input: { name: reviseInputName, placeholder: '有修改意见？写在这里再点「按意见重拟」' },
     buttons: [
       { label: '同意发送', style: 'primary', value: buttonValue(approval, 'approve') },
-      ...(payload.then === undefined ? [] : [{ label: '不发送，直接去办', style: 'default' as const, value: buttonValue(approval, 'run_only') }]),
+      ...(payload.then === undefined ? [] : [{ label: `不发送，直接去${followVerb(payload.then)}`, style: 'default' as const, value: buttonValue(approval, 'run_only') }]),
       { label: '不发送', style: 'default', value: buttonValue(approval, 'reject') },
       { label: '按意见重拟', style: 'default', value: buttonValue(approval, 'revise'), submit: true },
     ],
