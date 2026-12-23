@@ -535,8 +535,13 @@ export function routerSystemPrompt(ownerProfile = ''): string {
     '- `new`：是另一件事（另一个问题、另一项工作、找主人要另一样东西），即使发生在同一个对话、同一个话题里；给它一个简短标题；',
     '- `ignore`：只是道谢、「好的」「收到」这类不需要处理的话，并且这个对话里已有标 here 的工单。',
     '- `not_for_owner`：只用于标了「拿不准是否找主人」的消息——看谁说的、对谁说（对X说）、回复谁、在说哪件事，结合主人的职责判断它其实不是找主人：同事之间的讨论、对别人的请求或答复、面向其他团队/宣发/运营等非主人职责的群内公告或配合需求、与主人的事无关的闲聊。这样的消息只留作上下文，不处理、不记诉求。只有确在问主人、找主人要东西、或在推进主人在跟的事的，才归到那件事或 `new`。',
+    '标记里写了原因的，按原因看：',
+    '- 「提到了主人的名字」：在跟主人说话、要主人做事或等主人答复，才是找主人；只是跟别人说起主人（「这个问过他了」「他昨天改的」），没有要主人做什么，选 `not_for_owner`。对别人说「这个得问主人」，是有事要主人定，算找主人。',
+    '- 「@了所有人」：要大家（包括主人）做事、确认、回复，或与主人的职责、在跟的事有关，算找主人；与主人无关的通知、闲聊，选 `not_for_owner`。',
+    '- 这两类看完仍判断不了的，按找主人处理，不要选 `not_for_owner`。',
+    '<before> 是新消息之前的几条群聊，只用来看懂新消息在说什么、对谁说；不要给它们分组，也不要从里面记诉求。',
     '按内容判断，不按位置：同一个话题里也可能冒出新的事，例如大家在讨论 A 的时候，有人转而问主人 B 要谁配合，这条就属于 B。',
-    '拿不准时：同一个人对 here 那件事的补充归到那件事；确有找主人的请求但拿不准归属的才 `new`；标了「拿不准是否找主人」且不是明确找主人、或属于其他团队职责的群公告/配合，选 `not_for_owner`。',
+    '拿不准时：同一个人对 here 那件事的补充归到那件事；确有找主人的请求但拿不准归属的才 `new`；标了「拿不准是否找主人」、没有写原因，且不是明确找主人、或属于其他团队职责的群公告/配合，选 `not_for_owner`。',
     '',
     '`asks`：消息里有人在等主人回应（问主人、找主人要东西、等主人拍板），就在它所在的组里记一条：哪条消息、一句话他在等什么；',
     '是那件事里已有诉求（<tickets> 里每件事下列出的 [编号]）的继续时，填 `extend`。别人之间的讨论、机器人的回执、只是告知的话不算诉求。',
@@ -562,8 +567,17 @@ export function routerUserPrompt(input: RouteInput): string {
     ]),
     '</tickets>',
     '',
+    ...(input.before === undefined || input.before.length === 0 ? [] : [
+      '<before>（新消息之前的群聊，仅供理解）',
+      ...input.before.map((message) => `${message.from}：${message.text}`),
+      '</before>',
+      '',
+    ]),
     '<messages>（新消息）',
-    ...input.messages.map((message) => `[${message.ref}] ${message.from}${message.to === undefined || message.to.length === 0 ? '' : ` 对${message.to.join('、')}说`}${message.unsure === true ? '（拿不准是否找主人）' : ''}：${message.text}`),
+    ...input.messages.map((message) => {
+      const why = message.basis === 'named' ? '：提到了主人的名字' : message.basis === 'broadcast' ? '：@了所有人' : '';
+      return `[${message.ref}] ${message.from}${message.to === undefined || message.to.length === 0 ? '' : ` 对${message.to.join('、')}说`}${message.unsure === true ? `（拿不准是否找主人${why}）` : ''}：${message.text}`;
+    }),
     '</messages>',
   ].join('\n');
 }

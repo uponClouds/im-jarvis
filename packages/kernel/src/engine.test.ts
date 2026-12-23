@@ -479,10 +479,68 @@ describe('Engine router', () => {
 
   it('does not let the router turn away a message that is surely for the owner', async () => {
     const inGroup = (overrides: Partial<Message> = {}) => ({ conversationId: group, ...overrides });
-    const t = setup([ignoreDecision()]);
+    const t = setup([ignoreDecision(), ignoreDecision()]);
     t.brain.routes = [to({ kind: 'not_for_owner' })];
     await t.receive('om_a', inGroup({ text: '@主人 CI 挂了', mentions: [{ id: owner }] }));
     expect(t.brain.inputs).toHaveLength(1);
+    // Nor a reply to the owner's own message.
+    t.store.upsertMessage(makeMessage({ id: 'om_own', conversationId: group, senderId: owner, senderName: '主人', text: '我看看', createdAt: 9_000 }), 9_000, false);
+    t.brain.routes = [to({ kind: 'not_for_owner' })];
+    await t.receive('om_b', inGroup({ text: '好，等你', senderId: 'ou_test_b', senderName: '同事乙', parentId: 'om_own', createdAt: 11_000 }));
+    expect(t.brain.routeInputs.at(-1)?.messages[0]?.unsure).toBeUndefined();
+    expect(t.brain.inputs).toHaveLength(2);
+  });
+
+  it.each([
+    ['named', '这个我昨天问过老板了，已经好了'],
+    ['broadcast', '@_all 周五下午茶照旧'],
+  ] as const)('lets the router turn away a message that is only %s, and notes why it was asked', async (basis, words) => {
+    const t = setup([], { ackEmoji: 'Get' });
+    t.brain.routes = [to({ kind: 'not_for_owner' })];
+    await t.receive('om_a', { conversationId: group, text: words });
+    expect(t.brain.routeInputs[0]?.messages[0]).toMatchObject({ unsure: true, basis });
+    expect(t.brain.inputs).toEqual([]);
+    expect(t.channel.reactions).toEqual([]);
+    expect(t.store.openTickets()).toEqual([]);
+    expect(t.store.isRequestMessage('om_a')).toBe(false);
+    const entry = t.store.auditLog().find((item) => item.type === 'router.not_for_owner');
+    expect(entry?.data).toMatchObject({ messages: 1, turnedAway: [{ id: 'om_a', basis }] });
+    expect(JSON.stringify(t.store.auditLog())).not.toContain(words);
+  });
+
+  it.each(['这个得问老板', '@_all 今晚发版'])('still takes a named or broadcast message when the router fails: %s', async (words) => {
+    const t = setup([ignoreDecision()]);
+    t.brain.routes = [new Error('router made no decision: invalid arguments')];
+    await t.receive('om_a', { conversationId: group, text: words });
+    expect(t.brain.inputs).toHaveLength(1);
+    expect(t.store.auditLog().find((item) => item.type === 'router.failed')?.data).toEqual({ reason: 'invalid_arguments' });
+  });
+
+  it('shows the router the talk just before an unsure message, from the same thread only', async () => {
+    const t = setup([]);
+    const earlier = (id: string, createdAt: number, overrides: Partial<Message> = {}) =>
+      t.store.upsertMessage(makeMessage({ id, conversationId: group, senderId: 'ou_test_b', senderName: '同事乙', text: id, createdAt, ...overrides }), createdAt, false);
+    for (let index = 0; index < 10; index += 1) earlier(`om_h${index}`, 8_000 + index);
+    earlier('om_long', 8_100, { text: '长'.repeat(1_000) });
+    earlier('om_own', 8_200, { senderId: owner, senderName: '主人', text: '画布的事我在看' });
+    earlier('om_gone', 8_300, { recalled: true });
+    earlier('om_topic', 8_400, { threadId: 'omt_other', text: '别的话题' });
+    t.brain.routes = [to({ kind: 'not_for_owner' })];
+    await t.receive('om_a', { conversationId: group, text: '这个得问老板', createdAt: 10_000 });
+    const before = t.brain.routeInputs[0]?.before ?? [];
+    expect(before).toHaveLength(8);
+    expect(before.at(-1)).toEqual({ from: '主人', text: '画布的事我在看' });
+    expect([...(before.at(-2)?.text ?? '')].length).toBeLessThanOrEqual(301);
+    expect(before.map((message) => message.text)).not.toContain('om_gone');
+    expect(before.map((message) => message.text)).not.toContain('别的话题');
+  });
+
+  it('sends the router no earlier talk when every message is surely for the owner', async () => {
+    const t = setup([ignoreDecision()]);
+    t.store.upsertMessage(makeMessage({ id: 'om_0', conversationId: group, text: '闲聊', createdAt: 9_000 }), 9_000, false);
+    t.brain.routes = [to({ kind: 'new' })];
+    await t.receive('om_a', { conversationId: group, text: '@主人 CI 挂了', mentions: [{ id: owner }] });
+    expect(t.brain.routeInputs[0]?.before).toBeUndefined();
   });
 
   it('tells the router whom each message is for, the way the brain is told', async () => {

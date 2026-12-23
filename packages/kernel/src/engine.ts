@@ -84,6 +84,7 @@ import type {
   ProposedChange,
   RouteDecision,
   TicketContext,
+  UnsureBasis,
   Worker,
   WorkerCapabilityCatalog,
   WorkerMode,
@@ -451,6 +452,21 @@ function brainFailure(error: unknown): { why: string; again: boolean } {
   if (/\btimeout\b/iu.test(text)) return { why: '大脑思考超时', again: true };
   if (/no decision/iu.test(text)) return { why: '大脑没有给出决定', again: false };
   return { why: '大脑出错', again: false };
+}
+
+/** How much earlier talk the router sees with an unsure group message. */
+const talkBeforeMessages = 8;
+const talkBeforeChars = 300;
+
+/** Why the router gave no answer, as a fixed word for the audit: never the error's own text. */
+function routerFailure(error: unknown): string {
+  const text = String(error instanceof Error ? error.message : error);
+  if (isTransientModelError(error)) return 'network';
+  if (/invalid arguments/u.test(text)) return 'invalid_arguments';
+  if (/no tool call/u.test(text)) return 'no_tool_call';
+  if (/timeout/u.test(text)) return 'timeout';
+  if (/aborted/u.test(text)) return 'aborted';
+  return 'other';
 }
 
 /** Waits `ms`, or less if `signal` aborts first. */
@@ -1048,36 +1064,39 @@ export class Engine {
   }
 
   /**
-   * Whether a group message is for the owner (approved 2026-11-25: sure cases
-   * here, unsure ones to the router). Yes: it @s the owner or everyone, names
-   * the owner (name or alias) in its own text, or replies to the owner's
-   * message. No: it @s only others (written @s in cards count), or has nothing
-   * to do with the owner. Unsure, when it @s no one: a follow-up in a thread a
-   * live ticket follows, a reply to a message that was for the owner, a topic
-   * the owner wrote in, or the same person following up soon after asking.
-   * Unsure messages wake the brain only through the router, which may say they
-   * are not for the owner. A conversation among others never wakes it at all.
+   * Whether a group message is for the owner (approved 2026-11-25, changed
+   * 2026-12-22: sure cases here, unsure ones to the router). Yes: it @s the
+   * owner or replies to the owner's message. No: it @s only others (written @s
+   * in cards count), or has nothing to do with the owner. Else unsure, with
+   * why: `named` (the owner's name or alias in its own text), `broadcast` (it
+   * @s everyone), or, when it @s no one, `follow_up`: in a thread a live ticket
+   * follows, a reply to a message that was for the owner, a topic the owner
+   * wrote in, or the same person following up soon after asking. The router may
+   * say an unsure message is not for the owner; without a router's answer it is
+   * taken as one. A conversation among others never wakes the brain at all.
    */
-  #groupAddressing(message: Message): 'yes' | 'no' | 'unsure' {
+  #groupAddressing(message: Message): 'yes' | 'no' | UnsureBasis {
     const { store, config } = this.#d;
     const ownerId = config.owner.id;
-    if (this.#isDirectlyAddressed(message, 'group')) return 'yes';
-    const own = (message.text ?? '').split('\n[引用 ')[0]?.toLocaleLowerCase() ?? '';
-    if (/@_all\b|@所有人/u.test(own)) return 'yes';
+    if (message.mentions.some((mention) => mention.id === ownerId)) return 'yes';
+    const parent = message.parentId === null ? null : store.getMessage(message.parentId);
+    if (parent !== null && parent.senderId === ownerId) return 'yes';
+    // Neither @ nor a reply to the owner, so what is left of "directly addressed" is the name.
+    if (this.#isDirectlyAddressed(message, 'group')) return 'named';
+    if (this.#isBroadcastOnly(message)) return 'broadcast';
     // Turned to someone else: not the owner's, whatever thread it sits in.
     if (message.mentions.length > 0) return 'no';
     // A thread a live ticket follows: on the main timeline the thread is the requester, and only an open non-broadcast ticket counts.
     const key = this.#threadKeyOf(message, 'group');
     const live = this.#liveTicket(key, this.#d.now());
-    if (live !== null && (message.threadId === null ? (live.state === 'open' && live.basis.strength !== 'broadcast') : true)) return 'unsure';
-    const parent = message.parentId === null ? null : store.getMessage(message.parentId);
-    if (parent !== null && store.isRequestMessage(parent.id)) return 'unsure';
-    if (message.threadId !== null && store.ownerWroteInThread(message.threadId, ownerId)) return 'unsure';
+    if (live !== null && (message.threadId === null ? (live.state === 'open' && live.basis.strength !== 'broadcast') : true)) return 'follow_up';
+    if (parent !== null && store.isRequestMessage(parent.id)) return 'follow_up';
+    if (message.threadId !== null && store.ownerWroteInThread(message.threadId, ownerId)) return 'follow_up';
     // A thread whose latest ticket the owner stopped takes nothing on follow-up grounds.
     if (store.ticketsForThread(key)[0]?.state === 'stopped') return 'no';
     const followUpMs = config.groupFollowUpMs ?? 15 * 60_000;
     const last = store.lastRequestAt(message.conversationId, message.threadId, message.senderId, message.createdAt);
-    return last !== null && message.createdAt - last <= followUpMs ? 'unsure' : 'no';
+    return last !== null && message.createdAt - last <= followUpMs ? 'follow_up' : 'no';
   }
 
   /** True while another agent minds this conversation (托管). */
@@ -1178,7 +1197,7 @@ export class Engine {
     let fresh = store.unassignedRequests(conversationId, config.owner.id);
     const baseDebounceMs = config.groupDebounceMs ?? 0;
     const directDebounceMs = config.groupDirectDebounceMs ?? baseDebounceMs;
-    const isDirect = fresh.some((message) => this.#groupAddressing(message) === 'yes');
+    const isDirect = fresh.some((message) => ['yes', 'named', 'broadcast'].includes(this.#groupAddressing(message)));
     const debounceMs = isDirect ? Math.min(baseDebounceMs, directDebounceMs) : baseDebounceMs;
     const newest = fresh.at(-1);
     if (debounceMs > 0 && config.conversations.get(conversationId)?.kind === 'group' && newest !== undefined) {
@@ -1354,6 +1373,29 @@ export class Engine {
   }
 
   /**
+   * A few messages from just before the first unsure one, in its own thread (or
+   * the main timeline): "who can look at this" means nothing without them. None
+   * when every message is surely for the owner.
+   */
+  #talkBefore(fresh: readonly Message[], unsure: ReadonlyMap<string, UnsureBasis>, now: number): { from: string; text: string }[] {
+    const { store, config } = this.#d;
+    const lead = fresh.find((message) => unsure.has(message.id));
+    if (lead === undefined) return [];
+    const taken = new Set(fresh.map((message) => message.id));
+    return store.recentMessages(lead.conversationId, now - config.historyWindowMs, 200)
+      .filter((message) => !taken.has(message.id) && message.threadId === lead.threadId && message.createdAt <= lead.createdAt
+        && !message.recalled && (message.text ?? '').trim() !== '')
+      .slice(-talkBeforeMessages)
+      .map((message) => {
+        const chars = [...(message.text ?? '')];
+        return {
+          from: message.senderId === config.owner.id ? '主人' : message.senderName ?? '未知成员',
+          text: chars.length > talkBeforeChars ? `${chars.slice(0, talkBeforeChars).join('')}…` : chars.join(''),
+        };
+      });
+  }
+
+  /**
    * Asks the router, message by message, which matter new messages belong to:
    * an open one (here or elsewhere, which then follows this thread), a new one,
    * or none beside a live ticket (thanks, OK). Everything it says is checked;
@@ -1386,8 +1428,14 @@ export class Engine {
       parent: message.parentId === null ? null : store.getMessage(message.parentId),
       counterpart,
     });
-    // A group request not surely for the owner (a follow-up, a reply in a chain): the router says whether it is.
-    const unsure = new Set(conversation.kind === 'group' ? fresh.filter((message) => this.#groupAddressing(message) !== 'yes').map((message) => message.id) : []);
+    // A group request not surely for the owner (names them, @s everyone, a follow-up): the router says whether it is.
+    const unsure = new Map<string, UnsureBasis>();
+    for (const message of conversation.kind === 'group' ? fresh : []) {
+      const addressing = this.#groupAddressing(message);
+      // 'no' by now: what made it a follow-up has passed since it came in.
+      if (addressing !== 'yes') unsure.set(message.id, addressing === 'no' ? 'follow_up' : addressing);
+    }
+    const before = this.#talkBefore(fresh, unsure, now);
     let recentProjects: readonly string[] = [];
     try {
       recentProjects = this.#d.workSessions?.recentProjects?.() ?? [];
@@ -1397,8 +1445,10 @@ export class Engine {
       decision = await this.#retrying('router', null, this.#abort.signal, async () => await route({
         messages: [...refs].map(([ref, message]) => {
           const to = toOf(message);
-          return { ref, from: message.senderName ?? '未知成员', ...(to.length === 0 ? {} : { to }), ...(unsure.has(message.id) ? { unsure: true } : {}), text: message.text ?? '' };
+          const basis = unsure.get(message.id);
+          return { ref, from: message.senderName ?? '未知成员', ...(to.length === 0 ? {} : { to }), ...(basis === undefined ? {} : { unsure: true, basis }), text: message.text ?? '' };
         }),
+        ...(before.length === 0 ? {} : { before }),
         conversation: { name: conversation.name, kind: conversation.kind },
         tickets: candidates.map((ticket) => ({
           id: ticket.id,
@@ -1413,7 +1463,7 @@ export class Engine {
       }));
     } catch (error) {
       this.#d.log.warn('router.failed', { error: String(error) });
-      store.audit('router.failed', null, {}, now);
+      store.audit('router.failed', null, { reason: routerFailure(error) }, now);
       return fallback(fresh, true);
     }
     const taken = new Set<string>();
@@ -1441,7 +1491,7 @@ export class Engine {
           // No longer a request: no task, no ask, and replies to it are not carried to the owner.
           store.demoteRequests(away.map((message) => message.id));
           for (const message of away) this.#hold(message);
-          store.audit('router.not_for_owner', null, { messages: away.length }, now);
+          store.audit('router.not_for_owner', null, { messages: away.length, turnedAway: away.map((message) => ({ id: message.id, basis: unsure.get(message.id) })) }, now);
         }
         continue;
       }

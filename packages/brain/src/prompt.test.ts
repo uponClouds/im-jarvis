@@ -115,6 +115,27 @@ describe('router prompt', () => {
     expect(routerSystemPrompt()).toMatch(/对别人说的/u);
     expect(routerSystemPrompt()).toMatch(/not_for_owner/u);
   });
+
+  it('says why a message is unsure, and shows the earlier talk apart from the new messages', () => {
+    const text = routerUserPrompt({
+      messages: [
+        { ref: 'm1', from: '同事乙', unsure: true, basis: 'named', text: '这个问过老板了' },
+        { ref: 'm2', from: '同事甲', unsure: true, basis: 'broadcast', text: '@_all 今晚发版' },
+        { ref: 'm3', from: '同事甲', unsure: true, basis: 'follow_up', text: '补充一下' },
+      ],
+      before: [{ from: '主人', text: '画布的事我在看' }],
+      conversation: { name: '工程群', kind: 'group' },
+      tickets: [],
+      signal: new AbortController().signal,
+    });
+    expect(text).toContain('[m1] 同事乙（拿不准是否找主人：提到了主人的名字）：这个问过老板了');
+    expect(text).toContain('[m2] 同事甲（拿不准是否找主人：@了所有人）：@_all 今晚发版');
+    expect(text).toContain('[m3] 同事甲（拿不准是否找主人）：补充一下');
+    expect(text).toMatch(/<before>[^]*主人：画布的事我在看[^]*<\/before>[^]*<messages>/u);
+    expect(routerSystemPrompt()).toContain('提到了主人的名字');
+    expect(routerSystemPrompt()).toContain('@了所有人');
+    expect(routerSystemPrompt()).toContain('<before>');
+  });
 });
 
 describe('owner prompt', () => {

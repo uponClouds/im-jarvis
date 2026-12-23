@@ -651,13 +651,21 @@ export type OwnerDecision =
   | { kind: 'start_workflow'; workflow: string; repo: string; summary: string }
   | { kind: 'ignore'; summary: string };
 
+/**
+ * Why a group message might be for the owner: it names the owner, it @s everyone,
+ * or it follows something of the owner's (a live thread, a request, a recent ask).
+ */
+export type UnsureBasis = 'named' | 'broadcast' | 'follow_up';
+
 /** What the router sees: the new request and the open tickets it might belong to. */
 export interface RouteInput {
   /**
    * The new messages, `ref` m1, m2… in order; untrusted data. `to`: whom each is for ('主人' for the owner), when known.
-   * `unsure`: not surely for the owner (a follow-up, a reply in a chain); the router may say it is not (`not_for_owner`).
+   * `unsure`: not surely for the owner; the router may say it is not (`not_for_owner`). `basis`: why it was asked.
    */
-  messages: { ref: string; from: string; to?: string[]; unsure?: true; text: string }[];
+  messages: { ref: string; from: string; to?: string[]; unsure?: true; basis?: UnsureBasis; text: string }[];
+  /** The talk just before the first unsure message, oldest first, to understand it by; untrusted, not to be routed. */
+  before?: { from: string; text: string }[];
   conversation: { name: string; kind: ConversationKind };
   /** `here`: the ticket already follows this thread. `asks`: who still waits on the owner there, and for what. */
   tickets: { id: string; title: string; notes: string | null; where: string[]; here: boolean; asks: { id: string; from: string; summary: string }[] }[];

@@ -135,6 +135,55 @@ describe('PiBrain router', () => {
     });
   });
 
+  const routeOnce = async (responses: Parameters<ReturnType<typeof fauxProvider>['setResponses']>[0]) => {
+    const faux = fauxProvider();
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const streamFn = models.streamSimple.bind(models);
+    const brain = new PiBrain({ model: faux.getModel(), streamFn, router: { model: faux.getModel(), streamFn } });
+    faux.setResponses(responses);
+    return await brain.route?.({
+      messages: [{ ref: 'm1', from: '同事乙', text: '@主人 帮我看下' }],
+      conversation: { name: '测试群', kind: 'group' },
+      tickets: [],
+      signal: new AbortController().signal,
+    });
+  };
+
+  it('shortens words that run over the length asked for instead of losing the whole answer', async () => {
+    const decision = await routeOnce([
+      () => fauxAssistantMessage([fauxToolCall('route', {
+        items: [{ messages: ['m1'], to: 'new', title: '题'.repeat(60), asks: [{ message: 'm1', summary: '问'.repeat(120) }] }],
+        affects: [{ ticket_id: 'kg', note: '变'.repeat(300) }],
+        reason: '因'.repeat(400),
+      })], { stopReason: 'toolUse' }),
+    ]);
+    const item = decision?.items[0];
+    expect(item?.target.kind === 'new' ? [...(item.target.title ?? '')].length : 0).toBe(40);
+    expect([...(item?.asks?.[0]?.summary ?? '')].length).toBe(80);
+    expect([...(decision?.affects?.[0]?.note ?? '')].length).toBe(200);
+    expect([...(decision?.reason ?? '')].length).toBe(200);
+  });
+
+  it('tells the router its arguments were wrong, not that it made no call, and names that failure', async () => {
+    let second = '';
+    const bad = () => fauxAssistantMessage([fauxToolCall('route', { items: [], reason: '机密内容' })], { stopReason: 'toolUse' });
+    const failure = await routeOnce([
+      bad,
+      (context) => {
+        second = JSON.stringify(context);
+        return bad();
+      },
+    ]).then(() => null, (error: unknown) => String(error));
+    expect(second).toContain('参数不符合要求');
+    expect(second).not.toContain('你还没有调用 route 工具');
+    expect(failure).toBe('Error: router made no decision: invalid arguments');
+    await expect(routeOnce([
+      () => fauxAssistantMessage([fauxText('新问题')], { stopReason: 'stop' }),
+      () => fauxAssistantMessage([fauxText('还是新问题')], { stopReason: 'stop' }),
+    ])).rejects.toThrow('router made no decision: no tool call');
+  });
+
   it('includes ownerProfile in the router system prompt so it knows what is outside the owner scope', async () => {
     const faux = fauxProvider();
     const models = createModels();

@@ -415,22 +415,26 @@ function ticketUpdate(args: { ticket_title?: string; ticket_note?: string; ticke
   return Object.keys(update).length === 0 ? {} : { ticket: update };
 }
 
+/** Lengths asked of the router's free text. Clipped, not enforced: one long sentence must not void the whole answer. */
+const routeLimits = { title: 40, summary: 80, note: 200, reason: 200 } as const;
+const clipRoute = (value: string, max: number) => [...value].slice(0, max).join('');
+
 const routeTool = Type.Object({
   items: Type.Array(Type.Object({
     messages: Type.Array(Type.String({ maxLength: 8 }), { minItems: 1, maxItems: 50, description: '这一组消息的编号，如 m1、m2' }),
     to: Type.String({ minLength: 1, maxLength: 64, description: 'new：一件新的事；ignore：只是道谢、好的这类，且这里已有工单（here）；not_for_owner：标了「拿不准是否找主人」的消息其实不是找主人；否则填 <tickets> 里方括号中的工单编号' }),
-    title: Type.Optional(Type.String({ maxLength: 40, description: 'to 为 new 时：这件事的简短标题' })),
+    title: Type.Optional(Type.String({ description: `to 为 new 时：这件事的简短标题，不超过 ${routeLimits.title} 字` })),
     asks: Type.Optional(Type.Array(Type.Object({
       message: Type.String({ maxLength: 8, description: '提出诉求的那条消息的编号（发消息的人就是在等主人回应的人）' }),
-      summary: Type.String({ minLength: 1, maxLength: 80, description: '一句话：他在等主人回应什么' }),
+      summary: Type.String({ minLength: 1, description: `一句话：他在等主人回应什么，不超过 ${routeLimits.summary} 字` }),
       extend: Type.Optional(Type.String({ maxLength: 64, description: '是这件事里已有诉求的继续时，填它的编号' })),
     }, { additionalProperties: false }), { maxItems: 20 })),
   }, { additionalProperties: false }), { minItems: 1, maxItems: 20 }),
   affects: Type.Optional(Type.Array(Type.Object({
     ticket_id: Type.String({ maxLength: 64 }),
-    note: Type.String({ minLength: 1, maxLength: 200, description: '这些消息让那件事有了什么变化（例如问题被推翻、有了新决定）' }),
+    note: Type.String({ minLength: 1, description: `这些消息让那件事有了什么变化（例如问题被推翻、有了新决定），不超过 ${routeLimits.note} 字` }),
   }, { additionalProperties: false }), { maxItems: 5 })),
-  reason: Type.String({ minLength: 1, maxLength: 200, description: '一句话理由' }),
+  reason: Type.String({ minLength: 1, description: `一句话理由，不超过 ${routeLimits.reason} 字` }),
 }, { additionalProperties: false });
 
 const verdictTool = Type.Object({
@@ -472,15 +476,15 @@ export class PiBrain implements Brain {
         decision = {
           items: args.items.map((item) => ({
             refs: item.messages,
-            target: item.to === 'new' ? { kind: 'new' as const, ...(item.title === undefined ? {} : { title: item.title }) }
+            target: item.to === 'new' ? { kind: 'new' as const, ...(item.title === undefined ? {} : { title: clipRoute(item.title, routeLimits.title) }) }
               : item.to === 'ignore' ? { kind: 'ignore' as const }
                 : item.to === 'not_for_owner' ? { kind: 'not_for_owner' as const } : { kind: 'join' as const, ticketId: item.to },
             ...(item.asks === undefined || item.asks.length === 0 ? {} : {
-              asks: item.asks.map((ask) => ({ ref: ask.message, summary: ask.summary, ...(ask.extend === undefined ? {} : { extend: ask.extend }) })),
+              asks: item.asks.map((ask) => ({ ref: ask.message, summary: clipRoute(ask.summary, routeLimits.summary), ...(ask.extend === undefined ? {} : { extend: ask.extend }) })),
             }),
           })),
-          ...(args.affects === undefined || args.affects.length === 0 ? {} : { affects: args.affects.map((affect) => ({ ticketId: affect.ticket_id, note: affect.note })) }),
-          reason: args.reason,
+          ...(args.affects === undefined || args.affects.length === 0 ? {} : { affects: args.affects.map((affect) => ({ ticketId: affect.ticket_id, note: clipRoute(affect.note, routeLimits.note) })) }),
+          reason: clipRoute(args.reason, routeLimits.reason),
         };
         return { ...text('已记录'), terminate: true };
       },
@@ -493,6 +497,11 @@ export class PiBrain implements Brain {
       toolExecution: 'sequential',
       finishTurn: async () => ({ action: 'end' }),
     });
+    // Whether the last turn did call the tool but was refused (its arguments did not fit).
+    const refused = () => {
+      const last = agent.state.messages.at(-1);
+      return last?.role === 'toolResult' && last.isError;
+    };
     if (input.signal.aborted) throw new Error('router run aborted');
     const timeout = AbortSignal.timeout(30_000);
     const stop = () => agent.abort();
@@ -501,7 +510,9 @@ export class PiBrain implements Brain {
     try {
       await agent.prompt(routerUserPrompt(input));
       if (decision === null && !input.signal.aborted && !timeout.aborted && agent.state.errorMessage === undefined) {
-        await agent.prompt('你还没有调用 route 工具。请立刻调用 route 工具给出路由决策，不要只输出文字。');
+        await agent.prompt(refused()
+          ? '刚才调用 route 的参数不符合要求，没有生效。请按上面的错误改正参数，重新调用一次 route。'
+          : '你还没有调用 route 工具。请立刻调用 route 工具给出路由决策，不要只输出文字。');
       }
     } finally {
       input.signal.removeEventListener('abort', stop);
@@ -509,7 +520,7 @@ export class PiBrain implements Brain {
     }
     if (input.signal.aborted) throw new Error('router run aborted');
     if (decision === null) {
-      const detail = timeout.aborted ? 'timeout' : agent.state.errorMessage ?? 'no decision';
+      const detail = timeout.aborted ? 'timeout' : agent.state.errorMessage ?? (refused() ? 'invalid arguments' : 'no tool call');
       throw new Error(`router made no decision: ${detail}`);
     }
     return decision;
