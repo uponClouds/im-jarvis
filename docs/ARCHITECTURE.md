@@ -253,7 +253,8 @@ Agent，把需要主人判断的事交给主人，并在授权范围内以主人
   （与回复同事时相同，报告回来后再答复主人）、`add_follow_up(what, due_at)` / `cancel_follow_up(id)`
   （待办提醒，见下）与 `ignore`；只读能力额外包括 `im.conversations.list`、`im.conversation.read`（按会话名读
   任一监听会话）与 `jarvis.status`（运行状态、待审批、结果不明的任务）。读到的跨会话内容
-  只回给主人本人。
+  只回给主人本人。管理 Jarvis 自身的工具（托管、规则、手册、工单与待办等）平时不列出，由大脑按主人的意思调用
+  `enable_jarvis_admin` 加载，不靠关键词猜；规则触发的任务没有这个入口。
 - **工具版本**：Kernel 每周用 `jarvis.tools.check`（L0）读已启用助手的命令行工具版本，与 npm 上的最新版本比较；有新版本时
   以 `jarvis.tools.update`（L2，只认配置里的工具，其余 L3）申请审批，卡片写明现在与最新的版本，主人点「更新」后由 Hub 原样执行
   工具自带的更新命令（参数数组、最少环境变量）。这两项能力只授予 Kernel 的每周检查，不暴露给大脑或助手；主人拒绝的版本不再提醒。

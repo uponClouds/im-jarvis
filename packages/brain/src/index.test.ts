@@ -42,6 +42,9 @@ function input(capabilities: CapabilitySession = { capabilities: [], invoke: asy
   };
 }
 
+/** The model loading the tools that manage Jarvis itself, as every such request starts. */
+const loadAdmin = () => fauxAssistantMessage([fauxToolCall('enable_jarvis_admin', { reason: '管理 Jarvis' })], { stopReason: 'toolUse' });
+
 function ownerInput(text = '测试群今天在聊什么？'): OwnerTaskInput {
   return {
     taskId: 't2',
@@ -335,7 +338,7 @@ describe('PiBrain local-action judge', () => {
 describe('PiBrain owner mode', () => {
   it('turns the owner\'s ask to log in to Lark again into a renewal', async () => {
     const { faux, brain } = harness();
-    faux.setResponses([() => fauxAssistantMessage([fauxToolCall('renew_lark_login', { summary: '主人要重新登录飞书' })], { stopReason: 'toolUse' })]);
+    faux.setResponses([loadAdmin, () => fauxAssistantMessage([fauxToolCall('renew_lark_login', { summary: '主人要重新登录飞书' })], { stopReason: 'toolUse' })]);
     expect(await brain.runOwnerTask?.(ownerInput('帮我重新登录飞书'))).toEqual({ kind: 'renew_login', summary: '主人要重新登录飞书' });
   });
 
@@ -343,11 +346,13 @@ describe('PiBrain owner mode', () => {
     const { faux, brain } = harness();
     let request = '';
     faux.setResponses([
+      loadAdmin,
       (context) => {
         request = JSON.stringify(context);
         return fauxAssistantMessage([fauxToolCall('close_ticket', { ticket_id: 'k1', how: 'end', summary: 's' })], { stopReason: 'toolUse' });
       },
       fauxAssistantMessage('完成'),
+      loadAdmin,
       fauxAssistantMessage([fauxToolCall('attach_thread', { ticket_id: 'k1', conversation: '与同事甲的私聊', summary: 's' })], { stopReason: 'toolUse' }),
     ]);
     await expect(brain.runOwnerTask(ownerInput('把 k1 这张工单关掉'))).resolves.toEqual({ kind: 'close_ticket', ticketId: 'k1', how: 'end', summary: 's' });
@@ -362,12 +367,16 @@ describe('PiBrain owner mode', () => {
     const { faux, brain } = harness();
     let request = '';
     faux.setResponses([
+      loadAdmin,
       (context) => {
         request = JSON.stringify(context);
         return fauxAssistantMessage([fauxToolCall('add_rule', { text: 'CI 失败就让 Codex 查原因告诉我', trigger: { kind: 'github', events: ['ci_failed'], repo: 'example/app' }, summary: 's' })], { stopReason: 'toolUse' });
       },
+      loadAdmin,
       fauxAssistantMessage([fauxToolCall('add_rule', { text: '每天九点总结开着的工单', trigger: { kind: 'daily', at: '09:00' }, summary: 's' })], { stopReason: 'toolUse' }),
+      loadAdmin,
       fauxAssistantMessage([fauxToolCall('set_rule_mode', { rule_id: 'r1', mode: 'auto', summary: 's' })], { stopReason: 'toolUse' }),
+      loadAdmin,
       fauxAssistantMessage([fauxToolCall('delete_rule', { rule_id: 'r1', summary: 's' })], { stopReason: 'toolUse' }),
     ]);
     await expect(brain.runOwnerTask(ownerInput('加一条主动规则：CI 失败就让 Codex 查'))).resolves.toEqual({ kind: 'add_rule', text: 'CI 失败就让 Codex 查原因告诉我', trigger: { kind: 'github', events: ['ci_failed'], repo: 'example/app' }, summary: 's' });
@@ -399,12 +408,16 @@ describe('PiBrain owner mode', () => {
     const { faux, brain } = harness();
     let system = '';
     faux.setResponses([
+      loadAdmin,
       (context) => {
         system = JSON.stringify(context);
         return fauxAssistantMessage([fauxToolCall('watch_group', { query: '项目一群', summary: 's' })], { stopReason: 'toolUse' });
       },
+      loadAdmin,
       fauxAssistantMessage([fauxToolCall('watch_group', { query: 'release', platform: 'slack', summary: 's' })], { stopReason: 'toolUse' }),
+      loadAdmin,
       fauxAssistantMessage([fauxToolCall('unwatch_conversation', { conversation: '测试群', summary: 's' })], { stopReason: 'toolUse' }),
+      loadAdmin,
       fauxAssistantMessage([fauxToolCall('unwatch_conversation', { conversation: 'release', platform: 'lark', summary: 's' })], { stopReason: 'toolUse' }),
     ]);
     await expect(brain.runOwnerTask(ownerInput('把项目一群加进监听'))).resolves.toEqual({ kind: 'watch_group', query: '项目一群', summary: 's' });
@@ -418,13 +431,16 @@ describe('PiBrain owner mode', () => {
     const { faux, brain } = harness();
     let request = '';
     faux.setResponses([
+      loadAdmin,
       (context) => {
         request = JSON.stringify(context);
         return fauxAssistantMessage([fauxToolCall('handoff_conversation', { conversations: ['测试群', '与同事甲的私聊'], hours: 3, summary: 's' })], { stopReason: 'toolUse' });
       },
       fauxAssistantMessage('ok'),
+      loadAdmin,
       fauxAssistantMessage([fauxToolCall('handoff_conversation', { conversations: ['测试群'], summary: 's' })], { stopReason: 'toolUse' }),
       fauxAssistantMessage('ok'),
+      loadAdmin,
       fauxAssistantMessage([fauxToolCall('resume_conversation', { conversations: ['测试群'], summary: 's' })], { stopReason: 'toolUse' }),
       fauxAssistantMessage('ok'),
     ]);
@@ -476,10 +492,13 @@ describe('PiBrain owner mode', () => {
     const { faux, brain } = harness();
     faux.setResponses([
       fauxAssistantMessage([fauxToolCall('propose_message', { conversation: 'release', platform: 'slack', text: 'hi', summary: 's' })], { stopReason: 'toolUse' }),
+      loadAdmin,
       fauxAssistantMessage([fauxToolCall('handoff_conversation', { conversations: ['release'], platform: 'slack', hours: 2, summary: 's' })], { stopReason: 'toolUse' }),
       fauxAssistantMessage('ok'),
+      loadAdmin,
       fauxAssistantMessage([fauxToolCall('resume_conversation', { conversations: ['release'], platform: 'lark', summary: 's' })], { stopReason: 'toolUse' }),
       fauxAssistantMessage('ok'),
+      loadAdmin,
       fauxAssistantMessage([fauxToolCall('attach_thread', { ticket_id: 'tk1', conversation: 'release', platform: 'slack', person: '同事甲', summary: 's' })], { stopReason: 'toolUse' }),
     ]);
     await expect(brain.runOwnerTask(ownerInput())).resolves.toEqual({ kind: 'propose_message', conversation: 'release', platform: 'slack', text: 'hi', summary: 's' });
@@ -617,6 +636,7 @@ describe('PiBrain', () => {
         seen.push(JSON.stringify(context));
         return fauxAssistantMessage([fauxToolCall('reply', { draft: '达标了', confidence: 0.9, risk: 0, summary: 's', playbook: [{ text: '国内站指标看监控面板「国内站总览」' }, { id: 'n1', text: '压测报告在 example/perf' }] })], { stopReason: 'toolUse' });
       },
+      loadAdmin,
       (context) => {
         seen.push(JSON.stringify(context));
         return fauxAssistantMessage([fauxToolCall('edit_playbook', { edits: [{ text: '日志用 kubectl logs 查' }, { id: 'n1', remove: true }], summary: 's' })], { stopReason: 'toolUse' });
@@ -1420,6 +1440,7 @@ describe('PiBrain Batch 2 behaviors', () => {
   it('accumulates multiple composable owner actions and returns them on respond_to_owner', async () => {
     const { faux, brain } = harness();
     faux.setResponses([
+      loadAdmin,
       () => fauxAssistantMessage([
         fauxToolCall('handoff_conversation', { conversations: ['测试群'], hours: 3, summary: '托管' }),
         fauxToolCall('add_follow_up', { what: '明早看发布', due_at: '2026-11-04T10:00:00+08:00', summary: '加提醒' }),
@@ -1441,10 +1462,11 @@ describe('PiBrain Batch 2 behaviors', () => {
   });
 
   it('accumulates composable owner actions across separate turns (one per turn) and never drops trailing actions after respond_to_owner', async () => {
-    const { faux, brain } = harness();
+    const { faux, brain } = harness({ maxTurns: 4 });
     let seenPrompt = '';
     // Case A: sequential 1-action-per-turn across turns.
     faux.setResponses([
+      loadAdmin,
       (context) => {
         seenPrompt = JSON.stringify(context);
         return fauxAssistantMessage([fauxToolCall('handoff_conversation', { conversations: ['测试群'], hours: 2, summary: '托管' })], { stopReason: 'toolUse' });
@@ -1470,6 +1492,7 @@ describe('PiBrain Batch 2 behaviors', () => {
 
     // Case B: respond_to_owner emitted BEFORE a composable action in the same batch must not drop the action.
     faux.setResponses([
+      loadAdmin,
       () => fauxAssistantMessage([
         fauxToolCall('respond_to_owner', { text: '马上处理', summary: '汇总' }),
         fauxToolCall('handoff_conversation', { conversations: ['测试群'], hours: 1, summary: '托管' }),
@@ -1490,6 +1513,7 @@ describe('PiBrain Batch 2 behaviors', () => {
     const { faux, brain } = harness();
     // Provider error on turn 2 after turn 1 queued a composable action: must reject so Engine can retry.
     faux.setResponses([
+      loadAdmin,
       () => fauxAssistantMessage([fauxToolCall('handoff_conversation', { conversations: ['测试群'], hours: 2, summary: '托管' })], { stopReason: 'toolUse' }),
       () => fauxAssistantMessage([], { stopReason: 'error', errorMessage: '503 service unavailable' }),
     ]);
@@ -1498,6 +1522,7 @@ describe('PiBrain Batch 2 behaviors', () => {
     // Timeout (stopReason: aborted) on turn 2 after turn 1 queued a composable action: must reject as timeout.
     const { faux: faux2, brain: brain2 } = harness();
     faux2.setResponses([
+      loadAdmin,
       () => fauxAssistantMessage([fauxToolCall('handoff_conversation', { conversations: ['测试群'], hours: 2, summary: '托管' })], { stopReason: 'toolUse' }),
       () => fauxAssistantMessage([], { stopReason: 'aborted' }),
     ]);

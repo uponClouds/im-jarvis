@@ -3,7 +3,7 @@ import type { CapabilitySession, OwnerTaskInput } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 import { describe, expect, it } from 'vitest';
 import { PiBrain } from './index.ts';
-import { CORE_OWNER_TOOL_NAMES, ENABLE_JARVIS_ADMIN_TOOL, JARVIS_ADMIN_CAPABILITY_NAMES, JARVIS_ADMIN_TOOL_NAMES, needsJarvisAdmin } from './ownerTools.ts';
+import { CORE_OWNER_TOOL_NAMES, ENABLE_JARVIS_ADMIN_TOOL, enableJarvisAdminDescription, JARVIS_ADMIN_CAPABILITY_NAMES, JARVIS_ADMIN_TOOL_NAMES } from './ownerTools.ts';
 
 function availableTools(messages: readonly unknown[]): string[] {
   const names = new Set<string>();
@@ -62,34 +62,12 @@ describe('ownerTools split classification', () => {
     expect(JARVIS_ADMIN_CAPABILITY_NAMES.has('jarvis.status')).toBe(true);
   });
 
-  it('detects admin intent only for self-ops requests and never for rule firings', () => {
-    expect(needsJarvisAdmin(makeOwnerInput('测试群今天在聊什么？'))).toBe(false);
-    expect(needsJarvisAdmin(makeOwnerInput('PR 当前状态怎么样？'))).toBe(false);
-    expect(needsJarvisAdmin(makeOwnerInput('让 codex 排查一下登录 500 的原因'))).toBe(false);
-    expect(needsJarvisAdmin(makeOwnerInput('给测试群发消息说发版改到明天'))).toBe(false);
-    expect(needsJarvisAdmin(makeOwnerInput('明天下午三点提醒我看指标'))).toBe(false);
-
-    expect(needsJarvisAdmin(makeOwnerInput('把项目一群加进监听列表'))).toBe(true);
-    expect(needsJarvisAdmin(makeOwnerInput('测试群先托管 2 小时'))).toBe(true);
-    expect(needsJarvisAdmin(makeOwnerInput('把测试群接回来'))).toBe(true);
-    expect(needsJarvisAdmin(makeOwnerInput('加一条主动规则：CI 挂了就查'))).toBe(true);
-    expect(needsJarvisAdmin(makeOwnerInput('记住：生产日志在 example-logs 查'))).toBe(true);
-    expect(needsJarvisAdmin(makeOwnerInput('重新登录一下飞书'))).toBe(true);
-    expect(needsJarvisAdmin(makeOwnerInput('把 tk-101 关掉'))).toBe(true);
-    expect(needsJarvisAdmin(makeOwnerInput('看一下 Jarvis 当前状态'))).toBe(true);
-    expect(needsJarvisAdmin(makeOwnerInput('帮我接一个 MCP：https://mcp.example.com/v1'))).toBe(true);
-
-    // Worker report returning from "熟悉环境、整理手册" keeps admin tools enabled.
-    expect(needsJarvisAdmin(makeOwnerInput('继续', {
-      history: [{ ref: 'h1', role: 'owner', senderName: '主人', text: '帮我熟悉环境并整理手册', at: 0, mentionsOwner: false }],
-      workerReports: [{ worker: 'codex', brief: '盘点环境', report: '找到 3 个仓库' }],
-    }))).toBe(true);
-
-    // Rule firing never activates Jarvis admin tools, even if the rule text mentions admin words.
-    expect(needsJarvisAdmin(makeOwnerInput('', {
-      requests: [],
-      rule: { text: '检查托管状态并汇报规则执行情况', trigger: '每天 09:00', event: '09:00' },
-    }))).toBe(false);
+  it('tells the model everything the unlock loads, so that no request looks impossible before it', () => {
+    for (const name of [...JARVIS_ADMIN_TOOL_NAMES, 'jarvis_status']) {
+      expect(enableJarvisAdminDescription, name).toContain(name);
+    }
+    // Ways the owner says it that do not sound like managing Jarvis.
+    for (const phrase of ['记住', '以后', '不用跟了', '先别管']) expect(enableJarvisAdminDescription).toContain(phrase);
   });
 });
 
@@ -121,12 +99,16 @@ describe('PiBrain owner self-ops tool splitting', () => {
     expect(seenSystem).not.toContain('`edit_playbook`');
   });
 
-  it('loads Jarvis admin tools immediately on turn 1 when the owner directly asks for self-ops', async () => {
+  it('leaves the choice to the model whatever words the owner used, and loads all admin tools once it asks', async () => {
     const { faux, brain } = harness();
-    let seenTools: string[] = [];
+    const passTools: string[][] = [];
     faux.setResponses([
       (context) => {
-        seenTools = availableTools(context.messages);
+        passTools.push(availableTools(context.messages));
+        return fauxAssistantMessage([fauxToolCall(ENABLE_JARVIS_ADMIN_TOOL, { reason: '托管测试群' })], { stopReason: 'toolUse' });
+      },
+      (context) => {
+        passTools.push(availableTools(context.messages));
         return fauxAssistantMessage([fauxToolCall('handoff_conversation', { conversations: ['测试群'], hours: 2, summary: '托管' })], { stopReason: 'toolUse' });
       },
       () => fauxAssistantMessage([fauxToolCall('respond_to_owner', { text: '好的', summary: '已安排' })], { stopReason: 'toolUse' }),
@@ -139,8 +121,44 @@ describe('PiBrain owner self-ops tool splitting', () => {
       summary: '已安排',
       actions: [{ kind: 'handoff_conversation', conversations: ['测试群'], hours: 2, summary: '托管' }],
     });
-    expect(seenTools).toEqual(expect.arrayContaining(['handoff_conversation', 'watch_group', 'add_rule', 'edit_playbook', 'jarvis_status']));
-    expect(seenTools).not.toContain(ENABLE_JARVIS_ADMIN_TOOL);
+    expect(passTools[0]).toContain(ENABLE_JARVIS_ADMIN_TOOL);
+    expect(passTools[0]).not.toContain('handoff_conversation');
+    expect(passTools[1]).toEqual(expect.arrayContaining([...JARVIS_ADMIN_TOOL_NAMES, 'jarvis_status']));
+    expect(passTools[1]).not.toContain(ENABLE_JARVIS_ADMIN_TOOL);
+  });
+
+  it('answers a question that only sounds like managing Jarvis without loading anything', async () => {
+    const { faux, brain } = harness();
+    const passTools: string[][] = [];
+    faux.setResponses([
+      (context) => {
+        passTools.push(availableTools(context.messages));
+        return fauxAssistantMessage([fauxToolCall('respond_to_owner', { text: '规则引擎在 example/app 里', summary: '答复' })], { stopReason: 'toolUse' });
+      },
+    ]);
+    // "规则" and "监控" are about the owner's product here, not about Jarvis.
+    await expect(brain.runOwnerTask(makeOwnerInput('我们产品的规则引擎和监控代码在哪个仓库？'))).resolves.toEqual({ kind: 'respond', text: '规则引擎在 example/app 里', summary: '答复' });
+    expect(passTools).toHaveLength(1);
+    for (const name of JARVIS_ADMIN_TOOL_NAMES) expect(passTools[0]).not.toContain(name);
+  });
+
+  it('says how to finish a playbook survey when the report comes back, before the tools are loaded', async () => {
+    const { faux, brain } = harness();
+    let first = '';
+    faux.setResponses([
+      (context) => {
+        first = JSON.stringify(context.messages);
+        return fauxAssistantMessage([fauxToolCall(ENABLE_JARVIS_ADMIN_TOOL, { reason: '把盘点结果整理进手册' })], { stopReason: 'toolUse' });
+      },
+      () => fauxAssistantMessage([fauxToolCall('edit_playbook', { edits: [{ text: '日志 → 用 kubectl logs 查' }], summary: '整理手册' })], { stopReason: 'toolUse' }),
+      () => fauxAssistantMessage([fauxToolCall('respond_to_owner', { text: '整理好了', summary: 's' })], { stopReason: 'toolUse' }),
+    ]);
+    const decision = await brain.runOwnerTask(makeOwnerInput('帮我熟悉环境并整理手册', {
+      workerReports: [{ worker: 'codex', brief: '盘点环境', report: '日志用 kubectl logs 查' }],
+    }));
+    expect(first).toContain('熟悉环境');
+    expect(first).toContain('拿到报告后');
+    expect(decision).toMatchObject({ kind: 'respond', actions: [{ kind: 'edit_playbook' }] });
   });
 
   it('unlocks Jarvis admin tools seamlessly via enable_jarvis_admin on indirect requests, preserving queued core actions and prior lookups', async () => {

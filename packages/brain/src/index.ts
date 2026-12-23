@@ -7,10 +7,10 @@ import type { AskClosure, Brain, BrainDecision, BrainFile, BrainInput, Capabilit
 import { Type } from 'typebox';
 import type { Static } from 'typebox';
 import { imagesNote, judgeSystemPrompt, judgeUserPrompt, ownerSystemPrompt, ownerUserPrompt, reviewSystemPrompt, reviewUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
-import { CORE_OWNER_TOOL_NAMES, ENABLE_JARVIS_ADMIN_TOOL, enableJarvisAdminDescription, enableJarvisAdminParameters, JARVIS_ADMIN_CAPABILITY_NAMES, needsJarvisAdmin } from './ownerTools.ts';
+import { CORE_OWNER_TOOL_NAMES, ENABLE_JARVIS_ADMIN_TOOL, enableJarvisAdminDescription, enableJarvisAdminParameters, JARVIS_ADMIN_CAPABILITY_NAMES } from './ownerTools.ts';
 
 export { ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
-export { CORE_OWNER_TOOL_NAMES, ENABLE_JARVIS_ADMIN_TOOL, JARVIS_ADMIN_CAPABILITY_NAMES, JARVIS_ADMIN_TOOL_NAMES, needsJarvisAdmin } from './ownerTools.ts';
+export { CORE_OWNER_TOOL_NAMES, ENABLE_JARVIS_ADMIN_TOOL, JARVIS_ADMIN_CAPABILITY_NAMES, JARVIS_ADMIN_TOOL_NAMES } from './ownerTools.ts';
 
 export interface PiBrainOptions {
   model: Model<Api>;
@@ -1028,19 +1028,19 @@ export class PiBrain implements Brain {
     const canSee = this.#canSeeImages;
     const basePrompt = `${ownerUserPrompt(input)}${imagesNote(input.images, canSee)}`;
     const images = canSee ? input.images ?? [] : [];
-    const initialAdmin = needsJarvisAdmin(input);
     const totalMaxTurns = this.#options.maxTurns ?? 6;
     const deadlineMs = Date.now() + (this.#options.timeoutMs ?? 120_000);
-    const pass1Tools = buildTools(initialAdmin);
+    // Every round starts with the core tools; the model loads the admin ones when the owner's request needs them.
+    const pass1Tools = buildTools(false);
     activeToolNames = new Set(pass1Tools.map((t) => t.name));
     const pass1DecisionNames = new Set([
       ...Object.keys(ownerDecisionTools),
-      ...(input.rule === undefined && !initialAdmin ? [ENABLE_JARVIS_ADMIN_TOOL] : []),
+      ...(input.rule === undefined ? [ENABLE_JARVIS_ADMIN_TOOL] : []),
     ]);
 
     const pass1 = await this.#runAgent(
       input.taskId,
-      ownerSystemPrompt(input.owner, this.#ownerProfile(), { adminEnabled: initialAdmin, isRule: input.rule !== undefined }),
+      ownerSystemPrompt(input.owner, this.#ownerProfile(), { adminEnabled: false, isRule: input.rule !== undefined }),
       basePrompt,
       pass1Tools,
       input.signal,
