@@ -3583,6 +3583,7 @@ describe('Engine delegation', () => {
     await t.receive('om_1');
     worker.finish({ report: 'r' });
     await t.engine.idle();
+    expect(t.brain.inputs.map((input) => input.delegations)).toEqual([{ used: 0, limit: 1 }, { used: 1, limit: 1 }]);
     expect(t.brain.inputs[1]?.canDelegate).toBe(false);
     expect(worker.tasks).toHaveLength(1);
     expect(t.channel.cards.at(-1)?.card.sections.at(-1)?.text).toContain('上限');

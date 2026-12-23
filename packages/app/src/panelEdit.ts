@@ -127,7 +127,7 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'brain.timeout_seconds', group: '大脑', label: '每轮超时', unit: '秒', type: num(10, 900), fallback: 120, optional: true, applies: restart },
 
   { path: 'workers.default', group: '委派', label: '默认助手', hint: '你没指定、也没有相关会话时，新开的委派交给它', type: { kind: 'enum', options: ['codex', 'claude', 'antigravity'] }, fallback: 'codex', optional: true, applies: restart },
-  { path: 'workers.max_delegations', group: '委派', label: '每个任务最多委派次数', hint: '同一件事最多连续委派助手的次数', unit: '次', type: num(1, 10), fallback: 2, optional: true, applies: live },
+  { path: 'workers.max_delegations', group: '委派', label: '每个任务最多委派次数', hint: '同一件事最多连续委派助手的次数', unit: '次', type: num(1, 10), fallback: 5, optional: true, applies: live },
   { path: 'workers.local_repos', group: '委派', label: '本地仓库', hint: '各助手优先使用本机路径，不再克隆', type: { kind: 'map' }, fallback: {}, optional: true, applies: restart, sensitive: '助手会读写你本机的这些仓库（修复时在它的 worktree 里）', legacyPath: 'workers.codex.owner_trusted.local_repos' },
   { path: 'workers.update_check', group: '委派', label: '每周检查新版本', hint: '检查 Codex 与 Claude Code，有更新时发卡片，你点「更新」才更新', type: bool, fallback: true, optional: true, applies: restart },
 

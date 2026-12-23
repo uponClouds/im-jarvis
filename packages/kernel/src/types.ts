@@ -419,6 +419,12 @@ export interface OwnerVoice {
   rejected: { reason: string; count: number }[];
 }
 
+/** Delegations of one matter's round: spent so far, and the most it may spend. */
+export interface DelegationBudget {
+  used: number;
+  limit: number;
+}
+
 export interface BrainInput {
   taskId: string;
   conversation: { kind: ConversationKind; name: string };
@@ -437,6 +443,8 @@ export interface BrainInput {
   repos: string[];
   /** False once the task has used up its delegations. */
   canDelegate: boolean;
+  /** How many delegations this matter has used, and how many it may use in all. */
+  delegations?: DelegationBudget;
   /** True when a delegation may ask the owner for the full environment (M8). */
   canUseFullEnvironment?: boolean;
   /** The ticket this task belongs to, when it has one. */
@@ -555,6 +563,7 @@ export interface OwnerTaskInput {
   workers: { name: string; description: string }[];
   repos: string[];
   canDelegate: boolean;
+  delegations?: DelegationBudget;
   /** The owner's local time and zone, for writing due times. */
   now: string;
   /** Open follow-ups, so the owner can ask about or cancel them. */

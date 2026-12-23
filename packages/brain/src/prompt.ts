@@ -1,4 +1,4 @@
-import type { LocalActionCheck, BrainFile, BrainInput, ContextMessage, OwnerTaskInput, RouteInput } from '@im-jarvis/kernel';
+import type { LocalActionCheck, BrainFile, BrainInput, ContextMessage, DelegationBudget, OwnerTaskInput, RouteInput } from '@im-jarvis/kernel';
 
 function sizeLabel(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -189,6 +189,18 @@ function ticketSection(ticket: NonNullable<BrainInput['ticket']>, timeZone?: str
   ];
 }
 
+/** How much of this matter's delegation limit is spent, so the last ones go where they matter. */
+function delegationsLine({ used, limit }: DelegationBudget): string {
+  if (used === 0) return `这件事最多委派 ${limit} 次，还没有用过。`;
+  return `这件事已委派 ${used} 次，还能委派 ${limit - used} 次；报告不够用时可以带着已有结论再派一次，不要重复查同一件事。`;
+}
+
+/** Said instead of listing the workers once the limit is spent. */
+function delegationsSpent(delegations: DelegationBudget | undefined): string[] {
+  if (delegations === undefined || delegations.used === 0 || delegations.used < delegations.limit) return [];
+  return ['', `注意：这件事的 ${delegations.limit} 次委派已经用完。用已有的报告来办；还差什么就如实说明，不要答应再去查。`];
+}
+
 function workerCapabilitiesSection(catalog: OwnerTaskInput['workerCapabilities'], parts: string[]): void {
   if (catalog === undefined || (catalog.skills.length === 0 && catalog.mcpServers.length === 0)) return;
   parts.push(
@@ -293,8 +305,10 @@ export function userPrompt(input: BrainInput): string {
     if (input.canUseFullEnvironment === true) {
       parts.push('助手默认在隔离沙箱里运行。如果这件事只有在主人电脑上的完整环境里才能做（要用本机仓库、本机工具链或登录态，或沙箱里已经失败过），委派时设 `full_environment: true` 申请完整环境，Jarvis 会先请主人批准。');
     }
+    if (input.delegations !== undefined) parts.push(delegationsLine(input.delegations));
     parts.push('</workers>');
   }
+  if (!input.canDelegate) parts.push(...delegationsSpent(input.delegations));
   if (input.workflows !== undefined && input.workflows.length > 0 && input.activeWorkflow === undefined) {
     parts.push('', '<workflows>（主人配置的多阶段工作流；明显匹配时可调用 `start_workflow` 启动，不要强行套用）');
     for (const wf of input.workflows) {
@@ -506,8 +520,11 @@ export function ownerUserPrompt(input: OwnerTaskInput): string {
   if (input.canDelegate && input.workers.length > 0) {
     parts.push('', '<workers>（可委派的助手）');
     for (const worker of input.workers) parts.push(`- ${worker.name}：${worker.description}`);
-    parts.push(`可读仓库：${input.repos.length === 0 ? '（无）' : input.repos.join('、')}`, '</workers>');
+    parts.push(`可读仓库：${input.repos.length === 0 ? '（无）' : input.repos.join('、')}`);
+    if (input.delegations !== undefined) parts.push(delegationsLine(input.delegations));
+    parts.push('</workers>');
   }
+  if (!input.canDelegate) parts.push(...delegationsSpent(input.delegations));
   workerCapabilitiesSection(input.workerCapabilities, parts);
   if (input.workflows !== undefined && input.workflows.length > 0) {
     parts.push('', '<workflows>（主人配置的多阶段工作流；主人要求按流程修复/发版时调用 `start_workflow` 启动）');

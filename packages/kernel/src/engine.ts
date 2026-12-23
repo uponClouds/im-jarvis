@@ -75,6 +75,7 @@ import type {
   Channel,
   ChannelEvent,
   ConversationKind,
+  DelegationBudget,
   OwnerVoice,
   Message,
   Mode,
@@ -1705,7 +1706,7 @@ export class Engine {
         ...this.#filesOf(task.id),
         workers: (this.#d.workers ?? []).map((worker) => ({ name: worker.name, description: worker.description })),
         repos: [...config.repos],
-        canDelegate: runs.length < config.maxDelegations && (this.#d.workers ?? []).length > 0,
+        ...this.#delegationInput(task.id),
         recentWork: this.#ownerWork().slice(0, 5).map((work) => ({ id: work.id, brief: work.brief, worker: work.worker, at: formatLocalTime(work.at, this.#timeZone) })),
         ...(this.#workerRuns.size === 0 ? {} : {
           runningWork: [...this.#workerRuns.values()].map((run) => ({
@@ -3276,7 +3277,7 @@ export class Engine {
         timeZone: this.#timeZone,
         workers: (this.#d.workers ?? []).map((worker) => ({ name: worker.name, description: worker.description })),
         repos: [...config.repos],
-        canDelegate: runs.length < config.maxDelegations && (this.#d.workers ?? []).length > 0,
+        ...this.#delegationInput(task.id),
         ...(config.fullEnvironment === true ? { canUseFullEnvironment: true } : {}),
         ...(ticketContext === undefined ? {} : { ticket: ticketContext }),
         ...(topic === null ? {} : { topic: { name: topic.name, facts: store.topicFacts(topic.id).map((fact) => fact.text) } }),
@@ -3561,6 +3562,18 @@ export class Engine {
     ], 'warning');
   }
 
+  /** Delegations this task has used, against the limit. */
+  #delegationsOf(taskId: string): DelegationBudget {
+    return { used: this.#d.store.workerRuns(taskId).length, limit: this.#d.config.maxDelegations };
+  }
+
+  /** What a round is told about delegating: whether it still may, and how much of the limit is left. */
+  #delegationInput(taskId: string): { canDelegate: boolean; delegations?: DelegationBudget } {
+    if ((this.#d.workers ?? []).length === 0) return { canDelegate: false };
+    const delegations = this.#delegationsOf(taskId);
+    return { canDelegate: delegations.used < delegations.limit, delegations };
+  }
+
   async #delegate(
     task: TaskRecord,
     conversation: WatchedConversation,
@@ -3618,11 +3631,11 @@ export class Engine {
       }
     }
     const repo = decision.repo === null ? null : this.#resolveAllowedRepo(decision.repo) ?? undefined;
-    const used = store.workerRuns(task.id).length;
+    const { used, limit } = this.#delegationsOf(task.id);
     const refusal = worker === undefined ? `没有名为 ${decision.worker} 的助手`
       : repo === undefined ? `仓库 ${decision.repo ?? ''} 不在白名单内`
         : decision.mode === 'fix' && repo === null ? '修复代码需要指定仓库'
-          : used >= config.maxDelegations ? `已达到每个任务最多 ${config.maxDelegations} 次委派的上限`
+          : used >= limit ? `已达到每个任务最多 ${limit} 次委派的上限`
             : null;
     if (worker === undefined || repo === undefined || refusal !== null) {
       store.updateTask(task.id, { state: 'done', outcome: 'delegate_refused' }, now);

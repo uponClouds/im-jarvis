@@ -46,6 +46,26 @@ describe('prompt', () => {
     expect(lines.find((line) => line.startsWith('[m4]'))).toContain('（成员）〔仅供理解〕：我也遇到了');
   });
 
+  it('says how many delegations are spent and left, and what to do once there are none', () => {
+    const workers = [{ name: 'codex', description: '读代码' }];
+    const owner = {
+      taskId: 't-owner', owner: { name: '主人', aliases: [] }, history: [], requests: [], conversations: [], workerReports: [], repos: [],
+      now: '2026-12-14 10:00 周一', followUps: [], tickets: [], topics: [], rules: [], contextIncomplete: false, workers,
+    } as unknown as OwnerTaskInput;
+    for (const render of [
+      (left: Pick<BrainInput, 'canDelegate' | 'delegations'>) => userPrompt({ ...input, workers, ...left }),
+      (left: Pick<BrainInput, 'canDelegate' | 'delegations'>) => ownerUserPrompt({ ...owner, ...left }),
+    ]) {
+      expect(render({ canDelegate: true, delegations: { used: 0, limit: 5 } })).toContain('这件事最多委派 5 次，还没有用过');
+      expect(render({ canDelegate: true, delegations: { used: 3, limit: 5 } })).toContain('这件事已委派 3 次，还能委派 2 次');
+      const spent = render({ canDelegate: false, delegations: { used: 5, limit: 5 } });
+      expect(spent).toContain('这件事的 5 次委派已经用完');
+      expect(spent).not.toContain('<workers>');
+      // No assistant set up at all: nothing about a limit.
+      expect(render({ canDelegate: false, delegations: { used: 0, limit: 5 } })).not.toContain('委派 5 次');
+    }
+  });
+
   it('shows how the owner writes here and what they made of earlier drafts, as data', () => {
     const text = userPrompt({
       ...input,

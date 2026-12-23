@@ -95,7 +95,7 @@ Jarvis 遇到需要看代码的问题时，可以把它交给 Codex 在沙箱里
    - 大脑决定委派时，你会先收到「已委派 codex」通知；
    - Codex 完成后，大脑带着报告起草回复，照常走回复审批；
    - Codex 失败或自检未通过时，你会收到「委派失败」，这条请求需要你亲自处理；
-   - 每个任务最多委派 2 次；`pause` 会中止正在运行的 Codex。
+   - 每个任务最多委派 5 次（`workers.max_delegations`）；`pause` 会中止正在运行的 Codex。
 
 如果自检里网络一项失败，而你的系统代理使用 fake-IP 模式，可把 `workers.codex.allow_fake_ip`
 设为 `true` 后重试。Codex 升级后（当前实测版本 0.162.1）请重新运行 `selftest`。

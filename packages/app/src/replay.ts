@@ -147,7 +147,7 @@ function engineConfig(dataset: ReplayDataset, conversation: WatchedConversation)
     concurrency: 1,
     loopBreaker: { maxReplies: 4, windowMs: 600_000, pauseMs: 1_800_000 },
     repos: [],
-    maxDelegations: 2,
+    maxDelegations: 5,
     workerTimeoutMs: 60_000,
   };
 }
