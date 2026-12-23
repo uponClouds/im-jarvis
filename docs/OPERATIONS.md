@@ -105,8 +105,8 @@ Jarvis 遇到需要看代码的问题时，可以把它交给 Codex 在沙箱里
 4. 运行时的表现：
    - 大脑决定委派时，你会先收到「已委派 codex」通知；
    - Codex 完成后，大脑带着报告起草回复，照常走回复审批；
-   - Codex 失败或自检未通过时，你会收到「委派失败」，这条请求需要你亲自处理；
-   - 每个任务最多委派 5 次（`workers.max_delegations`）；`pause` 会中止正在运行的 Codex。
+   - Codex 失败或自检未通过时，大脑带着失败原因再处理一轮：自己回答、问你，或换个办法；
+   - 每个任务最多委派 5 次（`workers.max_delegations`），同一件事一次只跑一个；`pause` 会中止正在运行的 Codex。
 
 如果自检里网络一项失败，而你的系统代理使用 fake-IP 模式，可把 `workers.codex.allow_fake_ip`
 设为 `true` 后重试。Codex 升级后（当前实测版本 0.162.1）请重新运行 `selftest`。
@@ -306,6 +306,17 @@ GitHub 上标记已读、评论或做任何改动：
 默认用 `brain.model` 当路由模型；`brain.router_model` 可以换成别的模型，`brain.router: false` 关闭（旧写法 `router_model: off` 仍可用；关闭或路由失败时，
 新消息并入这个会话里正在处理的事，没有就按会话规则归入工单）。改动需重启。
 
+## 一条消息里有几件事
+
+对方一条消息里既有现在就能答的、又有要查的、还有要你拍板的，Jarvis 会在同一轮里分头做：能答的先起草给你批，要查的交给助手，
+要你定的问你。你会同时收到几张卡片，各批各的：
+
+- 批准回复不等于同意委派或操作，一张卡片只管一件。
+- 助手查完或你答完问题后，Jarvis 再接着处理剩下的，不会重复已经在办、已经起草的部分。
+- 后来的草稿把先前那份要回应的都覆盖了，先前那张卡片会作废，并写明「已有更完整的一份」。
+- 拆开做不会多出委派次数；同一件事的委派一个接一个跑。
+- 效果可以查审计：`brain.decision` 里的 `also` 是同一轮的其他动作，`reply.replaced` 是被更完整的草稿替换的次数。
+
 ## 少打扰你（M6）
 
 - **提问带选项**：Jarvis 问你时尽量给 2–4 个选项，卡片里写出每个选项的全文，按钮是「选 1」「选 2」，点一下就答完；也可以自己写，或在 Bot 私聊里**引用**那张卡片
@@ -386,10 +397,11 @@ Jarvis 每周检查一次已启用助手的命令行工具（Codex CLI、Claude 
 
 ```sh
 pnpm jarvis replay docs/replay/sample.yaml --gate-only   # 只测确定性的唤醒判定，不调用模型
-pnpm jarvis replay docs/replay/sample.yaml               # 再加上大脑决策与路由（调用配置的模型，会花 token）
+pnpm jarvis replay docs/replay/sample.yaml               # 再加上大脑决策、路由与主题归类（调用配置的模型，会花 token）
 ```
 
-数据集格式见 `docs/replay/sample.yaml`：每个用例写会话、消息和期望（`addressed` / `decision` / `route`）。
+数据集格式见 `docs/replay/sample.yaml`：每个用例写会话、消息和期望（`addressed` / `decision` / `route` / `topic`）。
+`decision` 写成列表表示一轮里要同时做这几件，多做、少做都算不对。
 回放在内存里的独立状态库上跑，渠道是假的，不会发出任何消息；输出各项准确率和不一致的用例。
 数据集只放合成内容，不要放真实聊天记录。
 
