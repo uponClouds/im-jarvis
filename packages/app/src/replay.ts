@@ -1,5 +1,6 @@
-import { Engine, Store } from '@im-jarvis/kernel';
-import type { Brain, BrainDecision, BrainInput, ConversationKind, EngineConfig, Message, RouteInput, WatchedConversation, Worker } from '@im-jarvis/kernel';
+import { setTimeout } from 'node:timers/promises';
+import { Engine, isTransientModelError, Store } from '@im-jarvis/kernel';
+import type { Brain, BrainDecision, BrainInput, ConversationKind, EngineConfig, Message, RouteDecision, RouteInput, WatchedConversation, Worker } from '@im-jarvis/kernel';
 import { FakeChannel, emptyHub } from '@im-jarvis/kernel/testing';
 import { parse } from 'yaml';
 
@@ -122,6 +123,42 @@ export interface ReplayResult {
   route: Score;
   topic: Score;
   mismatches: string[];
+  /** What the model could not be reached for, after trying again: in no score, since it says nothing about the model. */
+  unmeasured: string[];
+}
+
+export interface ReplayOptions {
+  /** Waits before calling a model that could not be reached again; one call more than there are waits. */
+  retryDelaysMs?: readonly number[];
+}
+
+const defaultRetryDelaysMs = [1_000, 3_000, 5_000, 10_000, 20_000];
+/** This many calls in a row given up on: the connection is down, and the rest would only wait in vain. */
+const maxGivenUp = 3;
+
+/** Makes calls to the model, each again while it cannot be reached; none any more once the connection is down. */
+function persistently(delays: readonly number[]): <T>(call: () => Promise<T>) => Promise<T> {
+  let givenUp = 0;
+  let down: unknown = null;
+  return async (call) => {
+    if (givenUp >= maxGivenUp) throw down;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const answer = await call();
+        givenUp = 0;
+        return answer;
+      } catch (error) {
+        const delay = delays[attempt];
+        if (isTransientModelError(error) && delay !== undefined) {
+          await setTimeout(delay);
+          continue;
+        }
+        givenUp = isTransientModelError(error) ? givenUp + 1 : 0;
+        down = error;
+        throw error;
+      }
+    }
+  };
 }
 
 const ownerId = 'ou_replay_owner';
@@ -134,9 +171,12 @@ const replayWorker: Worker = {
   run: async () => ({ report: '（回放：助手不实际运行）' }),
 };
 
-/** Keeps what each round of a case decided to do; without a real brain, ignores everything (gate only). */
+/** A round the kernel woke the brain for: what it decided to do, or why nothing came of it. */
+type Round = { kinds: BrainDecision['kind'][] } | { error: unknown };
+
+/** Keeps every round of a case; without a real brain, ignores everything (gate only). */
 class RecordingBrain implements Brain {
-  readonly decisions: BrainDecision['kind'][][] = [];
+  readonly rounds: Round[] = [];
   readonly #inner: Pick<Brain, 'run'> | null;
 
   constructor(inner: Pick<Brain, 'run'> | null) {
@@ -144,9 +184,14 @@ class RecordingBrain implements Brain {
   }
 
   async run(input: BrainInput): Promise<BrainDecision> {
-    const decision: BrainDecision = this.#inner === null ? { kind: 'ignore', summary: 'replay' } : await this.#inner.run(input);
-    this.decisions.push([decision, ...(decision.also ?? [])].map((action) => action.kind));
-    return decision;
+    try {
+      const decision: BrainDecision = this.#inner === null ? { kind: 'ignore', summary: 'replay' } : await this.#inner.run(input);
+      this.rounds.push({ kinds: [decision, ...(decision.also ?? [])].map((action) => action.kind) });
+      return decision;
+    } catch (error) {
+      this.rounds.push({ error });
+      throw error;
+    }
   }
 }
 
@@ -169,11 +214,13 @@ function engineConfig(dataset: ReplayDataset, conversation: WatchedConversation)
     repos: [],
     maxDelegations: 5,
     workerTimeoutMs: 60_000,
+    // The replay tries again itself.
+    brainRetryDelaysMs: [],
   };
 }
 
-/** Plays one case's messages into a fresh in-memory kernel; returns the brain's decisions in order. */
-async function replayCase(dataset: ReplayDataset, testCase: ReplayCase, inner: Pick<Brain, 'run'> | null): Promise<BrainDecision['kind'][][]> {
+/** Plays one case's messages into a fresh in-memory kernel; returns the brain's rounds in order. */
+async function replayCase(dataset: ReplayDataset, testCase: ReplayCase, inner: Pick<Brain, 'run'> | null): Promise<Round[]> {
   const store = Store.open(':memory:');
   const brain = new RecordingBrain(inner);
   let clock = 1_000_000;
@@ -218,7 +265,7 @@ async function replayCase(dataset: ReplayDataset, testCase: ReplayCase, inner: P
       await engine.handle({ type: 'message', message: event });
       await engine.idle({ workers: false });
     }
-    return brain.decisions;
+    return brain.rounds;
   } finally {
     engine.stop();
     store.close();
@@ -226,37 +273,64 @@ async function replayCase(dataset: ReplayDataset, testCase: ReplayCase, inner: P
 }
 
 /** Runs every case; `brain` null checks the gate only and spends no tokens. */
-export async function runReplay(dataset: ReplayDataset, brain: (Pick<Brain, 'run'> & { route?: Brain['route'] }) | null): Promise<ReplayResult> {
+export async function runReplay(
+  dataset: ReplayDataset,
+  brain: (Pick<Brain, 'run'> & { route?: Brain['route'] }) | null,
+  options: ReplayOptions = {},
+): Promise<ReplayResult> {
   const none = (): Score => ({ total: 0, correct: 0 });
-  const result: ReplayResult = { gate: none(), decision: none(), route: none(), topic: none(), mismatches: [] };
+  const result: ReplayResult = { gate: none(), decision: none(), route: none(), topic: none(), mismatches: [], unmeasured: [] };
+  const reach = persistently(options.retryDelaysMs ?? defaultRetryDelaysMs);
+  const reached = brain === null ? null : { run: async (input: BrainInput) => await reach(async () => await brain.run(input)) };
+  const noAnswer = (error: unknown) => `没有结果（${error instanceof Error ? error.message : String(error)}）`;
   // Always in one order, so that what a round did reads the same however it was put.
   const inOrder = (kinds: readonly string[]) => decisionKinds.filter((kind) => kinds.includes(kind)).join(' + ') || kinds.join(' + ');
   for (const testCase of dataset.cases) {
     const routing = testCase.expect.route !== undefined || testCase.expect.topic !== undefined;
     if (!routing || testCase.expect.addressed !== undefined || testCase.expect.decision !== undefined) {
-      const decisions = await replayCase(dataset, testCase, brain);
-      const addressed = decisions.length > 0;
+      // The gate alone needs no model.
+      const rounds = await replayCase(dataset, testCase, testCase.expect.decision === undefined ? null : reached);
+      const addressed = rounds.length > 0;
       const expectedAddressed = testCase.expect.addressed ?? testCase.expect.decision !== undefined;
       result.gate.total += 1;
       if (addressed === expectedAddressed) result.gate.correct += 1;
       else result.mismatches.push(`${testCase.name}：应${expectedAddressed ? '' : '不'}唤醒大脑，实际${addressed ? '' : '没有'}唤醒`);
       if (brain !== null && testCase.expect.decision !== undefined) {
-        result.decision.total += 1;
-        const expected = inOrder(testCase.expect.decision);
-        const actual = decisions[0] === undefined ? '（未唤醒）' : inOrder(decisions[0]);
-        if (actual === expected) result.decision.correct += 1;
-        else result.mismatches.push(`${testCase.name}：大脑决策应为 ${expected}，实际 ${actual}`);
+        const [round] = rounds;
+        if (round !== undefined && 'error' in round && isTransientModelError(round.error)) {
+          result.unmeasured.push(`${testCase.name}：大脑决策`);
+        } else {
+          result.decision.total += 1;
+          const expected = inOrder(testCase.expect.decision);
+          const actual = round === undefined ? '（未唤醒）' : 'error' in round ? noAnswer(round.error) : inOrder(round.kinds);
+          if (actual === expected) result.decision.correct += 1;
+          else result.mismatches.push(`${testCase.name}：大脑决策应为 ${expected}，实际 ${actual}`);
+        }
       }
     }
-    if (routing && brain?.route !== undefined) {
-      const input: RouteInput = {
+    const route = brain?.route?.bind(brain);
+    if (routing && route !== undefined) {
+      const input: Omit<RouteInput, 'signal'> = {
         messages: testCase.messages.map((message, index) => ({ ref: `m${index + 1}`, from: message.from, text: message.text })),
         conversation: testCase.conversation,
         tickets: testCase.tickets.map((ticket) => ({ ...ticket, asks: [] })),
         ...(testCase.topics.length === 0 ? {} : { topics: testCase.topics.map((topic, index) => ({ ref: `t${index + 1}`, ...topic, facts: [] })) }),
-        signal: AbortSignal.timeout(120_000),
       };
-      const decision = await brain.route(input);
+      let decision: RouteDecision;
+      try {
+        decision = await reach(async () => await route({ ...input, signal: AbortSignal.timeout(120_000) }));
+      } catch (error) {
+        const offline = isTransientModelError(error);
+        for (const [label, score, expected] of [['路由', result.route, testCase.expect.route], ['主题', result.topic, testCase.expect.topic]] as const) {
+          if (expected === undefined) continue;
+          if (offline) result.unmeasured.push(`${testCase.name}：${label}`);
+          else {
+            score.total += 1;
+            result.mismatches.push(`${testCase.name}：${label}应为 ${expected}，实际 ${noAnswer(error)}`);
+          }
+        }
+        continue;
+      }
       // A case names one place for its messages: where the last of them went.
       const last = `m${testCase.messages.length}`;
       const item = decision.items.find((candidate) => candidate.refs.includes(last));
@@ -289,5 +363,6 @@ export function formatReplayReport(result: ReplayResult): string[] {
     ...(result.route.total === 0 ? [] : [line('路由', result.route)]),
     ...(result.topic.total === 0 ? [] : [line('主题归类', result.topic)]),
     ...(result.mismatches.length === 0 ? [] : ['不一致：', ...result.mismatches.map((mismatch) => `- ${mismatch}`)]),
+    ...(result.unmeasured.length === 0 ? [] : ['没测成（连不上模型，不计入准确率）：', ...result.unmeasured.map((what) => `- ${what}`)]),
   ];
 }
