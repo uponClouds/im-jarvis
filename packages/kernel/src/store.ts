@@ -26,6 +26,11 @@ export interface TaskRecord {
   log: string | null;
   /** Outside events this round answers to, e.g. a followed pull request was merged (M7); untrusted data. */
   events: string[];
+  /**
+   * The round this one was split off when one thought led to several actions; null for a round of its own. The two are
+   * one family: messages, owner notes, limits, worker reports and delivered files are kept once, under the origin.
+   */
+  originId: string | null;
 }
 
 export type ApprovalKind = 'reply' | 'clarify' | 'action' | 'read' | 'workflow';
@@ -465,6 +470,11 @@ const migrations: readonly string[] = [
   -- ('dropped'); null for all that expired before this, so an upgrade brings nothing back.
   ALTER TABLE approvals ADD COLUMN relook TEXT;
   `,
+  `
+  -- The round a split-off one came from (one thought, several actions); null for a round of its own.
+  ALTER TABLE tasks ADD COLUMN origin_id TEXT;
+  CREATE INDEX tasks_origin ON tasks (origin_id) WHERE origin_id IS NOT NULL;
+  `,
 ];
 
 /** A file a worker delivered for a task; `label` (f1, f2…) is how the brain names it. */
@@ -854,6 +864,7 @@ function toTask(row: Row): TaskRecord {
     summary: strOrNull(row, 'summary'),
     log: strOrNull(row, 'log'),
     events: JSON.parse(strOrNull(row, 'events') ?? '[]') as string[],
+    originId: strOrNull(row, 'origin_id'),
   };
 }
 
@@ -1122,8 +1133,13 @@ export class Store {
     for (const id of messageIds) this.#run('UPDATE messages SET task_id = NULL WHERE task_id = ? AND id = ?', taskId, id);
   }
 
+  /** A round's messages, with those of the round it was split off. */
   taskMessages(taskId: string): Message[] {
-    return this.#all('SELECT * FROM messages WHERE task_id = ? ORDER BY created_at ASC, id ASC', taskId).map(toMessage);
+    return this.#all(
+      'SELECT * FROM messages WHERE task_id = ? OR task_id = (SELECT origin_id FROM tasks WHERE id = ?) ORDER BY created_at ASC, id ASC',
+      taskId,
+      taskId,
+    ).map(toMessage);
   }
 
   conversationsWithUnassignedRequests(ownerId: string): string[] {
@@ -1637,14 +1653,16 @@ export class Store {
 
   // -- tasks -----------------------------------------------------------------
 
-  createTask(id: string, conversationId: string, now: number, ticketId: string | null = null): TaskRecord {
+  /** `originId`: the round it is split off (itself never a split-off one). */
+  createTask(id: string, conversationId: string, now: number, ticketId: string | null = null, originId: string | null = null): TaskRecord {
     this.#run(
-      "INSERT INTO tasks (id, conversation_id, state, created_at, updated_at, ticket_id) VALUES (?, ?, 'open', ?, ?, ?)",
+      "INSERT INTO tasks (id, conversation_id, state, created_at, updated_at, ticket_id, origin_id) VALUES (?, ?, 'open', ?, ?, ?, ?)",
       id,
       conversationId,
       now,
       now,
       ticketId,
+      originId,
     );
     const task = this.getTask(id);
     if (task === null) throw new Error('task insert failed');
@@ -1654,6 +1672,12 @@ export class Store {
   getTask(id: string): TaskRecord | null {
     const row = this.#get('SELECT * FROM tasks WHERE id = ?', id);
     return row === undefined ? null : toTask(row);
+  }
+
+  /** A round with every round split off it, or off the one it came from; oldest first. */
+  taskFamily(taskId: string): TaskRecord[] {
+    const origin = this.getTask(taskId)?.originId ?? taskId;
+    return this.#all('SELECT * FROM tasks WHERE id = ? OR origin_id = ? ORDER BY created_at ASC, id ASC', origin, origin).map(toTask);
   }
 
   /** The unfinished task of a conversation, if any. */
@@ -1906,11 +1930,12 @@ export class Store {
     );
   }
 
-  /** Adds a note (e.g. an approved action's outcome) to the task's latest worker report. */
+  /** Adds a note (e.g. an approved action's outcome) to the task's latest worker report, or its family's when it has none. */
   appendWorkerReport(taskId: string, note: string): void {
-    const latest = this.#get("SELECT id FROM worker_runs WHERE task_id = ? AND status = 'succeeded' ORDER BY created_at DESC LIMIT 1", taskId);
+    const reports = this.familyRuns(taskId).filter((run) => run.status === 'succeeded');
+    const latest = reports.filter((run) => run.taskId === taskId).at(-1) ?? reports.at(-1);
     if (latest === undefined) return;
-    this.#run("UPDATE worker_runs SET report = COALESCE(report, '') || ? WHERE id = ?", `\n\n${note}`, String(latest.id));
+    this.#run("UPDATE worker_runs SET report = COALESCE(report, '') || ? WHERE id = ?", `\n\n${note}`, latest.id);
   }
 
   // -- proposed changes ------------------------------------------------------
@@ -1927,6 +1952,16 @@ export class Store {
 
   workerRuns(taskId: string): WorkerRunRecord[] {
     return this.#all('SELECT * FROM worker_runs WHERE task_id = ? ORDER BY created_at ASC', taskId).map(toWorkerRun);
+  }
+
+  /** The worker runs of a round's whole family (see `taskFamily`), oldest first. */
+  familyRuns(taskId: string): WorkerRunRecord[] {
+    const origin = this.getTask(taskId)?.originId ?? taskId;
+    return this.#all(
+      'SELECT * FROM worker_runs WHERE task_id = ? OR task_id IN (SELECT id FROM tasks WHERE origin_id = ?) ORDER BY created_at ASC, rowid ASC',
+      origin,
+      origin,
+    ).map(toWorkerRun);
   }
 
   /** How many runs a worker started since `sinceMs`. */

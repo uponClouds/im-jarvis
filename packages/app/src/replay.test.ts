@@ -79,6 +79,50 @@ describe('runReplay', () => {
     ]);
   });
 
+  it('scores everything a round does together: one action too many or too few is a miss', async () => {
+    const both = (name: string, decision: string) => `
+  - name: ${name}
+    conversation: { kind: p2p, name: 与同事甲的私聊 }
+    messages: [{ from: 同事甲, text: 周四几点发版来着？另外登录 500 了 }]
+    expect: { decision: ${decision} }`;
+    const parsed = parseReplayDataset(`cases:${both('两件事', '[delegate, reply]')}${both('只该去查', 'delegate')}${both('还该问主人', '[reply, delegate, ask_owner]')}`);
+    const brain = {
+      run: async (): Promise<BrainDecision> => ({
+        kind: 'reply', draft: '周四下午三点', confidence: 0.9, riskHint: 1, summary: 's',
+        also: [{ kind: 'delegate', worker: 'codex', mode: 'investigate', brief: '查登录 500', repo: null, summary: 's' }],
+      }),
+    };
+    const result = await runReplay(parsed, brain);
+    expect(result.decision).toEqual({ total: 3, correct: 1 });
+    expect(result.mismatches).toEqual([
+      '只该去查：大脑决策应为 delegate，实际 reply + delegate',
+      '还该问主人：大脑决策应为 reply + delegate + ask_owner，实际 reply + delegate',
+    ]);
+    expect(() => parseReplayDataset('cases: [{ name: x, conversation: { kind: p2p, name: y }, messages: [], expect: { decision: [reply, ignore] } }]')).toThrow(/expect.decision/u);
+    expect(() => parseReplayDataset('cases: [{ name: x, conversation: { kind: p2p, name: y }, messages: [], expect: { decision: [] } }]')).toThrow(/expect.decision/u);
+  });
+
+  it('scores which topic a matter is filed under, or that none fits', async () => {
+    const filed = (name: string, topic: string) => `
+  - name: ${name}
+    conversation: { kind: p2p, name: 与同事甲的私聊 }
+    messages: [{ from: 同事甲, text: 老线什么时候切？ }]
+    topics: [{ name: 发布, description: 发版和切流量 }, { name: 招聘 }]
+    expect: { route: new, topic: ${topic} }`;
+    const brain = new FakeBrain();
+    brain.route = async (input) => {
+      brain.routes.push(input);
+      return { items: [{ refs: ['m1'], target: { kind: 'new' }, topic: brain.routes.length === 3 ? null : 't1' }], reason: 'r' };
+    };
+    const result = await runReplay(parseReplayDataset(`cases:${filed('归到发布', '发布')}${filed('归错了', '招聘')}${filed('都不属于', 'none')}`), brain);
+    expect(brain.routes[0]?.topics).toEqual([{ ref: 't1', name: '发布', description: '发版和切流量', facts: [] }, { ref: 't2', name: '招聘', facts: [] }]);
+    expect(result.topic).toEqual({ total: 3, correct: 2 });
+    expect(result.route).toEqual({ total: 3, correct: 3 });
+    expect(result.mismatches).toEqual(['归错了：主题应为 招聘，实际 发布']);
+    expect(formatReplayReport(result)).toContain('主题归类：2/3（67%）');
+    expect(() => parseReplayDataset('cases: [{ name: x, conversation: { kind: p2p, name: y }, messages: [], expect: { topic: 发布 } }]')).toThrow(/expect.topic/u);
+  });
+
   it('without a brain checks the gate only, spending no tokens', async () => {
     const result = await runReplay(parseReplayDataset(dataset), null);
     expect(result.gate).toEqual({ total: 3, correct: 3 });

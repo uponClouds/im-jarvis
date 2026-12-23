@@ -10,6 +10,7 @@ const owner = 'ou_test_owner';
 
 /** What undoes each migration since the asks table, newest first: a new migration adds its line at the top. */
 const undoSinceAsks = [
+  'DROP INDEX tasks_origin; ALTER TABLE tasks DROP COLUMN origin_id',
   'ALTER TABLE approvals DROP COLUMN relook',
   'ALTER TABLE topics DROP COLUMN description; ALTER TABLE topic_facts DROP COLUMN source',
   'ALTER TABLE approvals DROP COLUMN feedback',
@@ -130,7 +131,7 @@ describe('Store', () => {
       draft(older, 'old', 0);
       older.resolveApproval('old', 'expired', 10);
       older.close();
-      rewind(path, 1);
+      rewind(path, 2);
 
       const store = Store.open(path);
       expect(store.getApproval('old')).toMatchObject({ status: 'expired', relook: null });
@@ -194,7 +195,7 @@ describe('Store', () => {
       older.upsertTopic({ id: 'p1', name: '发布', conversations: [], repos: [], keywords: [] }, 1);
       older.addTopicFact('p1', '发版要走灰度', 1);
       older.close();
-      rewind(path, 2);
+      rewind(path, 3);
 
       const store = Store.open(path);
       expect(store.getTopic('p1')?.description).toBeNull();
@@ -237,6 +238,51 @@ describe('Store', () => {
     expect(store.openTickets().map((t) => t.id)).toEqual(['k1', 'k2']);
     store.unsubscribe('k1', 'lark:oc_test_dm');
     expect(store.ticketSubscriptions('k1')).toEqual(['lark:oc_test_group#omt_1']);
+  });
+
+  it('keeps which round a split-off one came from; rounds from before have none', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jarvis-origin-'));
+    try {
+      const path = join(dir, 'state.db');
+      const older = Store.open(path);
+      older.createTask('t1', 'oc_test_dm', 0);
+      older.close();
+      rewind(path, 1);
+
+      const store = Store.open(path);
+      expect(store.getTask('t1')?.originId).toBeNull();
+      expect(store.createTask('t2', 'oc_test_dm', 1, null, 't1').originId).toBe('t1');
+      store.createTask('t3', 'oc_test_dm', 2);
+      for (const id of ['t1', 't2']) expect(store.taskFamily(id).map((task) => task.id)).toEqual(['t1', 't2']);
+      expect(store.taskFamily('t3').map((task) => task.id)).toEqual(['t3']);
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('shares messages and worker reports between a round and those split off it', () => {
+    const store = Store.open(':memory:');
+    store.createTask('t1', 'oc_test_dm', 0);
+    store.createTask('t2', 'oc_test_dm', 1, null, 't1');
+    store.upsertMessage(makeMessage({ id: 'm1', createdAt: 1 }), 0);
+    store.upsertMessage(makeMessage({ id: 'm2', createdAt: 2 }), 0);
+    store.assignMessages('t1', ['m1', 'm2']);
+    expect(store.taskMessages('t2').map((message) => message.id)).toEqual(['m1', 'm2']);
+    store.insertWorkerRun({ id: 'w1', taskId: 't2', worker: 'codex', repo: null, brief: 'a', createdAt: 2 });
+    store.finishWorkerRun('w1', { status: 'succeeded', report: 'r1' }, 3);
+    store.insertWorkerRun({ id: 'w2', taskId: 't1', worker: 'codex', repo: null, brief: 'b', createdAt: 4 });
+    expect(store.familyRuns('t1').map((run) => run.id)).toEqual(['w1', 'w2']);
+    expect(store.familyRuns('t2').map((run) => run.id)).toEqual(['w1', 'w2']);
+    // Whether a round itself has a worker at it is still asked per round.
+    expect(store.workerRuns('t2').map((run) => run.id)).toEqual(['w1']);
+    // What came of an operation goes with the round's own report, else with one its family has.
+    store.appendWorkerReport('t1', '[已批准操作]');
+    expect(store.familyRuns('t1')[0]?.report).toBe('r1\n\n[已批准操作]');
+    store.finishWorkerRun('w2', { status: 'succeeded', report: 'r2' }, 5);
+    store.appendWorkerReport('t1', '[主人拒绝]');
+    store.appendWorkerReport('t2', '[执行失败]');
+    expect(store.familyRuns('t1').map((run) => run.report)).toEqual(['r1\n\n[已批准操作]\n\n[执行失败]', 'r2\n\n[主人拒绝]']);
   });
 
   it('keeps topics with what they cover and their remembered facts', () => {

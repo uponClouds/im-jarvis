@@ -66,6 +66,36 @@ describe('prompt', () => {
     }
   });
 
+  it('says a round may do several things, and what still goes one after the other', () => {
+    const system = systemPrompt({ name: '主人', aliases: [] }, '');
+    for (const rule of ['## 一轮里做几件事', '每种最多一个', '同一件事仍然先查再回', '两个不能同时给', '新草稿会替换旧的', '单独用']) expect(system, rule).toContain(rule);
+    // Nothing left over from when a round could do one thing only.
+    expect(system).not.toMatch(/只能调用一次决策工具|一轮只能做一个决策/u);
+  });
+
+  it('shows what is under way on the matter, which asks a draft already answers, and that an assistant is at it', () => {
+    const ticket: NonNullable<BrainInput['ticket']> = {
+      title: '老线切量', requester: '同事甲', openedAt: 0, notes: null, status: '进行中：已委派，执行中', earlier: [],
+      doing: ['助手 codex 在办：查登录 500', '回复草稿等主人批准（回应 ask-1）：老线可以切'],
+      asks: [
+        { id: 'ask-1', from: '同事甲', summary: '老线能不能切', since: 0, refs: ['m1'], drafted: true },
+        { id: 'ask-2', from: '同事甲', summary: '登录为什么 500', since: 0, refs: [] },
+      ],
+    };
+    const lines = userPrompt({ ...input, ticket, delegations: { used: 1, limit: 5, busy: true } }).split('\n');
+    const at = lines.findIndex((text) => text.startsWith('正在进行'));
+    expect(lines.slice(at + 1, at + 3)).toEqual(['- 助手 codex 在办：查登录 500', '- 回复草稿等主人批准（回应 ask-1）：老线可以切']);
+    expect(at).toBeLessThan(lines.indexOf('</ticket>'));
+    expect(lines.find((text) => text.startsWith('[ask-1]'))).toContain('〔已有草稿');
+    expect(lines.find((text) => text.startsWith('[ask-2]'))).not.toContain('〔已有草稿');
+    expect(lines.join('\n')).toContain('助手正在办这件事，这一轮不能再委派');
+    expect(lines.join('\n')).not.toContain('次委派已经用完');
+
+    const idle = userPrompt({ ...input, ticket: { ...ticket, doing: [] } });
+    expect(idle).not.toContain('正在进行');
+    expect(idle).not.toContain('不能再委派');
+  });
+
   it('shows how the owner writes here and what they made of earlier drafts, as data', () => {
     const text = userPrompt({
       ...input,

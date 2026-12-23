@@ -3186,6 +3186,340 @@ describe('Engine second look at expired drafts (重看)', () => {
   });
 });
 
+describe('Engine: one thought, several actions (组合动作)', () => {
+  type Action = NonNullable<BrainDecision['also']>[number];
+  const both = (first: BrainDecision, ...also: BrainDecision[]): BrainDecision => ({ ...first, also: also as Action[] });
+  const question = (text = '老线要不要回滚？'): BrainDecision => ({ kind: 'ask_owner', question: text, summary: '缺信息' });
+  /** One message that asks two things. */
+  const twoAsks: RouteDecision = {
+    items: [{ refs: ['m1'], target: { kind: 'new', title: '老线切量' }, asks: [{ ref: 'm1', summary: '老线能不能切' }, { ref: 'm1', summary: '登录为什么 500' }] }],
+    reason: '两件事',
+  };
+  /** The id of the open ask with this summary, as the brain sees it. */
+  const askId = (input: BrainInput, summary: string) => input.ticket?.asks?.find((ask) => ask.summary === summary)?.id ?? 'ask-none';
+  const answering = (draft: string, ...summaries: string[]) => (input: BrainInput): BrainDecision => reply(draft, { resolves: summaries.map((summary) => askId(input, summary)) });
+  const draftAndHandOn = (input: BrainInput) => both(answering('老线可以切', '老线能不能切')(input), delegate());
+  const titled = (t: ReturnType<typeof setup>, part: string) => t.channel.cards.findIndex((sent) => sent.card.title.includes(part));
+  const lastTitled = (t: ReturnType<typeof setup>, part: string) => t.channel.cards.length - 1 - [...t.channel.cards].reverse().findIndex((sent) => sent.card.title.includes(part));
+  const audits = (t: ReturnType<typeof setup>, type: string) => t.store.auditLog().filter((entry) => entry.type === type);
+  /** Presses a card's button without waiting for the workers. */
+  const press = async (t: ReturnType<typeof setup>, cardIndex: number, buttonIndex: number, formValue: Record<string, string> = {}) => {
+    const sent = t.channel.cards[cardIndex];
+    await t.engine.handle({
+      type: 'card_action',
+      action: { eventId: `press${cardIndex}-${buttonIndex}`, operatorId: owner, cardMessageId: sent?.messageId ?? '', value: sent?.card.buttons[buttonIndex]?.value ?? {}, formValue },
+    });
+    await t.engine.idle({ workers: false });
+  };
+  const start = async (decisions: Parameters<typeof setup>[0], config: Partial<EngineConfig> = {}, extra: { hub?: CapabilityHub; calls?: string[] } = {}) => {
+    const worker = new FakeWorker();
+    const t = setup(decisions, config, [worker], extra.hub ?? emptyHub);
+    t.brain.routes = [twoAsks];
+    if (extra.calls !== undefined) t.brain.calls = extra.calls;
+    await t.receive('om_1', { text: '老线能切吗？另外登录 500 了' });
+    const first = t.brain.inputs[0];
+    if (first === undefined) throw new Error('no round');
+    const ticketId = t.store.getTask(first.taskId)?.ticketId ?? '';
+    const again = (): RouteDecision => ({ items: [{ refs: ['m1'], target: { kind: 'join', ticketId } }], reason: '同一件事' });
+    const more = async (id: string, text: string) => {
+      t.brain.routes?.push(again());
+      t.advance(1_000);
+      await t.receive(id, { text });
+    };
+    return { t, worker, ticketId, taskId: first.taskId, more };
+  };
+
+  it('drafts a reply, hands work over and asks the owner in one go, each on its own card', async () => {
+    const { t, worker, ticketId, taskId } = await start([
+      (input) => both(answering('老线可以切', '老线能不能切')(input), delegate(), question()),
+      ignoreDecision(),
+    ]);
+    const family = t.store.taskFamily(taskId);
+    expect(family).toHaveLength(3);
+    expect(family.every((task) => task.ticketId === ticketId && (task.id === taskId || task.originId === taskId))).toBe(true);
+    expect(t.store.pendingApprovals().map((approval) => approval.kind).sort()).toEqual(['clarify', 'reply']);
+    expect(new Set(t.store.pendingApprovals().map((approval) => approval.taskId)).size).toBe(2);
+    expect(worker.tasks).toHaveLength(1);
+    expect(audits(t, 'brain.decision')[0]?.data).toMatchObject({ kind: 'reply', also: ['delegate', 'ask_owner'] });
+    expect(audits(t, 'task.split')).toHaveLength(2);
+
+    // The reply goes out on its own yes, while the assistant works on and the question stands.
+    await press(t, titled(t, '回复审批'), 0);
+    expect(t.channel.replies.map((sent) => sent.text)).toEqual([expect.stringContaining('老线可以切')]);
+    expect(worker.tasks[0]?.signal.aborted).toBe(false);
+    expect(t.store.pendingApprovals().map((approval) => approval.kind)).toEqual(['clarify']);
+    expect(t.store.openAsks(ticketId).map((ask) => ask.summary)).toEqual(['登录为什么 500']);
+  });
+
+  it('sends nothing on its own that would not go out alone: each action keeps its own check, in auto mode too', async () => {
+    const hub: CapabilityHub = { session: () => ({ capabilities: [], invoke: async () => ({ status: 'ok', data: [] }) }), executeApproved: async () => ({ status: 'denied', reason: 'x' }) };
+    const read = await start([both(reply('老线可以切'), delegate())], { mode: 'auto', approvalCapabilities: ['work.sessions.search'] }, { hub, calls: ['work.sessions.search'] });
+    // What the round read limits every part of it, whichever task carries the reply.
+    expect(read.t.channel.replies).toEqual([]);
+    expect(read.t.store.pendingApprovals().map((approval) => approval.kind)).toEqual(['reply']);
+
+    const plain = await start([both(reply('老线可以切'), delegate())], { mode: 'auto' });
+    expect(plain.t.channel.replies).toHaveLength(1);
+    const risky = await start([both(reply('大概要 3 天', { riskHint: 2 }), delegate())], { mode: 'auto' });
+    expect(risky.t.channel.replies).toEqual([]);
+  });
+
+  it('tells the owner something alongside without a round for it, and takes no company for what stands alone', async () => {
+    const told = await start([both({ kind: 'notify_owner', notice: '甲在催进度', summary: '转告' }, reply('在看了'))]);
+    expect(told.t.store.taskFamily(told.taskId)).toHaveLength(1);
+    expect(titled(told.t, '回复审批')).toBeGreaterThanOrEqual(0);
+    expect(told.t.channel.cards.some((sent) => sent.card.sections.some((section) => section.text.includes('甲在催进度')))).toBe(true);
+
+    const alone = await start([both({ kind: 'ignore', summary: '无需处理' }, reply('在看了'))]);
+    expect(alone.t.store.pendingApprovals()).toEqual([]);
+    expect(alone.t.store.getTask(alone.taskId)).toMatchObject({ state: 'done', outcome: 'ignored' });
+  });
+
+  it('does only the first of two actions of one kind', async () => {
+    const { t } = await start([both(reply('第一条'), reply('第二条'), question('甲？'), question('乙？'))]);
+    const texts = t.channel.cards.flatMap((sent) => sent.card.sections.map((section) => section.text)).join('\n');
+    expect(t.store.pendingApprovals()).toHaveLength(2);
+    expect(texts).toContain('第一条');
+    expect(texts).toContain('甲？');
+    expect(texts).not.toMatch(/第二条|乙？/u);
+  });
+
+  it('tells a later round what else is under way, and shares what was asked, found and spent', async () => {
+    const { t, worker } = await start([(input) => both(answering('老线可以切', '老线能不能切')(input), delegate(), question()), ignoreDecision()]);
+    worker.finish({ report: '空指针' });
+    await t.engine.idle();
+    const next = t.brain.inputs[1];
+    expect(next?.requests.map((message) => message.text)).toEqual(['老线能切吗？另外登录 500 了']);
+    expect(next?.workerReports.map((run) => run.report)).toEqual(['空指针']);
+    expect(next?.delegations).toEqual({ used: 1, limit: 2 });
+    expect(next?.canDelegate).toBe(true);
+    expect(next?.ticket?.doing).toHaveLength(2);
+    const doing = next?.ticket?.doing?.join('\n') ?? '';
+    expect(doing).toContain('老线可以切');
+    expect(doing).toContain(askId(next as BrainInput, '老线能不能切'));
+    expect(doing).toContain('老线要不要回滚？');
+    expect(next?.ticket?.asks?.map((ask) => [ask.summary, ask.drafted === true])).toEqual([['老线能不能切', true], ['登录为什么 500', false]]);
+    // Parts of the same round are not earlier rounds.
+    expect(next?.ticket?.earlier).toEqual([]);
+  });
+
+  it('lets a new message void the draft only: the assistant works on, and none is started beside it', async () => {
+    const { t, worker, more } = await start([draftAndHandOn, reply('老线周四可以切'), reply('登录已修好')]);
+    const old = t.store.pendingApprovals()[0];
+    await more('om_2', '老线周四切行不行');
+    expect(t.store.getApproval(old?.id ?? '')?.status).toBe('superseded');
+    expect(worker.tasks).toHaveLength(1);
+    expect(worker.tasks[0]?.signal.aborted).toBe(false);
+    const second = t.brain.inputs[1];
+    expect(second?.requests.map((message) => message.text)).toEqual(['老线能切吗？另外登录 500 了', '老线周四切行不行']);
+    expect(second?.canDelegate).toBe(false);
+    expect(second?.delegations).toEqual({ used: 1, limit: 2, busy: true });
+    expect(second?.ticket?.doing?.join('\n')).toContain('codex');
+
+    worker.finish({ report: '空指针' });
+    await t.engine.idle();
+    expect(t.brain.inputs[2]?.requests).toHaveLength(2);
+    expect(t.brain.inputs[2]?.ticket?.doing?.join('\n')).toContain('老线周四可以切');
+    expect(t.store.pendingApprovals()).toHaveLength(2);
+  });
+
+  it('keeps a new message with a standing question when no draft waits', async () => {
+    const { t, more, taskId } = await start([both(question(), delegate()), reply('先不回滚')]);
+    await more('om_2', '急');
+    expect(t.brain.inputs).toHaveLength(1);
+    await press(t, titled(t, '需要你补充'), 0, { [clarifyInputName]: '先不回滚' });
+    expect(t.brain.inputs[1]?.requests).toHaveLength(2);
+    expect(t.brain.inputs[1]?.ownerNotes).toEqual([{ question: '老线要不要回滚？', answer: '先不回滚' }]);
+    // The owner's word is kept with the round, for every part of it.
+    expect(t.store.getTask(taskId)?.ownerNotes).toHaveLength(1);
+  });
+
+  it('thinks once about parts that are to be thought again together', async () => {
+    const { t, worker, more } = await start([
+      draftAndHandOn,
+      answering('登录已修好', '登录为什么 500'),
+      reply('都说一遍'),
+    ]);
+    worker.finish({ report: '空指针' });
+    await t.engine.idle();
+    expect(t.store.pendingApprovals()).toHaveLength(2);
+    await more('om_2', '再问一句');
+    expect(t.brain.inputs).toHaveLength(3);
+    expect(t.brain.inputs[2]?.workerReports).toHaveLength(1);
+    expect(t.brain.inputs[2]?.ticket?.doing ?? []).toEqual([]);
+    expect(t.store.pendingApprovals()).toHaveLength(1);
+    expect(audits(t, 'task.merged')).toHaveLength(1);
+  });
+
+  it('picks parts left unfinished by a restart up as one', async () => {
+    const t = setup([reply('接着处理')]);
+    await t.receive('om_0', { senderId: owner, text: '在' });
+    t.store.createTicket({ id: 'k1', title: '老线切量', topicId: null, basis: { source: 'lark', thread: `lark:${dm}`, requesterId: 'ou_test_a', strength: 'explicit', requestedAt: 1 }, createdAt: 1 });
+    t.store.createTask('t1', dm, 1, 'k1');
+    t.store.createTask('t2', dm, 1, 'k1', 't1');
+    t.store.upsertMessage(makeMessage({ id: 'om_1', conversationId: dm, text: '能切吗' }), 1, true);
+    t.store.assignMessages('t1', ['om_1']);
+    for (const id of ['t1', 't2']) t.store.updateTask(id, { state: 'working' }, 1);
+    await t.engine.recover();
+    t.engine.schedule();
+    await t.engine.idle();
+    expect(t.brain.inputs.map((input) => input.taskId)).toEqual(['t1']);
+    expect(t.store.getTask('t2')).toMatchObject({ state: 'done', outcome: 'merged' });
+  });
+
+  it('counts the delegations of all parts together', async () => {
+    const { t, worker } = await start([draftAndHandOn, delegate({ brief: '再查一次' }), ignoreDecision()]);
+    worker.finish({ report: '一' });
+    await t.engine.idle({ workers: false });
+    expect(worker.tasks).toHaveLength(2);
+    worker.finish({ report: '二' });
+    await t.engine.idle();
+    expect(t.brain.inputs[2]).toMatchObject({ canDelegate: false, delegations: { used: 2, limit: 2 } });
+  });
+
+  it('puts a fuller draft in the place of the one it covers, and leaves one that answers something else', async () => {
+    const { t, worker } = await start([draftAndHandOn, answering('老线可以切，登录也修好了', '老线能不能切', '登录为什么 500')]);
+    const old = t.store.pendingApprovals()[0];
+    const card = titled(t, '回复审批');
+    worker.finish({ report: '空指针' });
+    await t.engine.idle();
+    expect(t.store.getApproval(old?.id ?? '')?.status).toBe('superseded');
+    expect(t.store.getTask(old?.taskId ?? '')).toMatchObject({ state: 'done', outcome: 'replaced' });
+    expect(t.store.pendingApprovals()).toHaveLength(1);
+    expect(t.channel.updates.filter((update) => update.messageId === t.channel.cards[card]?.messageId).at(-1)?.card.footnote).toContain('更完整');
+
+    const other = await start([draftAndHandOn, answering('登录修好了', '登录为什么 500')]);
+    other.worker.finish({ report: '空指针' });
+    await other.t.engine.idle();
+    expect(other.t.store.pendingApprovals()).toHaveLength(2);
+  });
+
+  it('does not let a promise of a later answer replace a draft', async () => {
+    const { t, worker } = await start([draftAndHandOn, (input) => ({ ...answering('明天答复', '老线能不能切')(input), deferMinutes: 60 }) as BrainDecision]);
+    worker.finish({ report: '空指针' });
+    await t.engine.idle();
+    expect(t.store.pendingApprovals()).toHaveLength(2);
+  });
+
+  it('ends the matter only once every part of it is done', async () => {
+    const done = { ticket: { done: true } };
+    const { t, worker, ticketId, more } = await start([
+      (input) => ({ ...draftAndHandOn(input), ...done }),
+      (input) => ({ ...answering('老线周四可以切', '老线能不能切')(input), ...done }),
+      (input) => ({ ...answering('登录修好了', '登录为什么 500')(input), ...done }),
+    ]);
+    await more('om_2', '老线周四切行不行');
+    await press(t, lastTitled(t, '回复审批'), 0);
+    expect(t.channel.replies).toHaveLength(1);
+    expect(t.store.getTicket(ticketId)?.state).toBe('open');
+    expect(audits(t, 'ticket.done_refused')).toHaveLength(1);
+
+    worker.finish({ report: '空指针' });
+    await t.engine.idle();
+    await press(t, lastTitled(t, '回复审批'), 0);
+    expect(t.store.getTicket(ticketId)?.state).toBe('ended');
+  });
+
+  it('forgets a voided draft\'s word that it finished the matter', async () => {
+    const { t, ticketId, more } = await start([(input) => ({ ...answering('可以切', '老线能不能切', '登录为什么 500')(input), ticket: { done: true } }), reply('还要再看')]);
+    await more('om_2', '那监控呢');
+    await press(t, lastTitled(t, '回复审批'), 0);
+    expect(t.channel.replies).toHaveLength(1);
+    expect(t.store.getTicket(ticketId)?.state).toBe('open');
+  });
+
+  it('runs the assistants of one matter one after another, each with its full time', async () => {
+    const then = { worker: 'codex', mode: 'investigate' as const, brief: '回复后再查监控', repo: null };
+    const { t, worker, taskId } = await start([both(reply('老线可以切，监控我去查', { then }), delegate()), ignoreDecision(), ignoreDecision()]);
+    await press(t, titled(t, '回复审批'), 0);
+    expect(t.channel.replies).toHaveLength(1);
+    expect(t.store.familyRuns(taskId)).toHaveLength(2);
+    expect(worker.tasks.map((task) => task.brief)).toEqual(['查一下登录接口为什么 500']);
+    expect(t.channel.cards[lastTitled(t, '已委派')]?.card.footnote).toContain('排队');
+
+    worker.finish({ report: '一' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await t.engine.idle({ workers: false });
+    expect(worker.tasks.map((task) => task.brief)).toEqual(['查一下登录接口为什么 500', '回复后再查监控']);
+    worker.finish({ report: '二' });
+    await t.engine.idle();
+    expect(t.store.familyRuns(taskId).map((run) => run.report)).toEqual(['一', '二']);
+  });
+
+  it('lets the owner stop an assistant that still waits its turn', async () => {
+    const then = { worker: 'codex', mode: 'investigate' as const, brief: '回复后再查监控', repo: null };
+    const { t, worker, taskId } = await start([both(reply('老线可以切，监控我去查', { then }), delegate()), ignoreDecision()]);
+    await press(t, titled(t, '回复审批'), 0);
+    await press(t, lastTitled(t, '已委派'), 0);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(t.store.familyRuns(taskId).map((run) => run.status)).toEqual(['running', 'failed']);
+    worker.finish({ report: '一' });
+    await t.engine.idle();
+    expect(worker.tasks).toHaveLength(1);
+  });
+
+  it('does not hand a message to a new round when the assistant is stopped, if another part has dealt with it', async () => {
+    const { t, more } = await start([draftAndHandOn, reply('老线周四可以切')]);
+    await more('om_2', '老线周四切行不行');
+    await press(t, titled(t, '已委派'), 0);
+    await t.engine.idle();
+    expect(t.brain.inputs).toHaveLength(2);
+    expect(t.store.unassignedRequests(dm, owner)).toEqual([]);
+    expect(t.store.pendingApprovals()).toHaveLength(1);
+  });
+
+  it('keeps «got it» on the request until every part is done', async () => {
+    const { t, worker } = await start([draftAndHandOn, ignoreDecision()], { ackEmoji: 'Get' });
+    await press(t, titled(t, '回复审批'), 0);
+    expect(t.channel.reactions.map((reaction) => reaction.op)).toEqual(['add']);
+    worker.finish({ report: '一' });
+    await t.engine.idle();
+    expect(t.channel.reactions.map((reaction) => reaction.op)).toEqual(['add', 'remove']);
+  });
+
+  it('puts what happened outside with the round, whichever part is thought next', async () => {
+    const { t, worker, ticketId } = await start([draftAndHandOn, ignoreDecision()]);
+    t.brain.routes?.push({ items: [{ refs: ['m1'], target: { kind: 'new' } }], affects: [{ ticketId, note: '改走新基建' }], reason: '另一件事' });
+    await t.receive('om_9', { text: '新基建谁负责' });
+    worker.finish({ report: '一' });
+    await t.engine.idle();
+    expect(t.brain.inputs.at(-1)?.events ?? t.brain.inputs[1]?.events).toEqual(['改走新基建']);
+  });
+
+  describe('when a part\'s draft expired (重看)', () => {
+    const expireDraft = async (t: ReturnType<typeof setup>) => {
+      t.advance(60_000);
+      await t.engine.tick();
+      await t.engine.idle({ workers: false });
+    };
+    const ownerBack = async (t: ReturnType<typeof setup>) => {
+      t.advance(1_000);
+      await t.receive(`om_own${t.brain.inputs.length}`, { conversationId: group, senderId: owner, text: '回来了' });
+    };
+
+    it('looks at it again though another part went on, telling it what is under way', async () => {
+      const { t, worker } = await start([draftAndHandOn, answering('登录修好了', '登录为什么 500'), reply('老线可以切（周三再切）')]);
+      await expireDraft(t);
+      worker.finish({ report: '空指针' });
+      await t.engine.idle();
+      await ownerBack(t);
+      expect(t.brain.inputs).toHaveLength(3);
+      expect(t.brain.inputs[2]?.expired?.items.map((item) => item.text)).toEqual(['老线可以切']);
+      expect(t.brain.inputs[2]?.ticket?.doing?.join('\n')).toContain('登录修好了');
+    });
+
+    it('does not when another draft already answers the same', async () => {
+      const { t, worker } = await start([draftAndHandOn, answering('都好了', '老线能不能切', '登录为什么 500')]);
+      await expireDraft(t);
+      worker.finish({ report: '空指针' });
+      await t.engine.idle();
+      await ownerBack(t);
+      expect(t.brain.inputs).toHaveLength(2);
+      expect(audits(t, 'relook.dropped')[0]?.data).toMatchObject({ reason: 'answered' });
+    });
+  });
+});
+
 describe('Engine with test bots', () => {
   const fromBot = { conversationId: group, senderId: testBot, senderName: '测试机器人', senderIsBot: true };
 

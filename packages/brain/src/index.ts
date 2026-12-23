@@ -3,10 +3,11 @@ import type { AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
 import { clampThinkingLevel } from '@earendil-works/pi-ai';
 import type { Api, Model, ModelThinkingLevel } from '@earendil-works/pi-ai';
 import { capabilityToolName } from '@im-jarvis/kernel';
-import type { AskClosure, Brain, BrainDecision, BrainFile, BrainInput, CapabilityDescriptor, LocalActionCheck, LocalActionVerdict, CapabilitySession, OwnerAction, OwnerDecision, OwnerTaskInput, PlaybookEdit, RiskLevel, RouteDecision, RouteInput, TicketUpdate, TopicSuggestion, TopicSuggestionInput, WaitSpec } from '@im-jarvis/kernel';
+import type { AskClosure, Brain, BrainDecision, BrainFile, BrainInput, CapabilityDescriptor, CombinableAction, LocalActionCheck, LocalActionVerdict, CapabilitySession, OwnerAction, OwnerDecision, OwnerTaskInput, PlaybookEdit, RiskLevel, RouteDecision, RouteInput, TicketUpdate, TopicSuggestion, TopicSuggestionInput, WaitSpec } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 import type { Static } from 'typebox';
 import { imagesNote, judgeSystemPrompt, judgeUserPrompt, ownerSystemPrompt, ownerUserPrompt, reviewSystemPrompt, reviewUserPrompt, routerSystemPrompt, routerUserPrompt, suggestSystemPrompt, suggestUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
+import type { DraftToReview } from './prompt.ts';
 import { CORE_OWNER_TOOL_NAMES, ENABLE_JARVIS_ADMIN_TOOL, enableJarvisAdminDescription, enableJarvisAdminParameters, JARVIS_ADMIN_CAPABILITY_NAMES } from './ownerTools.ts';
 
 export { ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
@@ -120,7 +121,7 @@ const decisionTools = {
     }, { additionalProperties: false, description: '回复里答应「我去做某事」时必填：回复发出后，助手以执行模式去把这件事办成，办完你会被唤醒再回复结果' })),
     resolves: Type.Optional(Type.Array(Type.String({ maxLength: 80 }), {
       maxItems: 20,
-      description: '这条回复回应了 <asks> 里的哪些诉求（填编号）。有人在等回应时必填；Jarvis 据此决定引用哪条消息、@ 谁',
+      description: '这条回复回应了 <asks> 里的哪些诉求（填编号）。有人在等回应时必填；同时委派去查、还没有结果的不要填。Jarvis 据此决定引用哪条消息、@ 谁',
     })),
     still_needed: Type.Optional(Type.String({
       maxLength: 300,
@@ -309,10 +310,10 @@ const composableOwnerTools: ReadonlySet<string> = new Set([
 ]);
 
 /** Said before the last turn, when only decision tools are left. */
-const lastTurnNote = '这是最后一轮：查询工具已收起，现在必须用已有的信息调用一个决策工具。没找到的东西，就在答复里如实说明找了哪里、没找到什么（例如某个群不在监听列表里），不要再去查。';
+const lastTurnNote = '这是最后一轮：查询工具已收起，现在必须用已有的信息调用决策工具。没找到的东西，就在答复里如实说明找了哪里、没找到什么（例如某个群不在监听列表里），不要再去查。';
 
 /** Said before the one extra turn: the last one closed an ask or had its decision sent back, and nothing is decided yet. */
-const extraTurnNote = '还没有做出决策：close_ask 只是标记诉求，被退回的决策也不算数。这是最后一次机会，现在按上面的结果调用一个决策工具；不需要主人回应的就用 ignore。';
+const extraTurnNote = '还没有做出决策：close_ask 只是标记诉求，被退回的决策也不算数。这是最后一次机会，现在按上面的结果调用决策工具；不需要主人回应的就用 ignore。';
 
 const ownerDecisionDescriptions: Record<keyof typeof ownerDecisionTools, string> = {
   respond_to_owner: '在你与主人的私聊里答复主人。',
@@ -413,6 +414,29 @@ function ticketUpdate(args: { ticket_title?: string; ticket_note?: string; ticke
     ...(wait === undefined ? {} : { wait }),
   };
   return Object.keys(update).length === 0 ? {} : { ticket: update };
+}
+
+/** What one round may do together, at most one of each; the first there is stands for the decision. */
+const partKinds = ['reply', 'delegate', 'ask_owner', 'notify_owner'] as const satisfies readonly CombinableAction['kind'][];
+type PartKind = (typeof partKinds)[number];
+/** What was said about the matter along with an action. */
+interface PartNotes { ticket?: TicketUpdate; playbook?: PlaybookEdit[] }
+interface RoundPart { action: CombinableAction; notes: PartNotes }
+
+/** The round's actions as one decision; what was said about the matter is merged, the reply's word before the others'. */
+function compose(parts: ReadonlyMap<PartKind, RoundPart>, closing: PartNotes = {}): BrainDecision | null {
+  const taken = partKinds.flatMap((kind) => parts.get(kind) ?? []);
+  const [main, ...also] = taken.map((part) => part.action);
+  if (main === undefined) return null;
+  const notes = [closing, ...taken.map((part) => part.notes).reverse()];
+  const ticket: TicketUpdate = Object.assign({}, ...notes.map((note) => note.ticket ?? {}));
+  const playbook = notes.flatMap((note) => note.playbook ?? []);
+  return {
+    ...main,
+    ...(also.length === 0 ? {} : { also }),
+    ...(Object.keys(ticket).length === 0 ? {} : { ticket }),
+    ...(playbook.length === 0 ? {} : { playbook }),
+  };
 }
 
 /** Lengths asked of the router's free text. Clipped, not enforced: one long sentence must not void the whole answer. */
@@ -627,7 +651,7 @@ export class PiBrain implements Brain {
   }
 
   /** What is wrong with a draft, or null when it is fine. A check that fails lets it through: the owner still decides. */
-  async #reviewDraft(input: BrainInput, draft: { draft: string; then?: string }): Promise<string | null> {
+  async #reviewDraft(input: BrainInput, draft: DraftToReview): Promise<string | null> {
     let problem: string | null = null;
     const agent = new Agent({
       initialState: {
@@ -672,15 +696,30 @@ export class PiBrain implements Brain {
 
   async run(input: BrainInput): Promise<BrainDecision> {
     let decision: BrainDecision | null = null;
-    // A draft the check sent back, kept in case the round then ends without anything better.
-    let held: { decision: BrainDecision; problem: string | null } | null = null;
-    let reviewed = false;
+    // What the round is to do, at most one of each kind; decided on together when the turn's last such call is in.
+    const parts = new Map<PartKind, RoundPart>();
+    // This turn's calls: the tools still to run after the current one, the kinds taken and the kinds sent back.
+    let later: string[] = [];
+    const taken = new Set<PartKind>();
+    const returned = new Set<PartKind>();
+    // A draft the check sent back, kept in case the round then ends with nothing at all.
+    let held: { part: RoundPart; problem: string } | null = null;
+    let review: 'none' | 'running' | 'done' = 'none';
     const asks = input.ticket?.asks ?? [];
     const closures: AskClosure[] = [];
-    const decide = (next: BrainDecision) => {
+    const conclude = (next: BrainDecision) => {
       if (decision !== null) throw new Error('已经做出决策，不能再次决策');
       decision = closures.length === 0 ? next : { ...next, asks: [...closures] };
+    };
+    const decide = (next: BrainDecision) => {
+      conclude(next);
       return { ...text('已记录'), terminate: true };
+    };
+    const others = (kind?: PartKind) => [...parts.keys()].filter((other) => other !== kind).join('、');
+    const sendBack = (kind: PartKind, why: string) => {
+      returned.add(kind);
+      const kept = others(kind);
+      return { ...text(kept === '' ? why : `${why}\n${kept} 已记录，会照常执行，不用再交；${kind} 不打算再交的话，调用 ignore 收尾。`), terminate: false };
     };
     // Asks the owner already spoke after (待核对) are settled one way or the other: closed, or answered with a reason.
     const toCheck = (ask: (typeof asks)[number]) => (ask.ownerSaid ?? []).length > 0;
@@ -688,7 +727,65 @@ export class PiBrain implements Brain {
       && !closures.some((closure) => closure.id === ask.id) && !resolves.includes(ask.id));
     const settleFirst = (left: typeof asks) => ({
       ...text(`主人之后已经在会话里说过话，这些诉求要先核对：${left.map((ask) => `[${ask.id}] ${ask.from}：${ask.summary}`).join('；')}。`
-        + '主人的话已经回答了的，用 close_ask 标记 owner_answered；确实还要补充的，用 reply 回应它并在 still_needed 写明原因。'),
+        + '主人的话已经回答了的，用 close_ask 标记 owner_answered；确实还要补充的，用 reply 回应它并在 still_needed 写明原因。然后重新交一次决策。'),
+      terminate: false,
+    });
+    // An assistant sent off or a question to the owner brings another round, which can settle them; else this one has to.
+    const leftOpen = () => {
+      const reply = parts.get('reply')?.action;
+      return parts.has('delegate') || parts.has('ask_owner') ? [] : unsettled(reply?.kind === 'reply' ? reply.resolves ?? [] : []);
+    };
+    /** Decides on what is recorded, once nothing about it is to be mended first. */
+    const settle = async (closing: PartNotes = {}) => {
+      const draft = parts.get('reply');
+      const reply = draft?.action.kind === 'reply' ? draft.action : undefined;
+      const handedOn = parts.get('delegate')?.action;
+      if (reply?.then !== undefined && handedOn !== undefined) {
+        parts.delete('reply');
+        return sendBack('reply', '这一轮已经用 delegate 把事交给助手了，reply 里不能再带 then。去掉 then、不要在正文里承诺另外的事再交一次；要一起办的写进 delegate 的任务说明，重新交一次 delegate。');
+      }
+      const left = leftOpen();
+      if (left.length > 0) {
+        parts.clear();
+        return settleFirst(left);
+      }
+      // Once a round, and never against what the owner asked for in their own notes.
+      if (draft !== undefined && reply !== undefined && this.#options.reviewDrafts === true && review === 'none' && input.ownerNotes.length === 0) {
+        review = 'running';
+        const asked = parts.get('ask_owner')?.action;
+        const problem = await this.#reviewDraft(input, {
+          draft: reply.draft,
+          ...(reply.then === undefined ? {} : { then: reply.then.brief }),
+          ...(handedOn?.kind === 'delegate' ? { delegated: handedOn.brief } : {}),
+          ...(asked?.kind === 'ask_owner' ? { asked: asked.question } : {}),
+        });
+        review = 'done';
+        if (problem !== null) {
+          held = { part: draft, problem };
+          parts.delete('reply');
+          return sendBack('reply', `这条草稿先没有交给主人，自查发现：${problem}\n请重新决定：能查能办的先查或委派，不需要回的就 ignore（有诉求先 close_ask），要回就改好再调用 reply。你确信原稿没问题时，可以原样再交一次。`);
+        }
+      }
+      const whole = compose(parts, closing);
+      if (whole === null) throw new Error('这一轮还没有记录任何决策');
+      return decide(whole);
+    };
+    /** Takes one thing the round is to do; the turn's last one closes it, unless something was sent back. */
+    const take = async (action: CombinableAction, notes: PartNotes = {}) => {
+      const kind = action.kind;
+      if (taken.has(kind)) return sendBack(kind, `一轮里只能有一个 ${kind}，刚才那个先记下了：把两个的内容合并成一个（或只留最要紧的），重新交一次。`);
+      taken.add(kind);
+      parts.set(kind, { action, notes });
+      if (later.some((name) => (partKinds as readonly string[]).includes(name))) return { ...text('已记录，接着看这一批里的其余决策'), terminate: false };
+      if (returned.size > 0) {
+        const back = [...returned].join('、');
+        return { ...text(`${[...parts.keys()].join('、')} 已记录，会照常执行，不用再交。同一批里的 ${back} 被退回了：按上面的提示改好再交一次；不打算再交的话，调用 ignore 收尾。`), terminate: false };
+      }
+      return await settle();
+    };
+    /** Decides something that goes on its own: not beside what the round has recorded. */
+    const alone = (next: BrainDecision) => (parts.size === 0 ? decide(next) : {
+      ...text(`${next.kind} 只能单独用，而这一轮已经记录了 ${others()}。还要补充就交对应的决策，没有了就调用 ignore 收尾。`),
       terminate: false,
     });
     const closeAsk: AgentTool[] = asks.length === 0 ? [] : [{
@@ -709,86 +806,74 @@ export class PiBrain implements Brain {
 
     const tools: AgentTool[] = [
       this.#decisionTool('reply', async (args) => {
+        // A new draft that does not pass voids the one an earlier turn recorded: it was meant to take its place.
+        const refuse = (why: string) => {
+          if (!taken.has('reply')) parts.delete('reply');
+          return sendBack('reply', why);
+        };
         const resolves = [...new Set(args.resolves ?? [])].filter((id) => asks.some((ask) => ask.id === id));
         const open = asks.filter((ask) => !closures.some((closure) => closure.id === ask.id));
         if (open.length > 0 && resolves.length === 0) {
           // Someone waits on the owner: the reply has to say whom it answers, or the kernel cannot tell where it goes.
-          return { ...text(`还有人在等主人回应：${open.map((ask) => `[${ask.id}] ${ask.from}：${ask.summary}`).join('；')}。请在 reply 的 resolves 里写明这条回复回应了哪些（填编号）；不需要回应的先用 close_ask 标记。`), terminate: false };
+          return refuse(`还有人在等主人回应：${open.map((ask) => `[${ask.id}] ${ask.from}：${ask.summary}`).join('；')}。请在 reply 的 resolves 里写明这条回复回应了哪些（填编号）；不需要回应的先用 close_ask 标记。`);
         }
-        const left = unsettled(resolves);
-        if (left.length > 0) return settleFirst(left);
         const stillNeeded = args.still_needed?.trim() ?? '';
         if (stillNeeded === '' && asks.some((ask) => toCheck(ask) && resolves.includes(ask.id))) {
-          return { ...text('resolves 里有标了〔待核对〕的诉求：主人之后已经说过话。确实还要发，请在 still_needed 写明主人的话还缺什么；主人已经答了的，改用 close_ask 标记 owner_answered。'), terminate: false };
+          return refuse('resolves 里有标了〔待核对〕的诉求：主人之后已经说过话。确实还要发，请在 still_needed 写明主人的话还缺什么；主人已经答了的，改用 close_ask 标记 owner_answered。');
         }
         const files = pickFiles(args.attachments, input.files);
-        if (typeof files === 'string') return { ...text(files), terminate: false };
+        if (typeof files === 'string') return refuse(files);
         if (args.then !== undefined && !input.canDelegate) {
-          return { ...text('当前任务已不能再委派（已达委派次数上限或无可用助手），不能在 reply 中附带 then 承诺马上去办；请如实说明现状或改用 ask_owner。'), terminate: false };
+          return refuse('当前任务已不能再委派（已达委派次数上限、没有可用助手，或助手正在办这件事），不能在 reply 中附带 then 承诺马上去办；请如实说明现状或改用 ask_owner。');
         }
-        const next: BrainDecision = {
-        kind: 'reply',
-        draft: args.draft,
-        confidence: args.confidence,
-        riskHint: args.risk as RiskLevel,
-        summary: args.summary,
-        ...(args.defer_minutes === undefined ? {} : { deferMinutes: args.defer_minutes }),
-        ...(args.then === undefined ? {} : {
-          then: {
-            worker: args.then.worker,
-            mode: 'act' as const,
-            brief: args.then.brief,
-            repo: args.then.repo === undefined || args.then.repo.trim() === '' ? null : args.then.repo.trim(),
-            ...(args.then.session_id === undefined || args.then.session_id.trim() === '' ? {} : { session: args.then.session_id.trim() }),
-          },
-        }),
-        ...(resolves.length === 0 ? {} : { resolves }),
-        ...(stillNeeded === '' ? {} : { stillNeeded }),
-        ...(files.length === 0 ? {} : { attachments: files }),
-        ...ticketUpdate(args),
-        ...playbookField(args.playbook),
-      };
-        // Once a round, and never against what the owner asked for in their own notes.
-        if (this.#options.reviewDrafts === true && !reviewed && input.ownerNotes.length === 0) {
-          reviewed = true;
-          // Held before the check too: running out of time during it must not lose the draft.
-          held = { decision: next, problem: null };
-          const problem = await this.#reviewDraft(input, { draft: args.draft, ...(args.then === undefined ? {} : { then: args.then.brief }) });
-          if (problem !== null) {
-            held = { decision: next, problem };
-            return {
-              ...text(`这条草稿先没有交给主人，自查发现：${problem}\n请重新决定：能查能办的先查或委派，不需要回的就 ignore（有诉求先 close_ask），要回就改好再调用 reply。你确信原稿没问题时，可以原样再交一次。`),
-              terminate: false,
-            };
-          }
-        }
-        return decide(next);
+        return await take({
+          kind: 'reply',
+          draft: args.draft,
+          confidence: args.confidence,
+          riskHint: args.risk as RiskLevel,
+          summary: args.summary,
+          ...(args.defer_minutes === undefined ? {} : { deferMinutes: args.defer_minutes }),
+          ...(args.then === undefined ? {} : {
+            then: {
+              worker: args.then.worker,
+              mode: 'act' as const,
+              brief: args.then.brief,
+              repo: args.then.repo === undefined || args.then.repo.trim() === '' ? null : args.then.repo.trim(),
+              ...(args.then.session_id === undefined || args.then.session_id.trim() === '' ? {} : { session: args.then.session_id.trim() }),
+            },
+          }),
+          ...(resolves.length === 0 ? {} : { resolves }),
+          ...(stillNeeded === '' ? {} : { stillNeeded }),
+          ...(files.length === 0 ? {} : { attachments: files }),
+        }, { ...ticketUpdate(args), ...playbookField(args.playbook) });
       }),
-      this.#decisionTool('ask_owner', async (args) => decide({
+      this.#decisionTool('ask_owner', async (args) => await take({
         kind: 'ask_owner',
         question: args.question,
         ...(args.options === undefined ? {} : { options: args.options }),
         summary: args.summary,
       })),
-      this.#decisionTool('request_read', async (args) => decide({
+      this.#decisionTool('request_read', async (args) => alone({
         kind: 'request_read',
         conversation: args.conversation,
         ...(args.platform === undefined ? {} : { platform: args.platform }),
         reason: args.reason,
         summary: args.summary,
       })),
-      this.#decisionTool('notify_owner', async (args) => {
-        const left = unsettled([]);
-        if (left.length > 0) return settleFirst(left);
-        return decide({ kind: 'notify_owner', notice: args.notice, summary: args.summary, ...ticketUpdate(args), ...playbookField(args.playbook) });
-      }),
+      this.#decisionTool('notify_owner', async (args) => await take(
+        { kind: 'notify_owner', notice: args.notice, summary: args.summary },
+        { ...ticketUpdate(args), ...playbookField(args.playbook) },
+      )),
       this.#decisionTool('ignore', async (args) => {
+        const notes = { ...ticketUpdate(args), ...playbookField(args.playbook) };
+        // Beside something recorded it says that was all.
+        if (parts.size > 0) return await settle(notes);
         const left = unsettled([]);
         if (left.length > 0) return settleFirst(left);
-        return decide({ kind: 'ignore', summary: args.summary, ...ticketUpdate(args), ...playbookField(args.playbook) });
+        return decide({ kind: 'ignore', summary: args.summary, ...notes });
       }),
       ...(input.canDelegate
-        ? [this.#decisionTool('delegate', async (args) => decide({
+        ? [this.#decisionTool('delegate', async (args) => await take({
           kind: 'delegate',
           worker: args.worker,
           mode: args.mode ?? 'investigate',
@@ -801,7 +886,7 @@ export class PiBrain implements Brain {
         }))]
         : []),
       ...(input.workflows !== undefined && input.workflows.length > 0 && input.activeWorkflow === undefined
-        ? [this.#decisionTool('start_workflow', async (args) => decide({
+        ? [this.#decisionTool('start_workflow', async (args) => alone({
           kind: 'start_workflow',
           workflow: args.workflow.trim(),
           repo: args.repo.trim(),
@@ -819,14 +904,32 @@ export class PiBrain implements Brain {
     // A draft the check sent back is already held for that case, so it needs no extra turn.
     const oneMoreTurn = (names: string[]) => names.length > 0 && names.every((name) => lastTurnTools.has(name))
       && (held === null || names.includes('close_ask'));
+    const onBeforeCall = (laterToolNames: string[]) => { later = laterToolNames; };
+    const onTurnFinish = (noTools: boolean) => {
+      taken.clear();
+      returned.clear();
+      // Something is recorded and the model has no more to add: that is the decision.
+      const whole = noTools && leftOpen().length === 0 ? compose(parts) : null;
+      if (whole !== null) conclude(whole);
+      return whole !== null;
+    };
+    const decisionNames = new Set(Object.keys(decisionTools));
+    const said = (made: BrainDecision) => `决定：${[made, ...(made.also ?? [])].map((action) => `${action.kind}（${action.summary}）`).join('；')}`;
+    // Assigned inside tool callbacks, which flow analysis does not see.
+    const sentBack = () => held as { part: RoundPart; problem: string } | null;
     try {
-      transcript = (await this.#runAgent(input.taskId, systemPrompt(input.owner, this.#ownerProfile()), `${userPrompt(input)}${imagesNote(input.images, canSee)}`, tools, input.signal, () => decision !== null, lastTurnTools, canSee ? input.images ?? [] : [], { oneMoreTurn })).messages;
+      transcript = (await this.#runAgent(input.taskId, systemPrompt(input.owner, this.#ownerProfile()), `${userPrompt(input)}${imagesNote(input.images, canSee)}`, tools, input.signal, () => decision !== null, lastTurnTools, canSee ? input.images ?? [] : [], { onBeforeCall, onTurnFinish, oneMoreTurn })).messages;
     } catch (error) {
-      const fallback = held as { decision: BrainDecision; problem: string | null } | null;
-      if (error instanceof NoDecisionError && fallback !== null) {
-        // Better the draft as it was than a failed round: the owner still decides on it.
-        input.record?.(workingLog(error.transcript, new Set(Object.keys(decisionTools)), `决定：reply（${fallback.decision.summary}）${fallback.problem === null ? '；自查没来得及做完' : `；自查退回过（${fallback.problem}），之后没有新的决定，沿用原稿`}`));
-        return closures.length === 0 ? fallback.decision : { ...fallback.decision, asks: [...closures] };
+      if (error instanceof NoDecisionError) {
+        // Better what is recorded, or the draft as it was, than a failed round: the owner still decides on it.
+        const kept = leftOpen().length === 0 ? compose(parts) : null;
+        const weak = kept === null ? sentBack() : null;
+        const fallback = weak === null ? kept : compose(new Map([['reply', weak.part]]));
+        if (fallback !== null) {
+          const note = weak !== null ? `；自查退回过（${weak.problem}），之后没有新的决定，沿用原稿` : (review as string) === 'running' ? '；自查没来得及做完' : '；之后没有补充';
+          input.record?.(workingLog(error.transcript, decisionNames, `${said(fallback)}${note}`));
+          return closures.length === 0 ? fallback : { ...fallback, asks: [...closures] };
+        }
       }
       // What the model tried, rejected decision calls included, so a failed round can be explained afterwards.
       if (error instanceof NoDecisionError && input.record !== undefined) {
@@ -836,12 +939,11 @@ export class PiBrain implements Brain {
       }
       throw error;
     }
-    // Assigned inside tool callbacks, which flow analysis does not see.
     const made = decision as BrainDecision | null;
     if (made === null) throw new Error('brain made no decision');
     if (input.record !== undefined) {
-      const problem = (held as { problem: string | null } | null)?.problem ?? null;
-      const log = workingLog(transcript, new Set(Object.keys(decisionTools)), `${problem === null ? '' : `草稿自查退回过一次：${problem}\n`}决定：${made.kind}（${made.summary}）`);
+      const problem = sentBack()?.problem ?? null;
+      const log = workingLog(transcript, decisionNames, `${problem === null ? '' : `草稿自查退回过一次：${problem}\n`}${said(made)}`);
       if (log.length > 0) input.record(log);
     }
     return made;
@@ -1232,7 +1334,7 @@ export class PiBrain implements Brain {
       else await agent.prompt(prompt, images.map((image) => ({ type: 'image' as const, data: image.data, mimeType: image.mimeType })));
       // A model that ends its turn in prose has not decided: remind it, within the same turn budget.
       for (let reminder = 0; reminder < 2 && !decided() && turns < maxTurns && !signal.aborted && !timeout.aborted && agent.state.errorMessage === undefined; reminder += 1) {
-        await agent.prompt('你还没有调用决策工具，这一轮还没有结束。请根据已有信息，现在调用且只调用一个决策工具；不要只输出文字。');
+        await agent.prompt('你还没有调用决策工具，这一轮还没有结束。请根据已有信息，现在调用决策工具；不要只输出文字。');
       }
     } finally {
       signal.removeEventListener('abort', stop);

@@ -423,6 +423,8 @@ export interface OwnerVoice {
 export interface DelegationBudget {
   used: number;
   limit: number;
+  /** An assistant is at work on this matter now: no other is started until it reports. */
+  busy?: true;
 }
 
 /**
@@ -509,7 +511,8 @@ export interface TicketUpdate {
   wait?: WaitSpec;
 }
 
-export type BrainDecision = (
+/** One thing a thought may lead to. */
+export type BrainAction =
   /** `deferMinutes`: the reply only promises a later answer; the ticket owes one until then. */
   /** `then`: what to get done once the reply is out (the reply says it will be done); started as a delegation. */
   /** `resolves`: the asks (shown in `ticket.asks`) this reply answers; the kernel picks the message it quotes and whom it @s from them. */
@@ -527,8 +530,14 @@ export type BrainDecision = (
   /** Ask the owner on a card to let this task read another watched conversation, named as the brain knows it. */
   | { kind: 'request_read'; conversation: string; platform?: 'lark' | 'slack'; reason: string; summary: string }
   /** Start a configured multi-stage workflow on this ticket (DESIGN-FORGE-WORKFLOW.md §5). */
-  | { kind: 'start_workflow'; workflow: string; repo: string; summary: string }
-) & {
+  | { kind: 'start_workflow'; workflow: string; repo: string; summary: string };
+
+/** What one thought may do together, at most one of each: every one goes its own way through policy and approval. */
+export type CombinableAction = Extract<BrainAction, { kind: 'reply' | 'delegate' | 'ask_owner' | 'notify_owner' }>;
+
+export type BrainDecision = BrainAction & {
+  /** Further actions of the same thought; counted only when the decision itself is a combinable one. */
+  also?: CombinableAction[];
   ticket?: TicketUpdate;
   /** Suggested changes to the learned playbook; from a colleague round they are only proposals for the owner's card. */
   playbook?: PlaybookEdit[];
@@ -558,8 +567,11 @@ export interface TicketContext {
   /**
    * Who still waits on the owner in this matter and for what; `refs` are their messages in this round's context. Untrusted.
    * `ownerSaid`: what the owner said in the conversation after the ask (待核对): the brain closes it or says why a reply is still needed.
+   * `drafted`: a draft that answers it already awaits the owner's yes.
    */
-  asks?: { id: string; from: string; summary: string; since: number; refs: string[]; ownerSaid?: { at: number; text: string; ref?: string }[] }[];
+  asks?: { id: string; from: string; summary: string; since: number; refs: string[]; ownerSaid?: { at: number; text: string; ref?: string }[]; drafted?: true }[];
+  /** What is under way for this matter besides this round: drafts and questions before the owner, an assistant at work. */
+  doing?: string[];
 }
 
 /** A task the owner gave Jarvis in their private chat with the bot (R2, third kind). */

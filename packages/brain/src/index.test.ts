@@ -1094,6 +1094,197 @@ describe('PiBrain drafts worth sending', () => {
   });
 });
 
+describe('PiBrain does several things in one round (组合动作)', () => {
+  type Call = ReturnType<typeof fauxToolCall>;
+  const say = (...calls: Call[]) => fauxAssistantMessage(calls, { stopReason: 'toolUse' });
+  const reply = (draft: string, extra: Record<string, unknown> = {}) => fauxToolCall('reply', { draft, confidence: 0.9, risk: 1, summary: '答老线', ...extra });
+  const delegate = (brief = '查登录 500', extra: Record<string, unknown> = {}) => fauxToolCall('delegate', { worker: 'codex', brief, summary: '查登录', ...extra });
+  const ask = (question = '要不要回滚？') => fauxToolCall('ask_owner', { question, summary: '要主人定' });
+  const tell = (extra: Record<string, unknown> = {}) => fauxToolCall('notify_owner', { notice: '甲在催进度', summary: '转告', ...extra });
+  const verdict = (ok: boolean, problem = '') => say(fauxToolCall('review', { ok, problem }));
+  const lastSaid = (context: { messages: readonly unknown[] }) => JSON.stringify(context.messages.slice(-4));
+  const two = (extra: Partial<BrainInput> = {}): BrainInput => ({
+    ...input(),
+    canDelegate: true,
+    workers: [{ name: 'codex', description: '读代码' }],
+    ticket: {
+      title: '老线切量', requester: '同事甲', openedAt: 0, notes: null, status: '处理中', earlier: [],
+      asks: [{ id: 'ask-1', from: '同事甲', summary: '老线能不能切', since: 0, refs: ['m1'] }, { id: 'ask-2', from: '同事甲', summary: '登录为什么 500', since: 0, refs: ['m1'] }],
+    },
+    ...extra,
+  });
+  /** The same, with the owner having spoken after the first ask. */
+  const spoken = (): BrainInput => {
+    const base = two();
+    const ticket = base.ticket as NonNullable<BrainInput['ticket']>;
+    return { ...base, ticket: { ...ticket, asks: (ticket.asks ?? []).map((item) => (item.id === 'ask-1' ? { ...item, ownerSaid: [{ at: 60_000, text: '可以切' }] } : item)) } };
+  };
+
+  it('answers, hands work over, asks and tells the owner from one turn, as one decision', async () => {
+    const { faux, brain } = harness();
+    let log = '';
+    faux.setResponses([() => say(
+      fauxToolCall('close_ask', { ask_id: 'ask-2', status: 'withdrawn', why: '对方说不用了' }),
+      delegate(),
+      reply('老线可以切', { resolves: ['ask-1'], ticket_note: '老线已答' }),
+      ask(),
+      tell({ ticket_title: '老线与登录', remember: '周三切老线' }),
+    )]);
+    const decision = await brain.run({ ...two(), record: (entry) => { log = entry; } });
+    expect(decision).toEqual({
+      kind: 'reply', draft: '老线可以切', confidence: 0.9, riskHint: 1, summary: '答老线', resolves: ['ask-1'],
+      also: [
+        { kind: 'delegate', worker: 'codex', mode: 'investigate', brief: '查登录 500', repo: null, summary: '查登录' },
+        { kind: 'ask_owner', question: '要不要回滚？', summary: '要主人定' },
+        { kind: 'notify_owner', notice: '甲在催进度', summary: '转告' },
+      ],
+      // What is said about the matter belongs to the round, not to one of its actions.
+      ticket: { title: '老线与登录', note: '老线已答', remember: '周三切老线' },
+      asks: [{ id: 'ask-2', status: 'withdrawn', why: '对方说不用了' }],
+    });
+    expect(faux.state.callCount).toBe(1);
+    for (const part of ['reply（答老线）', 'delegate（查登录）', 'ask_owner（要主人定）', 'notify_owner（转告）']) expect(log, part).toContain(part);
+  });
+
+  it('decides alone what is called alone, with no company listed', async () => {
+    const { faux, brain } = harness();
+    faux.setResponses([() => say(delegate())]);
+    expect(await brain.run(two())).not.toHaveProperty('also');
+  });
+
+  it('takes one of each kind: a second in the same turn is sent back to be put in one, and a later one takes its place', async () => {
+    const { faux, brain } = harness();
+    let back = '';
+    faux.setResponses([
+      () => say(delegate(), ask('要不要回滚？'), ask('周几切？')),
+      (context) => { back = lastSaid(context); return say(ask('要不要回滚？周几切？')); },
+    ]);
+    const decision = await brain.run(two());
+    expect(back).toContain('合并');
+    expect(decision).toMatchObject({ kind: 'delegate', also: [{ kind: 'ask_owner', question: '要不要回滚？周几切？' }] });
+    expect(decision.also).toHaveLength(1);
+  });
+
+  it.each([['before', true], ['after', false]] as const)('keeps what is fine when the reply %s it is sent back, and takes the mended reply with it', async (_where, first) => {
+    const { faux, brain } = harness();
+    let back = '';
+    faux.setResponses([
+      () => (first ? say(reply('老线可以切'), delegate()) : say(delegate(), reply('老线可以切'))),
+      (context) => { back = lastSaid(context); return say(reply('老线可以切', { resolves: ['ask-1'] })); },
+    ]);
+    const decision = await brain.run(two());
+    expect(back).toContain('resolves');
+    // It must not think it has to hand the work over again.
+    expect(back).toMatch(/delegate[^"]*已记录|已记录[^"]*delegate/u);
+    expect(decision).toMatchObject({ kind: 'reply', resolves: ['ask-1'], also: [{ kind: 'delegate' }] });
+  });
+
+  it('ends with what is recorded when the model gives up the part sent back, by ignoring or in prose', async () => {
+    const ignored = harness();
+    ignored.faux.setResponses([() => say(delegate(), reply('老线可以切')), () => say(fauxToolCall('ignore', { summary: '先不回', ticket_note: '在查登录' }))]);
+    const decision = await ignored.brain.run(two());
+    expect(decision).toMatchObject({ kind: 'delegate', ticket: { note: '在查登录' } });
+    expect(decision).not.toHaveProperty('also');
+
+    const prose = harness();
+    prose.faux.setResponses([() => say(delegate(), reply('老线可以切')), () => fauxAssistantMessage([fauxText('先查登录就好')], { stopReason: 'stop' })]);
+    expect(await prose.brain.run(two())).toMatchObject({ kind: 'delegate' });
+    expect(prose.faux.state.callCount).toBe(2);
+  });
+
+  it('keeps what stands alone alone', async () => {
+    const { faux, brain } = harness();
+    let back = '';
+    faux.setResponses([
+      () => say(delegate(), reply('老线可以切')),
+      (context) => {
+        back = lastSaid(context);
+        return say(fauxToolCall('request_read', { conversation: '测试群', reason: '看上下文', summary: 's' }));
+      },
+      (context) => { back = lastSaid(context); return say(reply('老线可以切', { resolves: ['ask-1'] })); },
+    ]);
+    const decision = await brain.run(two());
+    expect(back).toContain('request_read');
+    expect(decision).toMatchObject({ kind: 'reply', also: [{ kind: 'delegate' }] });
+    // Called first, it decides at once, as before.
+    const read = harness();
+    read.faux.setResponses([() => say(fauxToolCall('request_read', { conversation: '测试群', reason: '看上下文', summary: 's' }), delegate())]);
+    expect(await read.brain.run(two())).toMatchObject({ kind: 'request_read' });
+  });
+
+  it('hands work over once a round: a promise to do more is sent back when an assistant is already sent', async () => {
+    const { faux, brain } = harness();
+    let back = '';
+    const promise = { resolves: ['ask-1'], then: { worker: 'codex', brief: '切老线' } };
+    faux.setResponses([
+      () => say(reply('我去切老线', promise), delegate()),
+      (context) => { back = lastSaid(context); return say(reply('老线可以切', { resolves: ['ask-1'] })); },
+    ]);
+    const decision = await brain.run(two());
+    expect(back).toContain('then');
+    expect(decision).toMatchObject({ kind: 'reply', draft: '老线可以切', also: [{ kind: 'delegate' }] });
+    expect(decision).not.toHaveProperty('then');
+  });
+
+  it('checks the draft knowing what is done beside it, and sends only the draft back', async () => {
+    const { faux, brain } = harness({ reviewDrafts: true });
+    let review = '';
+    let back = '';
+    faux.setResponses([
+      () => say(reply('登录我看一下', { resolves: ['ask-2'] }), delegate(), ask()),
+      (context) => { review = JSON.stringify(context.messages); return verdict(false, '没有新信息，等查完再回'); },
+      (context) => { back = lastSaid(context); return say(reply('老线可以切', { resolves: ['ask-1'] })); },
+    ]);
+    expect(await brain.run(two())).toMatchObject({ kind: 'reply', draft: '老线可以切', also: [{ kind: 'delegate' }, { kind: 'ask_owner' }] });
+    expect(review).toContain('查登录 500');
+    expect(review).toContain('要不要回滚？');
+    expect(back).toContain('没有新信息，等查完再回');
+    expect(faux.state.callCount).toBe(3);
+
+    // Nothing better follows: the rest goes on, and the weak draft is not brought to the owner.
+    const dropped = harness({ reviewDrafts: true });
+    dropped.faux.setResponses([
+      () => say(reply('登录我看一下', { resolves: ['ask-2'] }), delegate()),
+      () => verdict(false, '没有新信息'),
+      () => fauxAssistantMessage([fauxText('好')], { stopReason: 'stop' }),
+    ]);
+    const decision = await dropped.brain.run(two());
+    expect(decision).toMatchObject({ kind: 'delegate' });
+    expect(decision).not.toHaveProperty('also');
+  });
+
+  it('asks to settle what the owner spoke after only when the round would end there', async () => {
+    const goesOn = harness();
+    goesOn.faux.setResponses([() => say(reply('登录在查', { resolves: ['ask-2'] }), delegate())]);
+    expect(await goesOn.brain.run(spoken())).toMatchObject({ kind: 'reply', also: [{ kind: 'delegate' }] });
+
+    const ends = harness();
+    let back = '';
+    ends.faux.setResponses([
+      () => say(reply('登录好了', { resolves: ['ask-2'] }), tell()),
+      (context) => {
+        back = lastSaid(context);
+        return say(fauxToolCall('close_ask', { ask_id: 'ask-1', status: 'owner_answered', why: '主人已答' }), reply('登录好了', { resolves: ['ask-2'] }), tell());
+      },
+    ]);
+    expect(await ends.brain.run(spoken())).toMatchObject({ kind: 'reply', also: [{ kind: 'notify_owner' }], asks: [{ id: 'ask-1', status: 'owner_answered' }] });
+    expect(back).toContain('close_ask');
+  });
+
+  it('keeps what was recorded when a call beside it did not fit and nothing follows', async () => {
+    const { faux, brain } = harness({ maxTurns: 1 });
+    let log = '';
+    faux.setResponses([
+      () => say(reply('老线可以切', { resolves: ['ask-1'] }), fauxToolCall('delegate', { worker: 'codex' })),
+      () => say(fauxToolCall('delegate', { worker: 'codex' })),
+    ]);
+    const decision = await brain.run({ ...two(), record: (entry) => { log = entry; } });
+    expect(decision).toMatchObject({ kind: 'reply', draft: '老线可以切' });
+    expect(decision).not.toHaveProperty('also');
+    expect(log).toContain('reply（答老线）');
+  });
+});
+
 describe('PiBrain keeps promises', () => {
   it('turns a promised action into work that starts after the reply', async () => {
     const { faux, brain } = harness();
