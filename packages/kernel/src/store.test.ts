@@ -8,6 +8,26 @@ import { makeMessage } from './testing.ts';
 
 const owner = 'ou_test_owner';
 
+/** What undoes each migration since the asks table, newest first: a new migration adds its line at the top. */
+const undoSinceAsks = [
+  'ALTER TABLE topics DROP COLUMN description; ALTER TABLE topic_facts DROP COLUMN source',
+  'ALTER TABLE approvals DROP COLUMN feedback',
+  'DROP TABLE workflow_runs; ALTER TABLE waits DROP COLUMN workflow_run_id',
+  'DROP TABLE attachments',
+  '', // the owner_said columns go with the asks table
+  '', // closing settled asks changed rows only
+  'DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events',
+];
+
+/** Takes a state file back `steps` migrations (by default to before asks), as an older Jarvis left it. */
+function rewind(path: string, steps = undoSinceAsks.length): void {
+  const raw = new DatabaseSync(path);
+  const version = (raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+  for (const undo of undoSinceAsks.slice(0, steps)) raw.exec(undo);
+  raw.exec(`PRAGMA user_version = ${version - steps}`);
+  raw.close();
+}
+
 describe('Store', () => {
   it('grants the lease to one holder until it expires', () => {
     const store = Store.open(':memory:');
@@ -120,6 +140,31 @@ describe('Store', () => {
     }
   });
 
+  it('keeps what a topic is about and where each fact came from, unknown for facts from before', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jarvis-topics-'));
+    try {
+      const path = join(dir, 'state.db');
+      const older = Store.open(path);
+      older.upsertTopic({ id: 'p1', name: '发布', conversations: [], repos: [], keywords: [] }, 1);
+      older.addTopicFact('p1', '发版要走灰度', 1);
+      older.close();
+      rewind(path, 1);
+
+      const store = Store.open(path);
+      expect(store.getTopic('p1')?.description).toBeNull();
+      expect(store.topicFacts('p1')).toEqual([{ text: '发版要走灰度', createdAt: 1, source: null }]);
+      store.addTopicFact('p1', '窗口是周四下午', 2, 'oc_test_group');
+      expect(store.topicFacts('p1')[1]).toEqual({ text: '窗口是周四下午', createdAt: 2, source: 'oc_test_group' });
+      store.upsertTopic({ id: 'p1', name: '发布', description: '发版、灰度和回滚', conversations: [], repos: [], keywords: [] }, 3);
+      // Renaming a topic says nothing about its description: it stays.
+      store.upsertTopic({ id: 'p1', name: '发布与回滚', conversations: [], repos: [], keywords: [] }, 4);
+      expect(store.getTopic('p1')).toMatchObject({ name: '发布与回滚', description: '发版、灰度和回滚' });
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('keeps tickets with their basis, subscriptions and tasks', () => {
     const store = Store.open(':memory:');
     const basis = { source: 'lark' as const, thread: 'lark:oc_test_dm', requesterId: 'ou_test_a', strength: 'explicit' as const, requestedAt: 1 };
@@ -152,7 +197,7 @@ describe('Store', () => {
     const store = Store.open(':memory:');
     store.upsertTopic({ id: 'p1', name: '发布', conversations: ['oc_test_group'], repos: ['example/app'], keywords: ['release', '发版'] }, 1);
     store.upsertTopic({ id: 'p1', name: '发布', conversations: ['oc_test_group', 'oc_test_dm'], repos: ['example/app'], keywords: ['release'] }, 2);
-    expect(store.topics()).toEqual([{ id: 'p1', name: '发布', conversations: ['oc_test_group', 'oc_test_dm'], repos: ['example/app'], keywords: ['release'], createdAt: 1, updatedAt: 2 }]);
+    expect(store.topics()).toEqual([{ id: 'p1', name: '发布', description: null, conversations: ['oc_test_group', 'oc_test_dm'], repos: ['example/app'], keywords: ['release'], createdAt: 1, updatedAt: 2 }]);
     expect(store.topicByName('发布')?.id).toBe('p1');
     store.addTopicFact('p1', '发版窗口是周四下午', 3);
     store.addTopicFact('p1', '发版需要 Andy 审批', 4);
@@ -297,11 +342,7 @@ describe('Store asks (who waits on the owner for what)', () => {
       ticket(store, 'k1');
       ticket(store, 'k2', 'ended');
       store.close();
-      const raw = new DatabaseSync(path);
-      const version = (raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-      raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events; DROP TABLE attachments; DROP TABLE workflow_runs; ALTER TABLE waits DROP COLUMN workflow_run_id; ALTER TABLE approvals DROP COLUMN feedback;');
-      raw.exec(`PRAGMA user_version = ${version - 6}`);
-      raw.close();
+      rewind(path);
       const upgraded = Store.open(path);
       expect(upgraded.openAsks('k1')).toMatchObject([{ askerId: 'ou_test_a', summary: '事情 k1', messageIds: [] }]);
       expect(upgraded.asks('k2')).toEqual([]);
@@ -322,11 +363,7 @@ describe('Store asks (who waits on the owner for what)', () => {
         store.updateTask(`t-${id}`, { state: 'done', outcome }, 3);
       }
       store.close();
-      const raw = new DatabaseSync(path);
-      const version = (raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-      raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events; DROP TABLE attachments; DROP TABLE workflow_runs; ALTER TABLE waits DROP COLUMN workflow_run_id; ALTER TABLE approvals DROP COLUMN feedback;');
-      raw.exec(`PRAGMA user_version = ${version - 6}`);
-      raw.close();
+      rewind(path);
       const upgraded = Store.open(path);
       expect(['k1', 'k2', 'k3', 'k4'].map((id) => upgraded.asks(id).map((ask) => ask.status))).toEqual([['answered'], ['withdrawn'], ['open'], ['answered']]);
       upgraded.close();

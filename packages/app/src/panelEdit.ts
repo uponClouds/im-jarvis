@@ -178,7 +178,7 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'probes.http_urls', group: '条件等待', label: '可检查的地址', hint: '完整地址，或以 / 结尾的前缀', type: list, fallback: [], optional: true, applies: restart, sensitive: '决定条件等待能访问哪些地址' },
   { path: 'probes.interval_minutes', group: '条件等待', label: '检查间隔', unit: '分钟', type: num(1, 60), fallback: 2, optional: true, applies: restart },
 
-  { path: 'topics', group: '话题', label: '话题种子', hint: 'YAML：每项 name、conversations、repos、keywords', type: { kind: 'yaml' }, fallback: [], optional: true, applies: restart },
+  { path: 'topics', group: '话题', label: '话题种子', hint: 'YAML：每项 name、description、conversations、repos、keywords', type: { kind: 'yaml' }, fallback: [], optional: true, applies: restart },
 
   { path: 'retention_days', group: '运行与日志', label: '消息与草稿保留天数', unit: '天', type: num(1, 90), fallback: 7, optional: true, applies: live },
   { path: 'log.retention_days', group: '运行与日志', label: '日志保留天数', unit: '天', type: num(1, 90), fallback: 7, optional: true, applies: restart },

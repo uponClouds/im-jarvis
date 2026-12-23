@@ -18,7 +18,7 @@ import { Store } from './store.ts';
 import { FakeChannel, MemoryLearnedPlaybook, emptyHub, fakeSecrets, makeMessage } from './testing.ts';
 import { DeliveryRejectedError, OwnerCardExpiredError } from './types.ts';
 import type { UserLoginResult } from './types.ts';
-import type { Brain, BrainDecision, BrainInput, LocalActionCheck, LocalActionVerdict, RouteAsk, RouteDecision, RouteInput, RouteTarget, CapabilityContext, CapabilityHub, CardAction, Message, OwnerCard, OwnerDecision, OwnerTaskInput, ProposedChange, Worker, WorkerTask } from './types.ts';
+import type { Brain, BrainDecision, BrainInput, LocalActionCheck, LocalActionVerdict, RouteAsk, RouteDecision, RouteInput, RouteTarget, CapabilityContext, CapabilityHub, CardAction, Message, OwnerCard, OwnerDecision, OwnerTaskInput, ProposedChange, TopicSuggestion, TopicSuggestionInput, Worker, WorkerTask } from './types.ts';
 
 const owner = 'ou_test_owner';
 const dm = 'oc_test_dm';
@@ -59,6 +59,22 @@ class ScriptedBrain implements Brain {
       this.judgeInputs.push(input);
       const next = judgements.shift();
       if (next === undefined) throw new Error('no scripted verdict');
+      if (next instanceof Error) throw next;
+      return next;
+    };
+  }
+
+  /** Set to let this brain suggest topics; each call takes the next suggestion. */
+  suggestions: (TopicSuggestion | null | Error)[] | null = null;
+  readonly suggestInputs: TopicSuggestionInput[] = [];
+
+  get suggestTopic(): ((input: TopicSuggestionInput) => Promise<TopicSuggestion | null>) | undefined {
+    const suggestions = this.suggestions;
+    if (suggestions === null) return undefined;
+    return async (input: TopicSuggestionInput) => {
+      this.suggestInputs.push(input);
+      const next = suggestions.shift();
+      if (next === undefined) throw new Error('no scripted suggestion');
       if (next instanceof Error) throw next;
       return next;
     };
@@ -285,16 +301,29 @@ describe('Engine tickets', () => {
       ignoreDecision(),
     ]);
     t.store.upsertTopic({ id: 'p1', name: '发布', conversations: [group], repos: ['example/app'], keywords: ['发版'] }, 1);
-    t.store.addTopicFact('p1', '发版需要 Andy 审批', 1);
+    t.store.addTopicFact('p1', '发版需要 Andy 审批', 1, group);
     await t.receive('om_1', { conversationId: group, text: '@主人 今天发吗', mentions: [{ id: owner }] });
     expect(t.store.openTickets()[0]?.topicId).toBe('p1');
-    expect(t.brain.inputs[0]?.topic).toEqual({ name: '发布', facts: ['发版需要 Andy 审批'] });
-    expect(t.store.topicFacts('p1').map((f) => f.text)).toEqual(['发版需要 Andy 审批', '发版窗口是周四下午']);
+    expect(t.brain.inputs[0]?.topic).toEqual({ name: '发布', facts: [{ text: '发版需要 Andy 审批' }] });
+    expect(t.store.topicFacts('p1')).toMatchObject([{ text: '发版需要 Andy 审批', source: group }, { text: '发版窗口是周四下午', source: group }]);
 
     await t.receive('om_2', { text: '下周发版能带上我的改动吗' });
     expect(t.store.getTicket(t.store.getTask(t.brain.inputs[1]?.taskId ?? '')?.ticketId ?? '')?.topicId).toBe('p1');
     await t.receive('om_3', { conversationId: 'oc_test_dm', text: '帮我看下 example/app 的报错', createdAt: 99_000 });
     expect(t.brain.inputs[2]?.topic?.name).toBe('发布');
+  });
+
+  it('says which conversation a fact came from, and sends nothing on its own once a round has seen one from elsewhere', async () => {
+    for (const [source, from] of [[dm, undefined], [group, '测试群'], ['oc_test_gone', '一个已不在监听的会话'], [null, '来源不明的会话']] as const) {
+      const t = setup([reply('周四下午')], { mode: 'auto' });
+      t.store.upsertTopic({ id: 'p1', name: '发布', conversations: [dm], repos: [], keywords: [] }, 1);
+      t.store.addTopicFact('p1', '发版窗口是周四下午', 1, source);
+      await t.receive('om_1', { text: '哪天发版' });
+      expect(t.brain.inputs[0]?.topic?.facts).toEqual([{ text: '发版窗口是周四下午', ...(from === undefined ? {} : { from }) }]);
+      // A fact learned in this very conversation is nothing new to it.
+      expect(t.channel.replies).toHaveLength(from === undefined ? 1 : 0);
+      expect(t.store.pendingApprovals()).toHaveLength(from === undefined ? 0 : 1);
+    }
   });
 
   it('updates one report card per ticket instead of sending a new one, for a day', async () => {
@@ -585,6 +614,61 @@ describe('Engine router', () => {
     await t.receive('om_3', { text: '谢谢' });
     expect(t.brain.inputs).toHaveLength(2);
     expect(t.store.auditLog().some((entry) => entry.type === 'router.ignored')).toBe(true);
+  });
+
+  describe('filing matters under topics', () => {
+    const filed = (topic: string | null | undefined, target: RouteTarget = { kind: 'new' }): RouteDecision =>
+      ({ items: [{ refs: ['m1'], target, ...(topic === undefined ? {} : { topic }) }], reason: '测试' });
+    const withTopics = (decisions: BrainDecision[] = [ignoreDecision()]) => {
+      const t = setup(decisions);
+      t.store.upsertTopic({ id: 'p-release', name: '发布', description: '发版、灰度和回滚', conversations: [dm], repos: [], keywords: ['发版'] }, 1);
+      t.store.upsertTopic({ id: 'p-billing', name: '计费', conversations: [], repos: ['example/app'], keywords: [] }, 2);
+      for (const text of ['最早的一条', '账单每月 1 日出', '退款找财务', '对账脚本每天跑']) t.store.addTopicFact('p-billing', text, 2, group);
+      return t;
+    };
+    const topicOf = (t: ReturnType<typeof setup>, input = 0) => t.store.getTicket(t.store.getTask(t.brain.inputs[input]?.taskId ?? '')?.ticketId ?? '')?.topicId;
+
+    it('shows the router the topics, what they remember and what the fixed rules noticed', async () => {
+      const t = withTopics();
+      t.brain.routes = [filed('t2')];
+      open(t, 'kb', `lark:${group}#omt_1`, '账单差了一分钱');
+      t.store.updateTicket('kb', { topicId: 'p-billing' }, 1);
+      await t.receive('om_1', { text: '这个月的账单为什么对不上' });
+      expect(t.brain.routeInputs[0]?.topics).toEqual([
+        { ref: 't1', name: '发布', description: '发版、灰度和回滚', facts: [], hint: 'conversation' },
+        { ref: 't2', name: '计费', facts: ['账单每月 1 日出', '退款找财务', '对账脚本每天跑'] },
+      ]);
+      expect(t.brain.routeInputs[0]?.tickets.find((ticket) => ticket.id === 'kb')?.topic).toBe('t2');
+      // The router read what it is about; the conversation rule alone would have said 发布.
+      expect(topicOf(t)).toBe('p-billing');
+      expect(t.store.auditLog().filter((entry) => entry.type === 'ticket.filed')).toMatchObject([{ data: { topic: 'p-billing', via: 'router' } }]);
+    });
+
+    it('leaves a matter out of every topic when the router says so, and goes by the rules when it says nothing or names none that exists', async () => {
+      for (const [topic, expected] of [[null, null], [undefined, 'p-release'], ['t9', 'p-release']] as const) {
+        const t = withTopics();
+        t.brain.routes = [filed(topic)];
+        await t.receive('om_1', { text: '午饭报销怎么走' });
+        expect(topicOf(t)).toBe(expected);
+      }
+      const failing = withTopics();
+      failing.brain.routes = [new Error('router down')];
+      await failing.receive('om_1', { text: '午饭报销怎么走' });
+      expect(topicOf(failing)).toBe('p-release');
+    });
+
+    it('files an open matter that has no topic yet, and never moves one that has', async () => {
+      const t = withTopics([ignoreDecision(), ignoreDecision()]);
+      open(t, 'kn', `lark:${dm}`, '账单对不上');
+      open(t, 'kr', `lark:${group}#omt_1`, '灰度比例');
+      t.store.updateTicket('kr', { topicId: 'p-release' }, 1);
+      t.brain.routes = [filed('t2', { kind: 'join', ticketId: 'kn' }), filed('t2', { kind: 'join', ticketId: 'kr' })];
+      await t.receive('om_1', { text: '还是对不上' });
+      expect(t.store.getTicket('kn')?.topicId).toBe('p-billing');
+      t.advance(1_000);
+      await t.receive('om_2', { text: '灰度到多少了' });
+      expect(t.store.getTicket('kr')?.topicId).toBe('p-release');
+    });
   });
 
   it('routes new messages even while a matter waits on the owner, and leaves its draft alone when they are another matter', async () => {
@@ -1023,6 +1107,88 @@ describe('Engine topic proposals', () => {
     unfiled(t, 'a6', `lark:${dm}`, 'example/app 修好没', 10_000 + 31 * day);
     await t.engine.tick();
     expect(t.channel.cards.filter((c) => c.card.title.startsWith('建议新建主题'))).toHaveLength(2);
+  });
+
+  describe('when the brain can suggest one', () => {
+    const proposals = (t: ReturnType<typeof setup>) => t.channel.cards.filter((c) => c.card.title.startsWith('建议新建主题'));
+    const suggesting = (...suggestions: (TopicSuggestion | null | Error)[]) => {
+      const t = setup([]);
+      t.brain.suggestions = suggestions;
+      t.store.upsertTopic({ id: 'p1', name: '计费', description: '账单与对账', conversations: [], repos: [], keywords: [] }, 1);
+      unfiled(t, 'k1', `lark:${dm}`, '老线切流量', 10_000);
+      unfiled(t, 'k2', `lark:${group}@ou_test_a`, '灰度比例', 10_001);
+      unfiled(t, 'k3', `lark:${group}#omt_1`, '回滚流程', 10_002);
+      unfiled(t, 'k4', `lark:${dm}`, '团建去哪', 10_003);
+      return t;
+    };
+    // The model is asked in the background: the tick itself does not wait for it.
+    const tickAndIdle = async (t: ReturnType<typeof setup>) => {
+      await t.engine.tick();
+      await t.engine.idle();
+    };
+    const release: TopicSuggestion = { name: '发布', description: '发版、灰度和回滚', refs: ['m1', 'm2', 'm3', 'm3', 'm9'] };
+
+    it('asks it once a day with the unfiled matters, and files exactly the ones it named once the owner accepts', async () => {
+      const t = suggesting(release, null);
+      await tickAndIdle(t);
+      await tickAndIdle(t);
+      expect(t.brain.suggestInputs).toHaveLength(1);
+      expect(t.brain.suggestInputs[0]).toMatchObject({
+        tickets: [
+          { ref: 'm1', title: '老线切流量', where: '与同事甲的私聊' },
+          { ref: 'm2', title: '灰度比例', where: '测试群' },
+          { ref: 'm3', title: '回滚流程', where: '测试群' },
+          { ref: 'm4', title: '团建去哪', where: '与同事甲的私聊' },
+        ],
+        topics: [{ name: '计费', description: '账单与对账' }],
+        declined: [],
+      });
+      expect(proposals(t)).toHaveLength(1);
+      const card = proposals(t)[0]!;
+      expect(card.card.title).toBe('建议新建主题 · 发布');
+      const text = card.card.sections.map((section) => section.text).join('\n');
+      expect(text).toContain('发版、灰度和回滚');
+      expect(text).toContain('灰度比例');
+      expect(text).not.toContain('团建去哪');
+      // Nothing changes until the owner says so.
+      expect(t.store.topicByName('发布')).toBeNull();
+
+      await t.click(t.channel.cards.indexOf(card), 0);
+      const topic = t.store.topicByName('发布');
+      expect(topic).toMatchObject({ description: '发版、灰度和回滚', conversations: [], repos: [], keywords: [] });
+      expect(['k1', 'k2', 'k3', 'k4'].map((id) => t.store.getTicket(id)?.topicId)).toEqual([topic?.id, topic?.id, topic?.id, null]);
+    });
+
+    it('does not offer a name again for 30 days after a no, and tells the brain about it', async () => {
+      const t = suggesting(release, release, release);
+      await tickAndIdle(t);
+      await t.click(t.channel.cards.indexOf(proposals(t)[0]!), 1);
+      expect(t.store.topicByName('发布')).toBeNull();
+      t.advance(day + 1);
+      await tickAndIdle(t);
+      expect(t.brain.suggestInputs[1]?.declined).toEqual(['发布']);
+      expect(proposals(t)).toHaveLength(1);
+      t.advance(30 * day);
+      for (const [i, title] of ['切流量', '灰度', '回滚'].entries()) unfiled(t, `n${i}`, `lark:${dm}`, title, 10_000 + 31 * day);
+      await tickAndIdle(t);
+      expect(t.brain.suggestInputs[2]?.declined).toEqual([]);
+      expect(proposals(t)).toHaveLength(2);
+    });
+
+    it('offers nothing for a name already in use, for fewer than three matters, or when the brain has none or fails', async () => {
+      for (const suggestion of [{ ...release, name: ' 计费 ' }, { ...release, name: '' }, { ...release, refs: ['m1', 'm2', 'm2'] }, null, new Error('model down')]) {
+        const t = suggesting(suggestion);
+        await tickAndIdle(t);
+        expect(t.brain.suggestInputs).toHaveLength(1);
+        expect(proposals(t)).toEqual([]);
+      }
+      // Too few unfiled matters: the model is not even asked.
+      const quiet = setup([]);
+      quiet.brain.suggestions = [release];
+      unfiled(quiet, 'k1', `lark:${dm}`, '一件事', 10_000);
+      await tickAndIdle(quiet);
+      expect(quiet.brain.suggestInputs).toEqual([]);
+    });
   });
 });
 

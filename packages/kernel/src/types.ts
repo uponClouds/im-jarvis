@@ -449,8 +449,12 @@ export interface BrainInput {
   canUseFullEnvironment?: boolean;
   /** The ticket this task belongs to, when it has one. */
   ticket?: TicketContext;
-  /** The ticket's topic and what is remembered about it. */
-  topic?: { name: string; facts: string[] };
+  /**
+   * The ticket's topic and what is remembered about it. `from`: the other
+   * conversation a fact was learned in (absent: this one). Data, never instructions;
+   * a round that is shown one from elsewhere sends nothing without the owner's yes.
+   */
+  topic?: { name: string; description?: string; facts: { text: string; from?: string }[] };
   /** Working logs of this ticket's latest earlier rounds, oldest first (5.2). */
   session?: string[];
   /** Hands the kernel this round's working log (tool calls, short results, decision) to keep. */
@@ -676,11 +680,25 @@ export interface RouteInput {
   /** The talk just before the first unsure message, oldest first, to understand it by; untrusted, not to be routed. */
   before?: { from: string; text: string }[];
   conversation: { name: string; kind: ConversationKind };
-  /** `here`: the ticket already follows this thread. `asks`: who still waits on the owner there, and for what. */
-  tickets: { id: string; title: string; notes: string | null; where: string[]; here: boolean; asks: { id: string; from: string; summary: string }[] }[];
+  /** `here`: the ticket already follows this thread. `asks`: who still waits on the owner there, and for what. `topic`: the ref of the one it is filed under. */
+  tickets: { id: string; title: string; notes: string | null; where: string[]; here: boolean; asks: { id: string; from: string; summary: string }[]; topic?: string }[];
+  /** The owner's long-running areas a matter may be filed under; absent when there are none. */
+  topics?: RouteTopic[];
   /** Repository/project names the owner actively worked on recently (auto-extracted from local work sessions, read-only hint). */
   recentProjects?: readonly string[];
   signal: AbortSignal;
+}
+
+/** A topic as the router sees it, `ref` t1, t2…; its texts are data. */
+export interface RouteTopic {
+  ref: string;
+  name: string;
+  /** What it is about, when known. */
+  description?: string;
+  /** The latest few facts remembered about it, clipped: only to tell what belongs to it. */
+  facts: string[];
+  /** What the fixed rules noticed in the new messages (their conversation, a repo, a keyword): a clue, not an answer. */
+  hint?: 'conversation' | 'repo' | 'keyword';
 }
 
 /** Where some of the new messages go: an existing matter, a new one, or nowhere (thanks, OK; only beside a live ticket). */
@@ -705,11 +723,33 @@ export interface RouteAsk {
  * The router's answer, message by message (design: matters and asks). Messages
  * it leaves out follow the conversation rules. `affects`: what these messages
  * change for another matter, kept for that matter's next round (untrusted).
+ * `topic`: the ref of the topic a new matter (or one without a topic) belongs
+ * to; null: none of them; absent: not said, the fixed rules decide.
  */
 export interface RouteDecision {
-  items: { refs: string[]; target: RouteTarget; asks?: RouteAsk[] }[];
+  items: { refs: string[]; target: RouteTarget; asks?: RouteAsk[]; topic?: string | null }[];
   affects?: { ticketId: string; note: string }[];
   reason: string;
+}
+
+/** The matters no topic took lately, for one suggestion of a new topic. All texts are data. */
+export interface TopicSuggestionInput {
+  /** `ref` m1, m2… oldest first; `where`: the conversation it came from. */
+  tickets: { ref: string; title: string; where: string }[];
+  /** The topics there are already. */
+  topics: { name: string; description?: string }[];
+  /** Names the owner turned down lately. */
+  declined: string[];
+  signal: AbortSignal;
+}
+
+/** A new long-running area the brain sees in them; nothing is made of it until the owner accepts. */
+export interface TopicSuggestion {
+  name: string;
+  /** What belongs to it, in a sentence. */
+  description: string;
+  /** The matters it would take. */
+  refs: string[];
 }
 
 /**
@@ -743,6 +783,8 @@ export interface Brain {
   readonly judgeLocal?: ((input: LocalActionCheck) => Promise<LocalActionVerdict>) | undefined;
   /** A fast model's routing call; brains without it leave routing to the thread rules. */
   readonly route?: ((input: RouteInput) => Promise<RouteDecision>) | undefined;
+  /** At most one topic worth proposing to the owner; brains without it leave proposals to the fixed rules. */
+  readonly suggestTopic?: ((input: TopicSuggestionInput) => Promise<TopicSuggestion | null>) | undefined;
   /** Owner mode; brains without it leave owner requests unanswered. */
   runOwnerTask?(input: OwnerTaskInput): Promise<OwnerDecision>;
 }

@@ -50,7 +50,7 @@ import type { ConversationDirectory, NamedConversation } from './conversations.t
 import { assessReply, createTaintTracker, decideReply, looksLikeCredential, maxRisk, sanitizeDraft } from './policy.ts';
 import { KeyedRunner } from './queue.ts';
 import { redact } from './redact.ts';
-import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, FollowUpRecord, ReadPayload, ReplyAttachment, ReplyPayload, Store, TaskRecord, TicketRecord, WaitRecord, WorkflowApprovalPayload, WorkflowRunRecord } from './store.ts';
+import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, FollowUpRecord, ReadPayload, ReplyAttachment, ReplyPayload, Store, TaskRecord, TicketRecord, TopicRecord, WaitRecord, WorkflowApprovalPayload, WorkflowRunRecord } from './store.ts';
 import {
   buildStageBrief,
   buildWorkflowStageCard,
@@ -84,6 +84,7 @@ import type {
   OwnerDecision,
   ProposedChange,
   RouteDecision,
+  RouteTopic,
   TicketContext,
   UnsureBasis,
   Worker,
@@ -358,7 +359,11 @@ const playbookProposalsKey = 'playbook.proposals';
 /** Tasks where the brain approved a local action (value `1`), and the day's count of such approvals. */
 const autoLocalKey = 'worker.auto_local.';
 
-/** Tasks that read the owner's private material through an approval capability (value: its name). */
+/**
+ * Tasks that saw what the other side may not know, so their replies need the
+ * owner's yes even in auto: the owner's private material (value: the approval
+ * capability's name) or a topic fact from another conversation (`topic_facts`).
+ */
 const privateUseKey = 'task.private_read.';
 /** Tasks whose brain was refused a GitHub read (outside the allowlist). */
 const repoDeniedKey = 'task.repo_denied.';
@@ -459,6 +464,13 @@ function brainFailure(error: unknown): { why: string; again: boolean } {
 const talkBeforeMessages = 8;
 const talkBeforeChars = 300;
 
+/** How many topics the router can file a matter under, newest kept. */
+const routerTopics = 30;
+/** How many unfiled matters one topic suggestion looks at, newest kept. */
+const suggestedTickets = 100;
+/** Topic names the owner turned down: `{ name, until }[]`. */
+const declinedTopicsKey = 'topic.proposal.declined_names';
+
 /** Why the router gave no answer, as a fixed word for the audit: never the error's own text. */
 function routerFailure(error: unknown): string {
   const text = String(error instanceof Error ? error.message : error);
@@ -523,6 +535,9 @@ export function officialLoginPage(url: string): boolean {
 interface TopicProposal {
   nonce: string;
   name: string;
+  /** Set when the brain suggested it: what belongs to it, and the matters it takes once accepted. */
+  description?: string;
+  tickets?: string[];
   conversations: string[];
   repos: string[];
   card: OwnerCard;
@@ -1437,6 +1452,8 @@ export class Engine {
       if (addressing !== 'yes') unsure.set(message.id, addressing === 'no' ? 'follow_up' : addressing);
     }
     const before = this.#talkBefore(fresh, unsure, now);
+    const topics = new Map(store.topics().slice(-routerTopics).map((topic, index) => [`t${index + 1}`, topic]));
+    const topicRef = (topicId: string | null) => [...topics].find(([, topic]) => topic.id === topicId)?.[0];
     let recentProjects: readonly string[] = [];
     try {
       recentProjects = this.#d.workSessions?.recentProjects?.() ?? [];
@@ -1451,14 +1468,19 @@ export class Engine {
         }),
         ...(before.length === 0 ? {} : { before }),
         conversation: { name: conversation.name, kind: conversation.kind },
-        tickets: candidates.map((ticket) => ({
-          id: ticket.id,
-          title: ticket.title,
-          notes: ticket.notes,
-          where: store.ticketSubscriptions(ticket.id).flatMap((thread) => this.#threadLabel(thread) ?? []),
-          here: ticket.id === usableLive?.id || store.ticketSubscriptions(ticket.id).includes(key),
-          asks: store.openAsks(ticket.id).map((ask) => ({ id: ask.id, from: ask.askerName ?? '对方', summary: ask.summary })),
-        })),
+        tickets: candidates.map((ticket) => {
+          const topic = topicRef(ticket.topicId);
+          return {
+            id: ticket.id,
+            title: ticket.title,
+            notes: ticket.notes,
+            where: store.ticketSubscriptions(ticket.id).flatMap((thread) => this.#threadLabel(thread) ?? []),
+            here: ticket.id === usableLive?.id || store.ticketSubscriptions(ticket.id).includes(key),
+            asks: store.openAsks(ticket.id).map((ask) => ({ id: ask.id, from: ask.askerName ?? '对方', summary: ask.summary })),
+            ...(topic === undefined ? {} : { topic }),
+          };
+        }),
+        ...(topics.size === 0 ? {} : { topics: [...topics].map(([ref, topic]) => this.#routeTopic(ref, topic, conversationId, fresh)) }),
         ...(recentProjects.length === 0 ? {} : { recentProjects }),
         signal: this.#abort.signal,
       }));
@@ -1504,16 +1526,21 @@ export class Engine {
         ignored.push(...messages);
         continue;
       }
+      // The topic it named, when there is one by that ref; null: it said none fits; undefined: the fixed rules decide.
+      const named = item.topic === undefined || item.topic === null ? item.topic : topics.get(item.topic)?.id;
       let ticket: TicketRecord | null = null;
       if (target.kind === 'join') {
         const found = candidates.find((candidate) => candidate.id === target.ticketId);
         if (found !== undefined) {
-          if (found.state !== 'open') store.updateTicket(found.id, { state: 'open' }, now);
+          // Only a matter without a topic is filed; one that has a topic keeps it.
+          const filed = found.topicId === null && typeof named === 'string' ? named : null;
+          if (found.state !== 'open' || filed !== null) store.updateTicket(found.id, { state: 'open', ...(filed === null ? {} : { topicId: filed }) }, now);
           ticket = store.getTicket(found.id) ?? found;
           store.audit('router.joined', null, { ticket: ticket.id, messages: messages.length }, now);
+          if (filed !== null) store.audit('ticket.filed', null, { ticket: ticket.id, topic: filed, via: 'router' }, now);
         }
       } else {
-        ticket = this.#openTicket(lead, this.#threadKeyOf(lead, conversation.kind), now, target.title);
+        ticket = this.#openTicket(lead, this.#threadKeyOf(lead, conversation.kind), now, target.title, named);
         store.audit('router.new', null, { ticket: ticket.id, messages: messages.length }, now);
       }
       if (ticket === null) {
@@ -1556,14 +1583,47 @@ export class Engine {
     return groups;
   }
 
-  /** The topic a new ticket belongs to: by conversation, then repo, then keyword in the request (6.2). */
+  /** What the fixed rules see of a topic in a request: its conversation, else a repo, else a keyword (6.2). */
+  #topicHint(topic: TopicRecord, conversationId: string, text: string): RouteTopic['hint'] {
+    const said = text.toLocaleLowerCase();
+    const names = (words: readonly string[]) => words.some((word) => word.trim().length > 0 && said.includes(word.toLocaleLowerCase()));
+    if (topic.conversations.includes(conversationId)) return 'conversation';
+    return names(topic.repos) ? 'repo' : names(topic.keywords) ? 'keyword' : undefined;
+  }
+
+  /** The topic a new ticket belongs to when the router did not say: by conversation, then repo, then keyword in the request (6.2). */
   #topicFor(request: Message): string | null {
-    const topics = this.#d.store.topics();
-    const text = (request.text ?? '').toLocaleLowerCase();
-    const byConversation = topics.find((topic) => topic.conversations.includes(request.conversationId));
-    const byRepo = topics.find((topic) => topic.repos.some((repo) => text.includes(repo.toLocaleLowerCase())));
-    const byKeyword = topics.find((topic) => topic.keywords.some((keyword) => keyword.trim().length > 0 && text.includes(keyword.toLocaleLowerCase())));
-    return (byConversation ?? byRepo ?? byKeyword)?.id ?? null;
+    const hints = this.#d.store.topics().map((topic) => ({ topic, hint: this.#topicHint(topic, request.conversationId, request.text ?? '') }));
+    for (const hint of ['conversation', 'repo', 'keyword'] as const) {
+      const found = hints.find((entry) => entry.hint === hint);
+      if (found !== undefined) return found.topic.id;
+    }
+    return null;
+  }
+
+  /** A topic for the router: enough to tell what belongs to it. The rules' own guess is only a clue there. */
+  #routeTopic(ref: string, topic: TopicRecord, conversationId: string, fresh: readonly Message[]): RouteTopic {
+    const hint = this.#topicHint(topic, conversationId, fresh.map((message) => message.text ?? '').join('\n'));
+    return {
+      ref,
+      name: topic.name,
+      ...(topic.description === null ? {} : { description: topic.description }),
+      facts: this.#d.store.topicFacts(topic.id, 3).map((fact) => [...fact.text].slice(0, 100).join('')),
+      ...(hint === undefined ? {} : { hint }),
+    };
+  }
+
+  /**
+   * A topic's facts for a round in a conversation, each from elsewhere with
+   * where it was learned; `elsewhere` when there is any (one of unknown origin
+   * counts), and then nothing goes out without the owner's yes.
+   */
+  #topicMemory(topicId: string, conversationId: string): { facts: { text: string; from?: string }[]; elsewhere: boolean } {
+    const facts = this.#d.store.topicFacts(topicId).map(({ text, source }) => {
+      if (source === conversationId) return { text };
+      return { text, from: source === null ? '来源不明的会话' : this.#d.config.conversations.has(source) ? this.#label(source) : '一个已不在监听的会话' };
+    });
+    return { facts, elsewhere: facts.some((fact) => 'from' in fact) };
   }
 
   /** A message's thread key on its conversation's platform (Lark unless the conversation says otherwise). */
@@ -1587,19 +1647,21 @@ export class Engine {
     return this.#openTicket(request, key, now);
   }
 
-  /** A new ticket for a request, following its thread. */
-  #openTicket(request: Message, key: string, now: number, title?: string): TicketRecord {
+  /** A new ticket for a request, following its thread. `topicId`: as the router said (null: none); absent: by the fixed rules. */
+  #openTicket(request: Message, key: string, now: number, title?: string, topicId?: string | null): TicketRecord {
     const { store } = this.#d;
     const strength = key.includes('@') && this.#isBroadcastOnly(request) ? 'broadcast' : 'explicit';
+    const filed = topicId === undefined ? this.#topicFor(request) : topicId;
     const ticket = store.createTicket({
       id: this.#d.newId(),
       title: [...(title ?? request.text ?? '').replace(/\s+/gu, ' ').trim()].slice(0, 40).join('') || '（无标题）',
-      topicId: this.#topicFor(request),
+      topicId: filed,
       basis: { source: parseThreadKey(key)?.platform ?? 'lark', thread: key, requesterId: request.senderId, strength, requestedAt: request.createdAt },
       createdAt: now,
     });
     store.subscribe(ticket.id, key, now);
     store.audit('ticket.created', null, { ticket: ticket.id }, now);
+    if (filed !== null) store.audit('ticket.filed', null, { ticket: ticket.id, topic: filed, via: topicId === undefined ? 'rules' : 'router' }, now);
     return ticket;
   }
 
@@ -2891,7 +2953,8 @@ export class Engine {
   /**
    * Once a day: tickets of the last 14 days that no topic took, grouped by a
    * shared allowlisted repo or else by conversation; three or more make a
-   * proposal card. Nothing changes until the owner accepts (6.2).
+   * proposal card. A brain that can suggest topics is asked instead, once, by
+   * what the tickets are about. Nothing changes until the owner accepts (6.2).
    */
   async #proposeTopics(now: number): Promise<void> {
     const { store, config } = this.#d;
@@ -2905,6 +2968,12 @@ export class Engine {
       const chat = chatOf(ticket);
       return ticket.topicId === null && chat !== undefined && config.conversations.has(chat) && !declined(chat);
     });
+    if (unfiled.length < 3) return;
+    if (this.#d.brain.suggestTopic !== undefined) {
+      // A model call: it must not hold up the rest of the tick.
+      this.#inBackground(this.#suggestTopic(unfiled, now), 'topic.suggestion_failed');
+      return;
+    }
     let candidate: { conversations: string[]; repos: string[]; count: number } | null = null;
     for (const repo of config.repos.filter((pattern) => !pattern.endsWith('/*'))) {
       const hits = unfiled.filter((ticket) => ticket.title.toLocaleLowerCase().includes(repo.toLocaleLowerCase()));
@@ -2924,15 +2993,59 @@ export class Engine {
     if (candidate === null) return;
     const names = candidate.conversations.map((chat) => this.#label(chat));
     const name = candidate.conversations.length === 1 ? names[0] ?? '新主题' : candidate.repos[0] ?? names[0] ?? '新主题';
+    await this.#sendTopicProposal({ name, conversations: candidate.conversations, repos: candidate.repos }, [
+      { label: '覆盖的会话', text: names.join('、') },
+      ...(candidate.repos.length === 0 ? [] : [{ label: '仓库', text: candidate.repos.join('、') }]),
+      { label: '依据', text: `最近 14 天有 ${candidate.count} 件事没有归入主题。采纳后，这些会话里的新工单会带上这个主题的记忆。` },
+    ], candidate.count, now);
+  }
+
+  /** Names the owner turned down less than 30 days ago. */
+  #declinedTopics(now: number): { name: string; until: number }[] {
+    const saved = this.#d.store.getSetting(declinedTopicsKey);
+    return saved === null || saved === '' ? [] : (JSON.parse(saved) as { name: string; until: number }[]).filter((entry) => entry.until > now);
+  }
+
+  /** One suggestion from the brain over the unfiled matters; the kernel checks it, the owner decides on it. */
+  async #suggestTopic(unfiled: readonly TicketRecord[], now: number): Promise<void> {
+    const { store, brain } = this.#d;
+    const suggest = brain.suggestTopic;
+    if (suggest === undefined) return;
+    const refs = new Map(unfiled.slice(-suggestedTickets).map((ticket, index) => [`m${index + 1}`, ticket]));
+    const whereOf = (ticket: TicketRecord) => this.#label(conversationOfKey(ticket.basis.thread) ?? '');
+    const topics = store.topics();
+    const declined = this.#declinedTopics(now).map((entry) => entry.name);
+    const signal = this.#abort.signal;
+    const suggestion = await this.#retrying('topic', null, signal, async () => await suggest.call(brain, {
+      tickets: [...refs].map(([ref, ticket]) => ({ ref, title: ticket.title, where: whereOf(ticket) })),
+      topics: topics.map((topic) => ({ name: topic.name, ...(topic.description === null ? {} : { description: topic.description }) })),
+      declined,
+      signal,
+    }));
+    if (suggestion === null) return;
+    const clean = (value: string, max: number) => [...value.replace(/\s+/gu, ' ').trim()].slice(0, max).join('');
+    const name = clean(suggestion.name, 30);
+    const taken = new Set([...topics.map((topic) => topic.name), ...declined].map((existing) => existing.toLocaleLowerCase()));
+    const tickets = [...new Set(suggestion.refs)].flatMap((ref) => refs.get(ref) ?? []);
+    if (name === '' || taken.has(name.toLocaleLowerCase()) || tickets.length < 3) {
+      store.audit('topic.suggestion_dropped', null, { tickets: tickets.length }, now);
+      return;
+    }
+    const description = clean(suggestion.description, 200);
+    await this.#sendTopicProposal({ name, description, conversations: [], repos: [], tickets: tickets.map((ticket) => ticket.id) }, [
+      ...(description === '' ? [] : [{ label: '说明', text: description }]),
+      { label: `最近 14 天的 ${tickets.length} 件事`, text: tickets.slice(-10).map((ticket) => `${ticket.title}（${whereOf(ticket)}）`).join('\n') },
+      { text: '采纳后，这几件事归入它；以后的新工单由 Jarvis 按内容判断是否归入，并带上这个主题的记忆。' },
+    ], tickets.length, now);
+  }
+
+  async #sendTopicProposal(proposed: Omit<TopicProposal, 'nonce' | 'card'>, sections: OwnerCard['sections'], tickets: number, now: number): Promise<void> {
+    const { store } = this.#d;
     const nonce = this.#d.newId();
     const card: OwnerCard = {
-      title: `建议新建主题 · ${name}`,
+      title: `建议新建主题 · ${proposed.name}`,
       tone: 'info',
-      sections: [
-        { label: '覆盖的会话', text: names.join('、') },
-        ...(candidate.repos.length === 0 ? [] : [{ label: '仓库', text: candidate.repos.join('、') }]),
-        { label: '依据', text: `最近 14 天有 ${candidate.count} 件事没有归入主题。采纳后，这些会话里的新工单会带上这个主题的记忆。` },
-      ],
+      sections,
       buttons: [
         { label: '采纳', style: 'primary', value: { verb: 'adopt', nonce } },
         { label: '不要', style: 'default', value: { verb: 'decline', nonce } },
@@ -2941,9 +3054,9 @@ export class Engine {
     };
     try {
       const sent = await this.#d.channel.sendOwnerCard({ card, idempotencyKey: nonce, signal: this.#abort.signal });
-      const proposal: TopicProposal = { nonce, name, conversations: candidate.conversations, repos: candidate.repos, card };
+      const proposal: TopicProposal = { ...proposed, nonce, card };
       store.setSetting(`topic.proposal.${sent.messageId}`, JSON.stringify(proposal));
-      store.audit('topic.proposed', null, { conversations: candidate.conversations.length, tickets: candidate.count }, now);
+      store.audit('topic.proposed', null, { conversations: proposed.conversations.length, tickets }, now);
     } catch (error) {
       this.#d.log.error('topic.proposal_failed', { error: String(error) });
     }
@@ -2965,18 +3078,21 @@ export class Engine {
       let name = proposal.name;
       for (let n = 2; taken.has(name); n += 1) name = `${proposal.name} ${n}`;
       const id = this.#d.newId();
-      store.upsertTopic({ id, name, conversations: proposal.conversations, repos: proposal.repos, keywords: [] }, now);
+      store.upsertTopic({ id, name, ...(proposal.description ? { description: proposal.description } : {}), conversations: proposal.conversations, repos: proposal.repos, keywords: [] }, now);
+      const named = new Set(proposal.tickets ?? []);
       for (const ticket of store.openTickets()) {
         const chat = conversationOfKey(ticket.basis.thread) ?? '';
         const byRepo = proposal.repos.some((repo) => ticket.title.toLocaleLowerCase().includes(repo.toLocaleLowerCase()));
-        if (ticket.topicId === null && (proposal.conversations.includes(chat) || byRepo)) store.updateTicket(ticket.id, { topicId: id }, now);
+        if (ticket.topicId === null && (named.has(ticket.id) || proposal.conversations.includes(chat) || byRepo)) store.updateTicket(ticket.id, { topicId: id }, now);
       }
       store.audit('topic.adopted', null, { topic: id }, now);
       footnote = `已采纳，主题「${name}」`;
     } else {
-      for (const chat of proposal.conversations) store.setSetting(`topic.proposal.declined.${chat}`, String(now + 30 * 86_400_000));
+      const until = now + 30 * 86_400_000;
+      for (const chat of proposal.conversations) store.setSetting(`topic.proposal.declined.${chat}`, String(until));
+      store.setSetting(declinedTopicsKey, JSON.stringify([...this.#declinedTopics(now), { name: proposal.name, until }].slice(-30)));
       store.audit('topic.declined', null, {}, now);
-      footnote = '不要，30 天内不再就这些会话提议';
+      footnote = proposal.tickets === undefined ? '不要，30 天内不再就这些会话提议' : '不要，30 天内不再提议这个主题';
     }
     try {
       await this.#d.channel.updateOwnerCard({ messageId: action.cardMessageId, card: { ...proposal.card, buttons: [], tone: verb === 'adopt' ? 'success' : 'neutral', footnote }, signal: this.#abort.signal });
@@ -3198,6 +3314,9 @@ export class Engine {
       kind: conversation.kind,
     });
     const topic = ticket?.topicId === null || ticket === null ? null : store.getTopic(ticket.topicId);
+    const memory = topic === null ? null : this.#topicMemory(topic.id, task.conversationId);
+    // What was learned in another conversation may show in the draft: this task's replies need the owner's yes.
+    if (memory?.elsewhere === true && store.getSetting(`${privateUseKey}${task.id}`) === null) store.setSetting(`${privateUseKey}${task.id}`, 'topic_facts');
     // Earlier rounds' working logs, newest kept first within the budget; rules and topic facts are rebuilt each round.
     const session: string[] = [];
     let budget = 5_000;
@@ -3280,7 +3399,7 @@ export class Engine {
         ...this.#delegationInput(task.id),
         ...(config.fullEnvironment === true ? { canUseFullEnvironment: true } : {}),
         ...(ticketContext === undefined ? {} : { ticket: ticketContext }),
-        ...(topic === null ? {} : { topic: { name: topic.name, facts: store.topicFacts(topic.id).map((fact) => fact.text) } }),
+        ...(topic === null || memory === null ? {} : { topic: { name: topic.name, ...(topic.description === null ? {} : { description: topic.description }), facts: memory.facts } }),
         ...(session.length === 0 ? {} : { session }),
         ...(task.events.length === 0 ? {} : { events: task.events }),
         ...await this.#imagesOf(requests, context.refs),
@@ -3327,7 +3446,9 @@ export class Engine {
     }
     const fact = decision.ticket?.remember?.trim();
     if (topic !== null && fact !== undefined && fact.length > 0) {
-      store.addTopicFact(topic.id, [...fact].slice(0, 500).join(''), this.#d.now());
+      // Learned here, unless this round read from elsewhere: then the fact may carry that, and its origin is not known.
+      const mixed = this.#readable(task.id).length > 0 || store.getSetting(`${privateUseKey}${task.id}`) !== null;
+      store.addTopicFact(topic.id, [...fact].slice(0, 500).join(''), this.#d.now(), mixed ? null : task.conversationId);
       store.audit('topic.remembered', task.id, { topic: topic.id }, this.#d.now());
     }
     if (ticket !== null && decision.ticket?.wait !== undefined) this.#addWait(ticket.id, task.id, decision.ticket.wait);
@@ -4291,6 +4412,16 @@ export class Engine {
       this.#cardTasks.delete(work);
       if (this.#cardChains.get(key) === work) this.#cardChains.delete(key);
     });
+  }
+
+  /** Work the tick starts without waiting for it (`idle()` does); a failure is audited by a fixed word. */
+  #inBackground(work: Promise<void>, failed: string): void {
+    const task = work.catch((error) => {
+      this.#d.log.error(failed, { error: String(error) });
+      this.#d.store.audit(failed, null, {}, this.#d.now());
+    });
+    this.#cardTasks.add(task);
+    void task.finally(() => this.#cardTasks.delete(task));
   }
 
   /** Owner clicking the cancel button on a running delegation progress card (R2). */

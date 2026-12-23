@@ -156,6 +156,26 @@ describe('router prompt', () => {
     expect(routerSystemPrompt()).toContain('@了所有人');
     expect(routerSystemPrompt()).toContain('<before>');
   });
+
+  it('shows the topics with the rules\' clue, and which one a matter is under', () => {
+    const text = routerUserPrompt({
+      messages: [{ ref: 'm1', from: '同事甲', text: '灰度放到多少了' }],
+      conversation: { name: '工程群', kind: 'group' },
+      tickets: [{ id: 'k1', title: '发版窗口', notes: null, where: [], here: true, asks: [], topic: 't1' }],
+      topics: [
+        { ref: 't1', name: '发布', description: '发版与回滚', facts: ['发版窗口是周四下午'], hint: 'conversation' },
+        { ref: 't2', name: '计费', facts: [] },
+      ],
+      signal: new AbortController().signal,
+    });
+    expect(text).toContain('[t1] 发布：发版与回滚（线索：常在这个会话里谈）');
+    expect(text).toContain('  - 发版窗口是周四下午');
+    expect(text).toContain('[t2] 计费\n');
+    expect(text).toContain('[k1] here 发版窗口（主题 t1）');
+    // With no topics there is nothing to choose from.
+    expect(routerUserPrompt({ messages: [], conversation: { name: '工程群', kind: 'group' }, tickets: [], signal: new AbortController().signal })).not.toContain('<topics>');
+    expect(routerSystemPrompt()).toContain('线索只供参考');
+  });
 });
 
 describe('owner prompt', () => {

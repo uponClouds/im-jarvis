@@ -3,10 +3,10 @@ import type { AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
 import { clampThinkingLevel } from '@earendil-works/pi-ai';
 import type { Api, Model, ModelThinkingLevel } from '@earendil-works/pi-ai';
 import { capabilityToolName } from '@im-jarvis/kernel';
-import type { AskClosure, Brain, BrainDecision, BrainFile, BrainInput, CapabilityDescriptor, LocalActionCheck, LocalActionVerdict, CapabilitySession, OwnerAction, OwnerDecision, OwnerTaskInput, PlaybookEdit, RiskLevel, RouteDecision, RouteInput, TicketUpdate, WaitSpec } from '@im-jarvis/kernel';
+import type { AskClosure, Brain, BrainDecision, BrainFile, BrainInput, CapabilityDescriptor, LocalActionCheck, LocalActionVerdict, CapabilitySession, OwnerAction, OwnerDecision, OwnerTaskInput, PlaybookEdit, RiskLevel, RouteDecision, RouteInput, TicketUpdate, TopicSuggestion, TopicSuggestionInput, WaitSpec } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 import type { Static } from 'typebox';
-import { imagesNote, judgeSystemPrompt, judgeUserPrompt, ownerSystemPrompt, ownerUserPrompt, reviewSystemPrompt, reviewUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
+import { imagesNote, judgeSystemPrompt, judgeUserPrompt, ownerSystemPrompt, ownerUserPrompt, reviewSystemPrompt, reviewUserPrompt, routerSystemPrompt, routerUserPrompt, suggestSystemPrompt, suggestUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
 import { CORE_OWNER_TOOL_NAMES, ENABLE_JARVIS_ADMIN_TOOL, enableJarvisAdminDescription, enableJarvisAdminParameters, JARVIS_ADMIN_CAPABILITY_NAMES } from './ownerTools.ts';
 
 export { ownerSystemPrompt, ownerUserPrompt, routerSystemPrompt, routerUserPrompt, systemPrompt, userPrompt } from './prompt.ts';
@@ -424,6 +424,7 @@ const routeTool = Type.Object({
     messages: Type.Array(Type.String({ maxLength: 8 }), { minItems: 1, maxItems: 50, description: '这一组消息的编号，如 m1、m2' }),
     to: Type.String({ minLength: 1, maxLength: 64, description: 'new：一件新的事；ignore：只是道谢、好的这类，且这里已有工单（here）；not_for_owner：标了「拿不准是否找主人」的消息其实不是找主人；否则填 <tickets> 里方括号中的工单编号' }),
     title: Type.Optional(Type.String({ description: `to 为 new 时：这件事的简短标题，不超过 ${routeLimits.title} 字` })),
+    topic: Type.Optional(Type.String({ description: '有 <topics> 时：这件事属于哪个主题的编号，如 t1；都不属于填 none' })),
     asks: Type.Optional(Type.Array(Type.Object({
       message: Type.String({ maxLength: 8, description: '提出诉求的那条消息的编号（发消息的人就是在等主人回应的人）' }),
       summary: Type.String({ minLength: 1, description: `一句话：他在等主人回应什么，不超过 ${routeLimits.summary} 字` }),
@@ -440,6 +441,13 @@ const routeTool = Type.Object({
 const verdictTool = Type.Object({
   safe: Type.Boolean({ description: '确定无害才为 true；不确定为 false' }),
   reason: Type.String({ minLength: 1, maxLength: 300, description: '一句话理由' }),
+}, { additionalProperties: false });
+
+/** Free text is clipped by the kernel, not refused here. */
+const suggestTool = Type.Object({
+  name: Type.String({ description: '主题名，不超过 12 字；没有值得建的主题时留空' }),
+  description: Type.String({ description: '一句话说明什么样的事属于它，不超过 60 字；没有时留空' }),
+  matters: Type.Array(Type.String({ maxLength: 8 }), { maxItems: 100, description: '属于它的事的编号，如 m1、m4；没有时留空' }),
 }, { additionalProperties: false });
 
 const reviewTool = Type.Object({
@@ -479,6 +487,7 @@ export class PiBrain implements Brain {
             target: item.to === 'new' ? { kind: 'new' as const, ...(item.title === undefined ? {} : { title: clipRoute(item.title, routeLimits.title) }) }
               : item.to === 'ignore' ? { kind: 'ignore' as const }
                 : item.to === 'not_for_owner' ? { kind: 'not_for_owner' as const } : { kind: 'join' as const, ticketId: item.to },
+            ...(item.topic === undefined ? {} : { topic: item.topic === 'none' ? null : item.topic }),
             ...(item.asks === undefined || item.asks.length === 0 ? {} : {
               asks: item.asks.map((ask) => ({ ref: ask.message, summary: clipRoute(ask.summary, routeLimits.summary), ...(ask.extend === undefined ? {} : { extend: ask.extend }) })),
             }),
@@ -566,6 +575,51 @@ export class PiBrain implements Brain {
       throw new Error(`judge gave no verdict: ${detail}`);
     }
     return verdict;
+  };
+
+  /** One call with the main model over the matters no topic took: at most one topic, null when none is worth it. */
+  suggestTopic = async (input: TopicSuggestionInput): Promise<TopicSuggestion | null> => {
+    let answered = false;
+    let suggestion: TopicSuggestion | null = null;
+    const agent = new Agent({
+      initialState: {
+        systemPrompt: suggestSystemPrompt(this.#ownerProfile()),
+        model: this.#options.model,
+        thinkingLevel: 'off',
+        tools: [{
+          name: 'suggest',
+          label: 'suggest',
+          description: '给出建议新建的一个主题；没有就都留空。',
+          parameters: suggestTool,
+          executionMode: 'sequential',
+          execute: async (_id, params) => {
+            const args = params as Static<typeof suggestTool>;
+            answered = true;
+            suggestion = args.name.trim() === '' ? null : { name: args.name, description: args.description, refs: args.matters };
+            return { ...text('已记录'), terminate: true };
+          },
+        }],
+      },
+      streamFn: this.#options.streamFn,
+      sessionId: `suggest-${Date.now()}`,
+      identity: { attribution: null, userAgent: 'short' },
+      toolExecution: 'sequential',
+      finishTurn: async () => ({ action: 'end' }),
+    });
+    if (input.signal.aborted) throw new Error('topic run aborted');
+    const timeout = AbortSignal.timeout(60_000);
+    const stop = () => agent.abort();
+    input.signal.addEventListener('abort', stop, { once: true });
+    timeout.addEventListener('abort', stop, { once: true });
+    try {
+      await agent.prompt(suggestUserPrompt(input));
+    } finally {
+      input.signal.removeEventListener('abort', stop);
+      timeout.removeEventListener('abort', stop);
+    }
+    if (input.signal.aborted) throw new Error('topic run aborted');
+    if (!answered) throw new Error(`topic run gave no suggestion: ${timeout.aborted ? 'timeout' : agent.state.errorMessage ?? 'no suggestion'}`);
+    return suggestion;
   };
 
   get #thinking(): ModelThinkingLevel {

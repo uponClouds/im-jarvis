@@ -279,6 +279,9 @@ topics:
   - { name: 发布, conversations: [oc_test_group], repos: [example/app], keywords: [release, 发版] }
 `);
     expect(config.topics).toEqual([{ name: '发布', conversations: ['oc_test_group'], repos: ['example/app'], keywords: ['release', '发版'] }]);
+    expect(parseConfig(`${minimal}\ntopics: [{ name: 计费, description: ' 账单与对账 ' }]\n`).topics)
+      .toEqual([{ name: '计费', description: '账单与对账', conversations: [], repos: [], keywords: [] }]);
+    expect(() => parseConfig(`${minimal}\ntopics: [{ name: 计费, description: 3 }]\n`)).toThrow(/topics\[0\].description/u);
     expect(() => parseConfig(`${minimal}\ntopics: [{ conversations: [oc_x] }]\n`)).toThrow(/topics\[0\].name/u);
     expect(() => parseConfig(`${minimal}\ntopics: [{ name: a }, { name: a }]\n`)).toThrow(/重复/u);
   });

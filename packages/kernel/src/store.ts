@@ -446,6 +446,11 @@ const migrations: readonly string[] = [
   `
   ALTER TABLE approvals ADD COLUMN feedback TEXT;
   `,
+  `
+  -- What a topic is about, and the conversation each fact was learned in (null: not known, as for facts from before).
+  ALTER TABLE topics ADD COLUMN description TEXT;
+  ALTER TABLE topic_facts ADD COLUMN source TEXT;
+  `,
 ];
 
 /** A file a worker delivered for a task; `label` (f1, f2…) is how the brain names it. */
@@ -648,6 +653,8 @@ function toWorkflowRun(row: Row): WorkflowRunRecord {
 export interface TopicRecord {
   id: string;
   name: string;
+  /** What belongs to it, in a sentence; null when never said. */
+  description: string | null;
   conversations: string[];
   repos: string[];
   keywords: string[];
@@ -659,6 +666,7 @@ function toTopic(row: Row): TopicRecord {
   return {
     id: str(row, 'id'),
     name: str(row, 'name'),
+    description: strOrNull(row, 'description'),
     conversations: JSON.parse(str(row, 'conversations')) as string[],
     repos: JSON.parse(str(row, 'repos')) as string[],
     keywords: JSON.parse(str(row, 'keywords')) as string[],
@@ -1453,14 +1461,15 @@ export class Store {
 
   // -- topics ----------------------------------------------------------------
 
-  /** Creates a topic or replaces what an existing one (same id) covers. */
-  upsertTopic(topic: { id: string; name: string; conversations: string[]; repos: string[]; keywords: string[] }, now: number): void {
+  /** Creates a topic or replaces what an existing one (same id) covers; its description stays unless a new one is given. */
+  upsertTopic(topic: { id: string; name: string; description?: string | null; conversations: string[]; repos: string[]; keywords: string[] }, now: number): void {
     this.#run(
-      `INSERT INTO topics (id, name, conversations, repos, keywords, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (id) DO UPDATE SET name = excluded.name, conversations = excluded.conversations, repos = excluded.repos,
-           keywords = excluded.keywords, updated_at = excluded.updated_at`,
+      `INSERT INTO topics (id, name, description, conversations, repos, keywords, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET name = excluded.name, description = COALESCE(excluded.description, description),
+           conversations = excluded.conversations, repos = excluded.repos, keywords = excluded.keywords, updated_at = excluded.updated_at`,
       topic.id,
       topic.name,
+      topic.description ?? null,
       JSON.stringify(topic.conversations),
       JSON.stringify(topic.repos),
       JSON.stringify(topic.keywords),
@@ -1500,14 +1509,15 @@ export class Store {
     for (const id of messageIds) this.#run('UPDATE inbox SET digested_at = ? WHERE message_id = ?', now, id);
   }
 
-  addTopicFact(topicId: string, text: string, now: number): void {
-    this.#run('INSERT INTO topic_facts (topic_id, text, created_at) VALUES (?, ?, ?)', topicId, text, now);
+  /** `source`: the conversation it was learned in; null when it may hold something from elsewhere. */
+  addTopicFact(topicId: string, text: string, now: number, source: string | null = null): void {
+    this.#run('INSERT INTO topic_facts (topic_id, text, created_at, source) VALUES (?, ?, ?, ?)', topicId, text, now, source);
   }
 
   /** A topic's remembered facts, oldest first, at most the latest `limit`. */
-  topicFacts(topicId: string, limit = 30): { text: string; createdAt: number }[] {
-    return this.#all('SELECT text, created_at FROM topic_facts WHERE topic_id = ? ORDER BY seq DESC LIMIT ?', topicId, limit)
-      .map((row) => ({ text: str(row, 'text'), createdAt: num(row, 'created_at') }))
+  topicFacts(topicId: string, limit = 30): { text: string; createdAt: number; source: string | null }[] {
+    return this.#all('SELECT * FROM topic_facts WHERE topic_id = ? ORDER BY seq DESC LIMIT ?', topicId, limit)
+      .map((row) => ({ text: str(row, 'text'), createdAt: num(row, 'created_at'), source: strOrNull(row, 'source') }))
       .reverse();
   }
 
