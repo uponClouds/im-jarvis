@@ -8,6 +8,28 @@ import { makeMessage } from './testing.ts';
 
 const owner = 'ou_test_owner';
 
+/** What undoes each migration since the asks table, newest first: a new migration adds its line at the top. */
+const undoSinceAsks = [
+  'DROP INDEX tasks_origin; ALTER TABLE tasks DROP COLUMN origin_id',
+  'ALTER TABLE approvals DROP COLUMN relook',
+  'ALTER TABLE topics DROP COLUMN description; ALTER TABLE topic_facts DROP COLUMN source',
+  'ALTER TABLE approvals DROP COLUMN feedback',
+  'DROP TABLE workflow_runs; ALTER TABLE waits DROP COLUMN workflow_run_id',
+  'DROP TABLE attachments',
+  '', // the owner_said columns go with the asks table
+  '', // closing settled asks changed rows only
+  'DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events',
+];
+
+/** Takes a state file back `steps` migrations (by default to before asks), as an older Jarvis left it. */
+function rewind(path: string, steps = undoSinceAsks.length): void {
+  const raw = new DatabaseSync(path);
+  const version = (raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+  for (const undo of undoSinceAsks.slice(0, steps)) raw.exec(undo);
+  raw.exec(`PRAGMA user_version = ${version - steps}`);
+  raw.close();
+}
+
 describe('Store', () => {
   it('grants the lease to one holder until it expires', () => {
     const store = Store.open(':memory:');
@@ -97,6 +119,51 @@ describe('Store', () => {
     expect(store.feedbackCounts(4)).toEqual([]);
   });
 
+  it('keeps which expired approvals wait for a second look; ones that expired before it existed do not', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jarvis-relook-'));
+    try {
+      const path = join(dir, 'state.db');
+      const older = Store.open(path);
+      older.createTask('t1', 'oc_test_dm', 0);
+      const draft = (store: Store, id: string, createdAt: number) => store.insertApproval({
+        id, taskId: 't1', kind: 'reply', hash: 'h', nonce: id, payload: { draft: id, replyToMessageId: null, level: 1, reasons: [], summary: 's' }, createdAt, expiresAt: createdAt + 10,
+      });
+      draft(older, 'old', 0);
+      older.resolveApproval('old', 'expired', 10);
+      older.close();
+      rewind(path, 2);
+
+      const store = Store.open(path);
+      expect(store.getApproval('old')).toMatchObject({ status: 'expired', relook: null });
+      expect(store.approvalsToRelook()).toEqual([]);
+      draft(store, 'b', 30);
+      draft(store, 'a', 20);
+      for (const id of ['a', 'b']) { store.resolveApproval(id, 'expired', 40); store.setRelook(id, 'waiting'); }
+      expect(store.approvalsToRelook().map((approval) => approval.id)).toEqual(['a', 'b']);
+      store.setRelook('a', 'done');
+      store.setRelook('b', 'dropped');
+      expect(store.approvalsToRelook()).toEqual([]);
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('tells whether the owner was around between two moments: decided a card or wrote, not what Jarvis sent for them', () => {
+    const store = Store.open(':memory:');
+    const said = (id: string, createdAt: number, senderId = 'ou_test_owner') => store.upsertMessage(makeMessage({ id, conversationId: 'oc_test_dm', senderId, createdAt }), createdAt, false);
+    store.createTask('t1', 'oc_test_dm', 0);
+    store.insertApproval({ id: 'a1', taskId: 't1', kind: 'clarify', hash: 'h', nonce: 'n', payload: null, createdAt: 0, expiresAt: 100 });
+    store.resolveApproval('a1', 'approved', 5);
+    said('om_own', 15);
+    said('om_other', 25, 'ou_test_colleague');
+    said('om_sent', 35);
+    store.insertOutbox({ id: 'o1', taskId: 't1', approvalId: null, conversationId: 'oc_test_dm', idempotencyKey: 'k', createdAt: 34 });
+    store.finishOutbox('o1', 'sent', 'om_sent', 35);
+    const around = ([[0, 10], [10, 20], [20, 30], [30, 40]] as const).map(([from, to]) => store.ownerAroundBetween('ou_test_owner', from, to));
+    expect(around).toEqual([true, true, false, false]);
+  });
+
   it('claims each callback event once', () => {
     const store = Store.open(':memory:');
     expect(store.claimEvent('e1', 0)).toBe(true);
@@ -115,6 +182,31 @@ describe('Store', () => {
       expect(() => raw.exec('DELETE FROM audit')).toThrow(/append-only/);
       expect(() => raw.exec("UPDATE audit SET type = 'x'")).toThrow(/append-only/);
       raw.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps what a topic is about and where each fact came from, unknown for facts from before', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jarvis-topics-'));
+    try {
+      const path = join(dir, 'state.db');
+      const older = Store.open(path);
+      older.upsertTopic({ id: 'p1', name: '发布', conversations: [], repos: [], keywords: [] }, 1);
+      older.addTopicFact('p1', '发版要走灰度', 1);
+      older.close();
+      rewind(path, 3);
+
+      const store = Store.open(path);
+      expect(store.getTopic('p1')?.description).toBeNull();
+      expect(store.topicFacts('p1')).toEqual([{ text: '发版要走灰度', createdAt: 1, source: null }]);
+      store.addTopicFact('p1', '窗口是周四下午', 2, 'oc_test_group');
+      expect(store.topicFacts('p1')[1]).toEqual({ text: '窗口是周四下午', createdAt: 2, source: 'oc_test_group' });
+      store.upsertTopic({ id: 'p1', name: '发布', description: '发版、灰度和回滚', conversations: [], repos: [], keywords: [] }, 3);
+      // Renaming a topic says nothing about its description: it stays.
+      store.upsertTopic({ id: 'p1', name: '发布与回滚', conversations: [], repos: [], keywords: [] }, 4);
+      expect(store.getTopic('p1')).toMatchObject({ name: '发布与回滚', description: '发版、灰度和回滚' });
+      store.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -148,11 +240,56 @@ describe('Store', () => {
     expect(store.ticketSubscriptions('k1')).toEqual(['lark:oc_test_group#omt_1']);
   });
 
+  it('keeps which round a split-off one came from; rounds from before have none', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jarvis-origin-'));
+    try {
+      const path = join(dir, 'state.db');
+      const older = Store.open(path);
+      older.createTask('t1', 'oc_test_dm', 0);
+      older.close();
+      rewind(path, 1);
+
+      const store = Store.open(path);
+      expect(store.getTask('t1')?.originId).toBeNull();
+      expect(store.createTask('t2', 'oc_test_dm', 1, null, 't1').originId).toBe('t1');
+      store.createTask('t3', 'oc_test_dm', 2);
+      for (const id of ['t1', 't2']) expect(store.taskFamily(id).map((task) => task.id)).toEqual(['t1', 't2']);
+      expect(store.taskFamily('t3').map((task) => task.id)).toEqual(['t3']);
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('shares messages and worker reports between a round and those split off it', () => {
+    const store = Store.open(':memory:');
+    store.createTask('t1', 'oc_test_dm', 0);
+    store.createTask('t2', 'oc_test_dm', 1, null, 't1');
+    store.upsertMessage(makeMessage({ id: 'm1', createdAt: 1 }), 0);
+    store.upsertMessage(makeMessage({ id: 'm2', createdAt: 2 }), 0);
+    store.assignMessages('t1', ['m1', 'm2']);
+    expect(store.taskMessages('t2').map((message) => message.id)).toEqual(['m1', 'm2']);
+    store.insertWorkerRun({ id: 'w1', taskId: 't2', worker: 'codex', repo: null, brief: 'a', createdAt: 2 });
+    store.finishWorkerRun('w1', { status: 'succeeded', report: 'r1' }, 3);
+    store.insertWorkerRun({ id: 'w2', taskId: 't1', worker: 'codex', repo: null, brief: 'b', createdAt: 4 });
+    expect(store.familyRuns('t1').map((run) => run.id)).toEqual(['w1', 'w2']);
+    expect(store.familyRuns('t2').map((run) => run.id)).toEqual(['w1', 'w2']);
+    // Whether a round itself has a worker at it is still asked per round.
+    expect(store.workerRuns('t2').map((run) => run.id)).toEqual(['w1']);
+    // What came of an operation goes with the round's own report, else with one its family has.
+    store.appendWorkerReport('t1', '[已批准操作]');
+    expect(store.familyRuns('t1')[0]?.report).toBe('r1\n\n[已批准操作]');
+    store.finishWorkerRun('w2', { status: 'succeeded', report: 'r2' }, 5);
+    store.appendWorkerReport('t1', '[主人拒绝]');
+    store.appendWorkerReport('t2', '[执行失败]');
+    expect(store.familyRuns('t1').map((run) => run.report)).toEqual(['r1\n\n[已批准操作]\n\n[执行失败]', 'r2\n\n[主人拒绝]']);
+  });
+
   it('keeps topics with what they cover and their remembered facts', () => {
     const store = Store.open(':memory:');
     store.upsertTopic({ id: 'p1', name: '发布', conversations: ['oc_test_group'], repos: ['example/app'], keywords: ['release', '发版'] }, 1);
     store.upsertTopic({ id: 'p1', name: '发布', conversations: ['oc_test_group', 'oc_test_dm'], repos: ['example/app'], keywords: ['release'] }, 2);
-    expect(store.topics()).toEqual([{ id: 'p1', name: '发布', conversations: ['oc_test_group', 'oc_test_dm'], repos: ['example/app'], keywords: ['release'], createdAt: 1, updatedAt: 2 }]);
+    expect(store.topics()).toEqual([{ id: 'p1', name: '发布', description: null, conversations: ['oc_test_group', 'oc_test_dm'], repos: ['example/app'], keywords: ['release'], createdAt: 1, updatedAt: 2 }]);
     expect(store.topicByName('发布')?.id).toBe('p1');
     store.addTopicFact('p1', '发版窗口是周四下午', 3);
     store.addTopicFact('p1', '发版需要 Andy 审批', 4);
@@ -297,11 +434,7 @@ describe('Store asks (who waits on the owner for what)', () => {
       ticket(store, 'k1');
       ticket(store, 'k2', 'ended');
       store.close();
-      const raw = new DatabaseSync(path);
-      const version = (raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-      raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events; DROP TABLE attachments; DROP TABLE workflow_runs; ALTER TABLE waits DROP COLUMN workflow_run_id; ALTER TABLE approvals DROP COLUMN feedback;');
-      raw.exec(`PRAGMA user_version = ${version - 6}`);
-      raw.close();
+      rewind(path);
       const upgraded = Store.open(path);
       expect(upgraded.openAsks('k1')).toMatchObject([{ askerId: 'ou_test_a', summary: '事情 k1', messageIds: [] }]);
       expect(upgraded.asks('k2')).toEqual([]);
@@ -322,11 +455,7 @@ describe('Store asks (who waits on the owner for what)', () => {
         store.updateTask(`t-${id}`, { state: 'done', outcome }, 3);
       }
       store.close();
-      const raw = new DatabaseSync(path);
-      const version = (raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-      raw.exec('DROP TABLE asks; ALTER TABLE tickets DROP COLUMN pending_events; DROP TABLE attachments; DROP TABLE workflow_runs; ALTER TABLE waits DROP COLUMN workflow_run_id; ALTER TABLE approvals DROP COLUMN feedback;');
-      raw.exec(`PRAGMA user_version = ${version - 6}`);
-      raw.close();
+      rewind(path);
       const upgraded = Store.open(path);
       expect(['k1', 'k2', 'k3', 'k4'].map((id) => upgraded.asks(id).map((ask) => ask.status))).toEqual([['answered'], ['withdrawn'], ['open'], ['answered']]);
       upgraded.close();

@@ -77,6 +77,31 @@ describe('ticketReport', () => {
     expect(ticketReport(t.store, 'k1')).toEqual({ status: 'waiting', reason: '已答复，等对方回应', settled: true });
   });
 
+  it('reads a round that did several things from the part that ended last, not from one that gave way', () => {
+    const t = setup();
+    const part = (id: string, at: number) => t.store.createTask(id, 'oc_test_dm', at, 'k1', 't1');
+    t.task('t1', 2);
+    part('t2', 2);
+    t.store.updateTask('t1', { state: 'done', outcome: 'replied' }, 9);
+    t.store.updateTask('t2', { state: 'done', outcome: 'worker_failed' }, 5);
+    expect(ticketReport(t.store, 'k1')).toEqual({ status: 'waiting', reason: '已答复，等对方回应', settled: true });
+    // A later part that stopped short is where the matter stands.
+    part('t3', 6);
+    t.store.updateTask('t3', { state: 'done', outcome: 'approval_expired' }, 12);
+    expect(ticketReport(t.store, 'k1')).toMatchObject({ status: 'blocked', settled: false });
+    // Folded into another thought, or replaced by a fuller draft: it says nothing of its own.
+    part('t4', 13);
+    t.store.updateTask('t4', { state: 'done', outcome: 'merged' }, 14);
+    part('t5', 13);
+    t.store.updateTask('t5', { state: 'done', outcome: 'replaced' }, 15);
+    expect(ticketReport(t.store, 'k1')).toMatchObject({ status: 'blocked', settled: false });
+    // A round of its own is read by itself, whenever the earlier one's parts ended.
+    t.task('t6', 16);
+    t.store.updateTask('t6', { state: 'done', outcome: 'ignored' }, 17);
+    t.store.updateTask('t3', { state: 'done', outcome: 'approval_expired' }, 20);
+    expect(ticketReport(t.store, 'k1')).toMatchObject({ status: 'dropped', settled: true });
+  });
+
   it('keeps waiting while a promised later answer is owed', () => {
     const t = setup();
     t.task('t1', 2);

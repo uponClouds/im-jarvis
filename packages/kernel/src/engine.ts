@@ -15,6 +15,7 @@ import {
   verifyCardAction,
   verifyFeedback,
   withFeedback,
+  withRelook,
 } from './approval.ts';
 import type { ConversationLabel } from './approval.ts';
 import { hashOf } from './canonical.ts';
@@ -49,8 +50,9 @@ import type { HttpProbe, WaitSpec } from './waits.ts';
 import type { ConversationDirectory, NamedConversation } from './conversations.ts';
 import { assessReply, createTaintTracker, decideReply, looksLikeCredential, maxRisk, sanitizeDraft } from './policy.ts';
 import { KeyedRunner } from './queue.ts';
+import type { RunKind } from './queue.ts';
 import { redact } from './redact.ts';
-import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, FollowUpRecord, ReadPayload, ReplyAttachment, ReplyPayload, Store, TaskRecord, TicketRecord, WaitRecord, WorkflowApprovalPayload, WorkflowRunRecord } from './store.ts';
+import type { ActionPayload, ApprovalRecord, ApprovalStatus, ClarifyPayload, FollowUpRecord, NewApproval, ReadPayload, ReplyAttachment, ReplyPayload, Store, TaskRecord, TicketRecord, TopicRecord, WaitRecord, WorkflowApprovalPayload, WorkflowRunRecord } from './store.ts';
 import {
   buildStageBrief,
   buildWorkflowStageCard,
@@ -67,14 +69,18 @@ import {
 } from './types.ts';
 import type {
   Brain,
+  BrainAction,
   BrainDecision,
   BrainFile,
+  CombinableAction,
   CapabilityHub,
   CapabilityIntent,
   CardAction,
   Channel,
   ChannelEvent,
   ConversationKind,
+  DelegationBudget,
+  ExpiredWork,
   OwnerVoice,
   Message,
   Mode,
@@ -84,7 +90,9 @@ import type {
   OwnerDecision,
   ProposedChange,
   RouteDecision,
+  RouteTopic,
   TicketContext,
+  UnsureBasis,
   Worker,
   WorkerCapabilityCatalog,
   WorkerMode,
@@ -329,6 +337,11 @@ const unwatchedGraceMs = 10 * 60_000;
 const maxHandoffHours = 168;
 /** Set once the asks opened before 待核对 existed were checked for the owner having spoken after them. */
 const ownerSaidBackfillKey = 'asks.owner_said_backfill';
+/** When the owner last did something themself: wrote in a watched chat or to the bot, tapped a card. */
+const ownerSeenKey = 'owner.seen_at';
+/** Rounds on their second look (重看), with the expired approvals (IDs, as JSON) they look at again. */
+const relookKey = 'task.relook.';
+const reviseQuestion = '对拟回复的修改意见';
 const controlCardKey = 'jarvis.control.card';
 const controlNonceKey = 'jarvis.control.nonce';
 const controlStateKey = 'jarvis.control.state';
@@ -358,8 +371,11 @@ const playbookProposalsKey = 'playbook.proposals';
 const autoLocalKey = 'worker.auto_local.';
 
 /**
- * Tasks that saw the owner's private material: through an approval capability
- * (value: its name), or in what another matter's assistant was told (`nearby`).
+ * Tasks that saw what the other side may not know, so their replies need the
+ * owner's yes even in auto: the owner's private material (value: the approval
+ * capability's name), a topic fact from another conversation (`topic_facts`),
+ * what another matter's assistant was told (`nearby`), or what an earlier round
+ * of the same matter saw (`earlier_round`).
  */
 const privateUseKey = 'task.private_read.';
 /** Other conversations the owner allowed a task to read (value: their IDs). */
@@ -474,6 +490,28 @@ function brainFailure(error: unknown): { why: string; again: boolean } {
   return { why: '大脑出错', again: false };
 }
 
+/** How much earlier talk the router sees with an unsure group message. */
+const talkBeforeMessages = 8;
+const talkBeforeChars = 300;
+
+/** How many topics the router can file a matter under, newest kept. */
+const routerTopics = 30;
+/** How many unfiled matters one topic suggestion looks at, newest kept. */
+const suggestedTickets = 100;
+/** Topic names the owner turned down: `{ name, until }[]`. */
+const declinedTopicsKey = 'topic.proposal.declined_names';
+
+/** Why the router gave no answer, as a fixed word for the audit: never the error's own text. */
+function routerFailure(error: unknown): string {
+  const text = String(error instanceof Error ? error.message : error);
+  if (isTransientModelError(error)) return 'network';
+  if (/invalid arguments/u.test(text)) return 'invalid_arguments';
+  if (/no tool call/u.test(text)) return 'no_tool_call';
+  if (/timeout/u.test(text)) return 'timeout';
+  if (/aborted/u.test(text)) return 'aborted';
+  return 'other';
+}
+
 /** Waits `ms`, or less if `signal` aborts first. */
 async function pause_(ms: number, signal: AbortSignal): Promise<void> {
   if (ms <= 0 || signal.aborted) return;
@@ -527,6 +565,9 @@ export function officialLoginPage(url: string): boolean {
 interface TopicProposal {
   nonce: string;
   name: string;
+  /** Set when the brain suggested it: what belongs to it, and the matters it takes once accepted. */
+  description?: string;
+  tickets?: string[];
   conversations: string[];
   repos: string[];
   card: OwnerCard;
@@ -554,6 +595,22 @@ function reportSections(runs: readonly { worker: string; status: string; report:
 function clipTitle(text: string): string {
   const chars = [...text.replace(/\s+/gu, ' ').trim()];
   return chars.length > 80 ? `${chars.slice(0, 80).join('')}…` : chars.join('');
+}
+
+/** The round that holds what a round shares with those split off it: its origin, or itself. */
+function rootId(task: TaskRecord): string {
+  return task.originId ?? task.id;
+}
+
+function unfinished(task: TaskRecord): boolean {
+  return task.state === 'open' || task.state === 'working' || task.state === 'waiting_owner';
+}
+
+/** What a thought leads to, at most one of each kind, with work handed on first and a mere notice last. */
+function actionsOf(decision: BrainDecision): BrainAction[] {
+  const order: BrainAction['kind'][] = ['delegate', 'reply', 'ask_owner', 'notify_owner'];
+  if (!order.includes(decision.kind)) return [decision];
+  return order.flatMap((kind) => [decision, ...decision.also ?? []].find((action) => action.kind === kind) ?? []);
 }
 
 export function isPaused(store: Store): boolean {
@@ -611,6 +668,10 @@ export class Engine {
     cardMessageId: string | null;
     card: OwnerCard;
     cancelledByOwner: boolean;
+    /** The matter a delegation is for: its assistants run one after another (they share a workdir). */
+    ticketId?: string | null;
+    /** The round's messages some thought has dealt with, so they are not left behind if the run is stopped. */
+    seen?: Set<string>;
   }>();
   /** Worker approval cards waiting for the owner, by card message ID. */
   readonly #workerApprovals = new Map<string, { nonce: string; deadline: number; settle: (approved: boolean, via: 'owner' | 'timeout' | 'stopped') => void }>();
@@ -810,29 +871,9 @@ export class Engine {
       return;
     }
     if (event.type === 'owner_message') {
-      // A quote-reply to a question or reply-approval card acts on that card rather than starting an owner task.
-      const quoted = event.message.parentId === null ? null : this.#d.store.approvalByCard(event.message.parentId);
-      const own = event.message.senderId === this.#d.config.owner.id && !event.message.senderIsBot;
-      const trimmed = (event.message.text ?? '').trim();
-      if (own && quoted !== null && quoted.status === 'pending' && trimmed.length > 0) {
-        const note = [...trimmed].slice(0, 1_000).join('');
-        if (quoted.kind === 'clarify') {
-          this.#d.store.upsertMessage(event.message, this.#d.now(), false);
-          await this.#answerClarify(quoted, note, 'quote', this.#d.now());
-          return;
-        }
-        if (quoted.kind === 'reply') {
-          this.#d.store.upsertMessage(event.message, this.#d.now(), false);
-          await this.#reviseReply(quoted, note, 'quote', this.#d.now());
-          return;
-        }
-        if (quoted.kind === 'workflow') {
-          this.#d.store.upsertMessage(event.message, this.#d.now(), false);
-          await this.#handleWorkflowQuote(quoted, note, this.#d.now());
-          return;
-        }
-      }
-      this.#ingestOwner(event.message);
+      const { message } = event;
+      await this.#handleOwnerMessage(message);
+      if (message.senderId === this.#d.config.owner.id && !message.senderIsBot) this.#ownerSeen(message.createdAt, this.#d.now());
       return;
     }
     if (event.type === 'reaction') {
@@ -840,6 +881,38 @@ export class Engine {
       return;
     }
     this.#ingest(event.message);
+  }
+
+  async #handleOwnerMessage(message: Message): Promise<void> {
+    const { store, config } = this.#d;
+    // A quote-reply to a question or reply-approval card acts on that card rather than starting an owner task.
+    const quoted = message.parentId === null ? null : store.approvalByCard(message.parentId);
+    const own = message.senderId === config.owner.id && !message.senderIsBot;
+    const trimmed = (message.text ?? '').trim();
+    if (own && quoted !== null && trimmed.length > 0) {
+      const note = [...trimmed].slice(0, 1_000).join('');
+      if (quoted.status === 'expired' && quoted.relook === 'waiting') {
+        store.upsertMessage(message, this.#d.now(), false);
+        await this.#actedLate(quoted, { question: this.#askedOn(quoted), answer: note }, this.#d.now());
+        return;
+      }
+      if (quoted.status === 'pending' && quoted.kind === 'clarify') {
+        store.upsertMessage(message, this.#d.now(), false);
+        await this.#answerClarify(quoted, note, 'quote', this.#d.now());
+        return;
+      }
+      if (quoted.status === 'pending' && quoted.kind === 'reply') {
+        store.upsertMessage(message, this.#d.now(), false);
+        await this.#reviseReply(quoted, note, 'quote', this.#d.now());
+        return;
+      }
+      if (quoted.status === 'pending' && quoted.kind === 'workflow') {
+        store.upsertMessage(message, this.#d.now(), false);
+        await this.#handleWorkflowQuote(quoted, note, this.#d.now());
+        return;
+      }
+    }
+    this.#ingestOwner(message);
   }
 
   /** Schedules every conversation that has work. */
@@ -860,24 +933,10 @@ export class Engine {
     // The heartbeat `jarvis health` reads to tell a hung process from a working one (7.4).
     store.setSetting('jarvis.tick_at', String(now));
     for (const approval of store.pendingApprovals()) {
-      if (now < approval.expiresAt) continue;
-      if (store.resolveApproval(approval.id, 'expired', now)) {
-        store.audit('approval.expired', approval.taskId, { kind: approval.kind }, now);
-        if (approval.kind === 'workflow') {
-          const wp = approval.payload as WorkflowApprovalPayload | null;
-          if (wp !== null) {
-            store.updateWorkflowRun(wp.runId, { state: 'cancelled' }, now);
-            store.audit('workflow.expired', approval.taskId, { runId: wp.runId, stage: wp.stageId }, now);
-            await this.#unack(approval.taskId);
-          }
-        } else if (approval.kind !== 'action') {
-          store.updateTask(approval.taskId, { state: 'done', outcome: 'approval_expired' }, now);
-        } else {
-          this.#actionDecided(approval, `[未批准] 主人没有在有效期内批准：${(approval.payload as ActionPayload | null)?.description ?? '操作'}`);
-        }
-      }
+      if (now >= approval.expiresAt) await this.#expire(approval, now);
     }
     for (const approval of store.unsyncedApprovals()) await this.#syncCard(approval);
+    this.#relookExpired(now);
     await this.#endHandoffs(now);
     this.#backfillOwnerSaid(now);
     // Asks still to check a day after the owner spoke are taken as answered by the owner.
@@ -983,6 +1042,167 @@ export class Engine {
       rethink = true;
     }
     if (rethink && !isPaused(store)) this.#runner.request(message.conversationId);
+    this.#ownerSeen(message.createdAt, now);
+  }
+
+  // -- expired drafts and questions ------------------------------------------
+
+  /**
+   * An approval nobody decided in time is void for good. A draft to a
+   * colleague, or a question about one, may wait for a second look (重看)
+   * once the owner is back; its round has at most one.
+   */
+  async #expire(approval: ApprovalRecord, now: number): Promise<void> {
+    const { store, config } = this.#d;
+    if (!store.resolveApproval(approval.id, 'expired', now)) return;
+    store.audit('approval.expired', approval.taskId, { kind: approval.kind }, now);
+    if (approval.kind === 'workflow') {
+      const wp = approval.payload as WorkflowApprovalPayload | null;
+      if (wp === null) return;
+      store.updateWorkflowRun(wp.runId, { state: 'cancelled' }, now);
+      store.audit('workflow.expired', approval.taskId, { runId: wp.runId, stage: wp.stageId }, now);
+      await this.#unack(approval.taskId);
+      return;
+    }
+    if (approval.kind === 'action') {
+      this.#actionDecided(approval, `[未批准] 主人没有在有效期内批准：${(approval.payload as ActionPayload | null)?.description ?? '操作'}`);
+      return;
+    }
+    store.updateTask(approval.taskId, { state: 'done', outcome: 'approval_expired' }, now);
+    const task = store.getTask(approval.taskId);
+    // Another part of the round has answered, and kept «got it» for this one: nothing more comes of it now.
+    if (task !== null && store.taskFamily(task.id).some((part) => part.outcome === 'replied')) await this.#unack(task.id);
+    // What the owner asked to have sent, or to have read, is theirs to ask again.
+    if (approval.kind === 'read' || (approval.payload as ReplyPayload | null)?.conversationId !== undefined) return;
+    if (task === null || task.ticketId === null || !config.conversations.has(task.conversationId)) return;
+    if (store.getSetting(`${relookKey}${rootId(task)}`) === null) store.setRelook(approval.id, 'waiting');
+  }
+
+  /**
+   * The owner acts on a draft or question that has expired. It stays void and
+   * nothing is sent; what they say with it goes to the second look, and a no
+   * means none is wanted.
+   */
+  async #actedLate(approval: ApprovalRecord, word: { question: string; answer: string } | 'no' | null, now: number): Promise<void> {
+    const { store } = this.#d;
+    store.audit('card.rejected', approval.taskId, { reason: 'expired' }, now);
+    await this.#expire(approval, now);
+    const task = store.getTask(approval.taskId);
+    if (task !== null && store.getApproval(approval.id)?.relook === 'waiting') {
+      if (word === 'no') {
+        store.setRelook(approval.id, 'dropped');
+        store.updateTask(task.id, { outcome: 'owner_rejected' }, now);
+        store.audit('relook.dropped', task.id, { reason: 'declined', approvals: 1 }, now);
+        await this.#unack(task.id);
+      } else if (word !== null && looksLikeCredential(word.answer)) {
+        // Credentials never go into the store or the model.
+        store.audit(approval.kind === 'clarify' ? 'clarify.secret_refused' : 'reply.revision_secret_refused', task.id, { via: 'late' }, now);
+        await this.#notify('补充没有收下 · 疑似凭据', [
+          { text: '你补充的内容像是密钥或令牌，Jarvis 没有收下，也没有交给模型。凭据请你直接私下发给对方。' },
+        ], 'warning');
+      } else if (word !== null) {
+        this.#noteOwner(task, word, now);
+      }
+      this.#ownerSeen(now, now);
+    }
+    await this.#syncCard(store.getApproval(approval.id) ?? approval);
+  }
+
+  /** What an approval asked of the owner, as their note to it is kept. */
+  #askedOn(approval: ApprovalRecord): string {
+    return approval.kind === 'clarify' ? (approval.payload as ClarifyPayload | null)?.question ?? '' : reviseQuestion;
+  }
+
+  /** The owner did something themself at `at`: what expired before that can be looked at again. */
+  #ownerSeen(at: number, now: number): void {
+    const { store } = this.#d;
+    if (at > Number(store.getSetting(ownerSeenKey) ?? 0)) store.setSetting(ownerSeenKey, String(at));
+    this.#relookExpired(now);
+  }
+
+  /**
+   * Gives matters whose draft or question expired undecided a second look
+   * (重看) once the owner is back. Their round is opened again, so everything
+   * that limits it still does, and its reply always needs the owner's yes.
+   * Several expired in one matter are looked at once, by its latest round.
+   */
+  #relookExpired(now: number): void {
+    const { store } = this.#d;
+    if (isPaused(store)) return;
+    const seen = Number(store.getSetting(ownerSeenKey) ?? 0);
+    const matters = new Map<string, { task: TaskRecord; approval: ApprovalRecord }[]>();
+    for (const approval of store.approvalsToRelook()) {
+      const task = store.getTask(approval.taskId);
+      if (task === null) continue;
+      const key = `${task.ticketId ?? task.id} ${task.conversationId}`;
+      matters.set(key, [...matters.get(key) ?? [], { task, approval }]);
+    }
+    for (const waiting of matters.values()) {
+      const tasks = [...new Map(waiting.map(({ task }) => [task.id, task])).values()].sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
+      const task = tasks.at(-1);
+      if (task === undefined) continue;
+      const approvals = waiting.map(({ approval }) => approval);
+      const lastExpiry = Math.max(...approvals.map((approval) => approval.expiresAt));
+      const over = this.#relookOver(task, tasks, approvals, now);
+      if (over !== null) {
+        for (const approval of approvals) store.setRelook(approval.id, 'dropped');
+        store.audit('relook.dropped', task.id, { reason: over, approvals: approvals.length }, now);
+        continue;
+      }
+      if (seen < lastExpiry) continue;
+      store.transaction(() => {
+        for (const approval of approvals) store.setRelook(approval.id, 'done');
+        store.setSetting(`${relookKey}${rootId(task)}`, JSON.stringify(approvals.map((approval) => approval.id)));
+        store.updateTask(task.id, { state: 'open', outcome: null }, now);
+        const notes = [...new Set(tasks.map(rootId))].flatMap((id) => store.getTask(id)?.ownerNotes ?? []);
+        store.updateTask(rootId(task), { ownerNotes: notes }, now);
+      });
+      store.audit('relook.started', task.id, { approvals: approvals.length, waitedMs: now - lastExpiry }, now);
+      this.#runner.request(task.conversationId, 'background');
+    }
+  }
+
+  /** Why expired drafts are not to be looked at again, or null while they may be. */
+  #relookOver(task: TaskRecord, waiting: readonly TaskRecord[], approvals: readonly ApprovalRecord[], now: number): string | null {
+    const { store, config } = this.#d;
+    if (now >= Math.max(...approvals.map((approval) => approval.expiresAt)) + (config.ticketIdleMs ?? 3 * 86_400_000)) return 'timeout';
+    if (!config.conversations.has(task.conversationId)) return 'unwatched';
+    if (this.#handedOff(task.conversationId)) return 'handed_off';
+    const ticket = task.ticketId === null ? null : store.getTicket(task.ticketId);
+    if (ticket === null || ticket.state !== 'open') return 'ticket_closed';
+    // A later round here took the matter up; one that only passed over a thank-you did not, nor did another part of this one.
+    const rounds = store.ticketTasks(ticket.id).filter((round) => round.conversationId === task.conversationId);
+    const later = rounds.slice(rounds.findIndex((round) => round.id === task.id) + 1)
+      .some((round) => !waiting.some((other) => rootId(other) === rootId(round)) && round.outcome !== 'ignored' && round.outcome !== 'router_ignored');
+    if (later || task.state !== 'done' || task.outcome !== 'approval_expired') return 'moved_on';
+    // Drafts for asks that were answered since, or that another draft before the owner answers.
+    const drafted = this.#draftedAsks(ticket.id);
+    const settled = (askId: string) => drafted.has(askId) || store.getAsk(askId)?.status !== 'open';
+    if (approvals.every((approval) => {
+      const askIds = approval.kind === 'reply' ? (approval.payload as ReplyPayload | null)?.askIds ?? [] : [];
+      return askIds.length > 0 && askIds.every(settled);
+    })) return 'answered';
+    if (approvals.every((approval) => approval.payload === null) || store.taskMessages(task.id).length === 0) return 'purged';
+    return null;
+  }
+
+  /** What a second look is told about what expired; undefined for any other round. */
+  #expiredWork(task: TaskRecord): ExpiredWork | undefined {
+    const { store, config } = this.#d;
+    const saved = store.getSetting(`${relookKey}${rootId(task)}`);
+    if (saved === null) return undefined;
+    const approvals = (JSON.parse(saved) as string[]).flatMap((id) => store.getApproval(id) ?? []);
+    return {
+      items: approvals.flatMap((approval): ExpiredWork['items'] => {
+        const common = { at: approval.createdAt, expiredAt: approval.expiresAt };
+        if (approval.payload === null) return [];
+        if (approval.kind === 'clarify') return [{ kind: 'clarify' as const, text: (approval.payload as ClarifyPayload).question, ...common }];
+        const { draft, then } = approval.payload as ReplyPayload;
+        return [{ kind: 'reply' as const, text: draft, ...(then === undefined ? {} : { then: then.brief, thenMode: then.mode }), ...common }];
+      }),
+      ownerAround: approvals.some((approval) => store.ownerAroundBetween(config.owner.id, approval.createdAt, approval.expiresAt)),
+      now: this.#d.now(),
+    };
   }
 
   /**
@@ -1069,36 +1289,39 @@ export class Engine {
   }
 
   /**
-   * Whether a group message is for the owner (approved 2026-11-25: sure cases
-   * here, unsure ones to the router). Yes: it @s the owner or everyone, names
-   * the owner (name or alias) in its own text, or replies to the owner's
-   * message. No: it @s only others (written @s in cards count), or has nothing
-   * to do with the owner. Unsure, when it @s no one: a follow-up in a thread a
-   * live ticket follows, a reply to a message that was for the owner, a topic
-   * the owner wrote in, or the same person following up soon after asking.
-   * Unsure messages wake the brain only through the router, which may say they
-   * are not for the owner. A conversation among others never wakes it at all.
+   * Whether a group message is for the owner (approved 2026-11-25, changed
+   * 2026-12-22: sure cases here, unsure ones to the router). Yes: it @s the
+   * owner or replies to the owner's message. No: it @s only others (written @s
+   * in cards count), or has nothing to do with the owner. Else unsure, with
+   * why: `named` (the owner's name or alias in its own text), `broadcast` (it
+   * @s everyone), or, when it @s no one, `follow_up`: in a thread a live ticket
+   * follows, a reply to a message that was for the owner, a topic the owner
+   * wrote in, or the same person following up soon after asking. The router may
+   * say an unsure message is not for the owner; without a router's answer it is
+   * taken as one. A conversation among others never wakes the brain at all.
    */
-  #groupAddressing(message: Message): 'yes' | 'no' | 'unsure' {
+  #groupAddressing(message: Message): 'yes' | 'no' | UnsureBasis {
     const { store, config } = this.#d;
     const ownerId = config.owner.id;
-    if (this.#isDirectlyAddressed(message, 'group')) return 'yes';
-    const own = (message.text ?? '').split('\n[引用 ')[0]?.toLocaleLowerCase() ?? '';
-    if (/@_all\b|@所有人/u.test(own)) return 'yes';
+    if (message.mentions.some((mention) => mention.id === ownerId)) return 'yes';
+    const parent = message.parentId === null ? null : store.getMessage(message.parentId);
+    if (parent !== null && parent.senderId === ownerId) return 'yes';
+    // Neither @ nor a reply to the owner, so what is left of "directly addressed" is the name.
+    if (this.#isDirectlyAddressed(message, 'group')) return 'named';
+    if (this.#isBroadcastOnly(message)) return 'broadcast';
     // Turned to someone else: not the owner's, whatever thread it sits in.
     if (message.mentions.length > 0) return 'no';
     // A thread a live ticket follows: on the main timeline the thread is the requester, and only an open non-broadcast ticket counts.
     const key = this.#threadKeyOf(message, 'group');
     const live = this.#liveTicket(key, this.#d.now());
-    if (live !== null && (message.threadId === null ? (live.state === 'open' && live.basis.strength !== 'broadcast') : true)) return 'unsure';
-    const parent = message.parentId === null ? null : store.getMessage(message.parentId);
-    if (parent !== null && store.isRequestMessage(parent.id)) return 'unsure';
-    if (message.threadId !== null && store.ownerWroteInThread(message.threadId, ownerId)) return 'unsure';
+    if (live !== null && (message.threadId === null ? (live.state === 'open' && live.basis.strength !== 'broadcast') : true)) return 'follow_up';
+    if (parent !== null && store.isRequestMessage(parent.id)) return 'follow_up';
+    if (message.threadId !== null && store.ownerWroteInThread(message.threadId, ownerId)) return 'follow_up';
     // A thread whose latest ticket the owner stopped takes nothing on follow-up grounds.
     if (store.ticketsForThread(key)[0]?.state === 'stopped') return 'no';
     const followUpMs = config.groupFollowUpMs ?? 15 * 60_000;
     const last = store.lastRequestAt(message.conversationId, message.threadId, message.senderId, message.createdAt);
-    return last !== null && message.createdAt - last <= followUpMs ? 'unsure' : 'no';
+    return last !== null && message.createdAt - last <= followUpMs ? 'follow_up' : 'no';
   }
 
   /** True while another agent minds this conversation (托管). */
@@ -1143,12 +1366,14 @@ export class Engine {
     const stranded = store.tasksInState('open').filter((task) => task.conversationId !== ownerChat && !config.conversations.has(task.conversationId));
     const ids = new Set(stranded.map((task) => task.id));
     for (const id of this.#unwatchedSince.keys()) if (!ids.has(id)) this.#unwatchedSince.delete(id);
-    for (const task of stranded) {
+    const due = stranded.filter((task) => {
       const since = this.#unwatchedSince.get(task.id);
       if (since === undefined) this.#unwatchedSince.set(task.id, now);
-      if (since === undefined || now - since < unwatchedGraceMs) continue;
+      return since !== undefined && now - since >= unwatchedGraceMs;
+    });
+    for (const task of this.#join(due, now)) {
       this.#unwatchedSince.delete(task.id);
-      const reports = reportSections(store.workerRuns(task.id));
+      const reports = reportSections(store.familyRuns(task.id));
       store.updateTask(task.id, { state: 'done', outcome: 'unwatched' }, now);
       store.audit('task.unwatched', task.id, { reports: reports.length }, now);
       await this.#unack(task.id);
@@ -1199,7 +1424,7 @@ export class Engine {
     let fresh = store.unassignedRequests(conversationId, config.owner.id);
     const baseDebounceMs = config.groupDebounceMs ?? 0;
     const directDebounceMs = config.groupDirectDebounceMs ?? baseDebounceMs;
-    const isDirect = fresh.some((message) => this.#groupAddressing(message) === 'yes');
+    const isDirect = fresh.some((message) => ['yes', 'named', 'broadcast'].includes(this.#groupAddressing(message)));
     const debounceMs = isDirect ? Math.min(baseDebounceMs, directDebounceMs) : baseDebounceMs;
     const newest = fresh.at(-1);
     if (debounceMs > 0 && config.conversations.get(conversationId)?.kind === 'group' && newest !== undefined) {
@@ -1233,10 +1458,9 @@ export class Engine {
         if (id !== null && !toThink.includes(id)) toThink.push(id);
       }
     }
-    // Rounds left open (after a restart, a resumed pause) are picked up too.
-    for (const task of store.activeTasks(conversationId)) {
-      if (task.state === 'open' && !toThink.includes(task.id)) toThink.push(task.id);
-    }
+    // Rounds left open (after a restart, a resumed pause) are picked up too, the parts of one round as one.
+    const left = store.activeTasks(conversationId).filter((task) => task.state === 'open' && !toThink.includes(task.id));
+    toThink.push(...this.#join(left, now).map((task) => task.id));
     for (const approval of store.unsyncedApprovals()) await this.#syncCard(approval);
     for (const taskId of toThink) await this.#think(taskId);
   }
@@ -1270,23 +1494,27 @@ export class Engine {
     }
     store.updateTicket(ticket.id, {}, now);
     this.#noteAsks(ticket.id, messages, group.asks, now);
-    let task = store.activeTasks(conversationId).find((active) => active.ticketId === ticket.id) ?? null;
-    if (task !== null && store.workerRuns(task.id).some((run) => run.status === 'running')) {
-      // Keep new messages with the task; the brain sees them with the worker's report.
-      store.assignMessages(task.id, ids);
+    const rounds = store.activeTasks(conversationId).filter((active) => active.ticketId === ticket.id);
+    // A part with an assistant at work, or a question before the owner, goes on undisturbed.
+    const ready = rounds.filter((round) => !this.#underWay(round));
+    const last = rounds.at(-1);
+    if (last !== undefined && ready.length === 0) {
+      // New messages wait with the round and are seen with the worker's report or the owner's answer.
+      store.assignMessages(rootId(last), ids);
       return null;
     }
-    if (task !== null && task.state === 'waiting_owner' && store.pendingApprovals(task.id).some((approval) => approval.kind === 'clarify' || approval.kind === 'read')) {
-      // A question to the owner stands: new messages wait with it and are seen with the answer.
-      store.assignMessages(task.id, ids);
-      return null;
-    }
-    if (task !== null && task.state === 'waiting_owner') {
+    for (const round of ready) {
       // New messages on this matter change its situation: its earlier drafts are stale; approved operations stand on their own.
-      for (const approval of store.pendingApprovals(task.id)) {
+      for (const approval of store.pendingApprovals(round.id)) {
         if (approval.kind === 'reply') store.resolveApproval(approval.id, 'superseded', now);
       }
     }
+    // A part that an operation before the owner will wake again is thought about only when there is no other.
+    const free = ready.filter((round) => !store.pendingApprovals(round.id).some((approval) => approval.kind === 'action' && (approval.payload as ActionPayload | null)?.resumeTask === true));
+    const joined = this.#join(free.length === 0 ? ready.slice(-1) : free, now);
+    // Several rounds of their own on one matter: the latest takes the messages, the others are thought about after it.
+    for (const other of joined.slice(0, -1)) store.updateTask(other.id, { state: 'open' }, now);
+    let task = joined.at(-1) ?? null;
     if (task === null) {
       task = store.createTask(newTaskId, conversationId, now, ticket.id);
       const events = store.takeTicketEvents(ticket.id);
@@ -1296,8 +1524,122 @@ export class Engine {
       const ackTarget = messages.find((message) => this.#isDirectlyAddressed(message, kind));
       if (ackTarget !== undefined) await this.#ack(task.id, ackTarget.id);
     }
-    store.assignMessages(task.id, ids);
+    store.assignMessages(rootId(task), ids);
     return task.id;
+  }
+
+  // -- one thought, several actions ------------------------------------------
+  // A thought may answer, hand work over and ask the owner at once. The first action stays with the round, each other
+  // one gets a round split off it (`originId`). Together they are one family: messages, owner notes, clarify rounds,
+  // events, granted reads, limits, worker reports and files are kept once, under the origin, and count for all of them;
+  // approvals and outcomes are each round's own.
+
+  /** An assistant is at work on it, or its question stands before the owner. */
+  #underWay(task: TaskRecord): boolean {
+    const { store } = this.#d;
+    return store.workerRuns(task.id).some((run) => run.status === 'running')
+      || (task.state === 'waiting_owner' && store.pendingApprovals(task.id).some((approval) => approval.kind === 'clarify' || approval.kind === 'read'));
+  }
+
+  /** The round that holds what its family shares, as it is now. */
+  #rootOf(task: TaskRecord): TaskRecord {
+    return this.#d.store.getTask(rootId(task)) ?? task;
+  }
+
+  /** Keeps what the owner said on a card, for every part of the round. */
+  #noteOwner(task: TaskRecord, note: { question: string; answer: string }, now: number): void {
+    const root = this.#rootOf(task);
+    this.#d.store.updateTask(root.id, { ownerNotes: [...root.ownerNotes, note] }, now);
+  }
+
+  /** Tells the round, whichever part is thought about next, of something that happened outside it. */
+  #addEvent(task: TaskRecord, event: string, now: number): void {
+    const root = this.#rootOf(task);
+    this.#d.store.updateTask(root.id, { events: [...root.events, event].slice(-10) }, now);
+  }
+
+  /** Splits a round off for a further action of the same thought. It is in progress at once: a restart thinks it again. */
+  #split(task: TaskRecord, action: CombinableAction, now: number): TaskRecord {
+    const { store } = this.#d;
+    const part = store.createTask(this.#d.newId(), task.conversationId, now, task.ticketId, rootId(task));
+    store.updateTask(part.id, { state: 'working', summary: action.summary }, now);
+    store.audit('task.split', part.id, { from: task.id, kind: action.kind }, now);
+    return store.getTask(part.id) ?? part;
+  }
+
+  /**
+   * Parts of one round that are to be thought about at the same time go on as one (the origin, if it is among them).
+   * Returns the rounds left, each of its own family.
+   */
+  #join(rounds: readonly TaskRecord[], now: number): TaskRecord[] {
+    const { store } = this.#d;
+    const families = new Map<string, TaskRecord[]>();
+    for (const round of rounds) families.set(rootId(round), [...families.get(rootId(round)) ?? [], round]);
+    return [...families.values()].flatMap((parts) => {
+      const kept = parts.find((part) => part.originId === null) ?? parts.at(-1);
+      if (kept === undefined) return [];
+      for (const part of parts) {
+        if (part.id === kept.id) continue;
+        store.updateTask(part.id, { state: 'done', outcome: 'merged' }, now);
+        store.audit('task.merged', part.id, { into: kept.id }, now);
+      }
+      return [kept];
+    });
+  }
+
+  /** Reply drafts of a matter that await the owner's yes. */
+  #pendingDrafts(ticketId: string): { approval: ApprovalRecord; payload: ReplyPayload }[] {
+    const { store } = this.#d;
+    return store.ticketTasks(ticketId).flatMap((task) => store.pendingApprovals(task.id)).flatMap((approval) =>
+      (approval.kind === 'reply' && approval.payload !== null ? [{ approval, payload: approval.payload as ReplyPayload }] : []));
+  }
+
+  /** The asks of a matter that a draft before the owner answers (a promise of a later answer answers none). */
+  #draftedAsks(ticketId: string): Set<string> {
+    return new Set(this.#pendingDrafts(ticketId).flatMap(({ payload }) => (payload.deferMinutes === undefined ? payload.askIds ?? [] : [])));
+  }
+
+  /**
+   * A draft that answers everything an earlier one before the owner does takes its place, so the owner does not get
+   * two answers to one question. An earlier one with something to do after it, or that answers more, stays.
+   */
+  async #replaceDrafts(task: TaskRecord, payload: ReplyPayload): Promise<void> {
+    const { store } = this.#d;
+    const covered = new Set(payload.askIds ?? []);
+    if (task.ticketId === null || covered.size === 0 || payload.deferMinutes !== undefined) return;
+    for (const { approval, payload: earlier } of this.#pendingDrafts(task.ticketId)) {
+      const asks = earlier.askIds ?? [];
+      if (approval.taskId === task.id || earlier.then !== undefined || asks.length === 0 || !asks.every((id) => covered.has(id))) continue;
+      const other = store.getTask(approval.taskId);
+      if (other === null || other.conversationId !== task.conversationId) continue;
+      const now = this.#d.now();
+      if (!store.resolveApproval(approval.id, 'superseded', now)) continue;
+      if (store.pendingApprovals(other.id).length === 0) store.updateTask(other.id, { state: 'done', outcome: 'replaced' }, now);
+      store.audit('reply.replaced', other.id, { by: task.id }, now);
+      await this.#syncCard(store.getApproval(approval.id) ?? approval, '已有更完整的一份，见最新的回复审批');
+    }
+  }
+
+  /** What is under way for a matter besides this round, for the brain: it need not do it again, nor wait for it. */
+  #doing(task: TaskRecord): string[] {
+    const { store } = this.#d;
+    const clip = (text: string) => {
+      const chars = [...text.replace(/\s+/gu, ' ').trim()];
+      return chars.length > 200 ? `${chars.slice(0, 200).join('')}…` : chars.join('');
+    };
+    return store.activeTasks(task.conversationId).filter((other) => other.id !== task.id && other.ticketId === task.ticketId).flatMap((other) => [
+      ...store.workerRuns(other.id).filter((run) => run.status === 'running').map((run) => `助手 ${run.worker} 在办：${clip(run.brief ?? '')}`),
+      ...store.pendingApprovals(other.id).flatMap((approval) => {
+        if (approval.payload === null) return [];
+        if (approval.kind === 'reply') {
+          const { draft, askIds } = approval.payload as ReplyPayload;
+          return [`回复草稿等主人批准${askIds === undefined || askIds.length === 0 ? '' : `（回应 ${askIds.join('、')}）`}：${clip(draft)}`];
+        }
+        if (approval.kind === 'clarify') return [`已经问了主人，等回答：${clip((approval.payload as ClarifyPayload).question)}`];
+        if (approval.kind === 'action') return [`操作等主人批准：${clip((approval.payload as ActionPayload).description)}`];
+        return approval.kind === 'read' ? ['等主人允许读取另一个会话'] : [];
+      }),
+    ]);
   }
 
   /**
@@ -1360,9 +1702,7 @@ export class Engine {
     const matchesMessage = (task: TaskRecord) =>
       (parentId !== null && store.taskMessages(task.id).some((item) => item.id === parentId))
       || (task.ticketId !== null && store.ticketSubscriptions(task.ticketId).includes(key));
-    const isBlocked = (task: TaskRecord) =>
-      store.workerRuns(task.id).some((run) => run.status === 'running')
-      || (task.state === 'waiting_owner' && store.pendingApprovals(task.id).some((approval) => approval.kind === 'clarify' || approval.kind === 'read'));
+    const isBlocked = (task: TaskRecord) => active.some((other) => (other.id === task.id || rootId(other) === rootId(task)) && this.#underWay(other));
     const candidate = kind === 'p2p'
       ? active.at(-1)
       : [...active].reverse().find((task) => {
@@ -1372,6 +1712,29 @@ export class Engine {
       });
     const inProgress = candidate?.ticketId ?? null;
     return (inProgress === null ? null : store.getTicket(inProgress)) ?? this.#ticketFor(message, kind, now);
+  }
+
+  /**
+   * A few messages from just before the first unsure one, in its own thread (or
+   * the main timeline): "who can look at this" means nothing without them. None
+   * when every message is surely for the owner.
+   */
+  #talkBefore(fresh: readonly Message[], unsure: ReadonlyMap<string, UnsureBasis>, now: number): { from: string; text: string }[] {
+    const { store, config } = this.#d;
+    const lead = fresh.find((message) => unsure.has(message.id));
+    if (lead === undefined) return [];
+    const taken = new Set(fresh.map((message) => message.id));
+    return store.recentMessages(lead.conversationId, now - config.historyWindowMs, 200)
+      .filter((message) => !taken.has(message.id) && message.threadId === lead.threadId && message.createdAt <= lead.createdAt
+        && !message.recalled && (message.text ?? '').trim() !== '')
+      .slice(-talkBeforeMessages)
+      .map((message) => {
+        const chars = [...(message.text ?? '')];
+        return {
+          from: message.senderId === config.owner.id ? '主人' : message.senderName ?? '未知成员',
+          text: chars.length > talkBeforeChars ? `${chars.slice(0, talkBeforeChars).join('')}…` : chars.join(''),
+        };
+      });
   }
 
   /**
@@ -1407,8 +1770,16 @@ export class Engine {
       parent: message.parentId === null ? null : store.getMessage(message.parentId),
       counterpart,
     });
-    // A group request not surely for the owner (a follow-up, a reply in a chain): the router says whether it is.
-    const unsure = new Set(conversation.kind === 'group' ? fresh.filter((message) => this.#groupAddressing(message) !== 'yes').map((message) => message.id) : []);
+    // A group request not surely for the owner (names them, @s everyone, a follow-up): the router says whether it is.
+    const unsure = new Map<string, UnsureBasis>();
+    for (const message of conversation.kind === 'group' ? fresh : []) {
+      const addressing = this.#groupAddressing(message);
+      // 'no' by now: what made it a follow-up has passed since it came in.
+      if (addressing !== 'yes') unsure.set(message.id, addressing === 'no' ? 'follow_up' : addressing);
+    }
+    const before = this.#talkBefore(fresh, unsure, now);
+    const topics = new Map(store.topics().slice(-routerTopics).map((topic, index) => [`t${index + 1}`, topic]));
+    const topicRef = (topicId: string | null) => [...topics].find(([, topic]) => topic.id === topicId)?.[0];
     let recentProjects: readonly string[] = [];
     try {
       recentProjects = this.#d.workSessions?.recentProjects?.() ?? [];
@@ -1418,23 +1789,30 @@ export class Engine {
       decision = await this.#retrying('router', null, this.#abort.signal, async () => await route({
         messages: [...refs].map(([ref, message]) => {
           const to = toOf(message);
-          return { ref, from: message.senderName ?? '未知成员', ...(to.length === 0 ? {} : { to }), ...(unsure.has(message.id) ? { unsure: true } : {}), text: message.text ?? '' };
+          const basis = unsure.get(message.id);
+          return { ref, from: message.senderName ?? '未知成员', ...(to.length === 0 ? {} : { to }), ...(basis === undefined ? {} : { unsure: true, basis }), text: message.text ?? '' };
         }),
+        ...(before.length === 0 ? {} : { before }),
         conversation: { name: conversation.name, kind: conversation.kind },
-        tickets: candidates.map((ticket) => ({
-          id: ticket.id,
-          title: ticket.title,
-          notes: ticket.notes,
-          where: store.ticketSubscriptions(ticket.id).flatMap((thread) => this.#threadLabel(thread) ?? []),
-          here: ticket.id === usableLive?.id || store.ticketSubscriptions(ticket.id).includes(key),
-          asks: store.openAsks(ticket.id).map((ask) => ({ id: ask.id, from: ask.askerName ?? '对方', summary: ask.summary })),
-        })),
+        tickets: candidates.map((ticket) => {
+          const topic = topicRef(ticket.topicId);
+          return {
+            id: ticket.id,
+            title: ticket.title,
+            notes: ticket.notes,
+            where: store.ticketSubscriptions(ticket.id).flatMap((thread) => this.#threadLabel(thread) ?? []),
+            here: ticket.id === usableLive?.id || store.ticketSubscriptions(ticket.id).includes(key),
+            asks: store.openAsks(ticket.id).map((ask) => ({ id: ask.id, from: ask.askerName ?? '对方', summary: ask.summary })),
+            ...(topic === undefined ? {} : { topic }),
+          };
+        }),
+        ...(topics.size === 0 ? {} : { topics: [...topics].map(([ref, topic]) => this.#routeTopic(ref, topic, conversationId, fresh)) }),
         ...(recentProjects.length === 0 ? {} : { recentProjects }),
         signal: this.#abort.signal,
       }));
     } catch (error) {
       this.#d.log.warn('router.failed', { error: String(error) });
-      store.audit('router.failed', null, {}, now);
+      store.audit('router.failed', null, { reason: routerFailure(error) }, now);
       return fallback(fresh, true);
     }
     const taken = new Set<string>();
@@ -1462,7 +1840,7 @@ export class Engine {
           // No longer a request: no task, no ask, and replies to it are not carried to the owner.
           store.demoteRequests(away.map((message) => message.id));
           for (const message of away) this.#hold(message);
-          store.audit('router.not_for_owner', null, { messages: away.length }, now);
+          store.audit('router.not_for_owner', null, { messages: away.length, turnedAway: away.map((message) => ({ id: message.id, basis: unsure.get(message.id) })) }, now);
         }
         continue;
       }
@@ -1474,16 +1852,21 @@ export class Engine {
         ignored.push(...messages);
         continue;
       }
+      // The topic it named, when there is one by that ref; null: it said none fits; undefined: the fixed rules decide.
+      const named = item.topic === undefined || item.topic === null ? item.topic : topics.get(item.topic)?.id;
       let ticket: TicketRecord | null = null;
       if (target.kind === 'join') {
         const found = candidates.find((candidate) => candidate.id === target.ticketId);
         if (found !== undefined) {
-          if (found.state !== 'open') store.updateTicket(found.id, { state: 'open' }, now);
+          // Only a matter without a topic is filed; one that has a topic keeps it.
+          const filed = found.topicId === null && typeof named === 'string' ? named : null;
+          if (found.state !== 'open' || filed !== null) store.updateTicket(found.id, { state: 'open', ...(filed === null ? {} : { topicId: filed }) }, now);
           ticket = store.getTicket(found.id) ?? found;
           store.audit('router.joined', null, { ticket: ticket.id, messages: messages.length }, now);
+          if (filed !== null) store.audit('ticket.filed', null, { ticket: ticket.id, topic: filed, via: 'router' }, now);
         }
       } else {
-        ticket = this.#openTicket(lead, this.#threadKeyOf(lead, conversation.kind), now, target.title);
+        ticket = this.#openTicket(lead, this.#threadKeyOf(lead, conversation.kind), now, target.title, named);
         store.audit('router.new', null, { ticket: ticket.id, messages: messages.length }, now);
       }
       if (ticket === null) {
@@ -1508,8 +1891,8 @@ export class Engine {
       if (!candidates.some((candidate) => candidate.id === affect.ticketId) || groups.some((group) => group.ticket.id === affect.ticketId)) continue;
       const note = [...affect.note.replace(/\s+/gu, ' ').trim()].slice(0, 200).join('');
       if (note.length === 0) continue;
-      const active = store.ticketTasks(affect.ticketId).find((task) => task.state === 'open' || task.state === 'working' || task.state === 'waiting_owner');
-      if (active !== undefined) store.updateTask(active.id, { events: [...active.events, note].slice(-10) }, now);
+      const active = store.ticketTasks(affect.ticketId).find(unfinished);
+      if (active !== undefined) this.#addEvent(active, note, now);
       else store.addTicketEvent(affect.ticketId, note);
       store.audit('router.affects', null, { ticket: affect.ticketId }, now);
     }
@@ -1526,14 +1909,47 @@ export class Engine {
     return groups;
   }
 
-  /** The topic a new ticket belongs to: by conversation, then repo, then keyword in the request (6.2). */
+  /** What the fixed rules see of a topic in a request: its conversation, else a repo, else a keyword (6.2). */
+  #topicHint(topic: TopicRecord, conversationId: string, text: string): RouteTopic['hint'] {
+    const said = text.toLocaleLowerCase();
+    const names = (words: readonly string[]) => words.some((word) => word.trim().length > 0 && said.includes(word.toLocaleLowerCase()));
+    if (topic.conversations.includes(conversationId)) return 'conversation';
+    return names(topic.repos) ? 'repo' : names(topic.keywords) ? 'keyword' : undefined;
+  }
+
+  /** The topic a new ticket belongs to when the router did not say: by conversation, then repo, then keyword in the request (6.2). */
   #topicFor(request: Message): string | null {
-    const topics = this.#d.store.topics();
-    const text = (request.text ?? '').toLocaleLowerCase();
-    const byConversation = topics.find((topic) => topic.conversations.includes(request.conversationId));
-    const byRepo = topics.find((topic) => topic.repos.some((repo) => text.includes(repo.toLocaleLowerCase())));
-    const byKeyword = topics.find((topic) => topic.keywords.some((keyword) => keyword.trim().length > 0 && text.includes(keyword.toLocaleLowerCase())));
-    return (byConversation ?? byRepo ?? byKeyword)?.id ?? null;
+    const hints = this.#d.store.topics().map((topic) => ({ topic, hint: this.#topicHint(topic, request.conversationId, request.text ?? '') }));
+    for (const hint of ['conversation', 'repo', 'keyword'] as const) {
+      const found = hints.find((entry) => entry.hint === hint);
+      if (found !== undefined) return found.topic.id;
+    }
+    return null;
+  }
+
+  /** A topic for the router: enough to tell what belongs to it. The rules' own guess is only a clue there. */
+  #routeTopic(ref: string, topic: TopicRecord, conversationId: string, fresh: readonly Message[]): RouteTopic {
+    const hint = this.#topicHint(topic, conversationId, fresh.map((message) => message.text ?? '').join('\n'));
+    return {
+      ref,
+      name: topic.name,
+      ...(topic.description === null ? {} : { description: topic.description }),
+      facts: this.#d.store.topicFacts(topic.id, 3).map((fact) => [...fact.text].slice(0, 100).join('')),
+      ...(hint === undefined ? {} : { hint }),
+    };
+  }
+
+  /**
+   * A topic's facts for a round in a conversation, each from elsewhere with
+   * where it was learned; `elsewhere` when there is any (one of unknown origin
+   * counts), and then nothing goes out without the owner's yes.
+   */
+  #topicMemory(topicId: string, conversationId: string): { facts: { text: string; from?: string }[]; elsewhere: boolean } {
+    const facts = this.#d.store.topicFacts(topicId).map(({ text, source }) => {
+      if (source === conversationId) return { text };
+      return { text, from: source === null ? '来源不明的会话' : this.#d.config.conversations.has(source) ? this.#label(source) : '一个已不在监听的会话' };
+    });
+    return { facts, elsewhere: facts.some((fact) => 'from' in fact) };
   }
 
   /** A message's thread key on its conversation's platform (Lark unless the conversation says otherwise). */
@@ -1557,19 +1973,21 @@ export class Engine {
     return this.#openTicket(request, key, now);
   }
 
-  /** A new ticket for a request, following its thread. */
-  #openTicket(request: Message, key: string, now: number, title?: string): TicketRecord {
+  /** A new ticket for a request, following its thread. `topicId`: as the router said (null: none); absent: by the fixed rules. */
+  #openTicket(request: Message, key: string, now: number, title?: string, topicId?: string | null): TicketRecord {
     const { store } = this.#d;
     const strength = key.includes('@') && this.#isBroadcastOnly(request) ? 'broadcast' : 'explicit';
+    const filed = topicId === undefined ? this.#topicFor(request) : topicId;
     const ticket = store.createTicket({
       id: this.#d.newId(),
       title: [...(title ?? request.text ?? '').replace(/\s+/gu, ' ').trim()].slice(0, 40).join('') || '（无标题）',
-      topicId: this.#topicFor(request),
+      topicId: filed,
       basis: { source: parseThreadKey(key)?.platform ?? 'lark', thread: key, requesterId: request.senderId, strength, requestedAt: request.createdAt },
       createdAt: now,
     });
     store.subscribe(ticket.id, key, now);
     store.audit('ticket.created', null, { ticket: ticket.id }, now);
+    if (filed !== null) store.audit('ticket.filed', null, { ticket: ticket.id, topic: filed, via: topicId === undefined ? 'rules' : 'router' }, now);
     return ticket;
   }
 
@@ -1676,7 +2094,7 @@ export class Engine {
         ...this.#filesOf(task.id),
         workers: (this.#d.workers ?? []).map((worker) => ({ name: worker.name, description: worker.description })),
         repos: [...config.repos],
-        canDelegate: runs.length < config.maxDelegations && (this.#d.workers ?? []).length > 0,
+        ...this.#delegationInput(task),
         recentWork: this.#ownerWork().slice(0, 5).map((work) => ({ id: work.id, brief: work.brief, worker: work.worker, at: formatLocalTime(work.at, this.#timeZone) })),
         ...(this.#workerRuns.size === 0 ? {} : {
           runningWork: [...this.#workerRuns.values()].map((run) => ({
@@ -2861,7 +3279,8 @@ export class Engine {
   /**
    * Once a day: tickets of the last 14 days that no topic took, grouped by a
    * shared allowlisted repo or else by conversation; three or more make a
-   * proposal card. Nothing changes until the owner accepts (6.2).
+   * proposal card. A brain that can suggest topics is asked instead, once, by
+   * what the tickets are about. Nothing changes until the owner accepts (6.2).
    */
   async #proposeTopics(now: number): Promise<void> {
     const { store, config } = this.#d;
@@ -2875,6 +3294,12 @@ export class Engine {
       const chat = chatOf(ticket);
       return ticket.topicId === null && chat !== undefined && config.conversations.has(chat) && !declined(chat);
     });
+    if (unfiled.length < 3) return;
+    if (this.#d.brain.suggestTopic !== undefined) {
+      // A model call: it must not hold up the rest of the tick.
+      this.#inBackground(this.#suggestTopic(unfiled, now), 'topic.suggestion_failed');
+      return;
+    }
     let candidate: { conversations: string[]; repos: string[]; count: number } | null = null;
     for (const repo of config.repos.filter((pattern) => !pattern.endsWith('/*'))) {
       const hits = unfiled.filter((ticket) => ticket.title.toLocaleLowerCase().includes(repo.toLocaleLowerCase()));
@@ -2894,15 +3319,59 @@ export class Engine {
     if (candidate === null) return;
     const names = candidate.conversations.map((chat) => this.#label(chat));
     const name = candidate.conversations.length === 1 ? names[0] ?? '新主题' : candidate.repos[0] ?? names[0] ?? '新主题';
+    await this.#sendTopicProposal({ name, conversations: candidate.conversations, repos: candidate.repos }, [
+      { label: '覆盖的会话', text: names.join('、') },
+      ...(candidate.repos.length === 0 ? [] : [{ label: '仓库', text: candidate.repos.join('、') }]),
+      { label: '依据', text: `最近 14 天有 ${candidate.count} 件事没有归入主题。采纳后，这些会话里的新工单会带上这个主题的记忆。` },
+    ], candidate.count, now);
+  }
+
+  /** Names the owner turned down less than 30 days ago. */
+  #declinedTopics(now: number): { name: string; until: number }[] {
+    const saved = this.#d.store.getSetting(declinedTopicsKey);
+    return saved === null || saved === '' ? [] : (JSON.parse(saved) as { name: string; until: number }[]).filter((entry) => entry.until > now);
+  }
+
+  /** One suggestion from the brain over the unfiled matters; the kernel checks it, the owner decides on it. */
+  async #suggestTopic(unfiled: readonly TicketRecord[], now: number): Promise<void> {
+    const { store, brain } = this.#d;
+    const suggest = brain.suggestTopic;
+    if (suggest === undefined) return;
+    const refs = new Map(unfiled.slice(-suggestedTickets).map((ticket, index) => [`m${index + 1}`, ticket]));
+    const whereOf = (ticket: TicketRecord) => this.#label(conversationOfKey(ticket.basis.thread) ?? '');
+    const topics = store.topics();
+    const declined = this.#declinedTopics(now).map((entry) => entry.name);
+    const signal = this.#abort.signal;
+    const suggestion = await this.#retrying('topic', null, signal, async () => await suggest.call(brain, {
+      tickets: [...refs].map(([ref, ticket]) => ({ ref, title: ticket.title, where: whereOf(ticket) })),
+      topics: topics.map((topic) => ({ name: topic.name, ...(topic.description === null ? {} : { description: topic.description }) })),
+      declined,
+      signal,
+    }));
+    if (suggestion === null) return;
+    const clean = (value: string, max: number) => [...value.replace(/\s+/gu, ' ').trim()].slice(0, max).join('');
+    const name = clean(suggestion.name, 30);
+    const taken = new Set([...topics.map((topic) => topic.name), ...declined].map((existing) => existing.toLocaleLowerCase()));
+    const tickets = [...new Set(suggestion.refs)].flatMap((ref) => refs.get(ref) ?? []);
+    if (name === '' || taken.has(name.toLocaleLowerCase()) || tickets.length < 3) {
+      store.audit('topic.suggestion_dropped', null, { tickets: tickets.length }, now);
+      return;
+    }
+    const description = clean(suggestion.description, 200);
+    await this.#sendTopicProposal({ name, description, conversations: [], repos: [], tickets: tickets.map((ticket) => ticket.id) }, [
+      ...(description === '' ? [] : [{ label: '说明', text: description }]),
+      { label: `最近 14 天的 ${tickets.length} 件事`, text: tickets.slice(-10).map((ticket) => `${ticket.title}（${whereOf(ticket)}）`).join('\n') },
+      { text: '采纳后，这几件事归入它；以后的新工单由 Jarvis 按内容判断是否归入，并带上这个主题的记忆。' },
+    ], tickets.length, now);
+  }
+
+  async #sendTopicProposal(proposed: Omit<TopicProposal, 'nonce' | 'card'>, sections: OwnerCard['sections'], tickets: number, now: number): Promise<void> {
+    const { store } = this.#d;
     const nonce = this.#d.newId();
     const card: OwnerCard = {
-      title: `建议新建主题 · ${name}`,
+      title: `建议新建主题 · ${proposed.name}`,
       tone: 'info',
-      sections: [
-        { label: '覆盖的会话', text: names.join('、') },
-        ...(candidate.repos.length === 0 ? [] : [{ label: '仓库', text: candidate.repos.join('、') }]),
-        { label: '依据', text: `最近 14 天有 ${candidate.count} 件事没有归入主题。采纳后，这些会话里的新工单会带上这个主题的记忆。` },
-      ],
+      sections,
       buttons: [
         { label: '采纳', style: 'primary', value: { verb: 'adopt', nonce } },
         { label: '不要', style: 'default', value: { verb: 'decline', nonce } },
@@ -2911,9 +3380,9 @@ export class Engine {
     };
     try {
       const sent = await this.#d.channel.sendOwnerCard({ card, idempotencyKey: nonce, signal: this.#abort.signal });
-      const proposal: TopicProposal = { nonce, name, conversations: candidate.conversations, repos: candidate.repos, card };
+      const proposal: TopicProposal = { ...proposed, nonce, card };
       store.setSetting(`topic.proposal.${sent.messageId}`, JSON.stringify(proposal));
-      store.audit('topic.proposed', null, { conversations: candidate.conversations.length, tickets: candidate.count }, now);
+      store.audit('topic.proposed', null, { conversations: proposed.conversations.length, tickets }, now);
     } catch (error) {
       this.#d.log.error('topic.proposal_failed', { error: String(error) });
     }
@@ -2935,18 +3404,21 @@ export class Engine {
       let name = proposal.name;
       for (let n = 2; taken.has(name); n += 1) name = `${proposal.name} ${n}`;
       const id = this.#d.newId();
-      store.upsertTopic({ id, name, conversations: proposal.conversations, repos: proposal.repos, keywords: [] }, now);
+      store.upsertTopic({ id, name, ...(proposal.description ? { description: proposal.description } : {}), conversations: proposal.conversations, repos: proposal.repos, keywords: [] }, now);
+      const named = new Set(proposal.tickets ?? []);
       for (const ticket of store.openTickets()) {
         const chat = conversationOfKey(ticket.basis.thread) ?? '';
         const byRepo = proposal.repos.some((repo) => ticket.title.toLocaleLowerCase().includes(repo.toLocaleLowerCase()));
-        if (ticket.topicId === null && (proposal.conversations.includes(chat) || byRepo)) store.updateTicket(ticket.id, { topicId: id }, now);
+        if (ticket.topicId === null && (named.has(ticket.id) || proposal.conversations.includes(chat) || byRepo)) store.updateTicket(ticket.id, { topicId: id }, now);
       }
       store.audit('topic.adopted', null, { topic: id }, now);
       footnote = `已采纳，主题「${name}」`;
     } else {
-      for (const chat of proposal.conversations) store.setSetting(`topic.proposal.declined.${chat}`, String(now + 30 * 86_400_000));
+      const until = now + 30 * 86_400_000;
+      for (const chat of proposal.conversations) store.setSetting(`topic.proposal.declined.${chat}`, String(until));
+      store.setSetting(declinedTopicsKey, JSON.stringify([...this.#declinedTopics(now), { name: proposal.name, until }].slice(-30)));
       store.audit('topic.declined', null, {}, now);
-      footnote = '不要，30 天内不再就这些会话提议';
+      footnote = proposal.tickets === undefined ? '不要，30 天内不再就这些会话提议' : '不要，30 天内不再提议这个主题';
     }
     try {
       await this.#d.channel.updateOwnerCard({ messageId: action.cardMessageId, card: { ...proposal.card, buttons: [], tone: verb === 'adopt' ? 'success' : 'neutral', footnote }, signal: this.#abort.signal });
@@ -3147,24 +3619,28 @@ export class Engine {
 
   /**
    * What else of this conversation is under way, so a round does not look into
-   * it a second time. What was asked was said here anyway. An assistant's brief
-   * may hold what that matter learned elsewhere (`told`): the round that sees one
-   * sends nothing without the owner's yes, and a matter the owner let read
-   * another conversation keeps its brief to itself.
+   * it a second time; the parts of one round count as one. What was asked was
+   * said here anyway. An assistant's brief may hold what that matter learned
+   * elsewhere (`told`): the round that sees one sends nothing without the
+   * owner's yes, and a matter the owner let read another conversation keeps its
+   * brief to itself.
    */
   #nearby(task: TaskRecord): { matters: NearbyMatter[]; told: boolean } {
     const { store } = this.#d;
     let told = false;
-    const others = store.activeTasks(task.conversationId)
-      .filter((other) => other.id !== task.id && (other.ticketId === null || other.ticketId !== task.ticketId));
-    const matters = others.slice(-5).flatMap((other) => {
+    const others = new Map<string, TaskRecord>();
+    for (const other of store.activeTasks(task.conversationId)) {
+      if (rootId(other) === rootId(task) || (other.ticketId !== null && other.ticketId === task.ticketId)) continue;
+      others.set(rootId(other), other);
+    }
+    const matters = [...others.values()].slice(-5).flatMap((other) => {
       const requests = store.taskMessages(other.id);
       if (requests.length === 0) return [];
       const rounds = other.ticketId === null ? [other] : store.ticketTasks(other.ticketId);
-      const granted = rounds.some((round) => (store.getSetting(`${readGrantKey}${round.id}`) ?? '') !== '');
-      const waiting = new Set(store.pendingApprovals(other.id).map((approval) => approval.kind));
+      const granted = rounds.some((round) => (store.getSetting(`${readGrantKey}${rootId(round)}`) ?? '') !== '');
+      const waiting = new Set(store.taskFamily(other.id).flatMap((part) => store.pendingApprovals(part.id)).map((approval) => approval.kind));
       const doing = [
-        ...store.workerRuns(other.id).filter((run) => run.status === 'running').map((run) => {
+        ...store.familyRuns(other.id).filter((run) => run.status === 'running').map((run) => {
           const who = `助手 ${workerTitle(run.worker)} 正在办`;
           if (granted || run.brief === null) return who;
           told = true;
@@ -3187,12 +3663,21 @@ export class Engine {
     if (conversation === undefined) return;
     const now = this.#d.now();
     store.updateTask(task.id, { state: 'working' }, now);
+    // What its round holds for all parts of it: the owner's words, events, reports, limits (see «one thought, several actions»).
+    const root = this.#rootOf(task);
+    // An earlier draft's word that it finishes the matter went with the draft.
+    if (task.ticketId !== null && store.getSetting(`ticket.close_after.${task.ticketId}`) === task.id) store.setSetting(`ticket.close_after.${task.ticketId}`, '');
 
     const requests = store.taskMessages(task.id);
     const recent = store.recentMessages(task.conversationId, now - config.historyWindowMs, 200);
-    // Earlier rounds of the same ticket stay in view even past the history window.
+    // Earlier rounds of the same ticket stay in view even past the history window; what is under way is listed apart.
     const ticket = task.ticketId === null ? null : store.getTicket(task.ticketId);
-    const earlierTasks = ticket === null ? [] : store.ticketTasks(ticket.id).filter((other) => other.id !== task.id).slice(-5);
+    const rounds = ticket === null ? [] : store.ticketTasks(ticket.id);
+    // Whatever any of them saw may come along in their logs, their summaries and the ticket's notes: so does the limit on replies.
+    if (!this.#sawPrivate(root.id) && rounds.some((other) => this.#sawPrivate(rootId(other)))) store.setSetting(`${privateUseKey}${root.id}`, 'earlier_round');
+    const earlierTasks = rounds
+      .filter((other) => other.id !== task.id && other.outcome !== 'merged' && other.outcome !== 'replaced' && !(rootId(other) === root.id && unfinished(other)))
+      .slice(-5);
     const earlierMessages = earlierTasks.flatMap((other) => store.taskMessages(other.id));
     const byId = new Map([...earlierMessages, ...recent, ...requests].map((message) => [message.id, message]));
     const context = buildContext({
@@ -3202,6 +3687,9 @@ export class Engine {
       kind: conversation.kind,
     });
     const topic = ticket?.topicId === null || ticket === null ? null : store.getTopic(ticket.topicId);
+    const memory = topic === null ? null : this.#topicMemory(topic.id, task.conversationId);
+    // What was learned in another conversation may show in the draft: this task's replies need the owner's yes.
+    if (memory?.elsewhere === true && store.getSetting(`${privateUseKey}${root.id}`) === null) store.setSetting(`${privateUseKey}${root.id}`, 'topic_facts');
     // Earlier rounds' working logs, newest kept first within the budget; rules and topic facts are rebuilt each round.
     const session: string[] = [];
     let budget = 5_000;
@@ -3215,6 +3703,8 @@ export class Engine {
       session.unshift(other.log);
     }
     const owed = ticket === null ? '' : store.getSetting(`ticket.owed.${ticket.id}`) ?? '';
+    const drafted = ticket === null ? new Set<string>() : this.#draftedAsks(ticket.id);
+    const doing = ticket === null ? [] : this.#doing(task);
     const ticketContext: TicketContext | undefined = ticket === null ? undefined : {
       ...(owed === '' ? {} : { owes: '已答应对方稍后回复，还没给出答复' }),
       title: ticket.title,
@@ -3238,10 +3728,12 @@ export class Engine {
             return [{ at: said.createdAt, text: [...(said.text ?? '').trim()].slice(0, 1_000).join('') || '（无文字）', ...(ref === undefined ? {} : { ref }) }];
           }),
         }),
+        ...(drafted.has(ask.id) ? { drafted: true as const } : {}),
       })),
+      ...(doing.length === 0 ? {} : { doing }),
     };
     const signal = this.#abort.signal;
-    const readable = this.#readable(task.id);
+    const readable = this.#readable(root.id);
     const opened = this.#d.hub.session(
       {
         taskId: task.id,
@@ -3259,16 +3751,17 @@ export class Engine {
       capabilities: opened.capabilities,
       invoke: async (name, args) => {
         const result = await opened.invoke(name, args);
-        if (result.status === 'ok' && guarded.has(name)) store.setSetting(`${privateUseKey}${task.id}`, name);
+        if (result.status === 'ok' && guarded.has(name)) store.setSetting(`${privateUseKey}${root.id}`, name);
         // A repository Jarvis may not read: a delegation for this task should run where the owner can.
-        if (result.status === 'denied' && (name.startsWith('forge.') || name.startsWith('github.'))) store.setSetting(`${repoDeniedKey}${task.id}`, '1');
+        if (result.status === 'denied' && (name.startsWith('forge.') || name.startsWith('github.'))) store.setSetting(`${repoDeniedKey}${root.id}`, '1');
         return result;
       },
     };
 
-    const runs = store.workerRuns(task.id);
+    const runs = store.familyRuns(task.id);
+    const expired = this.#expiredWork(task);
     const nearby = this.#nearby(task);
-    if (nearby.told && store.getSetting(`${privateUseKey}${task.id}`) === null) store.setSetting(`${privateUseKey}${task.id}`, 'nearby');
+    if (nearby.told && store.getSetting(`${privateUseKey}${root.id}`) === null) store.setSetting(`${privateUseKey}${root.id}`, 'nearby');
     let decision: BrainDecision;
     try {
       decision = await this.#retrying('brain', task.id, signal, async () => await this.#d.brain.run({
@@ -3277,19 +3770,20 @@ export class Engine {
         owner: { name: config.owner.name, aliases: config.owner.aliases },
         history: context.history,
         requests: context.requests,
-        ownerNotes: task.ownerNotes,
+        ownerNotes: root.ownerNotes,
         workerReports: runs.flatMap(workerReportOf),
-        ...this.#filesOf(task.id),
+        ...this.#filesOf(root.id),
         timeZone: this.#timeZone,
         workers: (this.#d.workers ?? []).map((worker) => ({ name: worker.name, description: worker.description })),
         repos: [...config.repos],
-        canDelegate: runs.length < config.maxDelegations && (this.#d.workers ?? []).length > 0,
+        ...this.#delegationInput(task),
         ...(config.fullEnvironment === true ? { canUseFullEnvironment: true } : {}),
         ...(ticketContext === undefined ? {} : { ticket: ticketContext }),
-        ...(topic === null ? {} : { topic: { name: topic.name, facts: store.topicFacts(topic.id).map((fact) => fact.text) } }),
+        ...(topic === null || memory === null ? {} : { topic: { name: topic.name, ...(topic.description === null ? {} : { description: topic.description }), facts: memory.facts } }),
         ...(nearby.matters.length === 0 ? {} : { nearby: nearby.matters }),
         ...(session.length === 0 ? {} : { session }),
-        ...(task.events.length === 0 ? {} : { events: task.events }),
+        ...(root.events.length === 0 ? {} : { events: root.events }),
+        ...(expired === undefined ? {} : { expired }),
         ...await this.#imagesOf(requests, context.refs),
         ...this.#playbookInput(),
         ...this.#learnedInput(),
@@ -3322,8 +3816,15 @@ export class Engine {
       ], 'danger');
       return;
     }
-    store.audit('brain.decision', task.id, { kind: decision.kind, contextIncomplete: context.contextIncomplete }, this.#d.now());
-    store.updateTask(task.id, { summary: decision.summary }, this.#d.now());
+    const actions = actionsOf(decision);
+    const also = actions.filter((action) => action.kind !== decision.kind).map((action) => action.kind);
+    store.audit('brain.decision', task.id, { kind: decision.kind, ...(also.length === 0 ? {} : { also }), contextIncomplete: context.contextIncomplete }, this.#d.now());
+    store.updateTask(task.id, { summary: actions[0]?.summary ?? decision.summary }, this.#d.now());
+    // Dealt with now: these do not go to a new round when an assistant of this one is stopped.
+    const family = new Set(store.taskFamily(task.id).map((part) => part.id));
+    for (const run of this.#workerRuns.values()) {
+      if (family.has(run.taskId)) for (const message of requests) run.seen?.add(message.id);
+    }
     const title = [...(decision.ticket?.title ?? '').replace(/\s+/gu, ' ').trim()].slice(0, 40).join('');
     if (ticket !== null && title.length > 0 && title !== ticket.title) {
       store.updateTicket(ticket.id, { title }, this.#d.now());
@@ -3334,7 +3835,9 @@ export class Engine {
     }
     const fact = decision.ticket?.remember?.trim();
     if (topic !== null && fact !== undefined && fact.length > 0) {
-      store.addTopicFact(topic.id, [...fact].slice(0, 500).join(''), this.#d.now());
+      // Learned here, unless this round or an earlier one read from elsewhere: then the fact may carry that, and its origin is not known.
+      const mixed = this.#sawPrivate(root.id) || expired !== undefined;
+      store.addTopicFact(topic.id, [...fact].slice(0, 500).join(''), this.#d.now(), mixed ? null : task.conversationId);
       store.audit('topic.remembered', task.id, { topic: topic.id }, this.#d.now());
     }
     if (ticket !== null && decision.ticket?.wait !== undefined) this.#addWait(ticket.id, task.id, decision.ticket.wait);
@@ -3348,26 +3851,46 @@ export class Engine {
         store.audit('ask.closed', task.id, { ask: closure.id, status: closure.status, why: [...closure.why].length }, this.#d.now());
       }
     }
-    await this.#apply(task, conversation, requests, decision);
+    // Every action goes its own way through policy and approval; a mere notice alongside others needs no round.
+    const [first, ...others] = actions;
+    const parts = others.filter((action): action is CombinableAction => action.kind !== 'notify_owner')
+      .map((action) => ({ action: action as BrainAction, part: this.#split(task, action, this.#d.now()) }));
+    let replied = task.id;
+    for (const { action, part } of [{ action: first ?? decision, part: task }, ...parts]) {
+      if (action.kind === 'reply') replied = part.id;
+      await this.#apply(part, conversation, requests, action);
+    }
+    const notice = first?.kind === 'notify_owner' ? undefined : others.find((action) => action.kind === 'notify_owner');
+    if (notice?.kind === 'notify_owner') await this.#tellOwner(task, conversation, requests, notice.notice);
     if (decision.playbook !== undefined && decision.playbook.length > 0) await this.#proposePlaybook(task.id, decision.playbook, conversation.name);
-    // A reply that only promises a later answer never finishes the ticket.
-    const deferred = decision.kind === 'reply' && decision.deferMinutes !== undefined;
-    if (ticket !== null && decision.ticket?.done === true && !deferred) this.#ticketDone(ticket.id, task.id, decision.kind);
+    // Work handed on, a question to the owner, or a reply that only promises a later answer never finishes the ticket.
+    const goesOn = actions.some((action) => action.kind === 'ask_owner' || action.kind === 'delegate' || (action.kind === 'reply' && action.deferMinutes !== undefined));
+    if (ticket !== null && decision.ticket?.done === true && !goesOn) {
+      this.#ticketDone(ticket.id, replied, actions.some((action) => action.kind === 'reply'));
+    }
+  }
+
+  /** What the brain wants the owner to know, on the matter's card. */
+  async #tellOwner(task: TaskRecord, conversation: WatchedConversation, requests: readonly Message[], notice: string): Promise<void> {
+    const label = this.#labelFor(task, requests);
+    await this.#reportOnTicket(task.ticketId, `需要你知道 · ${conversation.name}`, [
+      { label: `${label.requester} 的消息`, text: label.requestPreview },
+      { label: 'Jarvis', text: notice },
+    ]);
   }
 
   /**
    * The brain says the matter is finished. Answers that went out (or needed
-   * none) end the ticket now; a reply still waiting for approval ends it once sent.
+   * none) end the ticket now; a reply still waiting for approval (`taskId`'s) ends it once sent.
    */
-  #ticketDone(ticketId: string, taskId: string, kind: BrainDecision['kind']): void {
+  #ticketDone(ticketId: string, taskId: string, reply: boolean): void {
     const { store } = this.#d;
-    if (kind === 'ask_owner' || kind === 'delegate') return;
     if (store.openWaits(ticketId).length > 0) {
       store.audit('ticket.done_refused', taskId, { ticket: ticketId, status: 'waiting' }, this.#d.now());
       return;
     }
     const task = store.getTask(taskId);
-    if (kind === 'reply' && task?.state !== 'done') {
+    if (reply && task?.state !== 'done') {
       store.setSetting(`ticket.close_after.${ticketId}`, taskId);
       return;
     }
@@ -3392,11 +3915,13 @@ export class Engine {
     store.audit('ticket.ended', null, { ticket: ticketId, reason }, this.#d.now());
   }
 
-  async #apply(task: TaskRecord, conversation: WatchedConversation, requests: Message[], decision: BrainDecision): Promise<void> {
+  async #apply(task: TaskRecord, conversation: WatchedConversation, requests: Message[], decision: BrainAction): Promise<void> {
     const { store, config } = this.#d;
     const now = this.#d.now();
     const mode = conversation.mode ?? config.mode;
     const label = this.#labelFor(task, requests);
+    const root = this.#rootOf(task);
+    const again = store.getSetting(`${relookKey}${root.id}`) !== null;
 
     switch (decision.kind) {
       case 'delegate': {
@@ -3408,7 +3933,7 @@ export class Engine {
         return;
       }
       case 'request_read': {
-        if (task.clarifyRounds >= config.maxClarifyRounds) {
+        if (root.clarifyRounds >= config.maxClarifyRounds) {
           store.updateTask(task.id, { state: 'done', outcome: 'clarify_limit' }, now);
           await this.#notify(`需要你亲自处理 · ${conversation.name}`, [
             { label: `${label.requester} 的请求`, text: label.requestPreview },
@@ -3420,16 +3945,14 @@ export class Engine {
         if (!found.ok) {
           // The brain never sees the other conversation names: they are not this colleague's business.
           const wanted = [...decision.conversation.trim()].slice(0, 40).join('');
-          store.updateTask(task.id, {
-            state: 'open',
-            clarifyRounds: task.clarifyRounds + 1,
-            events: [...task.events, `申请读取「${wanted}」没有发出：没有找到唯一匹配的监听会话。需要的话用 ask_owner 请主人说明是哪个会话。`],
-          }, now);
+          store.updateTask(root.id, { clarifyRounds: root.clarifyRounds + 1 }, now);
+          this.#addEvent(task, `申请读取「${wanted}」没有发出：没有找到唯一匹配的监听会话。需要的话用 ask_owner 请主人说明是哪个会话。`, now);
+          store.updateTask(task.id, { state: 'open' }, now);
           store.audit('read.unresolved', task.id, {}, now);
           this.#runner.request(task.conversationId);
           return;
         }
-        store.updateTask(task.id, { clarifyRounds: task.clarifyRounds + 1 }, now);
+        store.updateTask(root.id, { clarifyRounds: root.clarifyRounds + 1 }, now);
         const payload: ReadPayload = {
           conversationId: found.entry.id,
           conversationName: this.#label(found.entry.id),
@@ -3449,14 +3972,11 @@ export class Engine {
       case 'notify_owner': {
         store.updateTask(task.id, { state: 'done', outcome: 'notified' }, now);
         await this.#unack(task.id);
-        await this.#reportOnTicket(task.ticketId, `需要你知道 · ${conversation.name}`, [
-          { label: `${label.requester} 的消息`, text: label.requestPreview },
-          { label: 'Jarvis', text: decision.notice },
-        ]);
+        await this.#tellOwner(task, conversation, requests, decision.notice);
         return;
       }
       case 'ask_owner': {
-        if (task.clarifyRounds >= config.maxClarifyRounds) {
+        if (root.clarifyRounds >= config.maxClarifyRounds) {
           store.updateTask(task.id, { state: 'done', outcome: 'clarify_limit' }, now);
           await this.#notify(`需要你亲自处理 · ${conversation.name}`, [
             { label: `${label.requester} 的请求`, text: label.requestPreview },
@@ -3465,7 +3985,7 @@ export class Engine {
           return;
         }
         const options = (decision.options ?? []).map((option) => option.trim()).filter((option) => option.length > 0).slice(0, 4);
-        const payload: ClarifyPayload = { question: decision.question, ...(options.length >= 2 ? { options } : {}), summary: decision.summary };
+        const payload: ClarifyPayload = { question: decision.question, ...(options.length >= 2 ? { options } : {}), ...(again ? { again } : {}), summary: decision.summary };
         await this.#requestApproval(task, 'clarify', clarifyHash({ taskId: task.id, question: decision.question, ...(payload.options === undefined ? {} : { options: payload.options }) }), payload, label);
         await this.#report(label, '向你提问', decision.summary);
         return;
@@ -3487,7 +4007,7 @@ export class Engine {
           riskHint: decision.riskHint,
         });
         // Files only raise the level (R4): unreadable ones need the owner, credential-like ones never go out.
-        const attached = this.#attachmentsOf(task.id, decision.attachments, conversation.platform ?? 'lark');
+        const attached = this.#attachmentsOf(root.id, decision.attachments, conversation.platform ?? 'lark');
         const assessment = { level: maxRisk(ofText.level, attached.level), reasons: [...ofText.reasons, ...attached.reasons] };
         const lastOwnerAt = store.lastOwnerMessageAt(task.conversationId, config.owner.id);
         // The asks it answers decide where it goes: on the latest of their messages, @ing the other askers.
@@ -3501,8 +4021,9 @@ export class Engine {
           confidence: decision.confidence,
           threshold: config.autoConfidenceThreshold,
           ownerActive: lastOwnerAt !== null && lastOwnerAt >= now - config.ownerActiveWindowMs,
-          // After reading another conversation, nothing goes out without the owner's approval.
-          ownerClarified: task.ownerNotes.length > 0 || this.#readable(task.id).length > 0 || store.getSetting(`${privateUseKey}${task.id}`) !== null,
+          // After reading another conversation or private material, or on a second look at what expired, nothing goes out without
+          // the owner's approval. Whatever part of the round, or earlier round of the matter, it was that did.
+          ownerClarified: root.ownerNotes.length > 0 || this.#sawPrivate(root.id) || again,
           ownerSpokeAfter: spokeAfter,
         });
         store.audit('reply.assessed', task.id, { level: assessment.level, reasons: assessment.reasons, verdict, mode, ...(spokeAfter ? { ownerSpoke: true } : {}) }, now);
@@ -3534,6 +4055,7 @@ export class Engine {
           ...(mentions.length === 0 ? {} : { mentions }),
           ...(spokeAfter ? { stillNeeded: [...(decision.stillNeeded ?? '').trim()].slice(0, 300).join('') || '（未说明）' } : {}),
           ...(attached.files.length === 0 ? {} : { attachments: attached.files }),
+          ...(again ? { again } : {}),
         };
         if (verdict === 'deny') {
           store.updateTask(task.id, { state: 'done', outcome: 'reply_denied' }, now);
@@ -3546,7 +4068,8 @@ export class Engine {
         }
         const hash = this.#replyHashOf(task, payload);
         if (verdict === 'require_approval') {
-          await this.#requestApproval(task, 'reply', hash, payload, label);
+          const id = await this.#requestApproval(task, 'reply', hash, payload, label);
+          if (store.getApproval(id)?.status === 'pending') await this.#replaceDrafts(task, payload);
           return;
         }
         await this.#report(label, '自动回复', decision.summary);
@@ -3569,6 +4092,24 @@ export class Engine {
     ], 'warning');
   }
 
+  /** Delegations this task's round has used, all parts of it together, against the limit. */
+  #delegationsOf(taskId: string): DelegationBudget {
+    return { used: this.#d.store.familyRuns(taskId).length, limit: this.#d.config.maxDelegations };
+  }
+
+  /** What a round is told about delegating: whether it still may, how much of the limit is left, and whether an assistant is at it. */
+  #delegationInput(task: TaskRecord): { canDelegate: boolean; delegations?: DelegationBudget } {
+    if ((this.#d.workers ?? []).length === 0) return { canDelegate: false };
+    const delegations = this.#delegationsOf(task.id);
+    const busy = this.#delegationsOn(task.ticketId).length > 0;
+    return { canDelegate: delegations.used < delegations.limit && !busy, delegations: { ...delegations, ...(busy ? { busy } : {}) } };
+  }
+
+  /** The delegations of a matter that run or wait their turn, in the order they were started. */
+  #delegationsOn(ticketId: string | null): { done: Promise<void> }[] {
+    return ticketId === null ? [] : [...this.#workerRuns.values()].filter((run) => run.ticketId === ticketId);
+  }
+
   async #delegate(
     task: TaskRecord,
     conversation: WatchedConversation,
@@ -3585,7 +4126,7 @@ export class Engine {
     };
     // The owner may name the worker (Bot chat, or an answer on this task's card); a colleague's word for it is only data (R2).
     const ownerTrustedTask = task.conversationId === store.getSetting(ownerChatKey);
-    const chosen = decision.ownerChose === true && (ownerTrustedTask || (store.getTask(task.id)?.ownerNotes.length ?? 0) > 0)
+    const chosen = decision.ownerChose === true && (ownerTrustedTask || this.#rootOf(task).ownerNotes.length > 0)
       ? decision.worker
       : null;
     const fallbackName = config.defaultWorker ?? 'codex';
@@ -3626,11 +4167,11 @@ export class Engine {
       }
     }
     const repo = decision.repo === null ? null : this.#resolveAllowedRepo(decision.repo) ?? undefined;
-    const used = store.workerRuns(task.id).length;
+    const { used, limit } = this.#delegationsOf(task.id);
     const refusal = worker === undefined ? `没有名为 ${decision.worker} 的助手`
       : repo === undefined ? `仓库 ${decision.repo ?? ''} 不在白名单内`
         : decision.mode === 'fix' && repo === null ? '修复代码需要指定仓库'
-          : used >= config.maxDelegations ? `已达到每个任务最多 ${config.maxDelegations} 次委派的上限`
+          : used >= limit ? `已达到每个任务最多 ${limit} 次委派的上限`
             : null;
     if (worker === undefined || repo === undefined || refusal !== null) {
       store.updateTask(task.id, { state: 'done', outcome: 'delegate_refused' }, now);
@@ -3649,7 +4190,7 @@ export class Engine {
     store.insertWorkerRun({ id: runId, taskId: task.id, worker: worker.name, repo, brief: decision.brief, createdAt: now });
     store.updateTask(task.id, { state: 'working', outcome: 'delegated' }, now);
     store.audit('worker.started', task.id, { worker: worker.name, mode: decision.mode, repo, brief: decision.brief, ...(session === null ? {} : { session: session.source }) }, now);
-    const initialMessageIds = new Set(store.taskMessages(task.id).map((message) => message.id));
+    const seen = new Set(store.taskMessages(task.id).map((message) => message.id));
     const cancelNonce = this.#d.newId();
     const ownerTrusted = ownerTrustedTask;
     // Acting is done as the owner: it needs the full environment, and for a colleague the owner's own yes (R3 as amended).
@@ -3661,12 +4202,12 @@ export class Engine {
     // Where the brain may judge for this assistant, the full environment is the default: low risk runs there,
     // high risk goes to the owner to choose. Otherwise only when asked for.
     const wantsFull = acting || session !== null || !sandboxable || ('fullEnvironment' in decision && decision.fullEnvironment === true)
-      || store.getSetting(`${repoDeniedKey}${task.id}`) !== null || this.#judges(worker.name);
+      || store.getSetting(`${repoDeniedKey}${rootId(task)}`) !== null || this.#judges(worker.name);
     // The owner's own tasks use the full environment; a colleague's only with the owner's yes on a card (or the brain's verdict).
     const trusted = fullAllowed && ownerTrusted && !(tainted && acting);
     const toDecide = !trusted && fullAllowed && wantsFull;
     // One card for the whole run: what it does, whether it may be stopped, and how it ended.
-    const runCard = (name: string, more: OwnerCard['sections'] = []): OwnerCard => ({
+    const runCard = (name: string, more: OwnerCard['sections'] = [], now = '执行中…'): OwnerCard => ({
       title: `已委派 ${workerTitle(name)}${decision.mode === 'fix' ? ' 修复' : acting ? ' 执行' : ' 排查'} · ${conversation.name}`,
       tone: 'neutral',
       sections: [
@@ -3680,7 +4221,7 @@ export class Engine {
       buttons: [
         { label: '中止本次委派', style: 'danger', value: { verb: 'cancel_worker', nonce: cancelNonce } },
       ],
-      footnote: '执行中… 只有你本人点击中止有效。',
+      footnote: `${now} 只有你本人点击中止有效。`,
     });
     const sendRunCard = async (card: OwnerCard): Promise<string | null> => {
       try {
@@ -3690,18 +4231,28 @@ export class Engine {
         return null;
       }
     };
-    const progressCard = runCard(worker.name);
-    // When the owner may have to agree first, nothing says it was handed over yet: the question's card becomes the run's.
+    const progressCard = this.#delegationsOn(task.ticketId).length === 0
+      ? runCard(worker.name)
+      : runCard(worker.name, [], '排队中：这件事的上一次委派结束后开始。');
+    // When the owner may have to agree first, nothing says it was handed over yet: the question's card, sent when
+    // this run's turn comes, becomes the run's.
     const progressCardId = toDecide ? null : await sendRunCard(progressCard);
 
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, this.#abort.signal, AbortSignal.timeout(workerTimeoutMs(config, worker.name, decision.mode))]);
+    // Its time starts when its turn comes, not while it waits for an earlier assistant on the matter.
+    const timeout = new AbortController();
+    const timeoutMs = workerTimeoutMs(config, worker.name, decision.mode);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const signal = AbortSignal.any([controller.signal, this.#abort.signal, timeout.signal]);
     // Workers run with their own setup (their MCP servers, tools, reviewer): no hub session (the hub is the brain's).
     // Registered before the run starts: a run that fails before its first await must still be removed.
+    let began = false;
     let outcome = '';
     let cancelledPath = false;
     /** The owner's card says already that nothing was run. */
     let declined = false;
+    /** How the conversation is looked at again once this run is over, if it is. */
+    let again = null as RunKind | null;
     let cardState: { tone: OwnerCard['tone']; footnote: string; title?: string } | null = null;
     const formatElapsed = (ms: number): string => {
       const sec = Math.max(0, Math.round(ms / 1_000));
@@ -3722,10 +4273,21 @@ export class Engine {
       cardMessageId: progressCardId,
       card: progressCard,
       cancelledByOwner: false,
+      ticketId: task.ticketId,
+      seen,
     };
+    const ahead = this.#delegationsOn(task.ticketId).map((run) => run.done);
     this.#workerRuns.set(runId, entry);
     entry.done = (async () => {
       try {
+        if (ahead.length > 0) {
+          await Promise.race([Promise.all(ahead), new Promise((resolve) => { signal.addEventListener('abort', resolve, { once: true }); })]);
+          if (signal.aborted) throw new Error('aborted');
+          entry.startedAt = this.#d.now();
+        }
+        began = true;
+        timer = setTimeout(() => timeout.abort(), timeoutMs);
+        timer.unref();
         let environment: 'sandbox' | 'full' = 'sandbox';
         let byBrain = false;
         let answer: OwnerAnswer | null = null;
@@ -3786,7 +4348,7 @@ export class Engine {
           ...(session === null ? {} : { session: { id: session.id, cwd: session.cwd } }),
           ...(deliverDir === undefined ? {} : { deliverDir }),
         });
-        const refused = this.#collectFiles(task.id, runId);
+        const refused = this.#collectFiles(rootId(task), runId);
         const report = [...result.report].slice(0, 8_000).join('') + refused;
         outcome = report;
         const finishedAt = this.#d.now();
@@ -3803,7 +4365,7 @@ export class Engine {
         if (!waiting) {
           store.updateTask(task.id, { state: 'open' }, this.#d.now());
           // Re-thinking with a worker's report is background work.
-          if (!isPaused(store)) this.#runner.request(task.conversationId, 'background');
+          again = 'background';
         }
       } catch (error) {
         const failedAt = this.#d.now();
@@ -3812,15 +4374,18 @@ export class Engine {
           const reason = '已被主人中止';
           store.finishWorkerRun(runId, { status: 'failed', error: reason }, failedAt);
           outcome = reason;
-          // R6: aborting an act/fix run leaves external/local mutation state unknown; only read-only investigate closes cleanly.
-          const uncertain = decision.mode === 'act' || decision.mode === 'fix';
+          // R6: aborting an act/fix run leaves external/local mutation state unknown; only read-only investigate, or a run
+          // whose turn had not come, closes cleanly.
+          const uncertain = began && (decision.mode === 'act' || decision.mode === 'fix');
           store.updateTask(task.id, { state: uncertain ? 'uncertain' : 'done', outcome: 'worker_cancelled' }, failedAt);
           await this.#unack(task.id);
           // Any messages that arrived and attached while the worker ran (e.g. quote-replying the progress card) must not be stranded.
-          const lateMessages = store.taskMessages(task.id).filter((message) => !initialMessageIds.has(message.id));
+          // Those another part of the round has dealt with, or a question before the owner holds, stay with it.
+          const held = store.taskFamily(task.id).some((part) => part.id !== task.id && unfinished(part));
+          const lateMessages = held ? [] : store.taskMessages(task.id).filter((message) => !seen.has(message.id));
           if (lateMessages.length > 0) {
-            store.releaseMessages(task.id, lateMessages.map((message) => message.id));
-            if (!isPaused(store)) this.#runner.request(task.conversationId);
+            store.releaseMessages(rootId(task), lateMessages.map((message) => message.id));
+            again = 'human';
           }
           cardState = uncertain
             ? { tone: 'warning', footnote: `已中止（用时 ${formatElapsed(failedAt - entry.startedAt)}）· 改动或外部操作状态不明，请亲自确认` }
@@ -3852,10 +4417,13 @@ export class Engine {
           // The brain thinks again with the failure (answer itself, ask, or try otherwise)
           // instead of dropping the request on the owner.
           store.updateTask(task.id, { state: 'open' }, failedAt);
-          if (!isPaused(store)) this.#runner.request(task.conversationId, 'background');
+          again = 'background';
         }
       } finally {
+        clearTimeout(timer);
+        // Off the list before the next thought is asked for, or that thought still counts this one as running.
         this.#workerRuns.delete(runId);
+        if (again !== null && !isPaused(store)) this.#runner.request(task.conversationId, again);
         // A failed run's half-made files are not kept.
         try {
           this.#d.attachments?.clear(runId);
@@ -4262,7 +4830,7 @@ export class Engine {
   ): Promise<string> {
     const { store, config } = this.#d;
     const now = this.#d.now();
-    const approval: Omit<ApprovalRecord, 'cardMessageId' | 'cardSynced' | 'decidedAt' | 'status' | 'feedback'> = {
+    const approval: NewApproval = {
       id: this.#d.newId(),
       taskId: task.id,
       kind,
@@ -4324,6 +4892,9 @@ export class Engine {
     const work = (previous === undefined
       ? this.#handleCardActionBody(action, now)
       : previous.then(() => this.#handleCardActionBody(action, now)))
+      .then(() => {
+        if (action.operatorId === this.#d.config.owner.id) this.#ownerSeen(now, this.#d.now());
+      })
       .catch((error) => {
         this.#d.log.error('card.action_failed', { error: String(error) });
       });
@@ -4333,6 +4904,16 @@ export class Engine {
       this.#cardTasks.delete(work);
       if (this.#cardChains.get(key) === work) this.#cardChains.delete(key);
     });
+  }
+
+  /** Work the tick starts without waiting for it (`idle()` does); a failure is audited by a fixed word. */
+  #inBackground(work: Promise<void>, failed: string): void {
+    const task = work.catch((error) => {
+      this.#d.log.error(failed, { error: String(error) });
+      this.#d.store.audit(failed, null, {}, this.#d.now());
+    });
+    this.#cardTasks.add(task);
+    void task.finally(() => this.#cardTasks.delete(task));
   }
 
   /** Owner clicking the cancel button on a running delegation progress card (R2). */
@@ -4409,11 +4990,17 @@ export class Engine {
     }
     const verdict = verifyCardAction({ action, approval, ownerId: config.owner.id, now });
     if (!verdict.ok) {
-      store.audit('card.rejected', approval.taskId, { reason: verdict.reason }, now);
-      if (verdict.reason === 'expired' && store.resolveApproval(approval.id, 'expired', now)) {
-        store.updateTask(approval.taskId, { state: 'done', outcome: 'approval_expired' }, now);
+      if (verdict.reason === 'expired' || (verdict.reason === 'already_expired' && approval.relook === 'waiting')) {
+        // The owner's own tap on this card, only too late: read what it said as if in time.
+        const late = verifyCardAction({ action, approval: { ...approval, status: 'pending' }, ownerId: config.owner.id, now: approval.createdAt });
+        const said = !late.ok ? null
+          : late.verb === 'reject' || late.verb === 'cancel' ? 'no'
+            : late.answer === null ? null : { question: this.#askedOn(approval), answer: late.answer };
+        await this.#actedLate(approval, said, now);
+        return;
       }
-      if (verdict.reason.startsWith('already_') || verdict.reason === 'expired') await this.#syncCard(store.getApproval(approval.id) ?? approval);
+      store.audit('card.rejected', approval.taskId, { reason: verdict.reason }, now);
+      if (verdict.reason.startsWith('already_')) await this.#syncCard(store.getApproval(approval.id) ?? approval);
       return;
     }
     if (isPaused(store)) {
@@ -4524,12 +5111,9 @@ export class Engine {
       return;
     }
     if (now >= approval.expiresAt) {
-      store.audit('card.rejected', task.id, { reason: 'expired' }, now);
-      if (store.resolveApproval(approval.id, 'expired', now)) {
-        store.updateTask(task.id, { state: 'done', outcome: 'approval_expired' }, now);
-      }
-      await this.#syncCard(store.getApproval(approval.id) ?? approval);
-      if (via === 'quote') await this.#notify('修改意见未生效', [{ text: '这张回复审批卡片已过期，请直接处理或重新发起。' }], 'warning');
+      await this.#actedLate(approval, { question: reviseQuestion, answer: note }, now);
+      const relook = store.getApproval(approval.id)?.relook ?? null;
+      if (via === 'quote' && (relook === null || relook === 'dropped')) await this.#notify('修改意见未生效', [{ text: '这张回复审批卡片已过期，请直接处理或重新发起。' }], 'warning');
       return;
     }
     if (looksLikeCredential(note)) {
@@ -4541,10 +5125,8 @@ export class Engine {
       return;
     }
     if (!store.resolveApproval(approval.id, 'superseded', now)) return;
-    store.updateTask(task.id, {
-      state: 'open',
-      ownerNotes: [...task.ownerNotes, { question: '对拟回复的修改意见', answer: note }],
-    }, now);
+    store.updateTask(task.id, { state: 'open' }, now);
+    this.#noteOwner(task, { question: reviseQuestion, answer: note }, now);
     store.audit('reply.revised', task.id, { via }, now);
     await this.#syncCard(store.getApproval(approval.id) ?? approval, '已收到你的修改意见，正在重拟');
     this.#runner.request(task.conversationId);
@@ -4563,7 +5145,10 @@ export class Engine {
       store.audit('card.rejected', task.id, { reason: 'payload_mismatch' }, now);
       return;
     }
-    if (now >= approval.expiresAt) return;
+    if (now >= approval.expiresAt) {
+      await this.#actedLate(approval, { question: payload.question, answer }, now);
+      return;
+    }
     if (looksLikeCredential(answer)) {
       // Credentials never go into the store or the model: the question stays open for another answer.
       store.audit('clarify.secret_refused', task.id, { via }, now);
@@ -4574,11 +5159,9 @@ export class Engine {
       return;
     }
     if (!store.resolveApproval(approval.id, 'approved', now)) return;
-    store.updateTask(task.id, {
-      state: 'open',
-      clarifyRounds: task.clarifyRounds + 1,
-      ownerNotes: [...task.ownerNotes, { question: payload.question, answer }],
-    }, now);
+    store.updateTask(task.id, { state: 'open' }, now);
+    this.#noteOwner(task, { question: payload.question, answer }, now);
+    store.updateTask(rootId(task), { clarifyRounds: this.#rootOf(task).clarifyRounds + 1 }, now);
     store.audit('clarify.answered', task.id, { answer, via }, now);
     await this.#syncCard(store.getApproval(approval.id) ?? approval);
     this.#runner.request(task.conversationId);
@@ -4592,21 +5175,33 @@ export class Engine {
     const { store, config } = this.#d;
     const now = this.#d.now();
     if (!store.claimEvent(reaction.eventId, now)) return;
-    if (reaction.operatorId !== config.owner.id || reaction.emoji !== 'THUMBSUP') return;
+    if (reaction.operatorId !== config.owner.id) return;
     const approval = store.approvalByCard(reaction.messageId);
     const first = (approval?.payload as ClarifyPayload | null | undefined)?.options?.[0];
-    if (approval === null || approval.kind !== 'clarify' || first === undefined) return;
-    await this.#answerClarify(approval, first, 'reaction', now);
+    if (reaction.emoji === 'THUMBSUP' && approval !== null && approval.kind === 'clarify' && first !== undefined) {
+      await this.#answerClarify(approval, first, 'reaction', now);
+    }
+    this.#ownerSeen(now, now);
   }
 
   /** Conversations the owner allowed this task to read that are still watched, with their current names. */
-  #readable(taskId: string): { id: string; name: string }[] {
-    const saved = this.#d.store.getSetting(`${readGrantKey}${taskId}`);
+  #readable(originId: string): { id: string; name: string }[] {
+    const saved = this.#d.store.getSetting(`${readGrantKey}${originId}`);
     if (saved === null || saved === '') return [];
     return (JSON.parse(saved) as string[]).flatMap((id) => {
       const watched = this.#d.config.conversations.get(id);
       return watched === undefined ? [] : [{ id, name: this.#label(id) }];
     });
+  }
+
+  /**
+   * Whether a round (by its origin) saw what the other side may not know: a
+   * mark, or any conversation the owner let it read. By the record of that:
+   * what was read stays known once the conversation is no longer watched.
+   */
+  #sawPrivate(originId: string): boolean {
+    const { store } = this.#d;
+    return store.getSetting(`${privateUseKey}${originId}`) !== null || (store.getSetting(`${readGrantKey}${originId}`) ?? '') !== '';
   }
 
   /** The owner's answer on a read card: grants exactly the bound conversation to this task, then the task thinks again. */
@@ -4621,16 +5216,15 @@ export class Engine {
     }
     if (!store.resolveApproval(approval.id, approved ? 'approved' : 'rejected', now)) return;
     if (approved) {
-      const saved = store.getSetting(`${readGrantKey}${task.id}`);
+      const key = `${readGrantKey}${rootId(task)}`;
+      const saved = store.getSetting(key);
       const ids = saved === null || saved === '' ? [] : JSON.parse(saved) as string[];
-      if (!ids.includes(payload.conversationId)) store.setSetting(`${readGrantKey}${task.id}`, JSON.stringify([...ids, payload.conversationId]));
+      if (!ids.includes(payload.conversationId)) store.setSetting(key, JSON.stringify([...ids, payload.conversationId]));
       store.updateTask(task.id, { state: 'open' }, now);
       store.audit('read.granted', task.id, { conversation: payload.conversationId }, now);
     } else {
-      store.updateTask(task.id, {
-        state: 'open',
-        ownerNotes: [...task.ownerNotes, { question: `可以读取「${payload.conversationName}」吗？`, answer: '不允许读取这个会话。' }],
-      }, now);
+      store.updateTask(task.id, { state: 'open' }, now);
+      this.#noteOwner(task, { question: `可以读取「${payload.conversationName}」吗？`, answer: '不允许读取这个会话。' }, now);
       store.audit('read.refused', task.id, { conversation: payload.conversationId }, now);
     }
     await this.#syncCard(store.getApproval(approval.id) ?? approval);
@@ -4758,8 +5352,11 @@ export class Engine {
       }
       if (task.ticketId !== null && store.getSetting(`ticket.close_after.${task.ticketId}`) === task.id) {
         store.setSetting(`ticket.close_after.${task.ticketId}`, '');
-        this.#endTicket(task.ticketId, 'done');
+        // Something of the matter still under way (an assistant, a question, another draft) finishes it instead.
+        if (store.ticketBusy(task.ticketId)) store.audit('ticket.done_refused', task.id, { ticket: task.ticketId, status: 'progress' }, now);
+        else this.#endTicket(task.ticketId, 'done');
       }
+      await this.#replaceDrafts(task, payload);
       store.audit('reply.sent', task.id, { approved: approval !== null, length: [...payload.draft].length, ...(files.length === 0 ? {} : { files: filesSent }) }, now);
       // The reply said it would be done: hand it on now, so the promise is kept.
       const watched = config.conversations.get(task.conversationId);
@@ -4934,7 +5531,7 @@ export class Engine {
             : approval.kind === 'workflow'
               ? this.#workflowCardForApproval(approval)
               : buildActionApprovalCard(approval, approval.payload as ActionPayload, label);
-    const resolved = buildResolvedCard(original, approval.status as Exclude<ApprovalStatus, 'pending'>, detail);
+    const resolved = withRelook(buildResolvedCard(original, approval.status as Exclude<ApprovalStatus, 'pending'>, detail), approval);
     // A draft for a colleague that the owner turned down: one tap says why, for later drafts.
     const asksWhy = approval.kind === 'reply' && approval.status === 'rejected'
       && approval.payload !== null && (approval.payload as ReplyPayload).conversationId === undefined;
@@ -5045,12 +5642,15 @@ export class Engine {
     }
   }
 
-  /** Takes the «got it» back once the request was answered or needs nothing more. */
+  /** Takes the «got it» back once the request was answered or needs nothing more, by any part of its round. */
   async #unack(taskId: string): Promise<void> {
     const { store } = this.#d;
-    const saved = store.getSetting(`ack.${taskId}`);
+    const family = store.taskFamily(taskId);
+    if (family.some((part) => part.id !== taskId && unfinished(part))) return;
+    const key = `ack.${family.find((part) => part.id === taskId)?.originId ?? taskId}`;
+    const saved = store.getSetting(key);
     if (saved === null || saved === '') return;
-    store.setSetting(`ack.${taskId}`, '');
+    store.setSetting(key, '');
     try {
       const { messageId, reactionId, asBot } = JSON.parse(saved) as { messageId: string; reactionId: string; asBot?: boolean };
       await this.#d.channel.removeReaction({ messageId, reactionId, ...(asBot === true ? { asBot: true } : {}), signal: this.#abort.signal });
@@ -5391,13 +5991,14 @@ export class Engine {
     const now = this.#d.now();
     const chat = conversationOfKey(ticket.basis.thread);
     if ((ticket.basis.source === 'lark' || ticket.basis.source === 'slack') && chat !== null && config.conversations.has(chat)) {
-      const active = store.activeTask(chat);
-      if (active === null) {
+      const active = store.activeTasks(chat);
+      const own = active.find((task) => task.ticketId === ticket.id);
+      if (own !== undefined) {
+        this.#addEvent(own, text, now);
+      } else if (active.length === 0) {
         const task = store.createTask(this.#d.newId(), chat, now, ticket.id);
         store.updateTask(task.id, { events: [text] }, now);
         store.audit('task.created', task.id, { events: 1, ticket: ticket.id }, now);
-      } else if (active.ticketId === ticket.id) {
-        store.updateTask(active.id, { events: [...active.events, text].slice(-10) }, now);
       } else {
         await this.#reportOnTicket(ticket.id, `${sourceLabel} 更新 · ${ticket.title}`, [{ text }, { text: url }]);
         return;
@@ -5851,7 +6452,7 @@ export class Engine {
       ...(bundledStageIds === undefined ? {} : { bundledStageIds }),
       summary: run.context.summary,
     };
-    const approval: Omit<ApprovalRecord, 'cardMessageId' | 'cardSynced' | 'decidedAt' | 'status' | 'feedback'> = {
+    const approval: NewApproval = {
       id: this.#d.newId(),
       taskId: run.taskId,
       kind: 'workflow',

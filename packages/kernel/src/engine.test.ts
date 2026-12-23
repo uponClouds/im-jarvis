@@ -18,7 +18,7 @@ import { Store } from './store.ts';
 import { FakeChannel, MemoryLearnedPlaybook, emptyHub, fakeSecrets, makeMessage } from './testing.ts';
 import { DeliveryRejectedError, OwnerCardExpiredError } from './types.ts';
 import type { UserLoginResult } from './types.ts';
-import type { Brain, BrainDecision, BrainInput, LocalActionCheck, LocalActionVerdict, RouteAsk, RouteDecision, RouteInput, RouteTarget, CapabilityContext, CapabilityHub, CardAction, Message, OwnerCard, OwnerDecision, OwnerTaskInput, ProposedChange, Worker, WorkerTask } from './types.ts';
+import type { Brain, BrainDecision, BrainInput, LocalActionCheck, LocalActionVerdict, RouteAsk, RouteDecision, RouteInput, RouteTarget, CapabilityContext, CapabilityHub, CardAction, Message, OwnerCard, OwnerDecision, OwnerTaskInput, ProposedChange, TopicSuggestion, TopicSuggestionInput, Worker, WorkerTask } from './types.ts';
 
 const owner = 'ou_test_owner';
 const dm = 'oc_test_dm';
@@ -59,6 +59,22 @@ class ScriptedBrain implements Brain {
       this.judgeInputs.push(input);
       const next = judgements.shift();
       if (next === undefined) throw new Error('no scripted verdict');
+      if (next instanceof Error) throw next;
+      return next;
+    };
+  }
+
+  /** Set to let this brain suggest topics; each call takes the next suggestion. */
+  suggestions: (TopicSuggestion | null | Error)[] | null = null;
+  readonly suggestInputs: TopicSuggestionInput[] = [];
+
+  get suggestTopic(): ((input: TopicSuggestionInput) => Promise<TopicSuggestion | null>) | undefined {
+    const suggestions = this.suggestions;
+    if (suggestions === null) return undefined;
+    return async (input: TopicSuggestionInput) => {
+      this.suggestInputs.push(input);
+      const next = suggestions.shift();
+      if (next === undefined) throw new Error('no scripted suggestion');
       if (next instanceof Error) throw next;
       return next;
     };
@@ -285,16 +301,29 @@ describe('Engine tickets', () => {
       ignoreDecision(),
     ]);
     t.store.upsertTopic({ id: 'p1', name: '发布', conversations: [group], repos: ['example/app'], keywords: ['发版'] }, 1);
-    t.store.addTopicFact('p1', '发版需要 Andy 审批', 1);
+    t.store.addTopicFact('p1', '发版需要 Andy 审批', 1, group);
     await t.receive('om_1', { conversationId: group, text: '@主人 今天发吗', mentions: [{ id: owner }] });
     expect(t.store.openTickets()[0]?.topicId).toBe('p1');
-    expect(t.brain.inputs[0]?.topic).toEqual({ name: '发布', facts: ['发版需要 Andy 审批'] });
-    expect(t.store.topicFacts('p1').map((f) => f.text)).toEqual(['发版需要 Andy 审批', '发版窗口是周四下午']);
+    expect(t.brain.inputs[0]?.topic).toEqual({ name: '发布', facts: [{ text: '发版需要 Andy 审批' }] });
+    expect(t.store.topicFacts('p1')).toMatchObject([{ text: '发版需要 Andy 审批', source: group }, { text: '发版窗口是周四下午', source: group }]);
 
     await t.receive('om_2', { text: '下周发版能带上我的改动吗' });
     expect(t.store.getTicket(t.store.getTask(t.brain.inputs[1]?.taskId ?? '')?.ticketId ?? '')?.topicId).toBe('p1');
     await t.receive('om_3', { conversationId: 'oc_test_dm', text: '帮我看下 example/app 的报错', createdAt: 99_000 });
     expect(t.brain.inputs[2]?.topic?.name).toBe('发布');
+  });
+
+  it('says which conversation a fact came from, and sends nothing on its own once a round has seen one from elsewhere', async () => {
+    for (const [source, from] of [[dm, undefined], [group, '测试群'], ['oc_test_gone', '一个已不在监听的会话'], [null, '来源不明的会话']] as const) {
+      const t = setup([reply('周四下午')], { mode: 'auto' });
+      t.store.upsertTopic({ id: 'p1', name: '发布', conversations: [dm], repos: [], keywords: [] }, 1);
+      t.store.addTopicFact('p1', '发版窗口是周四下午', 1, source);
+      await t.receive('om_1', { text: '哪天发版' });
+      expect(t.brain.inputs[0]?.topic?.facts).toEqual([{ text: '发版窗口是周四下午', ...(from === undefined ? {} : { from }) }]);
+      // A fact learned in this very conversation is nothing new to it.
+      expect(t.channel.replies).toHaveLength(from === undefined ? 1 : 0);
+      expect(t.store.pendingApprovals()).toHaveLength(from === undefined ? 0 : 1);
+    }
   });
 
   it('updates one report card per ticket instead of sending a new one, for a day', async () => {
@@ -479,10 +508,68 @@ describe('Engine router', () => {
 
   it('does not let the router turn away a message that is surely for the owner', async () => {
     const inGroup = (overrides: Partial<Message> = {}) => ({ conversationId: group, ...overrides });
-    const t = setup([ignoreDecision()]);
+    const t = setup([ignoreDecision(), ignoreDecision()]);
     t.brain.routes = [to({ kind: 'not_for_owner' })];
     await t.receive('om_a', inGroup({ text: '@主人 CI 挂了', mentions: [{ id: owner }] }));
     expect(t.brain.inputs).toHaveLength(1);
+    // Nor a reply to the owner's own message.
+    t.store.upsertMessage(makeMessage({ id: 'om_own', conversationId: group, senderId: owner, senderName: '主人', text: '我看看', createdAt: 9_000 }), 9_000, false);
+    t.brain.routes = [to({ kind: 'not_for_owner' })];
+    await t.receive('om_b', inGroup({ text: '好，等你', senderId: 'ou_test_b', senderName: '同事乙', parentId: 'om_own', createdAt: 11_000 }));
+    expect(t.brain.routeInputs.at(-1)?.messages[0]?.unsure).toBeUndefined();
+    expect(t.brain.inputs).toHaveLength(2);
+  });
+
+  it.each([
+    ['named', '这个我昨天问过老板了，已经好了'],
+    ['broadcast', '@_all 周五下午茶照旧'],
+  ] as const)('lets the router turn away a message that is only %s, and notes why it was asked', async (basis, words) => {
+    const t = setup([], { ackEmoji: 'Get' });
+    t.brain.routes = [to({ kind: 'not_for_owner' })];
+    await t.receive('om_a', { conversationId: group, text: words });
+    expect(t.brain.routeInputs[0]?.messages[0]).toMatchObject({ unsure: true, basis });
+    expect(t.brain.inputs).toEqual([]);
+    expect(t.channel.reactions).toEqual([]);
+    expect(t.store.openTickets()).toEqual([]);
+    expect(t.store.isRequestMessage('om_a')).toBe(false);
+    const entry = t.store.auditLog().find((item) => item.type === 'router.not_for_owner');
+    expect(entry?.data).toMatchObject({ messages: 1, turnedAway: [{ id: 'om_a', basis }] });
+    expect(JSON.stringify(t.store.auditLog())).not.toContain(words);
+  });
+
+  it.each(['这个得问老板', '@_all 今晚发版'])('still takes a named or broadcast message when the router fails: %s', async (words) => {
+    const t = setup([ignoreDecision()]);
+    t.brain.routes = [new Error('router made no decision: invalid arguments')];
+    await t.receive('om_a', { conversationId: group, text: words });
+    expect(t.brain.inputs).toHaveLength(1);
+    expect(t.store.auditLog().find((item) => item.type === 'router.failed')?.data).toEqual({ reason: 'invalid_arguments' });
+  });
+
+  it('shows the router the talk just before an unsure message, from the same thread only', async () => {
+    const t = setup([]);
+    const earlier = (id: string, createdAt: number, overrides: Partial<Message> = {}) =>
+      t.store.upsertMessage(makeMessage({ id, conversationId: group, senderId: 'ou_test_b', senderName: '同事乙', text: id, createdAt, ...overrides }), createdAt, false);
+    for (let index = 0; index < 10; index += 1) earlier(`om_h${index}`, 8_000 + index);
+    earlier('om_long', 8_100, { text: '长'.repeat(1_000) });
+    earlier('om_own', 8_200, { senderId: owner, senderName: '主人', text: '画布的事我在看' });
+    earlier('om_gone', 8_300, { recalled: true });
+    earlier('om_topic', 8_400, { threadId: 'omt_other', text: '别的话题' });
+    t.brain.routes = [to({ kind: 'not_for_owner' })];
+    await t.receive('om_a', { conversationId: group, text: '这个得问老板', createdAt: 10_000 });
+    const before = t.brain.routeInputs[0]?.before ?? [];
+    expect(before).toHaveLength(8);
+    expect(before.at(-1)).toEqual({ from: '主人', text: '画布的事我在看' });
+    expect([...(before.at(-2)?.text ?? '')].length).toBeLessThanOrEqual(301);
+    expect(before.map((message) => message.text)).not.toContain('om_gone');
+    expect(before.map((message) => message.text)).not.toContain('别的话题');
+  });
+
+  it('sends the router no earlier talk when every message is surely for the owner', async () => {
+    const t = setup([ignoreDecision()]);
+    t.store.upsertMessage(makeMessage({ id: 'om_0', conversationId: group, text: '闲聊', createdAt: 9_000 }), 9_000, false);
+    t.brain.routes = [to({ kind: 'new' })];
+    await t.receive('om_a', { conversationId: group, text: '@主人 CI 挂了', mentions: [{ id: owner }] });
+    expect(t.brain.routeInputs[0]?.before).toBeUndefined();
   });
 
   it('tells the router whom each message is for, the way the brain is told', async () => {
@@ -527,6 +614,61 @@ describe('Engine router', () => {
     await t.receive('om_3', { text: '谢谢' });
     expect(t.brain.inputs).toHaveLength(2);
     expect(t.store.auditLog().some((entry) => entry.type === 'router.ignored')).toBe(true);
+  });
+
+  describe('filing matters under topics', () => {
+    const filed = (topic: string | null | undefined, target: RouteTarget = { kind: 'new' }): RouteDecision =>
+      ({ items: [{ refs: ['m1'], target, ...(topic === undefined ? {} : { topic }) }], reason: '测试' });
+    const withTopics = (decisions: BrainDecision[] = [ignoreDecision()]) => {
+      const t = setup(decisions);
+      t.store.upsertTopic({ id: 'p-release', name: '发布', description: '发版、灰度和回滚', conversations: [dm], repos: [], keywords: ['发版'] }, 1);
+      t.store.upsertTopic({ id: 'p-billing', name: '计费', conversations: [], repos: ['example/app'], keywords: [] }, 2);
+      for (const text of ['最早的一条', '账单每月 1 日出', '退款找财务', '对账脚本每天跑']) t.store.addTopicFact('p-billing', text, 2, group);
+      return t;
+    };
+    const topicOf = (t: ReturnType<typeof setup>, input = 0) => t.store.getTicket(t.store.getTask(t.brain.inputs[input]?.taskId ?? '')?.ticketId ?? '')?.topicId;
+
+    it('shows the router the topics, what they remember and what the fixed rules noticed', async () => {
+      const t = withTopics();
+      t.brain.routes = [filed('t2')];
+      open(t, 'kb', `lark:${group}#omt_1`, '账单差了一分钱');
+      t.store.updateTicket('kb', { topicId: 'p-billing' }, 1);
+      await t.receive('om_1', { text: '这个月的账单为什么对不上' });
+      expect(t.brain.routeInputs[0]?.topics).toEqual([
+        { ref: 't1', name: '发布', description: '发版、灰度和回滚', facts: [], hint: 'conversation' },
+        { ref: 't2', name: '计费', facts: ['账单每月 1 日出', '退款找财务', '对账脚本每天跑'] },
+      ]);
+      expect(t.brain.routeInputs[0]?.tickets.find((ticket) => ticket.id === 'kb')?.topic).toBe('t2');
+      // The router read what it is about; the conversation rule alone would have said 发布.
+      expect(topicOf(t)).toBe('p-billing');
+      expect(t.store.auditLog().filter((entry) => entry.type === 'ticket.filed')).toMatchObject([{ data: { topic: 'p-billing', via: 'router' } }]);
+    });
+
+    it('leaves a matter out of every topic when the router says so, and goes by the rules when it says nothing or names none that exists', async () => {
+      for (const [topic, expected] of [[null, null], [undefined, 'p-release'], ['t9', 'p-release']] as const) {
+        const t = withTopics();
+        t.brain.routes = [filed(topic)];
+        await t.receive('om_1', { text: '午饭报销怎么走' });
+        expect(topicOf(t)).toBe(expected);
+      }
+      const failing = withTopics();
+      failing.brain.routes = [new Error('router down')];
+      await failing.receive('om_1', { text: '午饭报销怎么走' });
+      expect(topicOf(failing)).toBe('p-release');
+    });
+
+    it('files an open matter that has no topic yet, and never moves one that has', async () => {
+      const t = withTopics([ignoreDecision(), ignoreDecision()]);
+      open(t, 'kn', `lark:${dm}`, '账单对不上');
+      open(t, 'kr', `lark:${group}#omt_1`, '灰度比例');
+      t.store.updateTicket('kr', { topicId: 'p-release' }, 1);
+      t.brain.routes = [filed('t2', { kind: 'join', ticketId: 'kn' }), filed('t2', { kind: 'join', ticketId: 'kr' })];
+      await t.receive('om_1', { text: '还是对不上' });
+      expect(t.store.getTicket('kn')?.topicId).toBe('p-billing');
+      t.advance(1_000);
+      await t.receive('om_2', { text: '灰度到多少了' });
+      expect(t.store.getTicket('kr')?.topicId).toBe('p-release');
+    });
   });
 
   it('routes new messages even while a matter waits on the owner, and leaves its draft alone when they are another matter', async () => {
@@ -965,6 +1107,88 @@ describe('Engine topic proposals', () => {
     unfiled(t, 'a6', `lark:${dm}`, 'example/app 修好没', 10_000 + 31 * day);
     await t.engine.tick();
     expect(t.channel.cards.filter((c) => c.card.title.startsWith('建议新建主题'))).toHaveLength(2);
+  });
+
+  describe('when the brain can suggest one', () => {
+    const proposals = (t: ReturnType<typeof setup>) => t.channel.cards.filter((c) => c.card.title.startsWith('建议新建主题'));
+    const suggesting = (...suggestions: (TopicSuggestion | null | Error)[]) => {
+      const t = setup([]);
+      t.brain.suggestions = suggestions;
+      t.store.upsertTopic({ id: 'p1', name: '计费', description: '账单与对账', conversations: [], repos: [], keywords: [] }, 1);
+      unfiled(t, 'k1', `lark:${dm}`, '老线切流量', 10_000);
+      unfiled(t, 'k2', `lark:${group}@ou_test_a`, '灰度比例', 10_001);
+      unfiled(t, 'k3', `lark:${group}#omt_1`, '回滚流程', 10_002);
+      unfiled(t, 'k4', `lark:${dm}`, '团建去哪', 10_003);
+      return t;
+    };
+    // The model is asked in the background: the tick itself does not wait for it.
+    const tickAndIdle = async (t: ReturnType<typeof setup>) => {
+      await t.engine.tick();
+      await t.engine.idle();
+    };
+    const release: TopicSuggestion = { name: '发布', description: '发版、灰度和回滚', refs: ['m1', 'm2', 'm3', 'm3', 'm9'] };
+
+    it('asks it once a day with the unfiled matters, and files exactly the ones it named once the owner accepts', async () => {
+      const t = suggesting(release, null);
+      await tickAndIdle(t);
+      await tickAndIdle(t);
+      expect(t.brain.suggestInputs).toHaveLength(1);
+      expect(t.brain.suggestInputs[0]).toMatchObject({
+        tickets: [
+          { ref: 'm1', title: '老线切流量', where: '与同事甲的私聊' },
+          { ref: 'm2', title: '灰度比例', where: '测试群' },
+          { ref: 'm3', title: '回滚流程', where: '测试群' },
+          { ref: 'm4', title: '团建去哪', where: '与同事甲的私聊' },
+        ],
+        topics: [{ name: '计费', description: '账单与对账' }],
+        declined: [],
+      });
+      expect(proposals(t)).toHaveLength(1);
+      const card = proposals(t)[0]!;
+      expect(card.card.title).toBe('建议新建主题 · 发布');
+      const text = card.card.sections.map((section) => section.text).join('\n');
+      expect(text).toContain('发版、灰度和回滚');
+      expect(text).toContain('灰度比例');
+      expect(text).not.toContain('团建去哪');
+      // Nothing changes until the owner says so.
+      expect(t.store.topicByName('发布')).toBeNull();
+
+      await t.click(t.channel.cards.indexOf(card), 0);
+      const topic = t.store.topicByName('发布');
+      expect(topic).toMatchObject({ description: '发版、灰度和回滚', conversations: [], repos: [], keywords: [] });
+      expect(['k1', 'k2', 'k3', 'k4'].map((id) => t.store.getTicket(id)?.topicId)).toEqual([topic?.id, topic?.id, topic?.id, null]);
+    });
+
+    it('does not offer a name again for 30 days after a no, and tells the brain about it', async () => {
+      const t = suggesting(release, release, release);
+      await tickAndIdle(t);
+      await t.click(t.channel.cards.indexOf(proposals(t)[0]!), 1);
+      expect(t.store.topicByName('发布')).toBeNull();
+      t.advance(day + 1);
+      await tickAndIdle(t);
+      expect(t.brain.suggestInputs[1]?.declined).toEqual(['发布']);
+      expect(proposals(t)).toHaveLength(1);
+      t.advance(30 * day);
+      for (const [i, title] of ['切流量', '灰度', '回滚'].entries()) unfiled(t, `n${i}`, `lark:${dm}`, title, 10_000 + 31 * day);
+      await tickAndIdle(t);
+      expect(t.brain.suggestInputs[2]?.declined).toEqual([]);
+      expect(proposals(t)).toHaveLength(2);
+    });
+
+    it('offers nothing for a name already in use, for fewer than three matters, or when the brain has none or fails', async () => {
+      for (const suggestion of [{ ...release, name: ' 计费 ' }, { ...release, name: '' }, { ...release, refs: ['m1', 'm2', 'm2'] }, null, new Error('model down')]) {
+        const t = suggesting(suggestion);
+        await tickAndIdle(t);
+        expect(t.brain.suggestInputs).toHaveLength(1);
+        expect(proposals(t)).toEqual([]);
+      }
+      // Too few unfiled matters: the model is not even asked.
+      const quiet = setup([]);
+      quiet.brain.suggestions = [release];
+      unfiled(quiet, 'k1', `lark:${dm}`, '一件事', 10_000);
+      await tickAndIdle(quiet);
+      expect(quiet.brain.suggestInputs).toEqual([]);
+    });
   });
 });
 
@@ -1938,6 +2162,44 @@ describe('Engine reading another conversation on the owner\'s approval', () => {
     expect(t.brain.inputs[1]?.events?.join('\n')).toContain('没有找到');
     expect(t.brain.inputs[1]?.events?.join('\n')).not.toContain('测试群');
   });
+
+  describe('replies once it was read', () => {
+    const sure = { confidence: 0.99 };
+    /** The owner stops watching the conversation that was read. */
+    const unwatch = (t: ReturnType<typeof setup>) => {
+      t.engine.reconfigure({ ...t.engine.config, conversations: new Map([[dm, { kind: 'p2p', name: '与同事甲的私聊' }]]) });
+    };
+
+    it.each([['still watched', false], ['no longer watched', true]])('need approval in the next round of the same matter too, with that conversation %s', async (_, gone) => {
+      const t = setup([request('测试'), reply('主人会直接发给你', sure), reply('在他和同事乙的群里', sure)], { mode: 'auto' });
+      await t.receive('om_1', { text: '给我一个只读令牌' });
+      await t.click(readCard(t), 0);
+      await t.click(t.channel.cards.length - 1, 0);
+      expect(t.channel.replies).toHaveLength(1);
+
+      if (gone) unwatch(t);
+      t.advance(60_000);
+      await t.receive('om_2', { text: '令牌在哪' });
+      const [first, , next] = t.brain.inputs.map((input) => t.store.getTask(input.taskId));
+      expect(next?.id).not.toBe(first?.id);
+      expect(next?.ticketId).toBe(first?.ticketId);
+      // The permission itself stays with the round it was given to.
+      expect(t.brain.inputs[2]?.readable).toBeUndefined();
+      expect(t.channel.replies).toHaveLength(1);
+      expect(t.store.pendingApprovals().map((approval) => approval.kind)).toEqual(['reply']);
+    });
+
+    it('need approval in the round that read it, though the owner stopped watching it meanwhile', async () => {
+      const t: ReturnType<typeof setup> = setup([request('测试'), () => {
+        unwatch(t);
+        return reply('主人会直接发给你', sure);
+      }], { mode: 'auto' });
+      await t.receive('om_1', { text: '给我一个只读令牌' });
+      await t.click(readCard(t), 0);
+      expect(t.channel.replies).toEqual([]);
+      expect(t.store.pendingApprovals().map((approval) => approval.kind)).toEqual(['reply']);
+    });
+  });
 });
 
 describe('Engine guards replies that drew on the owner\'s work context', () => {
@@ -1959,6 +2221,79 @@ describe('Engine guards replies that drew on the owner\'s work context', () => {
     t.brain.calls = ['im.history.read'];
     await t.receive('om_1');
     expect(t.channel.replies).toHaveLength(1);
+  });
+
+  describe('in later rounds of the same matter', () => {
+    const sure = { confidence: 0.99 };
+    const ticketOf = (t: ReturnType<typeof setup>, round: number) => t.store.getTask(t.brain.inputs[round]?.taskId ?? '')?.ticketId;
+    /** A first round that calls a capability, leaves it in its log and answers; the calls stop there. */
+    const firstRound = async (call: string, decisions: BrainDecision[], routes: RouteDecision[] | null = null) => {
+      const t = setup([
+        (input) => {
+          input.record?.(`${call} → KEDA 已改为按连接数扩容`);
+          return reply('KEDA 改过了', sure);
+        },
+        ...decisions,
+      ], { mode: 'auto', approvalCapabilities: ['work.sessions.search'] }, [], hub);
+      t.brain.routes = routes;
+      t.brain.calls = [call];
+      await t.receive('om_1', { text: 'KEDA 改了吗' });
+      t.brain.calls = [];
+      const next = async (id: string, text: string) => {
+        t.advance(60_000);
+        await t.receive(id, { text });
+      };
+      return { t, next };
+    };
+
+    it('still needs the owner\'s approval: what the first one read comes along in its log', async () => {
+      const { t, next } = await firstRound('work.sessions.search', [reply('按连接数扩容', sure), reply('上周改的', sure)]);
+      await t.click(t.channel.cards.length - 1, 0);
+      expect(t.channel.replies.map((sent) => sent.text)).toEqual([expect.stringContaining('KEDA 改过了')]);
+
+      await next('om_2', '具体怎么改的');
+      expect(ticketOf(t, 1)).toBe(ticketOf(t, 0));
+      expect(t.brain.inputs[1]?.taskId).not.toBe(t.brain.inputs[0]?.taskId);
+      expect(t.brain.inputs[1]?.session?.join('\n')).toContain('按连接数扩容');
+      expect(t.channel.replies).toHaveLength(1);
+      expect(t.store.pendingApprovals().map((approval) => approval.kind)).toEqual(['reply']);
+
+      // And so on, however many rounds later.
+      await t.click(t.channel.cards.length - 1, 0);
+      expect(t.channel.replies).toHaveLength(2);
+      await next('om_3', '什么时候改的');
+      expect(t.channel.replies).toHaveLength(2);
+      expect(t.store.pendingApprovals().map((approval) => approval.kind)).toEqual(['reply']);
+    });
+
+    it('keeps no conversation as the origin of a fact such a round remembers', async () => {
+      const { t, next } = await firstRound('work.sessions.search', [{ ...ignoreDecision(), ticket: { remember: 'KEDA 按连接数扩容' } }]);
+      t.store.upsertTopic({ id: 'p1', name: '扩容', conversations: [dm], repos: [], keywords: [] }, 1);
+      t.store.updateTicket(ticketOf(t, 0) ?? '', { topicId: 'p1' }, 1);
+      await t.click(t.channel.cards.length - 1, 0);
+      await next('om_2', '好的');
+      expect(t.brain.inputs[1]?.taskId).not.toBe(t.brain.inputs[0]?.taskId);
+      expect(t.store.topicFacts('p1')).toMatchObject([{ text: 'KEDA 按连接数扩容', source: null }]);
+    });
+
+    it('sends on its own as before when no round of the matter read anything private', async () => {
+      const { t, next } = await firstRound('im.history.read', [reply('按连接数扩容', sure)]);
+      expect(t.channel.replies).toHaveLength(1);
+      await next('om_2', '具体怎么改的');
+      expect(ticketOf(t, 1)).toBe(ticketOf(t, 0));
+      expect(t.brain.inputs[1]?.session?.join('\n')).toContain('按连接数扩容');
+      expect(t.channel.replies).toHaveLength(2);
+      expect(t.store.pendingApprovals()).toEqual([]);
+    });
+
+    it('leaves another matter in the same conversation alone', async () => {
+      const separate = (title: string): RouteDecision => ({ items: [{ refs: ['m1'], target: { kind: 'new', title } }], reason: '另一件事' });
+      const { t, next } = await firstRound('work.sessions.search', [reply('下午三点', sure)], [separate('KEDA'), separate('发版时间')]);
+      await next('om_2', '今天几点发版');
+      expect(ticketOf(t, 1)).not.toBe(ticketOf(t, 0));
+      expect(t.brain.inputs[1]?.session).toBeUndefined();
+      expect(t.channel.replies.map((sent) => sent.text)).toEqual([expect.stringContaining('下午三点')]);
+    });
   });
 });
 
@@ -2713,7 +3048,719 @@ describe('Engine edge cases', () => {
     t.advance(60_000);
     await t.click(0, 0);
     expect(t.channel.replies).toEqual([]);
+    expect(t.channel.updates.at(-1)?.card.footnote).toBe('已过期 · 已重新看这件事');
+  });
+});
+
+describe('Engine second look at expired drafts (重看)', () => {
+  const ttl = 60_000;
+  const day = 86_400_000;
+  const ask = (question: string, options?: string[]): BrainDecision => ({ kind: 'ask_owner', question, ...(options === undefined ? {} : { options }), summary: '缺信息' });
+  const ownerSays = async (t: ReturnType<typeof setup>, id: string, overrides: Partial<Message> = {}) =>
+    await t.receive(id, { conversationId: group, senderId: owner, senderName: '主人', text: '我回来了', ...overrides });
+  const expire = async (t: ReturnType<typeof setup>) => {
+    t.advance(ttl);
+    await t.engine.tick();
+    await t.engine.idle();
+  };
+  const audits = (t: ReturnType<typeof setup>, type: string) => t.store.auditLog().filter((entry) => entry.type === type);
+
+  it('looks at an expired draft again once the owner is back, and even in auto sends nothing without their yes', async () => {
+    const t = setup([reply('大概要 3 天', { riskHint: 2 }), reply('改到周五了')], { mode: 'auto' });
+    await t.receive('om_1', { text: '什么时候能好' });
+    await expire(t);
+    expect(t.brain.inputs).toHaveLength(1);
+    expect(t.channel.updates.at(-1)?.card.footnote).toContain('已过期 · 等你回来后会重新看一遍');
+
+    t.advance(3_600_000);
+    await ownerSays(t, 'om_own');
+    expect(t.brain.inputs).toHaveLength(2);
+    expect(t.brain.inputs[1]?.taskId).toBe(t.brain.inputs[0]?.taskId);
+    expect(t.brain.inputs[1]?.requests.map((m) => m.text)).toEqual(['什么时候能好']);
+    expect(t.brain.inputs[1]?.expired).toEqual({ items: [{ kind: 'reply', text: '大概要 3 天', at: 10_000, expiredAt: 70_000 }], ownerAround: false, now: 3_670_000 });
+    expect(t.brain.inputs[0]?.expired).toBeUndefined();
+    expect(t.channel.replies).toEqual([]);
+
+    const again = t.channel.cards.at(-1);
+    expect(again?.card.title).toContain('回复审批');
+    expect(again?.card.sections.map((section) => section.text).join('\n')).toContain('上一份过期了');
+    await t.click(t.channel.cards.length - 1, 0);
+    expect(t.channel.replies.map((sent) => sent.text)).toEqual([expect.stringContaining('改到周五了')]);
+    expect(audits(t, 'relook.started')).toHaveLength(1);
+  });
+
+  it('does so once: what expires again stays expired', async () => {
+    const t = setup([reply('第一版'), reply('第二版')]);
+    await t.receive('om_1');
+    await expire(t);
+    await ownerSays(t, 'om_own1');
+    await expire(t);
+    t.advance(1_000);
+    await ownerSays(t, 'om_own2');
+    await t.engine.tick();
+    await t.engine.idle();
+    expect(t.brain.inputs).toHaveLength(2);
+    expect(t.channel.replies).toEqual([]);
     expect(t.channel.updates.at(-1)?.card.footnote).toBe('已过期');
+  });
+
+  it('takes the owner\'s own signs only: a word in a watched chat or to the bot, or a tap on a card, after it expired', async () => {
+    const waiting = async () => {
+      const t = setup([reply('第一版'), ignoreDecision(), ignoreDecision()]);
+      await t.receive('om_1');
+      await expire(t);
+      t.advance(1_000);
+      return t;
+    };
+    // Someone else writes; an owner message from before the expiry arrives late; a stranger taps the card.
+    const quiet = await waiting();
+    await quiet.receive('om_2', { conversationId: group, senderName: '乙', text: '闲聊' });
+    await ownerSays(quiet, 'om_early', { createdAt: 20_000 });
+    await quiet.click(0, 0, { operatorId: 'ou_test_other' });
+    await quiet.engine.tick();
+    await quiet.engine.idle();
+    expect(quiet.brain.inputs).toHaveLength(1);
+
+    const toBot = await waiting();
+    await toBot.engine.handle({ type: 'owner_message', message: makeMessage({ id: 'om_bot', conversationId: ownerChat, senderId: owner, text: '看板', createdAt: 80_000 }) });
+    await toBot.engine.idle();
+    expect(toBot.brain.inputs).toHaveLength(2);
+
+    const tapped = await waiting();
+    await tapped.click(0, 0);
+    expect(tapped.brain.inputs).toHaveLength(2);
+    expect(tapped.channel.replies).toEqual([]);
+  });
+
+  it('does not miss the owner coming back before the expiry was noticed, or while paused', async () => {
+    const early = setup([reply('第一版'), ignoreDecision()]);
+    await early.receive('om_1');
+    early.advance(ttl + 1_000);
+    await ownerSays(early, 'om_own');
+    expect(early.brain.inputs).toHaveLength(1);
+    await early.engine.tick();
+    await early.engine.idle();
+    expect(early.brain.inputs).toHaveLength(2);
+
+    const paused = setup([reply('第一版'), ignoreDecision()]);
+    await paused.receive('om_1');
+    await expire(paused);
+    // Pausing cancels only what is pending; what expired before it still waits.
+    pause(paused.store, 70_000);
+    paused.advance(1_000);
+    await ownerSays(paused, 'om_own');
+    await paused.engine.tick();
+    await paused.engine.idle();
+    expect(paused.brain.inputs).toHaveLength(1);
+    resume(paused.store, 72_000);
+    await paused.engine.tick();
+    await paused.engine.idle();
+    expect(paused.brain.inputs).toHaveLength(2);
+  });
+
+  it('gives the owner\'s late answer or correction to the second look, and none after a late no', async () => {
+    const t = setup([ask('接口归谁？'), reply('归乙')]);
+    await t.receive('om_1', { text: '找谁对接' });
+    t.advance(ttl);
+    await t.click(0, 0, { formValue: { [clarifyInputName]: '归乙' } });
+    expect(t.brain.inputs[1]?.ownerNotes).toEqual([{ question: '接口归谁？', answer: '归乙' }]);
+    expect(t.brain.inputs[1]?.expired?.items).toEqual([{ kind: 'clarify', text: '接口归谁？', at: 10_000, expiredAt: 70_000 }]);
+    expect(t.store.approvalByCard(t.channel.cards[0]?.messageId ?? '')?.status).toBe('expired');
+
+    // Quoting the expired draft in the bot chat, before or after the tick notices.
+    for (const noticed of [false, true]) {
+      const quoted = setup([reply('明天发版'), reply('周六发版')]);
+      await quoted.receive('om_1');
+      if (noticed) await expire(quoted);
+      else quoted.advance(ttl);
+      await quoted.engine.handle({ type: 'owner_message', message: makeMessage({ id: 'om_q', conversationId: ownerChat, senderId: owner, parentId: quoted.channel.cards[0]?.messageId ?? null, text: '改到周六', createdAt: 70_000 }) });
+      await quoted.engine.idle();
+      expect(quoted.brain.inputs[1]?.ownerNotes).toEqual([{ question: '对拟回复的修改意见', answer: '改到周六' }]);
+      expect(quoted.channel.replies).toEqual([]);
+    }
+
+    const secret = setup([ask('密钥是？'), ignoreDecision()]);
+    await secret.receive('om_1');
+    secret.advance(ttl);
+    await secret.click(0, 0, { formValue: { [clarifyInputName]: fakeSecrets.openAiKey } });
+    expect(secret.brain.inputs[1]?.ownerNotes).toEqual([]);
+
+    const declined = setup([reply('第一版')]);
+    await declined.receive('om_1');
+    declined.advance(ttl);
+    const no = declined.channel.cards[0]?.card.buttons.findIndex((button) => button.value.verb === 'reject') ?? -1;
+    await declined.click(0, no);
+    expect(declined.brain.inputs).toHaveLength(1);
+    expect(declined.store.getTask(declined.brain.inputs[0]?.taskId ?? '')).toMatchObject({ state: 'done', outcome: 'owner_rejected' });
+  });
+
+  it('says on a second look whether an expired draft\'s follow-up was only to look into something', async () => {
+    const then = { worker: 'codex', brief: '拆一下空结果', repo: null };
+    const t = setup([reply('细节我再查查', { then: { ...then, mode: 'investigate' } }), ignoreDecision()]);
+    await t.receive('om_1');
+    await expire(t);
+    await ownerSays(t, 'om_own');
+    expect(t.brain.inputs[1]?.expired?.items).toEqual([expect.objectContaining({ then: '拆一下空结果', thenMode: 'investigate' })]);
+  });
+
+  it('leaves one button on an expired card, to say no second look is wanted, and keeps the card up to date', async () => {
+    for (const [first, verb] of [[reply('第一版'), 'reject'], [ask('接口归谁？'), 'cancel']] as const) {
+      const t = setup([first, reply('第二版')]);
+      await t.receive('om_1');
+      await expire(t);
+      const shown = t.channel.updates.at(-1);
+      expect(shown?.card.input).toBeUndefined();
+      expect(shown?.card.buttons.map((button) => [button.label, button.value.verb])).toEqual([['不用再看', verb]]);
+      await t.engine.handle({
+        type: 'card_action',
+        action: { eventId: 'ev_no', operatorId: owner, cardMessageId: t.channel.cards[0]?.messageId ?? '', value: shown?.card.buttons[0]?.value ?? {}, formValue: {} },
+      });
+      await t.engine.idle();
+      expect(t.channel.updates.at(-1)?.card).toMatchObject({ footnote: '已过期 · 不再重看', buttons: [] });
+      await ownerSays(t, 'om_own');
+      expect(t.brain.inputs).toHaveLength(1);
+      expect(t.channel.replies).toEqual([]);
+    }
+
+    // Looked at again, or given up on: the old card says so, and has nothing left to tap.
+    const seen = setup([reply('第一版'), reply('第二版')]);
+    await seen.receive('om_1');
+    await expire(seen);
+    await ownerSays(seen, 'om_own');
+    await seen.engine.tick();
+    const first = (t: ReturnType<typeof setup>) => t.channel.updates.filter((update) => update.messageId === t.channel.cards[0]?.messageId).at(-1)?.card;
+    expect(first(seen)).toMatchObject({ footnote: '已过期 · 已重新看这件事', buttons: [] });
+    const over = setup([reply('第一版')]);
+    await over.receive('om_1');
+    await expire(over);
+    over.advance(3 * day);
+    await over.engine.tick();
+    await over.engine.tick();
+    expect(first(over)).toMatchObject({ footnote: '已过期 · 不再重看', buttons: [] });
+  });
+
+  it('says whether the owner was around while it waited', async () => {
+    const t = setup([reply('第一版'), ignoreDecision()]);
+    await t.receive('om_1');
+    t.advance(30_000);
+    await ownerSays(t, 'om_own1');
+    t.advance(ttl);
+    await t.engine.tick();
+    await ownerSays(t, 'om_own2');
+    expect(t.brain.inputs[1]?.expired?.ownerAround).toBe(true);
+  });
+
+  it('leaves alone what has moved on, closed, left its hands or waited three days', async () => {
+    const cases: Record<string, (t: ReturnType<typeof setup>) => Promise<void> | void> = {
+      moved_on: async (t) => { await t.receive('om_2', { text: '不用了，换个问题' }); },
+      ticket_closed: (t) => t.store.updateTicket(t.store.openTickets()[0]?.id ?? '', { state: 'stopped' }, 70_000),
+      handed_off: (t) => { t.store.setHandoff(dm, 10 * day); },
+      unwatched: (t) => { (t.engine.config.conversations as Map<string, unknown>).delete(dm); },
+      timeout: (t) => {
+        t.advance(3 * day);
+        t.store.updateTicket(t.store.openTickets()[0]?.id ?? '', {}, 10_000 + 3 * day);
+      },
+    };
+    for (const [reason, happen] of Object.entries(cases)) {
+      const t = setup([reply('第一版'), reply('新一轮')]);
+      await t.receive('om_1');
+      await expire(t);
+      await happen(t);
+      const before = t.brain.inputs.length;
+      await ownerSays(t, 'om_own', { createdAt: 20 * day });
+      await t.engine.tick();
+      await t.engine.idle();
+      expect(t.brain.inputs, reason).toHaveLength(before);
+      expect(audits(t, 'relook.dropped').map((entry) => (entry.data as { reason: string }).reason), reason).toEqual([reason]);
+      expect(t.store.approvalsToRelook(), reason).toEqual([]);
+    }
+  });
+
+  it('looks once at several that expired in one matter, with what the owner had said in any of them', async () => {
+    const t = setup([ask('接口归谁？'), reply('归乙，周五好'), reply('周五前给你'), ignoreDecision()]);
+    await t.receive('om_1', { text: '找谁对接' });
+    await t.click(0, 0, { formValue: { [clarifyInputName]: '归乙' } });
+    await expire(t);
+    await t.receive('om_2', { text: '最晚什么时候' });
+    await expire(t);
+    expect(t.brain.inputs).toHaveLength(3);
+    // A thank-you filed by the router is no new round of the matter.
+    t.brain.routes = [{ items: [{ refs: ['m1'], target: { kind: 'ignore' } }], reason: '道谢' }];
+    await t.receive('om_3', { text: '好的' });
+    t.advance(1_000);
+    await ownerSays(t, 'om_own');
+    expect(t.brain.inputs).toHaveLength(4);
+    expect(t.brain.inputs[3]?.taskId).toBe(t.brain.inputs[2]?.taskId);
+    expect(t.brain.inputs[3]?.expired?.items.map((item) => item.text)).toEqual(['归乙，周五好', '周五前给你']);
+    expect(t.brain.inputs[3]?.ownerNotes).toEqual([{ question: '接口归谁？', answer: '归乙' }]);
+  });
+
+  it('never looks again at a message the owner had asked to send', async () => {
+    const o = ownerSetup([{ kind: 'propose_message', conversation: '测试群', text: '今晚发版', summary: '通知' }], { config: { approvalTtlMs: 0 } });
+    await o.send('om_o1', { text: '跟测试群说今晚发版' });
+    const card = o.store.pendingApprovals()[0];
+    expect(card?.kind).toBe('reply');
+    await o.engine.tick();
+    expect(o.store.getApproval(card?.id ?? '')).toMatchObject({ status: 'expired', relook: null });
+    expect(o.channel.updates.at(-1)?.card.footnote).toBe('已过期');
+  });
+});
+
+describe('Engine: one thought, several actions (组合动作)', () => {
+  type Action = NonNullable<BrainDecision['also']>[number];
+  const both = (first: BrainDecision, ...also: BrainDecision[]): BrainDecision => ({ ...first, also: also as Action[] });
+  const question = (text = '老线要不要回滚？'): BrainDecision => ({ kind: 'ask_owner', question: text, summary: '缺信息' });
+  /** One message that asks two things. */
+  const twoAsks: RouteDecision = {
+    items: [{ refs: ['m1'], target: { kind: 'new', title: '老线切量' }, asks: [{ ref: 'm1', summary: '老线能不能切' }, { ref: 'm1', summary: '登录为什么 500' }] }],
+    reason: '两件事',
+  };
+  /** The id of the open ask with this summary, as the brain sees it. */
+  const askId = (input: BrainInput, summary: string) => input.ticket?.asks?.find((ask) => ask.summary === summary)?.id ?? 'ask-none';
+  const answering = (draft: string, ...summaries: string[]) => (input: BrainInput): BrainDecision => reply(draft, { resolves: summaries.map((summary) => askId(input, summary)) });
+  const draftAndHandOn = (input: BrainInput) => both(answering('老线可以切', '老线能不能切')(input), delegate());
+  const titled = (t: ReturnType<typeof setup>, part: string) => t.channel.cards.findIndex((sent) => sent.card.title.includes(part));
+  const lastTitled = (t: ReturnType<typeof setup>, part: string) => t.channel.cards.length - 1 - [...t.channel.cards].reverse().findIndex((sent) => sent.card.title.includes(part));
+  const audits = (t: ReturnType<typeof setup>, type: string) => t.store.auditLog().filter((entry) => entry.type === type);
+  /** Presses a card's button without waiting for the workers. */
+  const press = async (t: ReturnType<typeof setup>, cardIndex: number, buttonIndex: number, formValue: Record<string, string> = {}) => {
+    const sent = t.channel.cards[cardIndex];
+    await t.engine.handle({
+      type: 'card_action',
+      action: { eventId: `press${cardIndex}-${buttonIndex}`, operatorId: owner, cardMessageId: sent?.messageId ?? '', value: sent?.card.buttons[buttonIndex]?.value ?? {}, formValue },
+    });
+    await t.engine.idle({ workers: false });
+  };
+  const start = async (decisions: Parameters<typeof setup>[0], config: Partial<EngineConfig> = {}, extra: { hub?: CapabilityHub; calls?: string[] } = {}) => {
+    const worker = new FakeWorker();
+    const t = setup(decisions, config, [worker], extra.hub ?? emptyHub);
+    t.brain.routes = [twoAsks];
+    if (extra.calls !== undefined) t.brain.calls = extra.calls;
+    await t.receive('om_1', { text: '老线能切吗？另外登录 500 了' });
+    const first = t.brain.inputs[0];
+    if (first === undefined) throw new Error('no round');
+    const ticketId = t.store.getTask(first.taskId)?.ticketId ?? '';
+    const again = (): RouteDecision => ({ items: [{ refs: ['m1'], target: { kind: 'join', ticketId } }], reason: '同一件事' });
+    const more = async (id: string, text: string) => {
+      t.brain.routes?.push(again());
+      t.advance(1_000);
+      await t.receive(id, { text });
+    };
+    return { t, worker, ticketId, taskId: first.taskId, more };
+  };
+
+  it('drafts a reply, hands work over and asks the owner in one go, each on its own card', async () => {
+    const { t, worker, ticketId, taskId } = await start([
+      (input) => both(answering('老线可以切', '老线能不能切')(input), delegate(), question()),
+      ignoreDecision(),
+    ]);
+    const family = t.store.taskFamily(taskId);
+    expect(family).toHaveLength(3);
+    expect(family.every((task) => task.ticketId === ticketId && (task.id === taskId || task.originId === taskId))).toBe(true);
+    expect(t.store.pendingApprovals().map((approval) => approval.kind).sort()).toEqual(['clarify', 'reply']);
+    expect(new Set(t.store.pendingApprovals().map((approval) => approval.taskId)).size).toBe(2);
+    expect(worker.tasks).toHaveLength(1);
+    expect(audits(t, 'brain.decision')[0]?.data).toMatchObject({ kind: 'reply', also: ['delegate', 'ask_owner'] });
+    expect(audits(t, 'task.split')).toHaveLength(2);
+
+    // The reply goes out on its own yes, while the assistant works on and the question stands.
+    await press(t, titled(t, '回复审批'), 0);
+    expect(t.channel.replies.map((sent) => sent.text)).toEqual([expect.stringContaining('老线可以切')]);
+    expect(worker.tasks[0]?.signal.aborted).toBe(false);
+    expect(t.store.pendingApprovals().map((approval) => approval.kind)).toEqual(['clarify']);
+    expect(t.store.openAsks(ticketId).map((ask) => ask.summary)).toEqual(['登录为什么 500']);
+  });
+
+  it('sends nothing on its own that would not go out alone: each action keeps its own check, in auto mode too', async () => {
+    const hub: CapabilityHub = { session: () => ({ capabilities: [], invoke: async () => ({ status: 'ok', data: [] }) }), executeApproved: async () => ({ status: 'denied', reason: 'x' }) };
+    const read = await start([both(reply('老线可以切'), delegate())], { mode: 'auto', approvalCapabilities: ['work.sessions.search'] }, { hub, calls: ['work.sessions.search'] });
+    // What the round read limits every part of it, whichever task carries the reply.
+    expect(read.t.channel.replies).toEqual([]);
+    expect(read.t.store.pendingApprovals().map((approval) => approval.kind)).toEqual(['reply']);
+
+    const plain = await start([both(reply('老线可以切'), delegate())], { mode: 'auto' });
+    expect(plain.t.channel.replies).toHaveLength(1);
+    const risky = await start([both(reply('大概要 3 天', { riskHint: 2 }), delegate())], { mode: 'auto' });
+    expect(risky.t.channel.replies).toEqual([]);
+  });
+
+  it('tells the owner something alongside without a round for it, and takes no company for what stands alone', async () => {
+    const told = await start([both({ kind: 'notify_owner', notice: '甲在催进度', summary: '转告' }, reply('在看了'))]);
+    expect(told.t.store.taskFamily(told.taskId)).toHaveLength(1);
+    expect(titled(told.t, '回复审批')).toBeGreaterThanOrEqual(0);
+    expect(told.t.channel.cards.some((sent) => sent.card.sections.some((section) => section.text.includes('甲在催进度')))).toBe(true);
+
+    const alone = await start([both({ kind: 'ignore', summary: '无需处理' }, reply('在看了'))]);
+    expect(alone.t.store.pendingApprovals()).toEqual([]);
+    expect(alone.t.store.getTask(alone.taskId)).toMatchObject({ state: 'done', outcome: 'ignored' });
+  });
+
+  it('does only the first of two actions of one kind', async () => {
+    const { t } = await start([both(reply('第一条'), reply('第二条'), question('甲？'), question('乙？'))]);
+    const texts = t.channel.cards.flatMap((sent) => sent.card.sections.map((section) => section.text)).join('\n');
+    expect(t.store.pendingApprovals()).toHaveLength(2);
+    expect(texts).toContain('第一条');
+    expect(texts).toContain('甲？');
+    expect(texts).not.toMatch(/第二条|乙？/u);
+  });
+
+  it('tells a later round what else is under way, and shares what was asked, found and spent', async () => {
+    const { t, worker } = await start([(input) => both(answering('老线可以切', '老线能不能切')(input), delegate(), question()), ignoreDecision()]);
+    worker.finish({ report: '空指针' });
+    await t.engine.idle();
+    const next = t.brain.inputs[1];
+    expect(next?.requests.map((message) => message.text)).toEqual(['老线能切吗？另外登录 500 了']);
+    expect(next?.workerReports.map((run) => run.report)).toEqual(['空指针']);
+    expect(next?.delegations).toEqual({ used: 1, limit: 2 });
+    expect(next?.canDelegate).toBe(true);
+    expect(next?.ticket?.doing).toHaveLength(2);
+    const doing = next?.ticket?.doing?.join('\n') ?? '';
+    expect(doing).toContain('老线可以切');
+    expect(doing).toContain(askId(next as BrainInput, '老线能不能切'));
+    expect(doing).toContain('老线要不要回滚？');
+    expect(next?.ticket?.asks?.map((ask) => [ask.summary, ask.drafted === true])).toEqual([['老线能不能切', true], ['登录为什么 500', false]]);
+    // Parts of the same round are not earlier rounds.
+    expect(next?.ticket?.earlier).toEqual([]);
+  });
+
+  it('lets a new message void the draft only: the assistant works on, and none is started beside it', async () => {
+    const { t, worker, more } = await start([draftAndHandOn, reply('老线周四可以切'), reply('登录已修好')]);
+    const old = t.store.pendingApprovals()[0];
+    await more('om_2', '老线周四切行不行');
+    expect(t.store.getApproval(old?.id ?? '')?.status).toBe('superseded');
+    expect(worker.tasks).toHaveLength(1);
+    expect(worker.tasks[0]?.signal.aborted).toBe(false);
+    const second = t.brain.inputs[1];
+    expect(second?.requests.map((message) => message.text)).toEqual(['老线能切吗？另外登录 500 了', '老线周四切行不行']);
+    expect(second?.canDelegate).toBe(false);
+    expect(second?.delegations).toEqual({ used: 1, limit: 2, busy: true });
+    expect(second?.ticket?.doing?.join('\n')).toContain('codex');
+
+    worker.finish({ report: '空指针' });
+    await t.engine.idle();
+    expect(t.brain.inputs[2]?.requests).toHaveLength(2);
+    expect(t.brain.inputs[2]?.ticket?.doing?.join('\n')).toContain('老线周四可以切');
+    expect(t.store.pendingApprovals()).toHaveLength(2);
+  });
+
+  it('keeps a new message with a standing question when no draft waits', async () => {
+    const { t, more, taskId } = await start([both(question(), delegate()), reply('先不回滚')]);
+    await more('om_2', '急');
+    expect(t.brain.inputs).toHaveLength(1);
+    await press(t, titled(t, '需要你补充'), 0, { [clarifyInputName]: '先不回滚' });
+    expect(t.brain.inputs[1]?.requests).toHaveLength(2);
+    expect(t.brain.inputs[1]?.ownerNotes).toEqual([{ question: '老线要不要回滚？', answer: '先不回滚' }]);
+    // The owner's word is kept with the round, for every part of it.
+    expect(t.store.getTask(taskId)?.ownerNotes).toHaveLength(1);
+  });
+
+  it('thinks once about parts that are to be thought again together', async () => {
+    const { t, worker, more } = await start([
+      draftAndHandOn,
+      answering('登录已修好', '登录为什么 500'),
+      reply('都说一遍'),
+    ]);
+    worker.finish({ report: '空指针' });
+    await t.engine.idle();
+    expect(t.store.pendingApprovals()).toHaveLength(2);
+    await more('om_2', '再问一句');
+    expect(t.brain.inputs).toHaveLength(3);
+    expect(t.brain.inputs[2]?.workerReports).toHaveLength(1);
+    expect(t.brain.inputs[2]?.ticket?.doing ?? []).toEqual([]);
+    expect(t.store.pendingApprovals()).toHaveLength(1);
+    expect(audits(t, 'task.merged')).toHaveLength(1);
+  });
+
+  it('picks parts left unfinished by a restart up as one', async () => {
+    const t = setup([reply('接着处理')]);
+    await t.receive('om_0', { senderId: owner, text: '在' });
+    t.store.createTicket({ id: 'k1', title: '老线切量', topicId: null, basis: { source: 'lark', thread: `lark:${dm}`, requesterId: 'ou_test_a', strength: 'explicit', requestedAt: 1 }, createdAt: 1 });
+    t.store.createTask('t1', dm, 1, 'k1');
+    t.store.createTask('t2', dm, 1, 'k1', 't1');
+    t.store.upsertMessage(makeMessage({ id: 'om_1', conversationId: dm, text: '能切吗' }), 1, true);
+    t.store.assignMessages('t1', ['om_1']);
+    for (const id of ['t1', 't2']) t.store.updateTask(id, { state: 'working' }, 1);
+    await t.engine.recover();
+    t.engine.schedule();
+    await t.engine.idle();
+    expect(t.brain.inputs.map((input) => input.taskId)).toEqual(['t1']);
+    expect(t.store.getTask('t2')).toMatchObject({ state: 'done', outcome: 'merged' });
+  });
+
+  it('counts the delegations of all parts together', async () => {
+    const { t, worker } = await start([draftAndHandOn, delegate({ brief: '再查一次' }), ignoreDecision()]);
+    worker.finish({ report: '一' });
+    await t.engine.idle({ workers: false });
+    expect(worker.tasks).toHaveLength(2);
+    worker.finish({ report: '二' });
+    await t.engine.idle();
+    expect(t.brain.inputs[2]).toMatchObject({ canDelegate: false, delegations: { used: 2, limit: 2 } });
+  });
+
+  it('puts a fuller draft in the place of the one it covers, and leaves one that answers something else', async () => {
+    const { t, worker } = await start([draftAndHandOn, answering('老线可以切，登录也修好了', '老线能不能切', '登录为什么 500')]);
+    const old = t.store.pendingApprovals()[0];
+    const card = titled(t, '回复审批');
+    worker.finish({ report: '空指针' });
+    await t.engine.idle();
+    expect(t.store.getApproval(old?.id ?? '')?.status).toBe('superseded');
+    expect(t.store.getTask(old?.taskId ?? '')).toMatchObject({ state: 'done', outcome: 'replaced' });
+    expect(t.store.pendingApprovals()).toHaveLength(1);
+    expect(t.channel.updates.filter((update) => update.messageId === t.channel.cards[card]?.messageId).at(-1)?.card.footnote).toContain('更完整');
+
+    const other = await start([draftAndHandOn, answering('登录修好了', '登录为什么 500')]);
+    other.worker.finish({ report: '空指针' });
+    await other.t.engine.idle();
+    expect(other.t.store.pendingApprovals()).toHaveLength(2);
+  });
+
+  it('does not let a promise of a later answer replace a draft', async () => {
+    const { t, worker } = await start([draftAndHandOn, (input) => ({ ...answering('明天答复', '老线能不能切')(input), deferMinutes: 60 }) as BrainDecision]);
+    worker.finish({ report: '空指针' });
+    await t.engine.idle();
+    expect(t.store.pendingApprovals()).toHaveLength(2);
+  });
+
+  it('ends the matter only once every part of it is done', async () => {
+    const done = { ticket: { done: true } };
+    const { t, worker, ticketId, more } = await start([
+      (input) => ({ ...draftAndHandOn(input), ...done }),
+      (input) => ({ ...answering('老线周四可以切', '老线能不能切')(input), ...done }),
+      (input) => ({ ...answering('登录修好了', '登录为什么 500')(input), ...done }),
+    ]);
+    await more('om_2', '老线周四切行不行');
+    await press(t, lastTitled(t, '回复审批'), 0);
+    expect(t.channel.replies).toHaveLength(1);
+    expect(t.store.getTicket(ticketId)?.state).toBe('open');
+    expect(audits(t, 'ticket.done_refused')).toHaveLength(1);
+
+    worker.finish({ report: '空指针' });
+    await t.engine.idle();
+    await press(t, lastTitled(t, '回复审批'), 0);
+    expect(t.store.getTicket(ticketId)?.state).toBe('ended');
+  });
+
+  it('forgets a voided draft\'s word that it finished the matter', async () => {
+    const { t, ticketId, more } = await start([(input) => ({ ...answering('可以切', '老线能不能切', '登录为什么 500')(input), ticket: { done: true } }), reply('还要再看')]);
+    await more('om_2', '那监控呢');
+    await press(t, lastTitled(t, '回复审批'), 0);
+    expect(t.channel.replies).toHaveLength(1);
+    expect(t.store.getTicket(ticketId)?.state).toBe('open');
+  });
+
+  it('runs the assistants of one matter one after another, each with its full time', async () => {
+    const then = { worker: 'codex', mode: 'investigate' as const, brief: '回复后再查监控', repo: null };
+    const { t, worker, taskId } = await start([both(reply('老线可以切，监控我去查', { then }), delegate()), ignoreDecision(), ignoreDecision()]);
+    await press(t, titled(t, '回复审批'), 0);
+    expect(t.channel.replies).toHaveLength(1);
+    expect(t.store.familyRuns(taskId)).toHaveLength(2);
+    expect(worker.tasks.map((task) => task.brief)).toEqual(['查一下登录接口为什么 500']);
+    expect(t.channel.cards[lastTitled(t, '已委派')]?.card.footnote).toContain('排队');
+
+    worker.finish({ report: '一' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await t.engine.idle({ workers: false });
+    expect(worker.tasks.map((task) => task.brief)).toEqual(['查一下登录接口为什么 500', '回复后再查监控']);
+    worker.finish({ report: '二' });
+    await t.engine.idle();
+    expect(t.store.familyRuns(taskId).map((run) => run.report)).toEqual(['一', '二']);
+  });
+
+  it('lets the owner stop an assistant that still waits its turn', async () => {
+    const then = { worker: 'codex', mode: 'investigate' as const, brief: '回复后再查监控', repo: null };
+    const { t, worker, taskId } = await start([both(reply('老线可以切，监控我去查', { then }), delegate()), ignoreDecision()]);
+    await press(t, titled(t, '回复审批'), 0);
+    await press(t, lastTitled(t, '已委派'), 0);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(t.store.familyRuns(taskId).map((run) => run.status)).toEqual(['running', 'failed']);
+    worker.finish({ report: '一' });
+    await t.engine.idle();
+    expect(worker.tasks).toHaveLength(1);
+  });
+
+  it('asks before a run that waited its turn only once the turn comes, and keeps it on that one card', async () => {
+    const then = { worker: 'codex', mode: 'act' as const, brief: '重启监控', repo: null };
+    const { t, worker } = await start(
+      [both(reply('老线可以切，监控我来重启', { then }), delegate()), ignoreDecision(), ignoreDecision()],
+      { fullEnvironment: true },
+    );
+    const tick = async () => { await new Promise((resolve) => setTimeout(resolve, 0)); };
+    await press(t, titled(t, '回复审批'), 0);
+    expect(titled(t, '要以你的身份执行？')).toBe(-1);
+    expect(titled(t, '已委派 Codex 执行')).toBe(-1);
+    worker.finish({ report: '一' });
+    await tick();
+    await t.engine.idle({ workers: false });
+    const question = titled(t, '要以你的身份执行？');
+    expect(question).toBeGreaterThan(-1);
+    expect(worker.tasks).toHaveLength(1);
+
+    await press(t, question, 0);
+    await tick();
+    expect(worker.tasks.map((task) => task.brief)).toEqual(['查一下登录接口为什么 500', '重启监控']);
+    const latest = () => t.channel.updates.filter((update) => update.messageId === t.channel.cards[question]?.messageId).at(-1)?.card;
+    expect(latest()?.title).toContain('已委派 Codex 执行');
+    expect(latest()?.footnote).toContain('执行中');
+    expect(latest()?.footnote).not.toContain('排队');
+    worker.finish({ report: '二' });
+    await t.engine.idle();
+    expect(latest()?.title).toContain('已代你执行');
+    expect(titled(t, '已委派 Codex 执行')).toBe(-1);
+  });
+
+  it('asks for the full environment for whatever part sends an assistant, once their round was refused a repository', async () => {
+    const hub: CapabilityHub = {
+      session: () => ({ capabilities: [], invoke: async (name) => (name.startsWith('github.') ? { status: 'denied', reason: 'forbidden' } : { status: 'ok', data: [] }) }),
+      executeApproved: async () => ({ status: 'denied', reason: 'x' }),
+    };
+    const then = { worker: 'codex', mode: 'investigate' as const, brief: '回复后再查监控', repo: null };
+    const { t, worker } = await start(
+      [both(reply('老线可以切，监控我去查', { then }), delegate({ repo: null })), ignoreDecision(), ignoreDecision()],
+      { fullEnvironment: true },
+      { hub, calls: ['github.pr.list'] },
+    );
+    const asked = () => t.channel.cards.filter((sent) => sent.card.title.includes('用完整环境运行？'));
+    expect(asked()).toHaveLength(1);
+    await press(t, titled(t, '回复审批'), 0);
+    await press(t, titled(t, '用完整环境运行？'), 0);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    worker.finish({ report: '一' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await t.engine.idle({ workers: false });
+    expect(asked()).toHaveLength(2);
+    expect(asked()[1]?.card.sections).toContainEqual({ label: '委派说明', text: '回复后再查监控' });
+  });
+
+  it('shows another matter of several parts once, with all that is under way on it', async () => {
+    const { t, worker } = await start([draftAndHandOn, ignoreDecision(), ignoreDecision()]);
+    t.brain.routes?.push({ items: [{ refs: ['m1'], target: { kind: 'new' } }], reason: '另一件事' });
+    t.advance(1_000);
+    await t.receive('om_2', { text: '新基建谁负责' });
+    expect(t.brain.inputs[1]?.nearby).toEqual([
+      expect.objectContaining({ text: '老线能切吗？另外登录 500 了', doing: ['助手 Codex 正在办：查一下登录接口为什么 500', '拟好的回复在等主人批准'] }),
+    ]);
+    worker.finish({ report: 'r' });
+    await t.engine.idle();
+  });
+
+  it('does not take the other parts of its own round for another matter', async () => {
+    const t = setup([ignoreDecision()]);
+    // A round without a ticket, and a part of it that is still at work.
+    t.store.createTask('t1', dm, 1);
+    t.store.createTask('t2', dm, 1, null, 't1');
+    t.store.upsertMessage(makeMessage({ id: 'om_1', conversationId: dm, text: '能切吗' }), 1, true);
+    t.store.assignMessages('t1', ['om_1']);
+    t.store.updateTask('t2', { state: 'waiting_owner' }, 1);
+    t.engine.schedule();
+    await t.engine.idle();
+    expect(t.brain.inputs.map((input) => input.taskId)).toEqual(['t1']);
+    expect(t.brain.inputs[0]?.nearby).toBeUndefined();
+  });
+
+  it('keeps what one part saw of another matter\'s brief as a limit on the whole matter, in later rounds too', async () => {
+    const separate = (): RouteDecision => ({ items: [{ refs: ['m1'], target: { kind: 'new' } }], reason: '另一件事' });
+    const settle = async (t: ReturnType<typeof setup>) => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await t.engine.idle({ workers: false });
+    };
+    for (const beside of [false, true]) {
+      const finish = new Map<string, () => void>();
+      const worker: Worker = {
+        name: 'codex',
+        description: '读代码排查问题',
+        run: async (task) => await new Promise((resolve) => { finish.set(task.brief, () => resolve({ report: '查完了' })); }),
+      };
+      const t = setup([
+        both(reply('老线可以切'), question()),
+        ...(beside ? [delegate({ brief: '主人之前的结论是短句返回空' })] : []),
+        reply('不用回滚'),
+        ...(beside ? [ignoreDecision()] : []),
+        reply('周四可以切'),
+      ], { mode: 'auto' }, [worker]);
+      t.brain.routes = [separate(), separate()];
+      await t.receive('om_1', { text: '老线能切吗？要不要回滚' });
+      const { taskId } = t.brain.inputs[0] ?? { taskId: '' };
+      const ticketId = t.store.getTask(taskId)?.ticketId ?? '';
+      t.advance(1_000);
+      if (beside) await t.receive('om_2', { text: '出字率怎么这么低' });
+      // The part that asked the owner is thought about again while the other matter's assistant is at work.
+      await press(t, titled(t, '需要你补充'), 0, { [clarifyInputName]: '不回滚' });
+      const second = t.brain.inputs.at(-1);
+      expect(t.store.getTask(second?.taskId ?? '')?.originId).toBe(taskId);
+      expect(second?.nearby?.[0]?.doing).toEqual(beside ? ['助手 Codex 正在办：主人之前的结论是短句返回空'] : undefined);
+      await press(t, lastTitled(t, '回复审批'), 0);
+      expect(t.channel.replies).toHaveLength(2);
+      finish.get('主人之前的结论是短句返回空')?.();
+      await settle(t);
+      // The other matter is done by now, and what was read of it is still known here.
+      t.brain.routes = [{ items: [{ refs: ['m1'], target: { kind: 'join', ticketId } }], reason: '同一件事' }];
+      t.advance(1_000);
+      await t.receive('om_3', { text: '周四切行吗' });
+      expect(t.brain.inputs.at(-1)?.nearby).toBeUndefined();
+      expect(t.channel.replies).toHaveLength(beside ? 2 : 3);
+      expect(t.store.pendingApprovals().map((approval) => (approval.payload as { draft?: string } | null)?.draft)).toEqual(beside ? ['周四可以切'] : []);
+    }
+  });
+
+  it('does not hand a message to a new round when the assistant is stopped, if another part has dealt with it', async () => {
+    const { t, more } = await start([draftAndHandOn, reply('老线周四可以切')]);
+    await more('om_2', '老线周四切行不行');
+    await press(t, titled(t, '已委派'), 0);
+    await t.engine.idle();
+    expect(t.brain.inputs).toHaveLength(2);
+    expect(t.store.unassignedRequests(dm, owner)).toEqual([]);
+    expect(t.store.pendingApprovals()).toHaveLength(1);
+  });
+
+  it('keeps «got it» on the request until every part is done', async () => {
+    const { t, worker } = await start([draftAndHandOn, ignoreDecision()], { ackEmoji: 'Get' });
+    await press(t, titled(t, '回复审批'), 0);
+    expect(t.channel.reactions.map((reaction) => reaction.op)).toEqual(['add']);
+    worker.finish({ report: '一' });
+    await t.engine.idle();
+    expect(t.channel.reactions.map((reaction) => reaction.op)).toEqual(['add', 'remove']);
+  });
+
+  it('puts what happened outside with the round, whichever part is thought next', async () => {
+    const { t, worker, ticketId } = await start([draftAndHandOn, ignoreDecision()]);
+    t.brain.routes?.push({ items: [{ refs: ['m1'], target: { kind: 'new' } }], affects: [{ ticketId, note: '改走新基建' }], reason: '另一件事' });
+    await t.receive('om_9', { text: '新基建谁负责' });
+    worker.finish({ report: '一' });
+    await t.engine.idle();
+    expect(t.brain.inputs.at(-1)?.events ?? t.brain.inputs[1]?.events).toEqual(['改走新基建']);
+  });
+
+  describe('when a part\'s draft expired (重看)', () => {
+    const expireDraft = async (t: ReturnType<typeof setup>) => {
+      t.advance(60_000);
+      await t.engine.tick();
+      await t.engine.idle({ workers: false });
+    };
+    const ownerBack = async (t: ReturnType<typeof setup>) => {
+      t.advance(1_000);
+      await t.receive(`om_own${t.brain.inputs.length}`, { conversationId: group, senderId: owner, text: '回来了' });
+    };
+
+    it('looks at it again though another part went on, telling it what is under way', async () => {
+      const { t, worker } = await start([draftAndHandOn, answering('登录修好了', '登录为什么 500'), reply('老线可以切（周三再切）')]);
+      await expireDraft(t);
+      worker.finish({ report: '空指针' });
+      await t.engine.idle();
+      await ownerBack(t);
+      expect(t.brain.inputs).toHaveLength(3);
+      expect(t.brain.inputs[2]?.expired?.items.map((item) => item.text)).toEqual(['老线可以切']);
+      expect(t.brain.inputs[2]?.ticket?.doing?.join('\n')).toContain('登录修好了');
+    });
+
+    it('does not when another draft already answers the same', async () => {
+      const { t, worker } = await start([draftAndHandOn, answering('都好了', '老线能不能切', '登录为什么 500')]);
+      await expireDraft(t);
+      worker.finish({ report: '空指针' });
+      await t.engine.idle();
+      await ownerBack(t);
+      expect(t.brain.inputs).toHaveLength(2);
+      expect(audits(t, 'relook.dropped')[0]?.data).toMatchObject({ reason: 'answered' });
+    });
   });
 });
 
@@ -3734,6 +4781,7 @@ describe('Engine delegation', () => {
     await t.receive('om_1');
     worker.finish({ report: 'r' });
     await t.engine.idle();
+    expect(t.brain.inputs.map((input) => input.delegations)).toEqual([{ used: 0, limit: 1 }, { used: 1, limit: 1 }]);
     expect(t.brain.inputs[1]?.canDelegate).toBe(false);
     expect(worker.tasks).toHaveLength(1);
     expect(t.channel.cards.at(-1)?.card.sections.at(-1)?.text).toContain('上限');
@@ -4628,11 +5676,12 @@ describe('Engine Batch 2 smoothness & intelligence', () => {
     await t.engine.idle();
     expect(t.channel.cards.some((c) => c.card.title === '修改意见未生效')).toBe(true);
 
-    // Expired quote revision resolves approval as expired and notifies owner.
+    // Expired quote revision resolves approval as expired and, where the matter gets no second look, notifies owner.
     const t2 = setup([reply('明天发版')]);
     await t2.receive('om_1');
     const card2 = t2.channel.cards.find((c) => c.card.title.startsWith('回复审批'));
     t2.advance(100_000);
+    t2.store.updateTicket(t2.store.openTickets()[0]?.id ?? '', { state: 'stopped' }, 110_000);
     await t2.engine.handle({
       type: 'owner_message',
       message: makeMessage({ id: 'om_q_exp', conversationId: ownerChat, senderId: owner, parentId: card2?.messageId ?? null, text: '改到周六' }),

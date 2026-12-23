@@ -26,6 +26,11 @@ export interface TaskRecord {
   log: string | null;
   /** Outside events this round answers to, e.g. a followed pull request was merged (M7); untrusted data. */
   events: string[];
+  /**
+   * The round this one was split off when one thought led to several actions; null for a round of its own. The two are
+   * one family: messages, owner notes, limits, worker reports and delivered files are kept once, under the origin.
+   */
+  originId: string | null;
 }
 
 export type ApprovalKind = 'reply' | 'clarify' | 'action' | 'read' | 'workflow';
@@ -51,6 +56,8 @@ export interface ReplyPayload {
   stillNeeded?: string;
   /** Files sent after the text, in its topic or thread (DESIGN-FILES.md); bound by the hash (all but the preview). */
   attachments?: ReplyAttachment[];
+  /** Written on a second look, after an earlier one expired (card only). */
+  again?: true;
   level: number;
   reasons: string[];
   summary: string;
@@ -72,6 +79,8 @@ export interface ClarifyPayload {
   question: string;
   /** One-tap answers offered on the card; bound by the approval hash. */
   options?: string[];
+  /** Asked on a second look, after an earlier one expired (card only). */
+  again?: true;
   summary: string;
 }
 
@@ -129,7 +138,12 @@ export interface ApprovalRecord {
   decidedAt: number | null;
   /** Why the owner turned a reply down: a code of `feedbackReasons`, never text. */
   feedback: string | null;
+  /** An expired draft or question's second look (重看): waits for the owner to be back, was had, or is not to be. Null: none due. */
+  relook: 'waiting' | 'done' | 'dropped' | null;
 }
+
+/** What a new approval is made of; the rest is set as it goes. */
+export type NewApproval = Omit<ApprovalRecord, 'cardMessageId' | 'cardSynced' | 'decidedAt' | 'status' | 'feedback' | 'relook'>;
 
 export type OutboxStatus = 'sending' | 'sent' | 'failed' | 'uncertain';
 
@@ -446,6 +460,21 @@ const migrations: readonly string[] = [
   `
   ALTER TABLE approvals ADD COLUMN feedback TEXT;
   `,
+  `
+  -- What a topic is about, and the conversation each fact was learned in (null: not known, as for facts from before).
+  ALTER TABLE topics ADD COLUMN description TEXT;
+  ALTER TABLE topic_facts ADD COLUMN source TEXT;
+  `,
+  `
+  -- Whether an expired draft or question waits for a second look ('waiting'), had it ('done') or is not to have it
+  -- ('dropped'); null for all that expired before this, so an upgrade brings nothing back.
+  ALTER TABLE approvals ADD COLUMN relook TEXT;
+  `,
+  `
+  -- The round a split-off one came from (one thought, several actions); null for a round of its own.
+  ALTER TABLE tasks ADD COLUMN origin_id TEXT;
+  CREATE INDEX tasks_origin ON tasks (origin_id) WHERE origin_id IS NOT NULL;
+  `,
 ];
 
 /** A file a worker delivered for a task; `label` (f1, f2…) is how the brain names it. */
@@ -648,6 +677,8 @@ function toWorkflowRun(row: Row): WorkflowRunRecord {
 export interface TopicRecord {
   id: string;
   name: string;
+  /** What belongs to it, in a sentence; null when never said. */
+  description: string | null;
   conversations: string[];
   repos: string[];
   keywords: string[];
@@ -659,6 +690,7 @@ function toTopic(row: Row): TopicRecord {
   return {
     id: str(row, 'id'),
     name: str(row, 'name'),
+    description: strOrNull(row, 'description'),
     conversations: JSON.parse(str(row, 'conversations')) as string[],
     repos: JSON.parse(str(row, 'repos')) as string[],
     keywords: JSON.parse(str(row, 'keywords')) as string[],
@@ -832,6 +864,7 @@ function toTask(row: Row): TaskRecord {
     summary: strOrNull(row, 'summary'),
     log: strOrNull(row, 'log'),
     events: JSON.parse(strOrNull(row, 'events') ?? '[]') as string[],
+    originId: strOrNull(row, 'origin_id'),
   };
 }
 
@@ -851,6 +884,7 @@ function toApproval(row: Row): ApprovalRecord {
     expiresAt: num(row, 'expires_at'),
     decidedAt: numOrNull(row, 'decided_at'),
     feedback: strOrNull(row, 'feedback'),
+    relook: strOrNull(row, 'relook') as ApprovalRecord['relook'],
   };
 }
 
@@ -1099,8 +1133,13 @@ export class Store {
     for (const id of messageIds) this.#run('UPDATE messages SET task_id = NULL WHERE task_id = ? AND id = ?', taskId, id);
   }
 
+  /** A round's messages, with those of the round it was split off. */
   taskMessages(taskId: string): Message[] {
-    return this.#all('SELECT * FROM messages WHERE task_id = ? ORDER BY created_at ASC, id ASC', taskId).map(toMessage);
+    return this.#all(
+      'SELECT * FROM messages WHERE task_id = ? OR task_id = (SELECT origin_id FROM tasks WHERE id = ?) ORDER BY created_at ASC, id ASC',
+      taskId,
+      taskId,
+    ).map(toMessage);
   }
 
   conversationsWithUnassignedRequests(ownerId: string): string[] {
@@ -1453,14 +1492,15 @@ export class Store {
 
   // -- topics ----------------------------------------------------------------
 
-  /** Creates a topic or replaces what an existing one (same id) covers. */
-  upsertTopic(topic: { id: string; name: string; conversations: string[]; repos: string[]; keywords: string[] }, now: number): void {
+  /** Creates a topic or replaces what an existing one (same id) covers; its description stays unless a new one is given. */
+  upsertTopic(topic: { id: string; name: string; description?: string | null; conversations: string[]; repos: string[]; keywords: string[] }, now: number): void {
     this.#run(
-      `INSERT INTO topics (id, name, conversations, repos, keywords, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (id) DO UPDATE SET name = excluded.name, conversations = excluded.conversations, repos = excluded.repos,
-           keywords = excluded.keywords, updated_at = excluded.updated_at`,
+      `INSERT INTO topics (id, name, description, conversations, repos, keywords, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET name = excluded.name, description = COALESCE(excluded.description, description),
+           conversations = excluded.conversations, repos = excluded.repos, keywords = excluded.keywords, updated_at = excluded.updated_at`,
       topic.id,
       topic.name,
+      topic.description ?? null,
       JSON.stringify(topic.conversations),
       JSON.stringify(topic.repos),
       JSON.stringify(topic.keywords),
@@ -1500,14 +1540,15 @@ export class Store {
     for (const id of messageIds) this.#run('UPDATE inbox SET digested_at = ? WHERE message_id = ?', now, id);
   }
 
-  addTopicFact(topicId: string, text: string, now: number): void {
-    this.#run('INSERT INTO topic_facts (topic_id, text, created_at) VALUES (?, ?, ?)', topicId, text, now);
+  /** `source`: the conversation it was learned in; null when it may hold something from elsewhere. */
+  addTopicFact(topicId: string, text: string, now: number, source: string | null = null): void {
+    this.#run('INSERT INTO topic_facts (topic_id, text, created_at, source) VALUES (?, ?, ?, ?)', topicId, text, now, source);
   }
 
   /** A topic's remembered facts, oldest first, at most the latest `limit`. */
-  topicFacts(topicId: string, limit = 30): { text: string; createdAt: number }[] {
-    return this.#all('SELECT text, created_at FROM topic_facts WHERE topic_id = ? ORDER BY seq DESC LIMIT ?', topicId, limit)
-      .map((row) => ({ text: str(row, 'text'), createdAt: num(row, 'created_at') }))
+  topicFacts(topicId: string, limit = 30): { text: string; createdAt: number; source: string | null }[] {
+    return this.#all('SELECT * FROM topic_facts WHERE topic_id = ? ORDER BY seq DESC LIMIT ?', topicId, limit)
+      .map((row) => ({ text: str(row, 'text'), createdAt: num(row, 'created_at'), source: strOrNull(row, 'source') }))
       .reverse();
   }
 
@@ -1612,14 +1653,16 @@ export class Store {
 
   // -- tasks -----------------------------------------------------------------
 
-  createTask(id: string, conversationId: string, now: number, ticketId: string | null = null): TaskRecord {
+  /** `originId`: the round it is split off (itself never a split-off one). */
+  createTask(id: string, conversationId: string, now: number, ticketId: string | null = null, originId: string | null = null): TaskRecord {
     this.#run(
-      "INSERT INTO tasks (id, conversation_id, state, created_at, updated_at, ticket_id) VALUES (?, ?, 'open', ?, ?, ?)",
+      "INSERT INTO tasks (id, conversation_id, state, created_at, updated_at, ticket_id, origin_id) VALUES (?, ?, 'open', ?, ?, ?, ?)",
       id,
       conversationId,
       now,
       now,
       ticketId,
+      originId,
     );
     const task = this.getTask(id);
     if (task === null) throw new Error('task insert failed');
@@ -1629,6 +1672,12 @@ export class Store {
   getTask(id: string): TaskRecord | null {
     const row = this.#get('SELECT * FROM tasks WHERE id = ?', id);
     return row === undefined ? null : toTask(row);
+  }
+
+  /** A round with every round split off it, or off the one it came from; oldest first. */
+  taskFamily(taskId: string): TaskRecord[] {
+    const origin = this.getTask(taskId)?.originId ?? taskId;
+    return this.#all('SELECT * FROM tasks WHERE id = ? OR origin_id = ? ORDER BY created_at ASC, id ASC', origin, origin).map(toTask);
   }
 
   /** The unfinished task of a conversation, if any. */
@@ -1687,7 +1736,7 @@ export class Store {
 
   // -- approvals -------------------------------------------------------------
 
-  insertApproval(record: Omit<ApprovalRecord, 'cardMessageId' | 'cardSynced' | 'decidedAt' | 'status' | 'feedback'>): void {
+  insertApproval(record: NewApproval): void {
     this.#run(
       `INSERT INTO approvals (id, task_id, kind, status, hash, nonce, payload, created_at, expires_at)
        VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
@@ -1745,6 +1794,28 @@ export class Store {
       now,
       id,
     ) === 1;
+  }
+
+  /** Notes where an expired approval's second look stands; its card is due for a refresh. */
+  setRelook(id: string, relook: NonNullable<ApprovalRecord['relook']>): void {
+    this.#run("UPDATE approvals SET relook = ?, card_synced = 0 WHERE id = ? AND status = 'expired'", relook, id);
+  }
+
+  /** Expired drafts and questions waiting for a second look, oldest first. */
+  approvalsToRelook(): ApprovalRecord[] {
+    return this.#all("SELECT * FROM approvals WHERE relook = 'waiting' ORDER BY created_at ASC, id ASC").map(toApproval);
+  }
+
+  /** Whether the owner decided a card or wrote anything (what Jarvis sent for them left out) after `from`, up to `to`. */
+  ownerAroundBetween(ownerId: string, from: number, to: number): boolean {
+    return this.#get(
+      `SELECT 1 AS hit FROM approvals WHERE status IN ('approved', 'rejected') AND decided_at > ? AND decided_at <= ?
+       UNION ALL
+       SELECT 1 AS hit FROM messages WHERE sender_id = ? AND sender_is_bot = 0 AND created_at > ? AND created_at <= ?
+         AND id NOT IN (SELECT message_id FROM outbox WHERE message_id IS NOT NULL)
+       LIMIT 1`,
+      from, to, ownerId, from, to,
+    ) !== undefined;
   }
 
   /** Records why a rejected reply was turned down, once; the card is due for a refresh. */
@@ -1859,11 +1930,12 @@ export class Store {
     );
   }
 
-  /** Adds a note (e.g. an approved action's outcome) to the task's latest worker report. */
+  /** Adds a note (e.g. an approved action's outcome) to the task's latest worker report, or its family's when it has none. */
   appendWorkerReport(taskId: string, note: string): void {
-    const latest = this.#get("SELECT id FROM worker_runs WHERE task_id = ? AND status = 'succeeded' ORDER BY created_at DESC LIMIT 1", taskId);
+    const reports = this.familyRuns(taskId).filter((run) => run.status === 'succeeded');
+    const latest = reports.filter((run) => run.taskId === taskId).at(-1) ?? reports.at(-1);
     if (latest === undefined) return;
-    this.#run("UPDATE worker_runs SET report = COALESCE(report, '') || ? WHERE id = ?", `\n\n${note}`, String(latest.id));
+    this.#run("UPDATE worker_runs SET report = COALESCE(report, '') || ? WHERE id = ?", `\n\n${note}`, latest.id);
   }
 
   // -- proposed changes ------------------------------------------------------
@@ -1880,6 +1952,16 @@ export class Store {
 
   workerRuns(taskId: string): WorkerRunRecord[] {
     return this.#all('SELECT * FROM worker_runs WHERE task_id = ? ORDER BY created_at ASC', taskId).map(toWorkerRun);
+  }
+
+  /** The worker runs of a round's whole family (see `taskFamily`), oldest first. */
+  familyRuns(taskId: string): WorkerRunRecord[] {
+    const origin = this.getTask(taskId)?.originId ?? taskId;
+    return this.#all(
+      'SELECT * FROM worker_runs WHERE task_id = ? OR task_id IN (SELECT id FROM tasks WHERE origin_id = ?) ORDER BY created_at ASC, rowid ASC',
+      origin,
+      origin,
+    ).map(toWorkerRun);
   }
 
   /** How many runs a worker started since `sinceMs`. */

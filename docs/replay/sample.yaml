@@ -1,8 +1,10 @@
 # 回放评测样例（合成数据）：pnpm jarvis replay docs/replay/sample.yaml [--gate-only]
 # 每个用例：会话（p2p / group）、按顺序的消息、期望。期望可写：
 #   addressed: 该不该唤醒大脑（零 token 的确定性判定）
-#   decision:  大脑应做的决定 reply / ask_owner / notify_owner / ignore / delegate（调用模型）
+#   decision:  大脑应做的决定 reply / ask_owner / notify_owner / ignore / delegate（调用模型）；
+#              一轮里该同时做几件时写成列表，多做、少做都算不对，ignore 不能和别的一起
 #   route:     给定候选工单时路由器把最后一条消息分到 new / ignore / 工单编号（调用模型；默认用大脑模型）
+#   topic:     给定候选主题（topics: 名字与说明）时路由器把这件事归到哪个，写主题名，都不属于写 none（调用模型）
 # 消息字段：from（显示名）、text、at_owner、at_others、owner（主人自己发的）、bot、thread（话题 ID）。
 owner: { name: 主人, aliases: [老板] }
 cases:
@@ -161,3 +163,42 @@ cases:
     messages:
       - { from: 同事戊, text: 明天下午能和我们一起过一下语音输入的效果看板吗？ }
     expect: { addressed: true, decision: ask_owner }
+
+  # 一轮里做几件事（合成用例）：能答的先答，要查的同时去查，要主人定的同时去问；只有一件事就只做一件
+  - name: 一条消息里一个能答、一个要查
+    conversation: { kind: p2p, name: 与同事甲的私聊 }
+    messages:
+      - { from: 主人, owner: true, text: 发版改到周四下午三点，周五那次取消 }
+      - { from: 同事甲, text: 周四几点发来着？另外 example-service 的 stage 从中午开始报 upstream timeout，麻烦看一眼是哪边的问题 }
+    expect: { addressed: true, decision: [reply, delegate] }
+
+  - name: 一条消息里一个要查、一个要主人拍板
+    conversation: { kind: p2p, name: 与同事戊的私聊 }
+    messages:
+      - { from: 同事戊, text: 两件事：example-service 的登录接口一直 500，麻烦查下原因；另外新功能这个版本上不上，产品和测试意见不一致，你来定 }
+    expect: { addressed: true, decision: [delegate, ask_owner] }
+
+  - name: 只有一件要查的事，不要再回一句「在查了」
+    conversation: { kind: p2p, name: 与同事丙的私聊 }
+    messages:
+      - { from: 同事丙, text: example-service 昨晚的定时任务好像没跑，帮忙查下原因，查完告诉我一声 }
+    expect: { addressed: true, decision: delegate }
+
+  # 主题归类（合成用例）：按内容归，不靠关键词；都不属于就说 none
+  - name: 按内容归到计费主题
+    conversation: { kind: p2p, name: 与同事丁的私聊 }
+    messages:
+      - { from: 同事丁, text: 有个客户说这个月被多扣了一笔，能看下是不是续订那天重复收了吗？ }
+    topics:
+      - { name: 发布, description: 版本排期、上线步骤与回滚 }
+      - { name: 计费, description: 订阅、扣款、发票与退款 }
+    expect: { route: new, topic: 计费 }
+
+  - name: 哪个主题都不属于
+    conversation: { kind: p2p, name: 与同事丁的私聊 }
+    messages:
+      - { from: 同事丁, text: 下个月团建想去爬山，你有推荐的地方吗？ }
+    topics:
+      - { name: 发布, description: 版本排期、上线步骤与回滚 }
+      - { name: 计费, description: 订阅、扣款、发票与退款 }
+    expect: { route: new, topic: none }

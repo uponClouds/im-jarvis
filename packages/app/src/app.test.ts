@@ -157,7 +157,7 @@ workers: { codex: { enabled: true } }
 `);
     const forgeRead = ['forge.issue.read', 'forge.branches.list', 'forge.change.list', 'forge.change.checks'];
     expect(brainGrant(withRepos)).toEqual(['im.history.read', ...forgeRead, 'forge.change.ready']);
-    expect(engineConfig(withRepos)).toMatchObject({ repos: ['example/app'], maxDelegations: 2 });
+    expect(engineConfig(withRepos)).toMatchObject({ repos: ['example/app'], maxDelegations: 5 });
     const withMerge = parseConfig(`
 owner: { open_id: ou_test_owner, name: 主人 }
 github: { repos: [example/app], allow_merge_repos: [example/app] }
