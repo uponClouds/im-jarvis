@@ -1296,6 +1296,15 @@ describe('PiBrain keeps promises', () => {
       kind: 'reply', then: { worker: 'codex', mode: 'act', brief: '在 stage 推空提交', repo: 'example/app' },
     });
   });
+
+  it('keeps a follow-up that only looks into something read-only', async () => {
+    const { faux, brain } = harness();
+    faux.setResponses([() => fauxAssistantMessage([fauxToolCall('reply', {
+      draft: '细节我再拆一下带过去', confidence: 0.9, risk: 1, summary: 's',
+      then: { worker: 'codex', mode: 'investigate', brief: '拆一下空结果集中在哪些人' },
+    })], { stopReason: 'toolUse' })]);
+    expect(await brain.run({ ...input(), canDelegate: true })).toMatchObject({ kind: 'reply', then: { mode: 'investigate' } });
+  });
 });
 
 describe('PiBrain decision order', () => {

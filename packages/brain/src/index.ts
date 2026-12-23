@@ -115,10 +115,13 @@ const decisionTools = {
     defer_minutes: Type.Optional(Type.Integer({ minimum: 5, maximum: 10_080, description: '这条回复只是答应稍后回复（如「我确认下再回你」）时，填多少分钟后应给出答复；到点还没答复会提醒主人' })),
     then: Type.Optional(Type.Object({
       worker: Type.String({ minLength: 1, maxLength: 64, description: '去办事的助手（默认 codex；有相关会话时填那个会话的 assistant）' }),
-      brief: Type.String({ minLength: 1, maxLength: 4_000, description: '回复里答应要做的事：要办成的结果和具体参数（仓库、分支、版本号等）' }),
+      mode: Type.Optional(Type.Union([Type.Literal('investigate'), Type.Literal('act')], {
+        description: 'investigate：只去查、不改任何东西（答应的是「我再查查 / 拆一下数据」时填它）；act：要动手办成一件事。不填按 act',
+      })),
+      brief: Type.String({ minLength: 1, maxLength: 4_000, description: '回复里答应要做的事：要办成（或查清）的结果和具体参数（仓库、分支、版本号等）' }),
       repo: Type.Optional(Type.String({ maxLength: 200 })),
       session_id: Type.Optional(Type.String({ maxLength: 100 })),
-    }, { additionalProperties: false, description: '回复里答应「我去做某事」时必填：回复发出后，助手以执行模式去把这件事办成，办完你会被唤醒再回复结果' })),
+    }, { additionalProperties: false, description: '回复里答应「我去做某事」「我再查一下」时必填：回复发出后，助手去把这件事办成或查清，完成后你会被唤醒再回复结果' })),
     resolves: Type.Optional(Type.Array(Type.String({ maxLength: 80 }), {
       maxItems: 20,
       description: '这条回复回应了 <asks> 里的哪些诉求（填编号）。有人在等回应时必填；同时委派去查、还没有结果的不要填。Jarvis 据此决定引用哪条消息、@ 谁',
@@ -836,7 +839,7 @@ export class PiBrain implements Brain {
           ...(args.then === undefined ? {} : {
             then: {
               worker: args.then.worker,
-              mode: 'act' as const,
+              mode: args.then.mode ?? 'act',
               brief: args.then.brief,
               repo: args.then.repo === undefined || args.then.repo.trim() === '' ? null : args.then.repo.trim(),
               ...(args.then.session_id === undefined || args.then.session_id.trim() === '' ? {} : { session: args.then.session_id.trim() }),

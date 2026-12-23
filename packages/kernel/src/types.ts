@@ -432,12 +432,19 @@ export interface DelegationBudget {
  * The owner is back, and the round looks at the matter again (重看, once).
  */
 export interface ExpiredWork {
-  /** Oldest first. `then`: what was to be done once a draft was out. */
-  items: { kind: 'reply' | 'clarify'; text: string; then?: string; at: number; expiredAt: number }[];
+  /** Oldest first. `then`: what was to be done, or only looked into (`thenMode`), once a draft was out. */
+  items: { kind: 'reply' | 'clarify'; text: string; then?: string; thenMode?: WorkerMode; at: number; expiredAt: number }[];
   /** Whether the owner was around (decided another card, or wrote somewhere) while any of them waited. */
   ownerAround: boolean;
   /** When this second look happens: words like 今天下午 in the old text may be long past. */
   now: number;
+}
+
+/** Another matter of the same conversation that is under way: what was asked, and what is being done about it. */
+export interface NearbyMatter {
+  from: string;
+  text: string;
+  doing: string[];
 }
 
 export interface BrainInput {
@@ -470,6 +477,8 @@ export interface BrainInput {
    * a round that is shown one from elsewhere sends nothing without the owner's yes.
    */
   topic?: { name: string; description?: string; facts: { text: string; from?: string }[] };
+  /** Other matters of this conversation under way now, each handled by a round of its own (untrusted data); absent when there are none. */
+  nearby?: NearbyMatter[];
   /** Working logs of this ticket's latest earlier rounds, oldest first (5.2). */
   session?: string[];
   /** Hands the kernel this round's working log (tool calls, short results, decision) to keep. */
