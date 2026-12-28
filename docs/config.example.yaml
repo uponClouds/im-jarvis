@@ -22,7 +22,12 @@ brain:
   # thinking: low                  # 思考强度：off / low / medium / high / max；模型没有这一档时用更高的一档
   # review_drafts: true            # 发审批卡片前先自查草稿，没内容、不用回、太长或不像你的退回重写一次
 
+# control:
+#   platform: slack                # 审批卡片、通知和你下达的任务在哪个平台：lark（缺省）或 slack。
+#                                  # slack 需要 slack.enabled、owner.slack_user_id 与钥匙串里的 SLACK_BOT_TOKEN
+
 lark:
+  # enabled: true                  # 停用飞书时设为 false（先把 control.platform 改成 slack）
   cli_path: lark-cli
   # profile: jarvis                # lark-cli 的 profile（可选）
   poll_interval_seconds: 30        # 太小容易触发 Lark 限流（429）；Bot 事件会让有新消息的会话立即被读

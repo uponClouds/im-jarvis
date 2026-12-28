@@ -6,7 +6,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { resolveModel, PiBrain } from '@im-jarvis/brain';
 import { LarkChannel, LarkCli, larkWorkspaceCapabilities, larkWorkspaceCapabilityNames } from '@im-jarvis/channel-lark';
 import type { LarkChannelSettings } from '@im-jarvis/channel-lark';
-import { SlackApi, SlackChannel, slackWorkspaceCapabilities, slackWorkspaceCapabilityNames, SocketMode } from '@im-jarvis/channel-slack';
+import { messageIdOf, SlackApi, SlackChannel, SlackOwnerChat, slackWorkspaceCapabilities, slackWorkspaceCapabilityNames, SocketMode } from '@im-jarvis/channel-slack';
 import {
   buildAuthorizationUrl,
   createMcpTransport,
@@ -166,7 +166,7 @@ const ownerReadCapabilities = ['im.conversations.list', 'im.conversation.read', 
 export function ownerGrant(config: JarvisConfig, extraMcpOwnerGrants: readonly string[] = []): string[] {
   return [
     ...ownerReadCapabilities,
-    ...larkWorkspaceCapabilityNames,
+    ...(config.lark.enabled ? larkWorkspaceCapabilityNames : []),
     ...(config.slack.enabled ? slackWorkspaceCapabilityNames : []),
     ...(hasForgeRepos(config) ? [...forgeReadCapabilities, 'forge.change.ready', ...(hasMergeRepos(config) ? ['forge.change.merge'] : [])] : []),
     ...workGrant(config),
@@ -181,6 +181,7 @@ export function engineConfig(
 ): EngineConfig {
   return {
     owner: { id: config.owner.openId, name: config.owner.name, aliases: config.owner.aliases },
+    controlPlatform: config.control.platform,
     mode: config.mode,
     conversations: config.conversations,
     reportAllDecisions: config.reportAllDecisions,
@@ -399,10 +400,12 @@ export function createEngine(config: JarvisConfig, components: Components): Engi
       },
       now,
     })),
-    ...larkWorkspaceCapabilities(new LarkCli({
-      path: config.lark.cliPath,
-      ...(config.lark.profile === null ? {} : { profile: config.lark.profile }),
-    })),
+    ...(config.lark.enabled
+      ? larkWorkspaceCapabilities(new LarkCli({
+        path: config.lark.cliPath,
+        ...(config.lark.profile === null ? {} : { profile: config.lark.profile }),
+      }))
+      : []),
     ...(config.slack.enabled && typeof process.env.SLACK_USER_TOKEN === 'string' && process.env.SLACK_USER_TOKEN.trim() !== ''
       ? slackWorkspaceCapabilities({ api: new SlackApi({ token: process.env.SLACK_USER_TOKEN }), timeZone })
       : []),
@@ -598,23 +601,48 @@ export async function httpStatus(url: string, signal: AbortSignal, fetcher: type
 
 /**
  * The kernel's one channel over every chat platform (DESIGN-SLACK.md 5.1):
- * Lark now, Slack once it is set up. Routing follows the current config, so
- * a reload that moves or adds conversations takes effect at once; the
- * owner's Slack ID is known to the kernel by their Lark ID.
+ * Lark unless switched off (null), Slack once it is set up. Routing follows
+ * the current config, so a reload that moves or adds conversations takes
+ * effect at once; the owner's Slack ID is known to the kernel by their Lark
+ * ID. The owner's chat with the bot is in no list, so Slack's own ID shapes
+ * decide where the config does not.
  */
-export function routedChannel(lark: Channel, store: Store, config: () => JarvisConfig, slack?: Channel | null, log?: Logger): RoutedChannel {
-  const platformOf = (conversationId: string) => config().conversations.get(conversationId)?.platform ?? 'lark';
+export function routedChannel(lark: Channel | null, store: Store, config: () => JarvisConfig, slack?: Channel | null, log?: Logger): RoutedChannel {
+  const platformOf = (conversationId: string) => config().conversations.get(conversationId)?.platform ?? (/^[CDG][A-Z0-9]{6,}$/u.test(conversationId) ? 'slack' : 'lark');
   const slackOwner = config().owner.slackUserId;
   return new RoutedChannel({
-    lark,
+    ...(lark === null ? {} : { lark }),
     ...(slack === undefined || slack === null ? {} : { others: { slack } }),
+    control: config().control.platform,
     platformOf,
     platformOfMessage: (messageId) => {
+      // A Slack message ID carries its channel; Lark's never have a slash.
+      if (messageIdOf(messageId) !== null) return 'slack';
       const message = store.getMessage(messageId);
-      return message === null ? 'lark' : platformOf(message.conversationId);
+      return message === null || messageId.startsWith('om_') ? 'lark' : platformOf(message.conversationId);
     },
     ownerAliases: new Map(slackOwner === null ? [] : [[slackOwner, config().owner.openId]]),
     ...(log === undefined ? {} : { onError: (platform, error) => log.error('channel.platform_failed', { platform, error: String(error) }) }),
+  });
+}
+
+/**
+ * The owner's chat with the bot on Slack (DESIGN-SLACK.md 9), when the
+ * controls are there and the bot token is in the environment; otherwise null.
+ */
+export function createSlackOwnerChat(config: JarvisConfig, store: Store, log: Logger, env: NodeJS.ProcessEnv = process.env): SlackOwnerChat | null {
+  const ownerId = config.owner.slackUserId;
+  if (config.control.platform !== 'slack' || ownerId === null) return null;
+  const token = env.SLACK_BOT_TOKEN;
+  if (token === undefined || token === '') {
+    log.error('slack.bot_token_missing', {});
+    return null;
+  }
+  return new SlackOwnerChat({
+    api: new SlackApi({ token }),
+    ownerId,
+    state: { get: (key) => store.getSetting(key), set: (key, value) => store.setSetting(key, value) },
+    warn: (event, data) => log.warn(event, data),
   });
 }
 
@@ -639,8 +667,10 @@ export function createSlackChannel(
   }
   const app = new SlackApi({ token: appToken });
   const warn = (event: string, data: Record<string, unknown>) => log.warn(event, data);
+  const owner = createSlackOwnerChat(config, store, log, env);
   return new SlackChannel({
     api: new SlackApi({ token: userToken }),
+    ...(owner === null ? {} : { owner }),
     socket: new SocketMode({
       openConnection: async (signal) => {
         const data = await app.call('apps.connections.open', {}, signal);
@@ -865,6 +895,8 @@ export async function runJarvis(input: {
   fillKeychain?: (names: readonly string[], env: NodeJS.ProcessEnv) => Promise<string[]>;
   /** Injectable MCP transport factory for testing external MCP hot-reload without spawning processes. */
   mcpTransportFactory?: (serverCfg: JarvisConfig['mcpServers'][number]) => McpToolTransport;
+  /** Shown to the owner once at start: the controls could not move to where the config puts them. */
+  startupNotice?: string | null;
 }): Promise<void> {
   const { store, log, signal } = input;
   const holder = `${process.pid}-${randomUUID()}`;
@@ -959,8 +991,12 @@ export async function runJarvis(input: {
     }
   }, input.tickMs ?? 10_000);
   try {
+    // With Lark off, a login it lost earlier is nobody's problem any more.
+    if (!input.config.lark.enabled) store.setSetting('lark.auth_failed_at', '');
     await engine.recover();
+    await engine.syncControlSurface();
     await engine.syncControlCard();
+    if (typeof input.startupNotice === 'string') await engine.notice('控制面没有切换', [input.startupNotice], 'warning');
     engine.schedule();
     log.info('jarvis.started', { conversations: input.config.conversations.listed.size, allP2p: input.config.conversations.allP2p !== null, mode: input.config.mode });
     for await (const event of input.channel.events(engine.signal)) {

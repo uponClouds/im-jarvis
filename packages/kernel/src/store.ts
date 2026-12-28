@@ -1590,6 +1590,17 @@ export class Store {
     this.#run('UPDATE follow_ups SET card_message_id = ?, reminded_at = ?, updated_at = ? WHERE id = ?', cardMessageId, now, now, id);
   }
 
+  /** Open follow-ups whose reminder card is out become due again, so a new card goes out (the owner's controls moved). */
+  rearmFollowUps(): void {
+    this.#run("UPDATE follow_ups SET card_message_id = NULL, reminded_at = NULL WHERE state = 'open' AND reminded_at IS NOT NULL");
+  }
+
+  /** The owner's chat with the bot is another chat now: its messages and tasks go along. */
+  moveConversation(from: string, to: string): void {
+    this.#run('UPDATE messages SET conversation_id = ? WHERE conversation_id = ?', to, from);
+    this.#run('UPDATE tasks SET conversation_id = ? WHERE conversation_id = ?', to, from);
+  }
+
   /** Closes an open follow-up; false if it was not open. */
   resolveFollowUp(id: string, state: Exclude<FollowUpState, 'open'>, now: number): boolean {
     return this.#run("UPDATE follow_ups SET state = ?, updated_at = ? WHERE id = ? AND state = 'open'", state, now, id) === 1;

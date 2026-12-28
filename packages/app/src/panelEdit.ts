@@ -107,6 +107,7 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'groups.direct_debounce_seconds', group: '群聊', label: '直接 @ 你时的等待时间', hint: '明确 @ 你、叫你名字或回复你时的更短等待时间', unit: '秒', type: num(0, 600), fallback: 5, optional: true, applies: live },
   { path: 'digest.interval_minutes', group: '群聊', label: '话题汇总间隔', hint: '没找你但涉及你话题的群消息，攒起来定时汇总；0 为关闭', unit: '分钟', type: num(0, 1440), fallback: 120, optional: true, applies: live },
 
+  { path: 'lark.enabled', group: '飞书', label: '开启飞书', hint: '关闭前先把审批与通知移到 Slack；关闭后不再读飞书，也不需要 lark-cli', type: bool, fallback: true, optional: true, applies: restart },
   { path: 'owner.open_id', group: '飞书', label: '你的飞书 open_id', hint: 'ou_ 开头；Jarvis 认这个 ID 为主人', type: str, fallback: null, optional: false, applies: restart, sensitive: '决定谁是主人：填错会把 Jarvis 的控制权交给别人，你自己也会被锁在外面' },
   { path: 'reply.mark', group: '飞书', label: '飞书代发标识', hint: '飞书回复卡片右下角的小字', type: str, fallback: 'Agent Reply', optional: true, applies: live },
   { path: 'lark.poll_interval_seconds', group: '飞书', label: '轮询间隔', unit: '秒', type: num(5, 600), fallback: 30, optional: true, applies: restart },
@@ -116,6 +117,7 @@ export const editableSettings: readonly EditableSetting[] = [
 
   { path: 'slack.enabled', group: 'Slack', label: '开启 Slack', hint: '令牌 SLACK_USER_TOKEN、SLACK_APP_TOKEN 从钥匙串读取', type: bool, fallback: false, optional: true, applies: restart, sensitive: '开启后 Jarvis 会读取你所在的、已列入监听的 Slack 会话' },
   { path: 'owner.slack_user_id', group: 'Slack', label: '你的 Slack 成员 ID', hint: 'U 开头：Slack 个人资料 → 复制成员 ID', type: str, fallback: null, optional: true, applies: restart, sensitive: '决定谁是主人：Slack 里这个 ID 发的消息会被当作你本人' },
+  { path: 'control.platform', group: 'Slack', label: '审批与通知的位置', hint: 'slack 需要钥匙串里有 SLACK_BOT_TOKEN；切换后待审批的卡片会在新位置重发', type: { kind: 'enum', options: ['lark', 'slack'] }, fallback: 'lark', optional: true, applies: restart, sensitive: '决定 Jarvis 听哪个平台上的你：切换后，另一边的卡片点击和私聊指令都不再算数' },
   { path: 'slack.reply_mark', group: 'Slack', label: 'Slack 代发标识', hint: '附在每条 Slack 回复末尾，不能为空', type: str, fallback: "_— Gentle's Agent 代发_", optional: true, applies: restart },
 
   { path: 'brain.model', group: '大脑', label: '模型', hint: 'provider/model，例如 deepseek/deepseek-flash', type: str, fallback: 'deepseek/deepseek-flash', optional: true, applies: restart },

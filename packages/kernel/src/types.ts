@@ -132,6 +132,8 @@ export interface Channel {
   }): Promise<{ messageId: string }>;
   /** Renewing the user login through the owner; channels without one leave it to the terminal. */
   readonly userLogin?: UserLogin | undefined;
+  /** The owner's private chat with the bot, opened if needed; null when not known yet. Optional. */
+  ownerChat?(signal: AbortSignal): Promise<string | null>;
   /** Send a card to the owner as the bot. */
   sendOwnerCard(input: {
     card: OwnerCard;

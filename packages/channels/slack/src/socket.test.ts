@@ -64,6 +64,25 @@ describe('SocketMode', () => {
     expect(opened).toHaveLength(2);
   });
 
+  it('acknowledges a click on a card and hands it over as one', async () => {
+    const socket = new FakeSocket();
+    const controller = new AbortController();
+    const socketMode = new SocketMode({
+      openConnection: async () => 'wss://example.test/link',
+      connect: () => {
+        queueMicrotask(() => { socket.emit('message', { type: 'interactive', envelope_id: 'env-1', payload: { type: 'block_actions' } }); });
+        return socket;
+      },
+    });
+    const seen: SocketSignal[] = [];
+    for await (const signal of socketMode.signals(controller.signal)) {
+      seen.push(signal);
+      controller.abort();
+    }
+    expect(seen).toEqual([{ kind: 'interactive', payload: { type: 'block_actions' } }]);
+    expect(socket.sent).toEqual([JSON.stringify({ envelope_id: 'env-1' })]);
+  });
+
   it('backs off and opens a new link when the connection drops or cannot be opened', async () => {
     const waits: number[] = [];
     let attempts = 0;

@@ -5,8 +5,8 @@ export interface SocketLike {
   close(): void;
 }
 
-/** What Socket Mode hands over: a (re)connection, after which missed messages should be read, or one event payload. */
-export type SocketSignal = { kind: 'connected' } | { kind: 'event'; payload: Record<string, unknown> };
+/** What Socket Mode hands over: a (re)connection, after which missed messages should be read, one event payload, or one click on a card. */
+export type SocketSignal = { kind: 'connected' } | { kind: 'event' | 'interactive'; payload: Record<string, unknown> };
 
 export interface SocketModeOptions {
   /** A fresh `wss://` link (`apps.connections.open` with the app token). */
@@ -68,8 +68,8 @@ export class SocketMode {
         if (data.type === 'hello') {
           backoff = 1_000;
           push({ kind: 'connected' });
-        } else if (data.type === 'events_api' && typeof data.payload === 'object' && data.payload !== null) {
-          push({ kind: 'event', payload: data.payload as Record<string, unknown> });
+        } else if ((data.type === 'events_api' || data.type === 'interactive') && typeof data.payload === 'object' && data.payload !== null) {
+          push({ kind: data.type === 'interactive' ? 'interactive' : 'event', payload: data.payload as Record<string, unknown> });
         } else if (data.type === 'disconnect') {
           planned = true;
           socket.close();

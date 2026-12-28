@@ -10,6 +10,7 @@ import { codexEgressHosts, describeEgressRefusal, diagnoseEgress } from '@im-jar
 import type { SelfTestCheck } from '@im-jarvis/sandbox';
 import { parseConfig } from './config.ts';
 import { createCodexWorker, findExecutable } from './runtime.ts';
+import { fillFromKeychain } from './service.ts';
 import type { JarvisConfig } from './config.ts';
 import type { Paths } from './paths.ts';
 
@@ -147,7 +148,14 @@ export async function doctorCommand(paths: Paths, output: Output): Promise<numbe
     } catch (error) {
       check(false, `大脑模型 ${config.brain.model}`, String(error instanceof Error ? error.message : error));
     }
-    check(await commandWorks(config.lark.cliPath, ['--version']), `lark-cli（${config.lark.cliPath}）`, '找不到 lark-cli');
+    if (config.lark.enabled) check(await commandWorks(config.lark.cliPath, ['--version']), `lark-cli（${config.lark.cliPath}）`, '找不到 lark-cli');
+    if (config.slack.enabled) {
+      // Names only: whether each token is there, never what it is.
+      const names = config.service.keychainEnv.filter((name) => name.startsWith('SLACK_'));
+      await fillFromKeychain(names, process.env);
+      const absent = names.filter((name) => (process.env[name] ?? '') === '');
+      check(absent.length === 0, `Slack 令牌（审批与通知在${config.control.platform === 'slack' ? ' Slack' : '飞书'}）`, `钥匙串里没有 ${absent.join('、')}`);
+    }
     check(true, `日志 ${config.log.dir ?? join(paths.stateDir, 'logs')}（保留 ${config.log.retentionDays} 天）`);
     if (config.codex.enabled && config.codex.fullEnvironment) {
       output.out('! Codex 完整环境已开启：你下达的委派、以及你在卡片上批准的同事委派，会在你的电脑上用你的 Codex 配置运行；越界操作逐次发卡片问你');
