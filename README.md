@@ -85,7 +85,7 @@
 | `health` | 零 token 健康检查（`ok` / `stalled` / `lost`，退出码 `0` / `1` / `2`），状态变化时通知主人 |
 | `service install` / `uninstall` | 安装或移除 macOS `launchd` 常驻托管与每 5 分钟健康检查 |
 | `slack-test` | 在你与自己的 Slack 私聊里发一条示例回复，预览格式 |
-| `replay <数据集> [--gate-only]` | 用合成数据集回放评测唤醒判定、大脑决策与路由准确率 |
+| `replay <数据集> [--gate-only]` | 用合成数据集回放评测唤醒判定、大脑决策、路由与主题归类准确率 |
 
 ### 开发与校验
 

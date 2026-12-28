@@ -1,4 +1,3 @@
-import type { OwnerTaskInput } from '@im-jarvis/kernel';
 import { Type } from 'typebox';
 
 /** Meta-tool offered on core-only owner turns so the Brain can unlock Jarvis self-ops tools on demand. */
@@ -15,7 +14,11 @@ export const CORE_OWNER_TOOL_NAMES: ReadonlySet<string> = new Set([
   'ignore',
 ]);
 
-/** Jarvis self-ops / admin management tools: separated from the core toolset to reduce prompt noise and mis-invocation. */
+/**
+ * Jarvis self-ops / admin management tools: separated from the core toolset to reduce prompt noise and mis-invocation.
+ * The model decides when to load them (`enable_jarvis_admin`); no word list guesses it from the owner's message.
+ * Rule firings never get them (`ruleTools`).
+ */
 export const JARVIS_ADMIN_TOOL_NAMES: ReadonlySet<string> = new Set([
   'watch_group',
   'unwatch_conversation',
@@ -38,73 +41,17 @@ export const JARVIS_ADMIN_CAPABILITY_NAMES: ReadonlySet<string> = new Set([
 ]);
 
 export const enableJarvisAdminParameters = Type.Object({
-  reason: Type.String({ minLength: 1, maxLength: 200, description: '简述要执行哪项 Jarvis 运维管理操作（如监听群、托管、规则、工单、主题、手册、飞书授权、查运行状态）' }),
+  reason: Type.String({ minLength: 1, maxLength: 200, description: '一句话写明要对 Jarvis 自身做什么操作' }),
 }, { additionalProperties: false });
 
-export const enableJarvisAdminDescription = '加载 Jarvis 自身运维管理工具（增减监听群、托管/接回会话、管理主动规则、结束/挂载工单、主题改名、维护学习手册、重新登录飞书、查 Jarvis 状态）。遇到这类运维管理请求时调用，系统会立即切换并加载对应工具。';
-
-/**
- * Deterministic fast-path keywords indicating the owner is directly managing Jarvis itself.
- * False negatives are safe because the model can always call `enable_jarvis_admin` to unlock on demand.
- */
-const adminIntentPattern = new RegExp([
-  // Conversation watch / unwatch
-  '监听|监控|取消监听|别看了|不再看|加进来|拉进来|\\bunwatch\\b|\\bwatch\\b',
-  // Conversation handoff / resume
-  '托管|先别管|盯着|接回|\\bhandoff\\b|\\bresume\\b',
-  // Proactive rules
-  '规则|影子|\\bshadow\\b|以后.{0,20}就|\\brule\\b',
-  // Tickets & topics
-  '工单|不用跟|结束.{0,12}事|停止.{0,12}事|挂到|归到|主题.{0,8}改名|改.{0,6}主题名|\\bticket\\b|\\btopic\\b',
-  // Playbook
-  '手册|记住|熟悉环境|\\bplaybook\\b',
-  // Lark auth renewal
-  '重新登录|重新授权|登录过期|授权过期|飞书登录|飞书授权|\\breauth\\b|\\brelogin\\b',
-  // External MCP server management (including official preset onboarding)
-  '\\bmcp\\b|(?:接入|添加|安装|连接|绑定).{0,12}(?:linear|notion|vercel|sentry|figma|atlassian|jira|confluence|posthog|supabase|context7)',
-  // Jarvis self-status
-  '(?:jarvis|助手).{0,12}(?:状态|健康|情况)|运行状态|暂停|待审批|\\bjarvis\\s+status\\b',
-].join('|'), 'iu');
-
-const playbookContextPattern = /手册|熟悉环境|\bplaybook\b/iu;
-
-function escapeRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-}
-
-function mentionsExplicitId(text: string, ids: readonly string[]): boolean {
-  for (const id of ids) {
-    const trimmed = id.trim();
-    if (trimmed.length < 2) continue;
-    const pattern = new RegExp(`(?:^|[^A-Za-z0-9_-])${escapeRegex(trimmed)}(?:$|[^A-Za-z0-9_-])`, 'iu');
-    if (pattern.test(text)) return true;
-  }
-  return false;
-}
-
-/**
- * Decides whether an owner turn should attach Jarvis self-ops / admin tools upfront.
- * Rule firings never receive admin tools (they are restricted to `ruleTools`).
- */
-export function needsJarvisAdmin(input: OwnerTaskInput): boolean {
-  if (input.rule !== undefined) return false;
-  const requestText = input.requests.map((m) => m.text).join('\n');
-  if (adminIntentPattern.test(requestText)) return true;
-
-  // Explicit reference to a known ticket, topic, or rule ID (e.g. "把 tk-101 关掉").
-  const knownIds = [
-    ...input.tickets.map((t) => t.id),
-    ...input.topics.map((t) => t.id),
-    ...input.rules.map((r) => r.id),
-  ];
-  if (mentionsExplicitId(requestText, knownIds)) return true;
-
-  // Follow-up round after a worker finished a "熟悉环境、整理手册" delegation needs `edit_playbook`.
-  if (input.workerReports.length > 0) {
-    const recentHistory = input.history.slice(-6).map((m) => m.text).join('\n');
-    const reportBriefs = input.workerReports.map((r) => r.brief).join('\n');
-    if (playbookContextPattern.test(`${recentHistory}\n${reportBriefs}`)) return true;
-  }
-
-  return false;
-}
+/** The only thing the model sees of the admin tools before loading them, so it names each one and how the owner asks for it. */
+export const enableJarvisAdminDescription = [
+  '加载管理 Jarvis 自身的工具，加载后在本轮接着办。包括：',
+  'watch_group / unwatch_conversation（开始或不再读取某个会话）；',
+  'handoff_conversation / resume_conversation（某个会话「先别管」、交给别人盯，以及接回）；',
+  'add_rule / set_rule_mode / delete_rule（「以后……就……」这类长期规则）；',
+  'close_ticket / attach_thread / rename_topic（某件事「不用跟了」、把会话挂到某件事、主题改名）；',
+  'edit_playbook（「记住……」「以后 XX 去 YY 查」，增删改学习手册）；',
+  'renew_lark_login（重新登录飞书）；add_mcp_server（接入外部 MCP）；jarvis_status（看 Jarvis 自己是否暂停、待审批、出错的任务）。',
+  '按主人的意思判断，不看有没有某个词。',
+].join('');

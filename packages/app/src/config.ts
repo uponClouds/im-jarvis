@@ -49,7 +49,7 @@ export interface JarvisConfig {
   /** Files a worker delivers with a reply (DESIGN-FILES.md): the largest one taken. */
   attachments: { maxBytes: number };
   /** Topic seeds, loaded into the state store at start when a topic of that name is missing. */
-  topics: { name: string; conversations: string[]; repos: string[]; keywords: string[] }[];
+  topics: { name: string; description?: string; conversations: string[]; repos: string[]; keywords: string[] }[];
   /** Unaddressed group messages that touch a topic, reported together; 0 means off. */
   digest: { intervalMs: number };
   /** Running as a launchd service (7.4): variables `jarvis run` fills from the Keychain when missing. */
@@ -95,7 +95,7 @@ export interface JarvisConfig {
   workContext: { enabled: boolean; projectsDir: string; codexSessionsDir: string; days: number };
   /** The worker that starts fresh work when the owner named none and no session fits (`workers.default`). */
   defaultWorker: 'codex' | 'claude' | 'antigravity';
-  /** Maximum delegations per task (`workers.max_delegations`, default 2). */
+  /** Maximum delegations per task (`workers.max_delegations`, default 5). */
   maxDelegations: number;
   /** Check Codex and Claude Code for updates once a week and offer them on cards (the update runs only on the owner's yes). */
   updateCheck: boolean;
@@ -306,7 +306,8 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
           }
           return (value as string[]).map((entry) => entry.trim());
         };
-        topics.push({ name, conversations: list('conversations'), repos: list('repos'), keywords: list('keywords') });
+        const description = item.description === undefined ? undefined : r.string(item, 'description', `${path}.description`);
+        topics.push({ name, ...(description === undefined ? {} : { description }), conversations: list('conversations'), repos: list('repos'), keywords: list('keywords') });
       });
     }
   }
@@ -499,7 +500,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
         : stringList(codex.package_registries, 'workers.codex.package_registries', /^[a-z0-9.-]+\.[a-z]{2,}$/u, '域名'),
     },
     defaultWorker: defaultWorkerRaw === 'claude' || defaultWorkerRaw === 'antigravity' ? defaultWorkerRaw : 'codex',
-    maxDelegations: r.number(r.section(raw, 'workers'), 'max_delegations', 'workers.max_delegations', 2, 1, 10),
+    maxDelegations: r.number(r.section(raw, 'workers'), 'max_delegations', 'workers.max_delegations', 5, 1, 10),
     updateCheck: r.boolean(r.section(raw, 'workers'), 'update_check', 'workers.update_check', true),
     claude: {
       enabled: r.boolean(claudeWorker, 'enabled', 'workers.claude.enabled', false),

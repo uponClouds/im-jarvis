@@ -53,6 +53,15 @@ export function describeTicketReport(report: TicketReport): string {
   return `${ticketStatusLabels[report.status]}：${report.reason}`;
 }
 
+/** The latest round's outcome. One that did several things is read from the part that ended last; a part that gave way says nothing. */
+function lastWord(tasks: readonly TaskRecord[]): TaskRecord | undefined {
+  const spoke = tasks.filter((task) => task.outcome !== 'merged' && task.outcome !== 'replaced');
+  const root = (task: TaskRecord) => task.originId ?? task.id;
+  const last = spoke.at(-1);
+  if (last === undefined) return undefined;
+  return spoke.filter((task) => root(task) === root(last)).reduce((best, task) => (task.updatedAt >= best.updatedAt ? task : best));
+}
+
 /** The open (or stopped) ticket's status from its rounds; null for ended or unknown tickets. */
 export function ticketReport(store: Store, ticketId: string, exceptTaskId?: string): TicketReport | null {
   const ticket = store.getTicket(ticketId);
@@ -91,7 +100,7 @@ export function ticketReport(store: Store, ticketId: string, exceptTaskId?: stri
   const wait = store.openWaits(ticketId)[0];
   if (wait !== undefined) return report('waiting', `等条件：${describeWait(wait.spec)}`);
 
-  const latest: TaskRecord | undefined = tasks.at(-1);
+  const latest = lastWord(tasks);
   if (latest === undefined) {
     if (ticket.basis.source === 'github') return report('waiting', '在 GitHub 上等你处理', true);
     if (ticket.basis.source === 'forge') return report('waiting', '在代码托管平台上等你处理', true);

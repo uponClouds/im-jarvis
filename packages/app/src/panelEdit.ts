@@ -127,7 +127,7 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'brain.timeout_seconds', group: '大脑', label: '每轮超时', unit: '秒', type: num(10, 900), fallback: 120, optional: true, applies: restart },
 
   { path: 'workers.default', group: '委派', label: '默认助手', hint: '你没指定、也没有相关会话时，新开的委派交给它', type: { kind: 'enum', options: ['codex', 'claude', 'antigravity'] }, fallback: 'codex', optional: true, applies: restart },
-  { path: 'workers.max_delegations', group: '委派', label: '每个任务最多委派次数', hint: '同一件事最多连续委派助手的次数', unit: '次', type: num(1, 10), fallback: 2, optional: true, applies: live },
+  { path: 'workers.max_delegations', group: '委派', label: '每个任务最多委派次数', hint: '同一件事最多连续委派助手的次数', unit: '次', type: num(1, 10), fallback: 5, optional: true, applies: live },
   { path: 'workers.local_repos', group: '委派', label: '本地仓库', hint: '各助手优先使用本机路径，不再克隆', type: { kind: 'map' }, fallback: {}, optional: true, applies: restart, sensitive: '助手会读写你本机的这些仓库（修复时在它的 worktree 里）', legacyPath: 'workers.codex.owner_trusted.local_repos' },
   { path: 'workers.update_check', group: '委派', label: '每周检查新版本', hint: '检查 Codex 与 Claude Code，有更新时发卡片，你点「更新」才更新', type: bool, fallback: true, optional: true, applies: restart },
 
@@ -178,7 +178,7 @@ export const editableSettings: readonly EditableSetting[] = [
   { path: 'probes.http_urls', group: '条件等待', label: '可检查的地址', hint: '完整地址，或以 / 结尾的前缀', type: list, fallback: [], optional: true, applies: restart, sensitive: '决定条件等待能访问哪些地址' },
   { path: 'probes.interval_minutes', group: '条件等待', label: '检查间隔', unit: '分钟', type: num(1, 60), fallback: 2, optional: true, applies: restart },
 
-  { path: 'topics', group: '话题', label: '话题种子', hint: 'YAML：每项 name、conversations、repos、keywords', type: { kind: 'yaml' }, fallback: [], optional: true, applies: restart },
+  { path: 'topics', group: '话题', label: '话题种子', hint: 'YAML：每项 name、description、conversations、repos、keywords', type: { kind: 'yaml' }, fallback: [], optional: true, applies: restart },
 
   { path: 'retention_days', group: '运行与日志', label: '消息与草稿保留天数', unit: '天', type: num(1, 90), fallback: 7, optional: true, applies: live },
   { path: 'log.retention_days', group: '运行与日志', label: '日志保留天数', unit: '天', type: num(1, 90), fallback: 7, optional: true, applies: restart },
