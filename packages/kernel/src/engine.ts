@@ -152,6 +152,8 @@ export interface EngineConfig {
   ackEmoji?: string;
   /** Independent Slack reaction shortcode (no Lark-to-Slack mapping when set). */
   slackAckEmoji?: string;
+  /** Where the owner's controls are: approval cards, notices and the bot chat (default Lark). One platform at a time. */
+  controlPlatform?: ChatPlatform;
   /** The owner's time zone for follow-up times (default: this machine's). */
   timeZone?: string;
   /** An ended ticket on a private chat or a group's main timeline resumes within this window (default 24 h). */
@@ -346,6 +348,29 @@ const controlCardKey = 'jarvis.control.card';
 const controlNonceKey = 'jarvis.control.nonce';
 const controlStateKey = 'jarvis.control.state';
 const controlRequestKey = 'jarvis.control.request';
+/** The platform the owner's controls were last on; absent: Lark. */
+const controlSurfaceKey = 'jarvis.control.platform';
+/** Cards still to send again after the controls moved to another platform (`ResendList`). */
+const resendKey = 'jarvis.control.resend';
+/** Confirmation cards kept as settings under their card message ID. */
+const confirmCardPrefixes = ['watch.card.', 'mcp.card.', 'rule.card.', 'topic.proposal.'] as const;
+
+interface ResendList {
+  approvals: string[];
+  cards: { prefix: string; key: string }[];
+}
+
+/** The card of a stored confirmation, or null for anything else kept under the same prefix. */
+function savedCard(value: string): { nonce: string; card: OwnerCard } | null {
+  try {
+    const data = JSON.parse(value) as { nonce?: unknown; card?: unknown } | null;
+    return typeof data === 'object' && data !== null && typeof data.nonce === 'string' && typeof data.card === 'object' && data.card !== null
+      ? { nonce: data.nonce, card: data.card as OwnerCard }
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Asks the running Jarvis (via the shared database) to send a fresh control card. */
 export function requestControlCard(store: Store): void {
@@ -799,6 +824,108 @@ export class Engine {
     }
   }
 
+  #movingControls = false;
+
+  /**
+   * The owner's controls live on one platform (`control.platform`). When that
+   * changed since the last run, the owner's chat moves there with its history,
+   * and every card that still waits for the owner goes out again: the click
+   * binding is the card's message ID, so the old cards decide nothing (R2).
+   * What could not be sent stays listed for the next tick; nothing is dropped.
+   */
+  async syncControlSurface(): Promise<void> {
+    if (this.#movingControls) return;
+    this.#movingControls = true;
+    try {
+      await this.#moveControls();
+      await this.#resendCards();
+    } finally {
+      this.#movingControls = false;
+    }
+  }
+
+  async #moveControls(): Promise<void> {
+    const { store, config } = this.#d;
+    const platform = config.controlPlatform ?? 'lark';
+    const before = store.getSetting(controlSurfaceKey) ?? 'lark';
+    if (before === platform) return;
+    let chat: string | null;
+    try {
+      chat = await this.#d.channel.ownerChat?.(this.#abort.signal) ?? null;
+    } catch (error) {
+      this.#d.log.error('control.surface_unavailable', { platform, error: String(error) });
+      return;
+    }
+    const now = this.#d.now();
+    const waiting: ResendList = {
+      approvals: store.pendingApprovals().map((approval) => approval.id),
+      cards: confirmCardPrefixes.flatMap((prefix) => store.settingsWithPrefix(prefix)
+        .filter((saved) => savedCard(saved.value) !== null)
+        .map((saved) => ({ prefix, key: saved.key }))),
+    };
+    store.transaction(() => {
+      const old = store.getSetting(ownerChatKey);
+      if (chat !== null && old !== null && old !== '' && old !== chat) store.moveConversation(old, chat);
+      store.setSetting(ownerChatKey, chat ?? '');
+      // Cards kept up to date in place start over on the new platform.
+      store.setSetting(controlRequestKey, '1');
+      store.setSetting('board.card', '');
+      for (const report of store.settingsWithPrefix('report.card.')) store.setSetting(report.key, '');
+      for (const run of store.openWorkflowRuns()) {
+        const context = { ...run.context };
+        delete context.progressCardMessageId;
+        store.updateWorkflowRun(run.id, { context }, now);
+      }
+      store.rearmFollowUps();
+      store.setSetting(resendKey, JSON.stringify(waiting));
+      store.setSetting(controlSurfaceKey, platform);
+    });
+    store.audit('control.moved', null, { from: before, to: platform, approvals: waiting.approvals.length, cards: waiting.cards.length }, now);
+  }
+
+  async #resendCards(): Promise<void> {
+    const { store } = this.#d;
+    const saved = store.getSetting(resendKey);
+    if (saved === null || saved === '') return;
+    const list = JSON.parse(saved) as ResendList;
+    const keep = () => store.setSetting(resendKey, JSON.stringify(list));
+    try {
+      while (list.approvals.length > 0) {
+        const approval = store.getApproval(list.approvals[0] ?? '');
+        if (approval !== null && approval.status === 'pending') {
+          const sent = await this.#d.channel.sendOwnerCard({ card: this.#approvalCard(approval), idempotencyKey: approval.id, signal: this.#abort.signal });
+          store.setApprovalCard(approval.id, sent.messageId);
+          if (approval.kind === 'reply') await this.#sendOwnerFiles((approval.payload as ReplyPayload | null)?.attachments ?? [], approval.id);
+        }
+        list.approvals.shift();
+        keep();
+      }
+      while (list.cards.length > 0) {
+        const entry = list.cards[0];
+        const value = entry === undefined ? null : store.getSetting(entry.key);
+        const data = value === null ? null : savedCard(value);
+        if (entry !== undefined && value !== null && data !== null) {
+          const sent = await this.#d.channel.sendOwnerCard({ card: data.card, idempotencyKey: data.nonce, signal: this.#abort.signal });
+          store.transaction(() => {
+            store.setSetting(entry.key, '');
+            store.setSetting(`${entry.prefix}${sent.messageId}`, value);
+          });
+        }
+        list.cards.shift();
+        keep();
+      }
+      const proposals = this.#playbookProposals();
+      if (proposals.items.length > 0 && this.#d.learnedPlaybook !== undefined) {
+        const sent = await this.#d.channel.sendOwnerCard({ card: this.#playbookCard(proposals, this.#d.learnedPlaybook.notes()), idempotencyKey: proposals.nonce, signal: this.#abort.signal });
+        store.setSetting(playbookProposalsKey, JSON.stringify({ ...proposals, messageId: sent.messageId }));
+      }
+      store.setSetting(resendKey, '');
+    } catch (error) {
+      // Unsent ones stay listed: the next tick goes on from here.
+      this.#d.log.error('control.resend_failed', { error: String(error), left: list.approvals.length + list.cards.length });
+    }
+  }
+
   /**
    * Sends a control card when none exists or one was requested, and refreshes
    * it when the paused state changed elsewhere (e.g. from the CLI).
@@ -935,6 +1062,7 @@ export class Engine {
     for (const approval of store.pendingApprovals()) {
       if (now >= approval.expiresAt) await this.#expire(approval, now);
     }
+    await this.syncControlSurface();
     for (const approval of store.unsyncedApprovals()) await this.#syncCard(approval);
     this.#relookExpired(now);
     await this.#endHandoffs(now);
@@ -5513,14 +5641,14 @@ export class Engine {
     return samples.length + drafts.length + rejected.length === 0 ? {} : { voice: { samples: samples.reverse(), drafts, rejected } };
   }
 
-  async #syncCard(approval: ApprovalRecord, detail?: string): Promise<void> {
+  /** An approval's card as first sent, built again from what is stored. */
+  #approvalCard(approval: ApprovalRecord): OwnerCard {
     const { store } = this.#d;
-    if (approval.status === 'pending' || approval.cardMessageId === null) return;
     const task = store.getTask(approval.taskId);
     const label = task === null
       ? { name: '未知会话', requester: '对方', requestPreview: '（已过保留期）' }
       : this.#labelFor(task, store.taskMessages(task.id), approval.kind === 'reply' ? (approval.payload as ReplyPayload | null)?.conversationId : undefined);
-    const original: OwnerCard = approval.payload === null
+    return approval.payload === null
       ? buildNoticeCard(label.name, [{ text: '（内容已过保留期）' }])
       : approval.kind === 'reply'
         ? buildReplyApprovalCard(approval, approval.payload as ReplyPayload, label)
@@ -5531,7 +5659,12 @@ export class Engine {
             : approval.kind === 'workflow'
               ? this.#workflowCardForApproval(approval)
               : buildActionApprovalCard(approval, approval.payload as ActionPayload, label);
-    const resolved = withRelook(buildResolvedCard(original, approval.status as Exclude<ApprovalStatus, 'pending'>, detail), approval);
+  }
+
+  async #syncCard(approval: ApprovalRecord, detail?: string): Promise<void> {
+    const { store } = this.#d;
+    if (approval.status === 'pending' || approval.cardMessageId === null) return;
+    const resolved = withRelook(buildResolvedCard(this.#approvalCard(approval), approval.status as Exclude<ApprovalStatus, 'pending'>, detail), approval);
     // A draft for a colleague that the owner turned down: one tap says why, for later drafts.
     const asksWhy = approval.kind === 'reply' && approval.status === 'rejected'
       && approval.payload !== null && (approval.payload as ReplyPayload).conversationId === undefined;
@@ -5543,6 +5676,8 @@ export class Engine {
       });
       store.markApprovalSynced(approval.id);
     } catch (error) {
+      // A card that can never be edited again (too old, or left on the platform the controls moved from) is let go.
+      if (error instanceof OwnerCardExpiredError) store.markApprovalSynced(approval.id);
       this.#d.log.warn('approval.card_update_failed', { approvalId: approval.id, error: String(error) });
     }
   }
@@ -5628,10 +5763,10 @@ export class Engine {
   /** «Got it» on a request (as the owner for colleagues, or as the bot in the owner chat). Best effort: a failure only logs. */
   async #ack(taskId: string, messageId: string, asBot = false): Promise<void> {
     const task = this.#d.store.getTask(taskId);
-    const isSlack = !asBot && (
-      (task !== null && this.#d.config.conversations.get(task.conversationId)?.platform === 'slack')
-      || /^[CDG][A-Z0-9]{2,20}\/\d+\.\d+$/u.test(messageId)
-    );
+    const isSlack = asBot
+      ? this.#d.config.controlPlatform === 'slack'
+      : (task !== null && this.#d.config.conversations.get(task.conversationId)?.platform === 'slack')
+        || /^[CDG][A-Z0-9]{2,20}\/\d+\.\d+$/u.test(messageId);
     const emoji = isSlack ? (this.#d.config.slackAckEmoji ?? this.#d.config.ackEmoji) : this.#d.config.ackEmoji;
     if (emoji === undefined || emoji === '') return;
     try {

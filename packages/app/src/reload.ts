@@ -49,6 +49,7 @@ export function configChanges(running: JarvisConfig, next: JarvisConfig): Config
     ['owner.slack_user_id', running.owner.slackUserId, next.owner.slackUserId],
     ['owner.playbook_file', running.owner.playbookFile, next.owner.playbookFile],
     ['brain', running.brain, next.brain],
+    ['control.platform', running.control.platform, next.control.platform],
     ['lark', running.lark, next.lark],
     ['slack', { enabled: running.slack.enabled, replyMark: running.slack.replyMark }, { enabled: next.slack.enabled, replyMark: next.slack.replyMark }],
     ['workers.codex', running.codex, next.codex],
@@ -79,6 +80,7 @@ function withRunningRestartSettings(running: JarvisConfig, next: JarvisConfig): 
       playbookFile: running.owner.playbookFile,
     },
     brain: running.brain,
+    control: running.control,
     lark: running.lark,
     slack: { ...running.slack, ackEmoji: next.slack.ackEmoji },
     codex: running.codex,
@@ -298,8 +300,11 @@ function describeSettingChange(path: string, running: JarvisConfig, next: Jarvis
         ['思考强度', running.brain.thinking, next.brain.thinking, (v: string) => code(v)],
         ['草稿自查', running.brain.reviewDrafts, next.brain.reviewDrafts, onOff],
       ])];
+    case 'control.platform':
+      return ['审批与通知的位置', `${code(running.control.platform)} → ${code(next.control.platform)}`];
     case 'lark':
       return ['飞书', describeFields([
+        ['启用', running.lark.enabled, next.lark.enabled, onOff],
         ['轮询间隔', running.lark.pollIntervalMs, next.lark.pollIntervalMs, seconds],
         ['👍 回答选项', running.lark.reactions, next.lark.reactions, onOff],
         ['profile', running.lark.profile ?? null, next.lark.profile ?? null, (v: string | null) => code(v)],

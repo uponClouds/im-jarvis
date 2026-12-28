@@ -64,6 +64,7 @@ const configCategories = [
 
 /** Groups whose master enable switch sits in the sheet header and collapses sub-fields when off. */
 const groupTogglePath = {
+  '飞书': 'lark.enabled',
   'Slack': 'slack.enabled',
   '工作上下文': 'work_context.enabled',
   'Codex': 'workers.codex.enabled',
@@ -897,7 +898,7 @@ function mcpServersControl(setting, shown) {
     h('div', { class: 'mcp-import' },
       h('div', { class: 'mcp-import-head' },
         h('span', { class: 'mcp-tools-title' }, '快速导入'),
-        h('span', { class: 'fine' }, '官方云端 MCP（Linear / Notion / Vercel / Sentry / Figma / Atlassian / Cloudflare / Supabase / Stripe）可直接在飞书私聊说「帮我接入 …」自动 OAuth 授权'),
+        h('span', { class: 'fine' }, '官方云端 MCP（Linear / Notion / Vercel / Sentry / Figma / Atlassian / Cloudflare / Supabase / Stripe）可直接在 Bot 私聊说「帮我接入 …」自动 OAuth 授权'),
       ),
       h('textarea', {
         class: 'small-area mono',
@@ -1579,7 +1580,7 @@ function work(d) {
   const w = d.work;
   return [
     sheet('待审批', w.approvals.length,
-      note('在飞书的卡片上处理。'),
+      note('在 Bot 私聊的卡片上处理。'),
       table(['类型', '会话', '发出', '过期'], w.approvals.map((a) => [badge(label('approval', a.kind), 'warn'), a.conversation, when(a.createdAt), when(a.expiresAt)]))),
     h('div', { class: 'grid2' },
       sheet('读取授权', w.readGrants.length,

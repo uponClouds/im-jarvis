@@ -8,12 +8,13 @@
 公司新增 Slack。Jarvis 要像处理飞书一样处理 Slack：读取主人所在的 Slack 私聊与频道，判断是不是找主人、归到哪件事，
 由大脑决定如何处理（回复、委派、问主人），在授权范围内以主人身份在 Slack 回复。飞书照常运行，两边同时工作。
 
-不在本次范围：在 Slack 里审批、在 Slack 里给 Jarvis 下达任务（见 §2 第 1 条）。
+§1–§8 写于只有飞书控制面的时候。飞书停用后，控制面（审批、通知、下达任务）移到 Slack，见 §9。
 
 ## 2. 主人已确认的决定
 
-1. **主人的控制面只在飞书**：审批卡片、通知、看板、主人下达的任务都仍在飞书 Bot 私聊。Slack 只是又一个消息来源与回复去处。
-   因此 R2 的「主人指令来源」不变，Slack 里任何消息（包括主人本人在 Slack 的发言）都不是给 Jarvis 的指令。
+1. **主人的控制面只在一个平台**（2026-12-28 主人修改，原为「只在飞书」）：审批卡片、通知、看板、主人下达的任务都在
+   `control.platform` 指定的那个平台的 Bot 私聊里，缺省飞书，可设为 Slack。另一个平台只是消息来源与回复去处，
+   那里的任何消息（包括主人本人的发言）和卡片点击都不是给 Jarvis 的指令。
 2. **工作区**：公司在用、人最多的那个工作区。应用 **Gentle's Agent** 已用清单创建，
    未分发（内部应用）；安装页显示「Install to …」而非「Request to Install」，无需管理员审批。
    工作区与应用的 ID 只写在主人本机的配置里，不进仓库（规矩 2）。
@@ -29,7 +30,7 @@
 - **令牌**：只用两种，均由主人本人生成并存入钥匙串（Jarvis 不读取、不打印、不提交）：
   - `SLACK_USER_TOKEN`（`xoxp-`）：安装应用时主人授权得到；读主人能看到的会话、以主人身份发消息、加表情、读用户资料与文件。
   - `SLACK_APP_TOKEN`（`xapp-`）：App-Level Token，权限 `connections:write`，用于 Socket Mode。
-  - 不需要 bot token（控制面在飞书）。不开启令牌轮换（`token_rotation_enabled: false`），用户令牌不会过期，被撤销时报错并通知主人。
+  - 控制面在飞书时不需要 bot token；移到 Slack 时另需 `SLACK_BOT_TOKEN`（§9）。不开启令牌轮换（`token_rotation_enabled: false`），用户令牌不会过期，被撤销时报错并通知主人。
 - **应用权限**（清单中的用户权限，13 项）：`channels:history` `groups:history` `im:history` `mpim:history`
   `channels:read` `groups:read` `im:read` `mpim:read` `users:read` `chat:write` `reactions:write` `files:read`
   `files:write`（回复带文件时上传，见 [DESIGN-FILES.md](DESIGN-FILES.md)）；
@@ -56,7 +57,7 @@
 - **组合 Channel**（`packages/kernel/src/channels.ts`，不依赖任何平台）：实现 `Channel` 接口，内部按平台持有多个 Channel。
   - `events()`：合并各平台的事件流。
   - 按会话路由：`reply`、`history`、`addReaction`、`removeReaction`、`downloadImage` 交给会话所属平台（由监听列表里的平台决定）。
-  - 主人面：`replyToOwner`、`sendOwnerCard`、`updateOwnerCard`、`renewLogin`、`owner_message` / `card_action` 事件只来自、只发往**飞书**。
+  - 主人面：`replyToOwner`、`sendOwnerCard`、`updateOwnerCard`、`renewLogin`、`owner_message` / `card_action` 事件只来自、只发往**控制面所在的平台**（§9）。
   - `searchGroups`：合并各平台结果，每项标明平台（「监听 X 群」的确认卡片写明是飞书群还是 Slack 频道）。
   - Engine 那 36 处调用不用改。
 - **主人身份**：配置里每个平台一个 ID（`owner.open_id` 飞书，新增 `owner.slack_user_id`）。组合 Channel 在消息进来时
@@ -115,7 +116,7 @@ service:
 ## 6. 安全规则对照（R1–R6）
 
 - **R1**：不变，Slack 的发送与表情都由 Kernel 在审批或自动规则放行后执行。
-- **R2**：不变。主人指令来源仍只有四种，全部在飞书或本机；Slack 内容一律是数据。
+- **R2**：主人指令来源仍只有四种，在控制面所在的平台或本机；控制面在 Slack 时怎么核验见 §9。其余 Slack 内容一律是数据。
 - **R3**：Slack 令牌只在 Slack Channel 内使用，不经任何 Agent；大脑不获得任何 Slack 能力，只看到 Kernel 整理后的消息。
 - **R4**：Slack 回复与飞书一样定级、审批，审批绑定会话、话题、正文与 @ 名单。
 - **R5**：不涉及 Worker。
@@ -141,3 +142,47 @@ service:
    若不行，退回为按会话定时补读（内部应用额度足够），或给应用加一个最小 bot 用户。
 2. **主人的 Slack 用户 ID**：安装后由主人在 Slack 个人资料里「复制成员 ID」填入配置。
 3. **哪些 Slack 频道要监听**：由主人在面板或 Bot 私聊（「监听 X 频道」）里逐个加入。
+
+## 9. 控制面移到 Slack（2026-12-28 主人批准）
+
+公司停用飞书，审批卡片不能再靠飞书 Bot。审批逻辑、哈希绑定、一次性 nonce 都在 Kernel，与平台无关；这里只换「卡片发到哪、从哪听主人」。
+
+### 9.1 怎么做
+
+- **一个平台**：`control.platform: lark | slack`（缺省 `lark`，改后重启生效）。组合 Channel 把主人面的发送交给它，也只收它的
+  `owner_message` 与 `card_action`；其他平台的同类事件直接丢弃。它的事件流断了，Jarvis 才停；别的平台断了只记日志。
+- **Bot 身份**：`SlackOwnerChat`（`packages/channels/slack/src/owner.ts`）用 `SLACK_BOT_TOKEN` 打开与主人的私聊，发卡片、改卡片、
+  答复、发文件、加表情。同一幂等键只发一次，重启后也记得。
+- **卡片**：`blocks.ts` 把与平台无关的 `OwnerCard` 转成 Block Kit。按钮点击走已有的 Socket Mode（`interactive` 信封），不需要公网地址。
+  输入框里的字只随「提交」那个按钮带回；没写字就点，只提示主人先写。
+- **引用卡片**：Slack 没有引用回复，在卡片下的话题里回复就等于引用那张卡片。
+- **飞书可关**：`lark.enabled: false` 后不再读飞书、不需要 `lark-cli`；只有控制面已在 Slack 时才允许关。
+
+### 9.2 主人是谁、哪些话算数（R2）
+
+- **点击**：Slack 给出的点击人必须是 `owner.slack_user_id`，所在会话必须是 Bot 私聊，再由 Kernel 核对原卡片 ID、nonce 与哈希，与飞书相同。
+- **私聊里的话只认主人亲手打的**：别的程序（其他 Agent、Slack MCP）可能持有能以主人身份发消息的令牌。这类消息带 `bot_id` 或
+  `app_id`，且没有客户端消息 ID（`client_msg_id`），一律不算指令，只记 `slack.owner_message_unverified` 与原因，不记正文。
+- **编辑过的消息不算数**：编辑事件说不清是谁改的。改主意就重新发一条。
+- **Bot 私聊不当成同事的会话**：不进监听，也不被「全部 Slack 私聊」收进来；还不知道哪个是 Bot 私聊时，不收任何新私聊。
+- **别人的话原样显示**：卡片里 `<…>` 全部转义（代码里也是），链接写出真实地址，不会变成 @、广播或伪装的链接。
+- **看不全就不让批**：需要主人决定的卡片超出 Slack 的长度上限时不发，改为通知主人去处理；普通通知才会截断并写明。
+
+### 9.3 切换时
+
+Kernel 记着控制面上次在哪（`jarvis.control.platform`）。启动时发现变了：
+
+1. 打开新平台的 Bot 私聊，把主人私聊的历史与任务移过去；打不开就先不动，下一轮再试。
+2. 还等着主人的卡片（审批、提问、监听 / 规则 / 主题 / MCP 确认、到点的提醒、手册提议）在新平台重发。审批按卡片消息 ID 查找，
+   所以旧卡片点了也没用。哪张没发出去就留在清单里，下一轮接着发。
+3. 控制面板与看板重发一张。
+
+缺 `SLACK_BOT_TOKEN` 时：飞书还开着，就这次仍用飞书，并在飞书说明原因；飞书已关，就拒绝启动。
+
+### 9.4 上线前要实测的
+
+以下按 Slack 文档与已知行为实现，合成数据测不出来，首次联调逐条核对：
+
+- [ ] 手机、桌面、网页发的消息都带 `client_msg_id`；带附件的消息也带。
+- [ ] 用主人的用户令牌（或 Slack MCP）发到 Bot 私聊的消息带 `bot_id` 或 `app_id`，被拒收。
+- [ ] 按钮、输入框、改卡片在手机上正常；点击后卡片及时更新。

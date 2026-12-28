@@ -3,28 +3,31 @@ import { DeliveryRejectedError } from './types.ts';
 import type { Channel, ChannelEvent, Message, OwnerCard } from './types.ts';
 
 export interface RoutedChannelOptions {
-  /** Lark: also the owner's control surface (cards, the bot chat, login). */
-  lark: Channel;
-  /** The other chat platforms, read and answered like Lark but never a source of owner instructions. */
+  /** Lark; absent when it is switched off. */
+  lark?: Channel;
+  /** The other chat platforms, read and answered like Lark. */
   others?: Partial<Record<Exclude<ChatPlatform, 'lark'>, Channel>>;
+  /** Where the owner's controls are (cards, the bot chat): the only source of owner instructions among the platforms. Default Lark. */
+  control?: ChatPlatform;
   /** The platform a conversation lives on. */
   platformOf(conversationId: string): ChatPlatform;
   /** The platform a message lives on (reactions and images name only the message). */
   platformOfMessage(messageId: string): ChatPlatform;
   /** The owner's IDs on other platforms → the one ID the kernel knows the owner by. */
   ownerAliases?: ReadonlyMap<string, string>;
-  /** Called when a secondary platform's event stream or search fails, instead of taking down Lark. */
+  /** Called when a platform's event stream or search fails; only the control platform's stream takes the process down. */
   onError?: (platform: ChatPlatform, error: unknown) => void;
 }
 
 /**
- * One channel over several chat platforms (design: DESIGN-SLACK.md 5.1).
+ * One channel over several chat platforms (design: DESIGN-SLACK.md 5.1, 9).
  * Conversations and messages go to the platform they live on; everything
- * owner-facing — cards, answers in the bot chat, login, owner messages, card
- * actions and reactions on cards — is Lark's alone, so the owner's
- * instruction sources stay as R2 lists them. The owner's IDs on other
- * platforms are mapped to the kernel's owner ID on the way in, so "is this
- * the owner" needs no change anywhere else.
+ * owner-facing — cards, answers in the bot chat, owner messages, card actions
+ * and reactions on cards — belongs to the one control platform, and the same
+ * events from any other are dropped, so the owner's instruction sources stay
+ * as R2 lists them. The owner's IDs on other platforms are mapped to the
+ * kernel's owner ID on the way in, so "is this the owner" needs no change
+ * anywhere else.
  */
 export class RoutedChannel implements Channel {
   readonly #o: RoutedChannelOptions;
@@ -34,15 +37,11 @@ export class RoutedChannel implements Channel {
   }
 
   get userLogin(): Channel['userLogin'] {
-    return this.#o.lark.userLogin;
+    return this.#o.lark?.userLogin;
   }
 
   async *events(signal: AbortSignal): AsyncIterable<ChannelEvent> {
-    const sources: [ChatPlatform, AsyncIterator<ChannelEvent>][] = [
-      ['lark', this.#o.lark.events(signal)[Symbol.asyncIterator]()],
-      ...Object.entries(this.#o.others ?? {}).flatMap(([platform, channel]) =>
-        channel === undefined ? [] : [[platform as ChatPlatform, channel.events(signal)[Symbol.asyncIterator]()] as [ChatPlatform, AsyncIterator<ChannelEvent>]]),
-    ];
+    const sources = this.#channels().map(([platform, channel]) => [platform, channel.events(signal)[Symbol.asyncIterator]()] as const);
     type Step =
       | { index: number; ok: true; result: IteratorResult<ChannelEvent> }
       | { index: number; ok: false; error: unknown };
@@ -59,12 +58,12 @@ export class RoutedChannel implements Channel {
     try {
       while (pending.size > 0) {
         const step = await Promise.race(pending.values());
-        const platform = sources[step.index]?.[0] ?? 'lark';
+        const platform = sources[step.index]?.[0] ?? this.#control;
         if (!step.ok) {
           pending.delete(step.index);
           this.#o.onError?.(platform, step.error);
-          // A secondary platform failure must never take down Lark or the whole process.
-          if (platform === 'lark') throw step.error;
+          // Without the owner's controls Jarvis must not go on; any other platform's failure leaves the rest running.
+          if (platform === this.#control) throw step.error;
           continue;
         }
         if (step.result.done === true) {
@@ -91,30 +90,33 @@ export class RoutedChannel implements Channel {
   }
 
   async sendOwnerFile(input: Parameters<NonNullable<Channel['sendOwnerFile']>>[0]): Promise<{ messageId: string }> {
-    if (this.#o.lark.sendOwnerFile === undefined) throw new DeliveryRejectedError('Lark cannot send files');
-    return await this.#o.lark.sendOwnerFile(input);
+    const channel = this.#at(this.#control);
+    if (channel.sendOwnerFile === undefined) throw new DeliveryRejectedError('the control platform cannot send files');
+    return await channel.sendOwnerFile(input);
   }
 
   async addReaction(input: Parameters<Channel['addReaction']>[0]): Promise<{ reactionId: string }> {
-    const channel = input.asBot === true ? this.#o.lark : this.#at(this.#o.platformOfMessage(input.messageId));
-    return await channel.addReaction(input);
+    return await this.#at(input.asBot === true ? this.#control : this.#o.platformOfMessage(input.messageId)).addReaction(input);
   }
 
   async removeReaction(input: Parameters<Channel['removeReaction']>[0]): Promise<void> {
-    const channel = input.asBot === true ? this.#o.lark : this.#at(this.#o.platformOfMessage(input.messageId));
-    await channel.removeReaction(input);
+    await this.#at(input.asBot === true ? this.#control : this.#o.platformOfMessage(input.messageId)).removeReaction(input);
+  }
+
+  async ownerChat(signal: AbortSignal): Promise<string | null> {
+    return await this.#at(this.#control).ownerChat?.(signal) ?? null;
   }
 
   async replyToOwner(input: Parameters<Channel['replyToOwner']>[0]): Promise<{ messageId: string }> {
-    return await this.#o.lark.replyToOwner(input);
+    return await this.#at(this.#control).replyToOwner(input);
   }
 
   async sendOwnerCard(input: { card: OwnerCard; idempotencyKey: string; signal: AbortSignal }): Promise<{ messageId: string }> {
-    return await this.#o.lark.sendOwnerCard(input);
+    return await this.#at(this.#control).sendOwnerCard(input);
   }
 
   async updateOwnerCard(input: { messageId: string; card: OwnerCard; signal: AbortSignal }): Promise<void> {
-    await this.#o.lark.updateOwnerCard(input);
+    await this.#at(this.#control).updateOwnerCard(input);
   }
 
   async history(input: Parameters<Channel['history']>[0]): Promise<Message[]> {
@@ -135,10 +137,7 @@ export class RoutedChannel implements Channel {
       if (channel.searchGroups === undefined) return [];
       return (await channel.searchGroups(input)).map((group) => ({ id: group.id, name: group.name, platform }));
     }
-    const channels: [ChatPlatform, Channel][] = [
-      ['lark', this.#o.lark],
-      ...Object.entries(this.#o.others ?? {}).flatMap(([platform, channel]) => (channel === undefined ? [] : [[platform as ChatPlatform, channel] as [ChatPlatform, Channel]])),
-    ];
+    const channels = this.#channels();
     // Each result says which platform it is on, so watching it writes the right one.
     // Partial platform errors do not discard results from healthy platforms.
     const settled = await Promise.allSettled(channels.map(async ([platform, channel]) =>
@@ -159,29 +158,41 @@ export class RoutedChannel implements Channel {
     return results;
   }
 
-  /** The channel for a platform; a platform not set up falls back to nothing being sent (an error, not Lark). */
+  get #control(): ChatPlatform {
+    return this.#o.control ?? 'lark';
+  }
+
+  #channels(): [ChatPlatform, Channel][] {
+    return Object.entries({ lark: this.#o.lark, ...this.#o.others })
+      .flatMap(([platform, channel]) => (channel === undefined ? [] : [[platform as ChatPlatform, channel] as [ChatPlatform, Channel]]));
+  }
+
+  /** The channel for a platform; a platform not set up means nothing is sent (an error, never another platform). */
   #at(platform: ChatPlatform): Channel {
-    if (platform === 'lark') return this.#o.lark;
-    const channel = this.#o.others?.[platform];
+    const channel = platform === 'lark' ? this.#o.lark : this.#o.others?.[platform];
     if (channel === undefined) throw new Error(`${platform} is not set up`);
     return channel;
   }
 
-  /** What the kernel gets from a platform: owner-facing events only from Lark, the owner known by one ID. */
+  /** What the kernel gets from a platform: owner-facing events only from the control platform, the owner known by one ID. */
   #accept(platform: ChatPlatform, event: ChannelEvent): ChannelEvent | null {
-    if (platform !== 'lark' && event.type !== 'message') return null;
+    if (platform !== this.#control && event.type !== 'message') return null;
     if (event.type === 'message' || event.type === 'owner_message') return { ...event, message: this.#asOwner(event.message) };
-    return event;
+    if (event.type === 'card_action') return { ...event, action: { ...event.action, operatorId: this.#ownerId(event.action.operatorId) } };
+    return { ...event, reaction: { ...event.reaction, operatorId: this.#ownerId(event.reaction.operatorId) } };
+  }
+
+  #ownerId(id: string): string {
+    return this.#o.ownerAliases?.get(id) ?? id;
   }
 
   #asOwner(message: Message): Message {
     const aliases = this.#o.ownerAliases;
     if (aliases === undefined || aliases.size === 0) return message;
-    const sender = aliases.get(message.senderId);
-    const mentions = message.mentions.map((mention) => {
-      const id = aliases.get(mention.id);
-      return id === undefined ? mention : { ...mention, id };
-    });
-    return { ...message, ...(sender === undefined ? {} : { senderId: sender }), mentions };
+    return {
+      ...message,
+      senderId: this.#ownerId(message.senderId),
+      mentions: message.mentions.map((mention) => ({ ...mention, id: this.#ownerId(mention.id) })),
+    };
   }
 }

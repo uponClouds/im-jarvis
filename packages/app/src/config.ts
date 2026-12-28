@@ -2,7 +2,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'yaml';
 import { capabilityToolName, isValidForgeId, isValidRepoName, isValidRepoPattern, matchRepo, WatchedConversations } from '@im-jarvis/kernel';
-import type { AllP2pRule, ForgeKind, Mode, WatchedConversation } from '@im-jarvis/kernel';
+import type { AllP2pRule, ChatPlatform, ForgeKind, Mode, WatchedConversation } from '@im-jarvis/kernel';
 import { oauthKeychainVar } from '@im-jarvis/hub';
 import type { ExternalMcpServerConfig, ExternalMcpToolPolicy } from '@im-jarvis/hub';
 
@@ -35,8 +35,10 @@ export interface JarvisConfig {
    * `thinking`: how hard the brain thinks, raised to a level the model has. `reviewDrafts`: check a draft before its card.
    */
   brain: { model: string; maxTurns: number; timeoutMs: number; routerModel: string | null; thinking: BrainThinking; reviewDrafts: boolean };
+  /** Where the owner's controls are: cards, notices and the bot chat (DESIGN-SLACK.md 9). One platform at a time. */
+  control: { platform: ChatPlatform };
   /** `reactions`: answer questions with 👍 (needs the reaction event enabled in the Lark console). */
-  lark: { cliPath: string; profile?: string; pollIntervalMs: number; reactions: boolean };
+  lark: { enabled: boolean; cliPath: string; profile?: string; pollIntervalMs: number; reactions: boolean };
   /** Listed conversations, plus every private chat when a `'*'` p2p entry is present. */
   conversations: WatchedConversations;
   /** `ackEmoji`: a «got it» reaction on colleagues' requests until answered; null means off. */
@@ -54,7 +56,7 @@ export interface JarvisConfig {
   digest: { intervalMs: number };
   /** Running as a launchd service (7.4): variables `jarvis run` fills from the Keychain when missing. */
   service: { keychainEnv: string[] };
-  /** Slack beside Lark (DESIGN-SLACK.md); its tokens are SLACK_USER_TOKEN and SLACK_APP_TOKEN from the Keychain. */
+  /** Slack (DESIGN-SLACK.md); its tokens are SLACK_USER_TOKEN and SLACK_APP_TOKEN from the Keychain, and SLACK_BOT_TOKEN for the controls. */
   slack: { enabled: boolean; replyMark: string; ackEmoji: string | null };
   /** Condition waits (M7): URLs a wait may check (exact, or prefixes ending in `/`), and how often. */
   probes: { httpUrls: string[]; intervalMs: number };
@@ -351,6 +353,16 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
   const slackRaw = owner.slack_user_id;
   if (slackRaw !== undefined && (typeof slackRaw !== 'string' || !/^[UW][A-Z0-9]{2,20}$/u.test(slackRaw))) r.errors.push('owner.slack_user_id 必须是 Slack 成员 ID（U 或 W 开头）');
   const slackUserId = typeof slackRaw === 'string' && /^[UW][A-Z0-9]{2,20}$/u.test(slackRaw) ? slackRaw : null;
+  const controlRaw = r.section(raw, 'control').platform ?? 'lark';
+  if (controlRaw !== 'lark' && controlRaw !== 'slack') r.errors.push('control.platform 只能是 lark 或 slack');
+  const controlPlatform: ChatPlatform = controlRaw === 'slack' ? 'slack' : 'lark';
+  const larkEnabled = r.boolean(lark, 'enabled', 'lark.enabled', true);
+  if (controlPlatform === 'slack') {
+    if (!slackEnabled) r.errors.push('control.platform 为 slack 时必须开启 slack.enabled');
+    if (slackUserId === null) r.errors.push('control.platform 为 slack 时必须填 owner.slack_user_id：Jarvis 靠它认出你');
+  } else if (!larkEnabled) {
+    r.errors.push('lark.enabled 为 false 前，先把 control.platform 设为 slack：否则 Jarvis 没有地方发审批卡片');
+  }
   const conversations = new Map<string, WatchedConversation>();
   const unnamed = new Set<string>();
   let allP2p: AllP2pRule | null = null;
@@ -436,7 +448,9 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
       // default with the brain's model; `off` turns it off and messages then follow the conversation rules.
       routerModel: brain.router === false || brain.router_model === 'off' ? null : brain.router_model === undefined || brain.router_model === null ? r.string(brain, 'model', 'brain.model', 'deepseek/deepseek-flash') : r.string(brain, 'router_model', 'brain.router_model'),
     },
+    control: { platform: controlPlatform },
     lark: {
+      enabled: larkEnabled,
       cliPath: r.string(lark, 'cli_path', 'lark.cli_path', 'lark-cli'),
       ...(typeof larkProfile === 'string' && larkProfile.length > 0 ? { profile: larkProfile } : {}),
       pollIntervalMs: r.number(lark, 'poll_interval_seconds', 'lark.poll_interval_seconds', 30, 5, 600) * 1_000,
@@ -460,6 +474,7 @@ export function parseConfig(text: string, options: { home?: string } = {}): Jarv
           ? ['DEEPSEEK_API_KEY']
           : stringList(service.keychain_env, 'service.keychain_env', /^[A-Z][A-Z0-9_]{0,63}$/u, '环境变量名')),
         ...(slackEnabled ? ['SLACK_USER_TOKEN', 'SLACK_APP_TOKEN'] : []),
+        ...(controlPlatform === 'slack' ? ['SLACK_BOT_TOKEN'] : []),
       ])],
     },
     slack: {

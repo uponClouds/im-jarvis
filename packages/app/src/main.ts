@@ -1,21 +1,22 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { buildNoticeCard, Store } from '@im-jarvis/kernel';
+import { Store } from '@im-jarvis/kernel';
 import { controlCommand, doctorCommand, loadConfig, openStore, readConfigText, pauseCommand, resolveCommand, resumeCommand, selftestCommand, statusCommand } from './commands.ts';
 import type { Output } from './commands.ts';
 import { createFileLogSink, createLogger } from './log.ts';
 import { resolvePaths } from './paths.ts';
 import { parseConfig } from './config.ts';
+import { controlOrFallback, ownerNotifier } from './control.ts';
 import { healthCommand } from './health.ts';
 import { createPanelLoader } from './panel.ts';
 import { createPanelEditor } from './panelEdit.ts';
 import { startPanel } from './panelServer.ts';
 import { formatReplayReport, parseReplayDataset, runReplay } from './replay.ts';
 import { SlackApi } from '@im-jarvis/channel-slack';
-import { createBrain, createLarkChannel, createSlackChannel, larkChannelSettings, postSlackSample, routedChannel, runJarvis } from './runtime.ts';
+import { createBrain, createLarkChannel, createSlackChannel, createSlackOwnerChat, larkChannelSettings, postSlackSample, routedChannel, runJarvis } from './runtime.ts';
 import { fillFromKeychain, installService, restartService, serviceLabels, servicePlists, uninstallService } from './service.ts';
 
 const usage = `用法：jarvis <命令>
@@ -41,10 +42,10 @@ export async function main(argv: string[], output: Output): Promise<number> {
   switch (command) {
     case 'run': {
       const text = readConfigText(paths);
-      const config = parseConfig(text);
+      const parsed = parseConfig(text);
       const store = openStore(paths);
       // Terminal and daily files alike; both get the same redacted lines.
-      const files = createFileLogSink({ dir: config.log.dir ?? join(paths.stateDir, 'logs'), retentionDays: config.log.retentionDays });
+      const files = createFileLogSink({ dir: parsed.log.dir ?? join(paths.stateDir, 'logs'), retentionDays: parsed.log.retentionDays });
       const log = createLogger((line) => {
         process.stderr.write(`${line}\n`);
         files.write(line);
@@ -55,17 +56,21 @@ export async function main(argv: string[], output: Output): Promise<number> {
       process.once('SIGTERM', stop);
       try {
         // Under launchd there is no shell profile: model keys come from the Keychain (names only are logged).
-        const filled = await fillFromKeychain(config.service.keychainEnv, process.env);
+        const filled = await fillFromKeychain(parsed.service.keychainEnv, process.env);
         if (filled.length > 0) log.info('keychain.filled', { names: filled });
-        const channel = createLarkChannel(config, store, log);
         // Routing follows the config as reloaded (conversations may move between platforms).
-        let current = config;
+        let current = parsed;
+        const slack = createSlackChannel(parsed, store, log, () => current);
+        const { config, notice } = controlOrFallback(parsed, slack);
+        current = config;
+        const lark = config.lark.enabled ? createLarkChannel(config, store, log) : null;
         await runJarvis({
           config,
           store,
           log,
-          channel: routedChannel(channel, store, () => current, createSlackChannel(config, store, log, () => current), log),
+          channel: routedChannel(lark, store, () => current, slack, log),
           brain: createBrain(config, () => current),
+          startupNotice: notice,
           signal: controller.signal,
           workdirRoot: join(paths.stateDir, 'workdirs'),
           attachmentRoot: join(paths.stateDir, 'attachments'),
@@ -75,7 +80,7 @@ export async function main(argv: string[], output: Output): Promise<number> {
             read: () => readFileSync(paths.configFile, 'utf8'),
             reconfigureChannel: (next) => {
               current = next;
-              channel.reconfigure(larkChannelSettings(next));
+              lark?.reconfigure(larkChannelSettings(next));
             },
           },
         });
@@ -156,10 +161,15 @@ export async function main(argv: string[], output: Output): Promise<number> {
         let notify: (title: string, lines: string[], tone: 'success' | 'warning' | 'danger') => Promise<void> = async () => { output.err('没有可用的配置，无法通知'); };
         try {
           const config = loadConfig(paths);
-          const channel = createLarkChannel(config, store, createLogger());
-          notify = async (title, lines, tone) => {
-            await channel.sendOwnerCard({ card: buildNoticeCard(title, lines.map((text) => ({ text })), tone), idempotencyKey: randomUUID(), signal: AbortSignal.timeout(30_000) });
-          };
+          notify = ownerNotifier(config, {
+            lark: () => createLarkChannel(config, store, createLogger()),
+            slack: async () => {
+              await fillFromKeychain(['SLACK_BOT_TOKEN'], process.env);
+              const chat = createSlackOwnerChat(config, store, createLogger());
+              if (chat === null) throw new Error('钥匙串里没有 SLACK_BOT_TOKEN');
+              return { sendOwnerCard: async (input) => await chat.sendCard(input) };
+            },
+          });
         } catch { /* health still reports without a config */ }
         return await healthCommand(store, output, notify);
       } finally {

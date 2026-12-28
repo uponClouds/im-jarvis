@@ -1,8 +1,11 @@
 import { DeliveryRejectedError } from '@im-jarvis/kernel';
 import type { Channel, ChannelEvent, Message } from '@im-jarvis/kernel';
 import { SlackApiError } from './api.ts';
+import { parseBlockAction } from './blocks.ts';
+import { slackEmoji } from './emoji.ts';
 import { toMrkdwn } from './mrkdwn.ts';
 import { messageIdOf, normalizeSlackMessage } from './normalize.ts';
+import type { SlackOwnerChat } from './owner.ts';
 import type { SocketSignal } from './socket.ts';
 
 /** The Slack Web API as the channel uses it (SlackApi with the user token). */
@@ -33,15 +36,13 @@ export interface SlackChannelOptions {
   threadOf?: (messageId: string) => string | null;
   /** Every Slack DM watched? (asked each time: the config can change) and registering one found active (false if excluded). */
   dms?: { enabled(): boolean; discover(conversationId: string, name: string): boolean };
+  /** The owner's chat with the bot, when the owner's controls are on Slack; without it Slack is no owner surface. */
+  owner?: SlackOwnerChat;
   sleep?: (ms: number) => Promise<void>;
 }
 
-/** Normalizes a Slack shortcode (strips optional surrounding colons); keeps legacy Lark fallbacks. */
-function slackEmoji(emoji: string): string {
-  const cleaned = emoji.trim().replace(/^:+|:+$/gu, '');
-  const legacy: Record<string, string> = { Get: 'eyes', OK: 'ok_hand', DONE: 'white_check_mark', THUMBSUP: '+1', Typing: 'hourglass_flowing_sand' };
-  return legacy[cleaned] ?? cleaned.toLowerCase().replace(/[^a-z0-9_+-]/gu, '');
-}
+/** The first time the owner's chat is read, this far back. */
+const ownerLookBackMs = 10 * 60_000;
 
 /** Waits `ms`, or less if `signal` aborts first. */
 async function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -91,11 +92,12 @@ const cursorKey = (conversationId: string) => `slack.cursor.${conversationId}`;
 const tsOf = (ms: number) => (ms / 1_000).toFixed(6);
 
 /**
- * Slack as a message source (DESIGN-SLACK.md 5.2, step 2: reading). Live
- * messages come over Socket Mode; on every (re)connection the watched
- * conversations are caught up from where reading stopped. Only watched
- * conversations pass; everything owner-facing belongs to Lark, so those
- * methods refuse. Answering comes with step 3.
+ * Slack as a message source (DESIGN-SLACK.md 5.2). Live messages come over
+ * Socket Mode; on every (re)connection the watched conversations are caught
+ * up from where reading stopped. Only watched conversations pass. With an
+ * owner chat (section 9) it is also the owner's control surface: that chat
+ * gives owner messages and card clicks, and is never read as a colleague's;
+ * without one, the owner-facing methods refuse.
  */
 export class SlackChannel implements Channel {
   readonly #o: SlackChannelOptions;
@@ -112,6 +114,7 @@ export class SlackChannel implements Channel {
     // Conversations read up to now since the last (re)connection; one watched later is caught up on the next tick.
     const caughtUp = new Set<string>();
     let connected = false;
+    let ownerRead = false;
     let wakeResolve: (() => void) | null = null;
     let wakePending = false;
     const wake = () => {
@@ -146,18 +149,40 @@ export class SlackChannel implements Channel {
         if (item.kind === 'connected') {
           connected = true;
           caughtUp.clear();
-          this.#startDmScan(signal, wake);
+          ownerRead = false;
           this.#o.info?.('slack.connected', { watched: this.#o.watched().length });
         }
         if (!connected) continue;
-        for (const conversationId of this.#o.watched().filter((id) => !caughtUp.has(id))) {
+        const wasUnknown = this.#ownerUnknown;
+        if (!ownerRead && await this.#findOwnerChat(signal)) {
+          ownerRead = true;
+          yield* this.#catchUpOwner(signal);
+        }
+        // Until it is known which DM is the owner's own, none is taken up as a colleague's.
+        if (item.kind === 'connected' || (wasUnknown && !this.#ownerUnknown)) this.#startDmScan(signal, wake);
+        for (const conversationId of this.#o.watched().filter((id) => !caughtUp.has(id) && !this.#isOwnerChat(id))) {
           caughtUp.add(conversationId);
           yield* this.#catchUp(conversationId, signal);
         }
         continue;
       }
+      if (item.kind === 'interactive') {
+        const clicked = parseBlockAction(item.payload);
+        if (clicked === null || !this.#isOwnerChat(clicked.channel)) continue;
+        if (clicked.missingInput) {
+          void this.#o.owner?.askForText(clicked.channel, signal).catch((error: unknown) => this.#o.warn?.('slack.hint_failed', { error: String(error) }));
+          continue;
+        }
+        yield { type: 'card_action', action: clicked.action };
+        continue;
+      }
       const event = item.payload.event as Record<string, unknown> | undefined;
       if (event?.type !== 'message' || typeof event.channel !== 'string') continue;
+      if (this.#isOwnerChat(event.channel)) {
+        const message = await this.#ownerMessage(event, event.channel, signal);
+        if (message !== null) yield { type: 'owner_message', message };
+        continue;
+      }
       if (!this.#o.watched().includes(event.channel) && !(isDm(event.channel, event.channel_type) && await this.#takeUpDm(event.channel, null, signal))) continue;
       await this.#learnNames(event, signal);
       const message = normalizeSlackMessage(event, event.channel, (id) => this.#names.get(id));
@@ -167,18 +192,73 @@ export class SlackChannel implements Channel {
     }
   }
 
-  async history(input: { conversationId: string; sinceMs: number; signal: AbortSignal }): Promise<Message[]> {
+  /** Messages since then, with the replies in their threads, as Slack gives them. */
+  async #read(api: SlackCalls, channel: string, sinceMs: number, signal: AbortSignal): Promise<Record<string, unknown>[]> {
     const raw: Record<string, unknown>[] = [];
-    const oldest = tsOf(input.sinceMs);
-    for await (const item of this.#o.api.paginate('conversations.history', { channel: input.conversationId, oldest, limit: 200 }, 'messages', input.signal)) {
+    const oldest = tsOf(sinceMs);
+    for await (const item of api.paginate('conversations.history', { channel, oldest, limit: 200 }, 'messages', signal)) {
       if (typeof item === 'object' && item !== null) raw.push(item as Record<string, unknown>);
     }
     const threads = raw.filter((item) => typeof item.thread_ts === 'string' && item.thread_ts === item.ts && Number(item.reply_count ?? 0) > 0).slice(0, threadsPerRead);
     for (const thread of threads) {
-      for await (const item of this.#o.api.paginate('conversations.replies', { channel: input.conversationId, ts: String(thread.ts), oldest, limit: 200 }, 'messages', input.signal)) {
+      for await (const item of api.paginate('conversations.replies', { channel, ts: String(thread.ts), oldest, limit: 200 }, 'messages', signal)) {
         if (typeof item === 'object' && item !== null && (item as Record<string, unknown>).ts !== thread.ts) raw.push(item as Record<string, unknown>);
       }
     }
+    return raw;
+  }
+
+  #isOwnerChat(conversationId: string): boolean {
+    return this.#o.owner !== undefined && this.#o.owner.known === conversationId;
+  }
+
+  get #ownerUnknown(): boolean {
+    return this.#o.owner !== undefined && this.#o.owner.known === null;
+  }
+
+  /** Opens the owner's chat with the bot; false without one, or when Slack cannot be asked right now. */
+  async #findOwnerChat(signal: AbortSignal): Promise<boolean> {
+    if (this.#o.owner === undefined) return false;
+    try {
+      await this.#o.owner.open(signal);
+      return true;
+    } catch (error) {
+      if (!signal.aborted) this.#o.warn?.('slack.owner_chat_failed', { error: String(error) });
+      return false;
+    }
+  }
+
+  /** One message of the owner's chat for the kernel; null when it is neither the bot's nor typed by the owner (R2). */
+  async #ownerMessage(raw: Record<string, unknown>, channel: string, signal: AbortSignal): Promise<Message | null> {
+    if (this.#o.owner?.accepts(raw) !== true) return null;
+    await this.#learnNames(raw, signal);
+    const message = normalizeSlackMessage(raw, channel, (id) => this.#names.get(id));
+    if (message !== null) this.#advance(message);
+    return message;
+  }
+
+  /** What came into the owner's chat since reading stopped there, replies under the last day's cards included. */
+  async *#catchUpOwner(signal: AbortSignal): AsyncIterable<ChannelEvent> {
+    const owner = this.#o.owner;
+    const channel = owner?.known ?? null;
+    if (owner === undefined || channel === null) return;
+    const saved = this.#o.cursors.get(cursorKey(channel));
+    const after = Math.max(saved === null ? this.#o.now() - ownerLookBackMs : Number(saved) * 1_000, this.#o.now() - catchUpMs);
+    try {
+      const raw = (await this.#read(owner.api, channel, this.#o.now() - catchUpMs, signal))
+        .filter((item) => Number(item.ts) * 1_000 > after)
+        .sort((a, b) => Number(a.ts) - Number(b.ts));
+      for (const item of raw) {
+        const message = await this.#ownerMessage(item, channel, signal);
+        if (message !== null) yield { type: 'owner_message', message };
+      }
+    } catch (error) {
+      this.#o.warn?.('slack.catch_up_failed', { error: String(error) });
+    }
+  }
+
+  async history(input: { conversationId: string; sinceMs: number; signal: AbortSignal }): Promise<Message[]> {
+    const raw = await this.#read(this.#o.api, input.conversationId, input.sinceMs, input.signal);
     for (const item of raw) await this.#learnNames(item, input.signal);
     return raw
       .flatMap((item) => normalizeSlackMessage(item, input.conversationId, (id) => this.#names.get(id)) ?? [])
@@ -266,7 +346,8 @@ export class SlackChannel implements Channel {
     }
   }
 
-  async addReaction(input: { messageId: string; emoji: string; signal: AbortSignal }): Promise<{ reactionId: string }> {
+  async addReaction(input: { messageId: string; emoji: string; asBot?: boolean; signal: AbortSignal }): Promise<{ reactionId: string }> {
+    if (input.asBot === true) return await this.#owner.react(input);
     const target = messageIdOf(input.messageId);
     if (target === null) throw new Error('not a Slack message');
     const name = slackEmoji(input.emoji);
@@ -274,27 +355,49 @@ export class SlackChannel implements Channel {
     return { reactionId: name };
   }
 
-  async removeReaction(input: { messageId: string; reactionId: string; signal: AbortSignal }): Promise<void> {
+  async removeReaction(input: { messageId: string; reactionId: string; asBot?: boolean; signal: AbortSignal }): Promise<void> {
+    if (input.asBot === true) {
+      await this.#owner.unreact(input);
+      return;
+    }
     const target = messageIdOf(input.messageId);
     if (target === null) throw new Error('not a Slack message');
     await this.#o.api.call('reactions.remove', { channel: target.channel, timestamp: target.ts, name: input.reactionId }, input.signal);
   }
 
-  async replyToOwner(): Promise<{ messageId: string }> {
-    throw new Error('Slack is not an owner surface');
+  get #owner(): SlackOwnerChat {
+    if (this.#o.owner === undefined) throw new Error('Slack is not an owner surface');
+    return this.#o.owner;
   }
 
-  async sendOwnerCard(): Promise<{ messageId: string }> {
-    throw new Error('Slack is not an owner surface');
+  /** Whether the owner's controls can be here (a bot token was given). */
+  get hasOwnerChat(): boolean {
+    return this.#o.owner !== undefined;
   }
 
-  async updateOwnerCard(): Promise<void> {
-    throw new Error('Slack is not an owner surface');
+  async ownerChat(signal: AbortSignal): Promise<string | null> {
+    return await this.#o.owner?.open(signal) ?? null;
+  }
+
+  async replyToOwner(input: Parameters<Channel['replyToOwner']>[0]): Promise<{ messageId: string }> {
+    return await this.#owner.reply({ ...input, threadTs: this.#o.threadOf?.(input.replyToMessageId) ?? null });
+  }
+
+  async sendOwnerCard(input: Parameters<Channel['sendOwnerCard']>[0]): Promise<{ messageId: string }> {
+    return await this.#owner.sendCard(input);
+  }
+
+  async updateOwnerCard(input: Parameters<Channel['updateOwnerCard']>[0]): Promise<void> {
+    await this.#owner.updateCard(input);
+  }
+
+  async sendOwnerFile(input: Parameters<NonNullable<Channel['sendOwnerFile']>>[0]): Promise<{ messageId: string }> {
+    return await this.#owner.sendFile(input);
   }
 
   /** Launches DM discovery in the background (non-overlapping) on every (re)connect so live events never stall. */
   #startDmScan(signal: AbortSignal, onDiscovered: () => void): void {
-    if (this.#o.dms?.enabled() !== true || this.#dmScanInFlight) return;
+    if (this.#o.dms?.enabled() !== true || this.#dmScanInFlight || this.#ownerUnknown) return;
     this.#dmScanInFlight = true;
     void this.#findActiveDms(signal, onDiscovered).finally(() => {
       this.#dmScanInFlight = false;
@@ -313,7 +416,7 @@ export class SlackChannel implements Channel {
       for await (const item of this.#o.api.paginate('users.conversations', { types: 'im', exclude_archived: true, limit: 200 }, 'channels', signal)) {
         if (signal.aborted) return;
         const dm = item as { id?: unknown; user?: unknown };
-        if (typeof dm.id !== 'string' || this.#o.watched().includes(dm.id)) continue;
+        if (typeof dm.id !== 'string' || this.#isOwnerChat(dm.id) || this.#o.watched().includes(dm.id)) continue;
         if ((probed += 1) > maxDmProbes) break;
         try {
           const recent = await this.#o.api.call('conversations.history', { channel: dm.id, oldest: since, limit: 1 }, signal);
@@ -334,7 +437,7 @@ export class SlackChannel implements Channel {
   /** Registers a DM under the name of the person on the other side; false when DMs are not all watched (or it is excluded). */
   async #takeUpDm(conversationId: string, user: string | null, signal: AbortSignal): Promise<boolean> {
     const dms = this.#o.dms;
-    if (dms?.enabled() !== true) return false;
+    if (dms?.enabled() !== true || this.#ownerUnknown || this.#isOwnerChat(conversationId)) return false;
     let other = user;
     if (other === null) {
       try {
