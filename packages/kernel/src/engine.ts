@@ -352,8 +352,9 @@ const controlRequestKey = 'jarvis.control.request';
 const controlSurfaceKey = 'jarvis.control.platform';
 /** Cards still to send again after the controls moved to another platform (`ResendList`). */
 const resendKey = 'jarvis.control.resend';
+const topicProposalPrefix = 'topic.proposal.';
 /** Confirmation cards kept as settings under their card message ID. */
-const confirmCardPrefixes = ['watch.card.', 'mcp.card.', 'rule.card.', 'topic.proposal.'] as const;
+const confirmCardPrefixes = ['watch.card.', 'mcp.card.', 'rule.card.', topicProposalPrefix] as const;
 
 interface ResendList {
   approvals: string[];
@@ -857,6 +858,9 @@ export class Engine {
       return;
     }
     const now = this.#d.now();
+    // Earlier versions let unanswered topic proposals pile up: only the newest goes along.
+    const latestProposal = this.#openTopicProposals().at(-1);
+    if (latestProposal !== undefined) await this.#retireTopicProposals(latestProposal.key, false);
     const waiting: ResendList = {
       approvals: store.pendingApprovals().map((approval) => approval.id),
       cards: confirmCardPrefixes.flatMap((prefix) => store.settingsWithPrefix(prefix)
@@ -3416,6 +3420,9 @@ export class Engine {
     const last = store.getSetting('topic.proposal.last');
     if (last !== null && now - Number(last) < day) return;
     store.setSetting('topic.proposal.last', String(now));
+    // Earlier versions let unanswered ones pile up; also when there is nothing new to propose.
+    const latest = this.#openTopicProposals().at(-1);
+    if (latest !== undefined) await this.#retireTopicProposals(latest.key);
     const chatOf = (ticket: TicketRecord) => conversationOfKey(ticket.basis.thread) ?? undefined;
     const declined = (chat: string) => Number(store.getSetting(`topic.proposal.declined.${chat}`) ?? 0) > now;
     const unfiled = store.ticketsCreatedSince(now - 14 * day).filter((ticket) => {
@@ -3493,8 +3500,43 @@ export class Engine {
     ], tickets.length, now);
   }
 
+  /** Topic proposals the owner has not answered, by card message ID (on Slack: oldest first). */
+  #openTopicProposals(): { key: string; proposal: TopicProposal }[] {
+    return this.#d.store.settingsWithPrefix(topicProposalPrefix)
+      .flatMap((saved) => (savedCard(saved.value) === null ? [] : [{ key: saved.key, proposal: JSON.parse(saved.value) as TopicProposal }]));
+  }
+
+  /**
+   * One proposal waits at a time: every other one stops deciding anything at
+   * once, whether or not its card can still be updated to say so.
+   */
+  async #retireTopicProposals(keep: string, updateCards = true): Promise<void> {
+    const { store, channel, log } = this.#d;
+    const others = this.#openTopicProposals().filter((open) => open.key !== keep);
+    store.transaction(() => { for (const open of others) store.setSetting(open.key, ''); });
+    if (!updateCards) return;
+    for (const { key, proposal } of others) {
+      try {
+        await channel.updateOwnerCard({
+          messageId: key.slice(topicProposalPrefix.length),
+          card: { ...proposal.card, buttons: [], tone: 'neutral', footnote: '已作废，请看最新的一张建议。' },
+          signal: this.#abort.signal,
+        });
+      } catch (error) {
+        log.warn('topic.card_update_failed', { error: String(error) });
+      }
+    }
+  }
+
   async #sendTopicProposal(proposed: Omit<TopicProposal, 'nonce' | 'card'>, sections: OwnerCard['sections'], tickets: number, now: number): Promise<void> {
     const { store } = this.#d;
+    const subject = (topic: Pick<TopicProposal, 'name' | 'conversations' | 'repos'>) => JSON.stringify([topic.name.toLocaleLowerCase(), topic.conversations, topic.repos]);
+    const same = this.#openTopicProposals().filter((open) => subject(open.proposal) === subject(proposed)).at(-1);
+    if (same !== undefined) {
+      // Still waiting for the owner: do not ask again every day.
+      await this.#retireTopicProposals(same.key);
+      return;
+    }
     const nonce = this.#d.newId();
     const card: OwnerCard = {
       title: `建议新建主题 · ${proposed.name}`,
@@ -3509,8 +3551,10 @@ export class Engine {
     try {
       const sent = await this.#d.channel.sendOwnerCard({ card, idempotencyKey: nonce, signal: this.#abort.signal });
       const proposal: TopicProposal = { ...proposed, nonce, card };
-      store.setSetting(`topic.proposal.${sent.messageId}`, JSON.stringify(proposal));
+      const key = `${topicProposalPrefix}${sent.messageId}`;
+      store.setSetting(key, JSON.stringify(proposal));
       store.audit('topic.proposed', null, { conversations: proposed.conversations.length, tickets }, now);
+      await this.#retireTopicProposals(key);
     } catch (error) {
       this.#d.log.error('topic.proposal_failed', { error: String(error) });
     }

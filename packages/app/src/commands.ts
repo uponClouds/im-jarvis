@@ -120,6 +120,39 @@ export async function selftestCommand(config: JarvisConfig, store: Store, log: L
   return report.passed ? 0 : 1;
 }
 
+export interface CredentialCheck {
+  ok: boolean;
+  label: string;
+  hint: string;
+}
+
+/**
+ * Whether the model key and the Slack tokens are there, looked up the way
+ * `jarvis run` does: the environment first, then the Keychain. Names only,
+ * never what a credential is.
+ */
+export async function credentialChecks(config: JarvisConfig, deps: {
+  env?: NodeJS.ProcessEnv;
+  authSource?: (model: string) => Promise<string | null>;
+  read?: (name: string) => Promise<string | null>;
+} = {}): Promise<CredentialCheck[]> {
+  const env = deps.env ?? process.env;
+  await fillFromKeychain(config.service.keychainEnv, env, deps.read);
+  const checks: CredentialCheck[] = [];
+  const model = `大脑模型 ${config.brain.model}`;
+  try {
+    const source = await (deps.authSource ?? modelAuthSource)(config.brain.model);
+    checks.push({ ok: source !== null, label: source === null ? model : `${model}（凭据来源 ${source}）`, hint: '环境变量和钥匙串里都没有模型凭据，例如 DEEPSEEK_API_KEY' });
+  } catch (error) {
+    checks.push({ ok: false, label: model, hint: String(error instanceof Error ? error.message : error) });
+  }
+  if (config.slack.enabled) {
+    const absent = config.service.keychainEnv.filter((name) => name.startsWith('SLACK_') && (env[name] ?? '') === '');
+    checks.push({ ok: absent.length === 0, label: `Slack 令牌（审批与通知在${config.control.platform === 'slack' ? ' Slack' : '飞书'}）`, hint: `钥匙串里没有 ${absent.join('、')}` });
+  }
+  return checks;
+}
+
 export async function doctorCommand(paths: Paths, output: Output): Promise<number> {
   let failures = 0;
   const check = (ok: boolean, label: string, hint = '') => {
@@ -142,20 +175,8 @@ export async function doctorCommand(paths: Paths, output: Output): Promise<numbe
     if (config.conversations.allP2p !== null && config.reportAllDecisions) {
       output.out('! 已监听全部私聊且开启了 report_all_decisions：每条私聊的决策都会通知你，建议关闭');
     }
-    try {
-      const source = await modelAuthSource(config.brain.model);
-      check(source !== null, `大脑模型 ${config.brain.model}${source === null ? '' : `（凭据来源 ${source}）`}`, '未找到模型凭据，例如设置 DEEPSEEK_API_KEY');
-    } catch (error) {
-      check(false, `大脑模型 ${config.brain.model}`, String(error instanceof Error ? error.message : error));
-    }
+    for (const credential of await credentialChecks(config)) check(credential.ok, credential.label, credential.hint);
     if (config.lark.enabled) check(await commandWorks(config.lark.cliPath, ['--version']), `lark-cli（${config.lark.cliPath}）`, '找不到 lark-cli');
-    if (config.slack.enabled) {
-      // Names only: whether each token is there, never what it is.
-      const names = config.service.keychainEnv.filter((name) => name.startsWith('SLACK_'));
-      await fillFromKeychain(names, process.env);
-      const absent = names.filter((name) => (process.env[name] ?? '') === '');
-      check(absent.length === 0, `Slack 令牌（审批与通知在${config.control.platform === 'slack' ? ' Slack' : '飞书'}）`, `钥匙串里没有 ${absent.join('、')}`);
-    }
     check(true, `日志 ${config.log.dir ?? join(paths.stateDir, 'logs')}（保留 ${config.log.retentionDays} 天）`);
     if (config.codex.enabled && config.codex.fullEnvironment) {
       output.out('! Codex 完整环境已开启：你下达的委派、以及你在卡片上批准的同事委派，会在你的电脑上用你的 Codex 配置运行；越界操作逐次发卡片问你');

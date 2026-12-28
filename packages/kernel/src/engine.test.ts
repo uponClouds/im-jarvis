@@ -1109,6 +1109,67 @@ describe('Engine topic proposals', () => {
     expect(t.channel.cards.filter((c) => c.card.title.startsWith('建议新建主题'))).toHaveLength(2);
   });
 
+  describe('while an earlier proposal still waits for the owner', () => {
+    const cards = (t: ReturnType<typeof setup>) => t.channel.cards.filter((c) => c.card.title.startsWith('建议新建主题'));
+    const waiting = (t: ReturnType<typeof setup>) => t.store.settingsWithPrefix('topic.proposal.').filter((saved) => saved.value.startsWith('{')).map((saved) => saved.key);
+    const three = (t: ReturnType<typeof setup>, chat: string, prefix: string, at: number) => {
+      for (const n of [1, 2, 3]) unfiled(t, `${prefix}${n}`, `lark:${chat}`, `事项 ${prefix}${n}`, at);
+    };
+
+    it('does not send the same one again every day', async () => {
+      const t = setup([]);
+      three(t, dm, 'a', 10_000);
+      await t.engine.tick();
+      t.advance(day + 1);
+      await t.engine.tick();
+      expect(cards(t)).toHaveLength(1);
+      expect(waiting(t)).toHaveLength(1);
+      // It still works.
+      await t.click(t.channel.cards.indexOf(cards(t)[0]!), 0);
+      expect(t.store.topics()).toHaveLength(1);
+    });
+
+    it('is replaced by a different one: its card says so and no longer decides anything (R2)', async () => {
+      const t = setup([]);
+      three(t, dm, 'a', 10_000);
+      await t.engine.tick();
+      three(t, group, 'b', 10_000);
+      unfiled(t, 'b4', `lark:${group}`, '第四件', 10_000);
+      t.advance(day + 1);
+      await t.engine.tick();
+      const [old, latest] = cards(t);
+      expect(latest?.card.title).toBe('建议新建主题 · 测试群');
+      expect(waiting(t)).toEqual([`topic.proposal.${latest?.messageId}`]);
+      const update = t.channel.updates.filter((u) => u.messageId === old?.messageId).at(-1);
+      expect(update?.card.buttons).toEqual([]);
+      expect(update?.card.footnote).toContain('已作废');
+      await t.click(t.channel.cards.indexOf(old!), 0);
+      expect(t.store.topics()).toEqual([]);
+    });
+
+    it('cleans up the pile left by earlier versions, even when a card cannot be updated', async () => {
+      const t = setup([]);
+      three(t, dm, 'a', 10_000);
+      await t.engine.tick();
+      const saved = t.store.getSetting(waiting(t)[0]!)!;
+      for (const n of [1, 2, 3]) t.store.setSetting(`topic.proposal.om_0_old_${n}`, saved);
+      t.channel.updateOwnerCard = async () => { throw new Error('network'); };
+      t.advance(day + 1);
+      await t.engine.tick();
+      expect(waiting(t)).toHaveLength(1);
+      expect(cards(t)).toHaveLength(1);
+    });
+
+    it('cleans that pile up even on a day with nothing to propose', async () => {
+      const t = setup([]);
+      const saved = JSON.stringify({ nonce: 'n1', name: '旧主题', conversations: [], repos: [], card: { title: '建议新建主题 · 旧主题', tone: 'info', sections: [], buttons: [] } });
+      for (const n of [1, 2, 3]) t.store.setSetting(`topic.proposal.D0TESTBOT/${n}.0`, saved);
+      await t.engine.tick();
+      expect(waiting(t)).toEqual(['topic.proposal.D0TESTBOT/3.0']);
+      expect(t.channel.updates.map((u) => u.messageId)).toEqual(expect.arrayContaining(['D0TESTBOT/1.0', 'D0TESTBOT/2.0']));
+    });
+  });
+
   describe('when the brain can suggest one', () => {
     const proposals = (t: ReturnType<typeof setup>) => t.channel.cards.filter((c) => c.card.title.startsWith('建议新建主题'));
     const suggesting = (...suggestions: (TopicSuggestion | null | Error)[]) => {
