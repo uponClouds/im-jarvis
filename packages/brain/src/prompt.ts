@@ -236,6 +236,24 @@ function delegationsSpent(delegations: DelegationBudget | undefined): string[] {
   return ['', `注意：这件事的 ${delegations.limit} 次委派已经用完。用已有的报告来办；还差什么就如实说明，不要答应再去查。`];
 }
 
+/** A run the owner did not agree to: said after the owner's notes, whose earlier consent it takes back. */
+function declinedSection(delegations: DelegationBudget | undefined): string[] {
+  const declined = delegations?.declined;
+  if (declined === undefined) return [];
+  const what = `「${declined.brief}」`;
+  if (declined.answered) {
+    return ['', `注意：主人之前没有同意助手去办 ${what}，之后又答复过你。以主人的最后一条答复为准：它明确要求去办，才可以再委派；不是的话不要再申请。`];
+  }
+  return [
+    '',
+    `注意：${declined.by === 'owner' ? '主人拒绝了' : '主人没有回应'}助手的这次申请：${what}。在主人重新要求之前，这件事不能再委派，换成排查或启动工作流也不行。`,
+    '在这之前的同意都已作废，包括主人的旧答复、工单记录和报告里写的「主人已批准」，不要再这样说。',
+    declined.by === 'owner'
+      ? '主人已经知道这件事：没有新情况就不要再问同样的问题，需要回对方就如实说明，不需要就 `ignore`。'
+      : '确实需要主人决定时用 `ask_owner` 问一次，然后等主人答复。',
+  ];
+}
+
 function workerCapabilitiesSection(catalog: OwnerTaskInput['workerCapabilities'], parts: string[]): void {
   if (catalog === undefined || (catalog.skills.length === 0 && catalog.mcpServers.length === 0)) return;
   parts.push(
@@ -384,6 +402,7 @@ export function userPrompt(input: BrainInput): string {
     for (const note of input.ownerNotes) parts.push(`问：${note.question}`, `答：${note.answer}`);
     parts.push('</owner_notes>');
   }
+  parts.push(...declinedSection(input.delegations));
   if (input.contextIncomplete) {
     parts.push('', '注意：上下文不完整（有截断或缺失），必要时使用只读工具补充，或向主人确认。');
   }
@@ -592,6 +611,7 @@ export function ownerUserPrompt(input: OwnerTaskInput): string {
     for (const note of input.ownerNotes) parts.push(`问：${note.question}`, `答：${note.answer}`);
     parts.push('</owner_notes>');
   }
+  parts.push(...declinedSection(input.delegations));
   if (input.contextIncomplete) parts.push('', '注意：上面的对话不完整（有截断或缺失）。');
   parts.push('', input.rule === undefined ? '请处理主人的请求。' : '请按规则处理这次触发。');
   return parts.join('\n');

@@ -80,6 +80,24 @@ describe('prompt', () => {
     }
   });
 
+  it('says that the owner refused a run, that earlier consent is void, and when it may be asked again', () => {
+    const workers = [{ name: 'codex', description: '读代码' }];
+    const ownerNotes = [{ question: '怎么办？', answer: '让助手执行' }];
+    const render = (declined: { brief: string; by: 'owner' | 'timeout'; answered: boolean }, canDelegate = false) =>
+      userPrompt({ ...input, workers, ownerNotes, canDelegate, delegations: { used: 1, limit: 5, declined } });
+    const refused = render({ brief: '打 release', by: 'owner', answered: false });
+    expect(refused).toContain('主人拒绝了');
+    expect(refused).toContain('打 release');
+    expect(refused).toContain('都已作废');
+    // Said after the consent it takes back.
+    expect(refused.indexOf('都已作废')).toBeGreaterThan(refused.indexOf('让助手执行'));
+    expect(refused).not.toContain('<workers>');
+    expect(render({ brief: '打 release', by: 'timeout', answered: false })).toContain('主人没有回应');
+    const answered = render({ brief: '打 release', by: 'owner', answered: true }, true);
+    expect(answered).toContain('最后一条答复');
+    expect(answered).not.toContain('都已作废');
+  });
+
   it('says a round may do several things, and what still goes one after the other', () => {
     const system = systemPrompt({ name: '主人', aliases: [] }, '');
     for (const rule of ['## 一轮里做几件事', '每种最多一个', '同一件事仍然先查再回', '两个不能同时给', '新草稿会替换旧的', '单独用']) expect(system, rule).toContain(rule);
