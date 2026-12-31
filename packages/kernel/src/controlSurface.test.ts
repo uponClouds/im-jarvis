@@ -248,4 +248,16 @@ describe('moving the owner\'s controls to another platform', () => {
     expect(JSON.parse(t.store.getSetting(`watch.card.${resent?.messageId}`) ?? 'null')).toEqual(watch);
     expect(t.store.getSetting('topic.proposal.last')).toBe('123');
   });
+
+  it('takes only the newest topic proposal along, not every one that was never answered', async () => {
+    const t = await onLark();
+    const proposal = (n: number) => JSON.stringify({ nonce: `n${n}`, name: `主题 ${n}`, conversations: [], repos: [], card: { ...card, title: `建议新建主题 · 主题 ${n}` } });
+    for (const n of [1, 2, 3]) t.store.setSetting(`topic.proposal.om_card_${n}`, proposal(n));
+    const slack = new SlackSide();
+    await t.start(slack, 'slack').syncControlSurface();
+    const resent = slack.cards.filter((sent) => sent.card.title.startsWith('建议新建主题'));
+    expect(resent.map((sent) => sent.card.title)).toEqual(['建议新建主题 · 主题 3']);
+    const waiting = t.store.settingsWithPrefix('topic.proposal.').filter((saved) => saved.value.startsWith('{'));
+    expect(waiting.map((saved) => saved.key)).toEqual([`topic.proposal.${resent[0]?.messageId}`]);
+  });
 });

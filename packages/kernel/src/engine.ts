@@ -79,6 +79,7 @@ import type {
   Channel,
   ChannelEvent,
   ConversationKind,
+  DeclinedRun,
   DelegationBudget,
   ExpiredWork,
   OwnerVoice,
@@ -352,8 +353,9 @@ const controlRequestKey = 'jarvis.control.request';
 const controlSurfaceKey = 'jarvis.control.platform';
 /** Cards still to send again after the controls moved to another platform (`ResendList`). */
 const resendKey = 'jarvis.control.resend';
+const topicProposalPrefix = 'topic.proposal.';
 /** Confirmation cards kept as settings under their card message ID. */
-const confirmCardPrefixes = ['watch.card.', 'mcp.card.', 'rule.card.', 'topic.proposal.'] as const;
+const confirmCardPrefixes = ['watch.card.', 'mcp.card.', 'rule.card.', topicProposalPrefix] as const;
 
 interface ResendList {
   approvals: string[];
@@ -407,6 +409,8 @@ const privateUseKey = 'task.private_read.';
 const readGrantKey = 'read.grant.';
 /** Tasks whose brain was refused a GitHub read (outside the allowlist). */
 const repoDeniedKey = 'task.repo_denied.';
+/** The latest run of a matter (its ticket, else its round) the owner did not agree to; empty once the owner agrees to one. */
+const declinedKey = 'task.declined.';
 
 /**
  * The owner's work chains from the bot chat: delegations a follow-up may
@@ -432,6 +436,8 @@ interface FullEnvironmentRunner {
 /** The owner's answer on a card with two buttons. */
 interface OwnerAnswer {
   approved: boolean;
+  /** Who settled it: absent when it was never asked, or the task ended first. */
+  by?: 'owner' | 'timeout';
   /** The answer in words, for the card. */
   words: string;
   /**
@@ -857,6 +863,9 @@ export class Engine {
       return;
     }
     const now = this.#d.now();
+    // Earlier versions let unanswered topic proposals pile up: only the newest goes along.
+    const latestProposal = this.#openTopicProposals().at(-1);
+    if (latestProposal !== undefined) await this.#retireTopicProposals(latestProposal.key, false);
     const waiting: ResendList = {
       approvals: store.pendingApprovals().map((approval) => approval.id),
       cards: confirmCardPrefixes.flatMap((prefix) => store.settingsWithPrefix(prefix)
@@ -1230,6 +1239,7 @@ export class Engine {
         ], 'warning');
       } else if (word !== null) {
         this.#noteOwner(task, word, now);
+        if (approval.kind === 'clarify') this.#answeredSinceDeclined(task);
       }
       this.#ownerSeen(now, now);
     }
@@ -3416,6 +3426,9 @@ export class Engine {
     const last = store.getSetting('topic.proposal.last');
     if (last !== null && now - Number(last) < day) return;
     store.setSetting('topic.proposal.last', String(now));
+    // Earlier versions let unanswered ones pile up; also when there is nothing new to propose.
+    const latest = this.#openTopicProposals().at(-1);
+    if (latest !== undefined) await this.#retireTopicProposals(latest.key);
     const chatOf = (ticket: TicketRecord) => conversationOfKey(ticket.basis.thread) ?? undefined;
     const declined = (chat: string) => Number(store.getSetting(`topic.proposal.declined.${chat}`) ?? 0) > now;
     const unfiled = store.ticketsCreatedSince(now - 14 * day).filter((ticket) => {
@@ -3493,8 +3506,43 @@ export class Engine {
     ], tickets.length, now);
   }
 
+  /** Topic proposals the owner has not answered, by card message ID (on Slack: oldest first). */
+  #openTopicProposals(): { key: string; proposal: TopicProposal }[] {
+    return this.#d.store.settingsWithPrefix(topicProposalPrefix)
+      .flatMap((saved) => (savedCard(saved.value) === null ? [] : [{ key: saved.key, proposal: JSON.parse(saved.value) as TopicProposal }]));
+  }
+
+  /**
+   * One proposal waits at a time: every other one stops deciding anything at
+   * once, whether or not its card can still be updated to say so.
+   */
+  async #retireTopicProposals(keep: string, updateCards = true): Promise<void> {
+    const { store, channel, log } = this.#d;
+    const others = this.#openTopicProposals().filter((open) => open.key !== keep);
+    store.transaction(() => { for (const open of others) store.setSetting(open.key, ''); });
+    if (!updateCards) return;
+    for (const { key, proposal } of others) {
+      try {
+        await channel.updateOwnerCard({
+          messageId: key.slice(topicProposalPrefix.length),
+          card: { ...proposal.card, buttons: [], tone: 'neutral', footnote: '已作废，请看最新的一张建议。' },
+          signal: this.#abort.signal,
+        });
+      } catch (error) {
+        log.warn('topic.card_update_failed', { error: String(error) });
+      }
+    }
+  }
+
   async #sendTopicProposal(proposed: Omit<TopicProposal, 'nonce' | 'card'>, sections: OwnerCard['sections'], tickets: number, now: number): Promise<void> {
     const { store } = this.#d;
+    const subject = (topic: Pick<TopicProposal, 'name' | 'conversations' | 'repos'>) => JSON.stringify([topic.name.toLocaleLowerCase(), topic.conversations, topic.repos]);
+    const same = this.#openTopicProposals().filter((open) => subject(open.proposal) === subject(proposed)).at(-1);
+    if (same !== undefined) {
+      // Still waiting for the owner: do not ask again every day.
+      await this.#retireTopicProposals(same.key);
+      return;
+    }
     const nonce = this.#d.newId();
     const card: OwnerCard = {
       title: `建议新建主题 · ${proposed.name}`,
@@ -3509,8 +3557,10 @@ export class Engine {
     try {
       const sent = await this.#d.channel.sendOwnerCard({ card, idempotencyKey: nonce, signal: this.#abort.signal });
       const proposal: TopicProposal = { ...proposed, nonce, card };
-      store.setSetting(`topic.proposal.${sent.messageId}`, JSON.stringify(proposal));
+      const key = `${topicProposalPrefix}${sent.messageId}`;
+      store.setSetting(key, JSON.stringify(proposal));
       store.audit('topic.proposed', null, { conversations: proposed.conversations.length, tickets }, now);
+      await this.#retireTopicProposals(key);
     } catch (error) {
       this.#d.log.error('topic.proposal_failed', { error: String(error) });
     }
@@ -4230,7 +4280,44 @@ export class Engine {
     if ((this.#d.workers ?? []).length === 0) return { canDelegate: false };
     const delegations = this.#delegationsOf(task.id);
     const busy = this.#delegationsOn(task.ticketId).length > 0;
-    return { canDelegate: delegations.used < delegations.limit && !busy, delegations: { ...delegations, ...(busy ? { busy } : {}) } };
+    const declined = this.#declinedRun(task);
+    return {
+      canDelegate: delegations.used < delegations.limit && !busy && declined?.answered !== false,
+      delegations: { ...delegations, ...(busy ? { busy } : {}), ...(declined === null ? {} : { declined }) },
+    };
+  }
+
+  // A "no" on a run's card holds for the whole matter, whoever writes in it next and whatever the run is called: the
+  // brain gets no further delegation there, so the owner is not asked the same again. No answer in time counts too.
+  // The owner's own later word on the matter opens it again.
+
+  #declinedKeyOf(task: TaskRecord): string {
+    return `${declinedKey}${task.ticketId ?? rootId(task)}`;
+  }
+
+  #declinedRun(task: TaskRecord): DeclinedRun | null {
+    const saved = this.#d.store.getSetting(this.#declinedKeyOf(task));
+    return saved === null || saved === '' ? null : JSON.parse(saved) as DeclinedRun;
+  }
+
+  /** Keeps what the owner's answer (or silence) on a run's card means for the matter's next runs. */
+  #settleDeclined(task: TaskRecord, brief: string, acting: boolean, answer: OwnerAnswer): void {
+    const { store } = this.#d;
+    if (answer.approved) {
+      if (this.#declinedRun(task) !== null) store.setSetting(this.#declinedKeyOf(task), '');
+      return;
+    }
+    // For an investigation the other button picks the sandbox: an answer, not a no.
+    if (answer.by === undefined || (answer.by === 'owner' && !acting)) return;
+    const declined: DeclinedRun = { brief: [...brief].slice(0, 300).join(''), by: answer.by, answered: false };
+    store.setSetting(this.#declinedKeyOf(task), JSON.stringify(declined));
+    store.audit('delegate.closed', task.id, { by: answer.by }, this.#d.now());
+  }
+
+  /** The owner has had a say on the matter since the no: the brain may delegate again if that is what it asks for. */
+  #answeredSinceDeclined(task: TaskRecord): void {
+    const declined = this.#declinedRun(task);
+    if (declined !== null) this.#d.store.setSetting(this.#declinedKeyOf(task), JSON.stringify({ ...declined, answered: true } satisfies DeclinedRun));
   }
 
   /** The delegations of a matter that run or wait their turn, in the order they were started. */
@@ -4300,7 +4387,8 @@ export class Engine {
       : repo === undefined ? `仓库 ${decision.repo ?? ''} 不在白名单内`
         : decision.mode === 'fix' && repo === null ? '修复代码需要指定仓库'
           : used >= limit ? `已达到每个任务最多 ${limit} 次委派的上限`
-            : null;
+            : this.#declinedRun(task)?.answered === false ? '这件事你没有同意执行，之后也没有重新要求'
+              : null;
     if (worker === undefined || repo === undefined || refusal !== null) {
       store.updateTask(task.id, { state: 'done', outcome: 'delegate_refused' }, now);
       store.audit('worker.refused', task.id, { worker: decision.worker, reason: refusal }, now);
@@ -4436,11 +4524,12 @@ export class Engine {
           if (!byBrain) {
             answer = await this.#askFullEnvironment(task, label, decision.brief, repo, signal, runner, acting, why.reason);
             declined = answer.closed;
+            this.#settleDeclined(task, decision.brief, acting, answer);
           }
           environment = byBrain || answer?.approved === true ? 'full' : 'sandbox';
         }
         if (acting && environment !== 'full') {
-          throw new Error(fullAllowed ? '主人没有同意以他的身份在完整环境里执行这件事' : '执行需要完整环境，而完整环境没有开启（workers.codex.full_environment）');
+          throw new Error(fullAllowed ? (answer?.by === 'timeout' ? '主人没有回应执行申请，这件事没有执行' : '主人没有同意以他的身份在完整环境里执行这件事') : '执行需要完整环境，而完整环境没有开启（workers.codex.full_environment）');
         }
         let runner = worker;
         if (environment === 'sandbox' && runner.name !== 'codex' && chosen !== null) {
@@ -4828,7 +4917,7 @@ export class Engine {
         store.audit(auditType, task.id, { kind, approved, via }, this.#d.now());
         const footnote = via === 'owner' ? (approved ? spec.answered.yes : spec.answered.no) : via === 'timeout' ? `超时，按「${spec.no}」处理` : '任务已结束';
         const runs = via !== 'stopped' && (approved || spec.noRuns);
-        resolve({ approved, words: footnote, cardId: runs ? messageId : null, closed: !runs });
+        resolve({ approved, ...(via === 'stopped' ? {} : { by: via }), words: footnote, cardId: runs ? messageId : null, closed: !runs });
         if (runs) return;
         void this.#d.channel.updateOwnerCard({ messageId, card: { ...card, buttons: [], tone: 'neutral', footnote }, signal: this.#abort.signal })
           .catch((error: unknown) => this.#d.log.warn('owner_choice.card_update_failed', { error: String(error) }));
@@ -5183,6 +5272,7 @@ export class Engine {
           await this.#syncCard(store.getApproval(approval.id) ?? approval, '会话已不在监听中，未发送也未执行');
           return;
         }
+        this.#answeredSinceDeclined(task);
         await this.#delegate(task, watched, this.#labelFor(task, store.taskMessages(task.id)), {
           kind: 'delegate',
           worker: then.worker,
@@ -5289,6 +5379,7 @@ export class Engine {
     if (!store.resolveApproval(approval.id, 'approved', now)) return;
     store.updateTask(task.id, { state: 'open' }, now);
     this.#noteOwner(task, { question: payload.question, answer }, now);
+    this.#answeredSinceDeclined(task);
     store.updateTask(rootId(task), { clarifyRounds: this.#rootOf(task).clarifyRounds + 1 }, now);
     store.audit('clarify.answered', task.id, { answer, via }, now);
     await this.#syncCard(store.getApproval(approval.id) ?? approval);
@@ -5490,6 +5581,8 @@ export class Engine {
       const watched = config.conversations.get(task.conversationId);
       if (payload.then !== undefined && watched !== undefined) {
         const then = payload.then;
+        // The card said what is done after sending: the owner's yes to it is their latest word.
+        if (approval !== null) this.#answeredSinceDeclined(task);
         await this.#delegate(task, watched, this.#labelFor(task, store.taskMessages(task.id)), {
           kind: 'delegate', worker: then.worker, mode: then.mode, brief: then.brief, repo: then.repo, summary: payload.summary,
           ...(then.session === undefined ? {} : { session: then.session }),

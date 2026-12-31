@@ -1109,6 +1109,67 @@ describe('Engine topic proposals', () => {
     expect(t.channel.cards.filter((c) => c.card.title.startsWith('建议新建主题'))).toHaveLength(2);
   });
 
+  describe('while an earlier proposal still waits for the owner', () => {
+    const cards = (t: ReturnType<typeof setup>) => t.channel.cards.filter((c) => c.card.title.startsWith('建议新建主题'));
+    const waiting = (t: ReturnType<typeof setup>) => t.store.settingsWithPrefix('topic.proposal.').filter((saved) => saved.value.startsWith('{')).map((saved) => saved.key);
+    const three = (t: ReturnType<typeof setup>, chat: string, prefix: string, at: number) => {
+      for (const n of [1, 2, 3]) unfiled(t, `${prefix}${n}`, `lark:${chat}`, `事项 ${prefix}${n}`, at);
+    };
+
+    it('does not send the same one again every day', async () => {
+      const t = setup([]);
+      three(t, dm, 'a', 10_000);
+      await t.engine.tick();
+      t.advance(day + 1);
+      await t.engine.tick();
+      expect(cards(t)).toHaveLength(1);
+      expect(waiting(t)).toHaveLength(1);
+      // It still works.
+      await t.click(t.channel.cards.indexOf(cards(t)[0]!), 0);
+      expect(t.store.topics()).toHaveLength(1);
+    });
+
+    it('is replaced by a different one: its card says so and no longer decides anything (R2)', async () => {
+      const t = setup([]);
+      three(t, dm, 'a', 10_000);
+      await t.engine.tick();
+      three(t, group, 'b', 10_000);
+      unfiled(t, 'b4', `lark:${group}`, '第四件', 10_000);
+      t.advance(day + 1);
+      await t.engine.tick();
+      const [old, latest] = cards(t);
+      expect(latest?.card.title).toBe('建议新建主题 · 测试群');
+      expect(waiting(t)).toEqual([`topic.proposal.${latest?.messageId}`]);
+      const update = t.channel.updates.filter((u) => u.messageId === old?.messageId).at(-1);
+      expect(update?.card.buttons).toEqual([]);
+      expect(update?.card.footnote).toContain('已作废');
+      await t.click(t.channel.cards.indexOf(old!), 0);
+      expect(t.store.topics()).toEqual([]);
+    });
+
+    it('cleans up the pile left by earlier versions, even when a card cannot be updated', async () => {
+      const t = setup([]);
+      three(t, dm, 'a', 10_000);
+      await t.engine.tick();
+      const saved = t.store.getSetting(waiting(t)[0]!)!;
+      for (const n of [1, 2, 3]) t.store.setSetting(`topic.proposal.om_0_old_${n}`, saved);
+      t.channel.updateOwnerCard = async () => { throw new Error('network'); };
+      t.advance(day + 1);
+      await t.engine.tick();
+      expect(waiting(t)).toHaveLength(1);
+      expect(cards(t)).toHaveLength(1);
+    });
+
+    it('cleans that pile up even on a day with nothing to propose', async () => {
+      const t = setup([]);
+      const saved = JSON.stringify({ nonce: 'n1', name: '旧主题', conversations: [], repos: [], card: { title: '建议新建主题 · 旧主题', tone: 'info', sections: [], buttons: [] } });
+      for (const n of [1, 2, 3]) t.store.setSetting(`topic.proposal.D0TESTBOT/${n}.0`, saved);
+      await t.engine.tick();
+      expect(waiting(t)).toEqual(['topic.proposal.D0TESTBOT/3.0']);
+      expect(t.channel.updates.map((u) => u.messageId)).toEqual(expect.arrayContaining(['D0TESTBOT/1.0', 'D0TESTBOT/2.0']));
+    });
+  });
+
   describe('when the brain can suggest one', () => {
     const proposals = (t: ReturnType<typeof setup>) => t.channel.cards.filter((c) => c.card.title.startsWith('建议新建主题'));
     const suggesting = (...suggestions: (TopicSuggestion | null | Error)[]) => {
@@ -4193,6 +4254,103 @@ describe('Engine delegation', () => {
       expect(off.tasks).toEqual([]);
       expect(b.channel.cards.some((c) => c.card.title.startsWith('要以你的身份执行？'))).toBe(false);
       expect(b.brain.inputs[1]?.workerReports[0]?.report).toContain('完整环境');
+    });
+
+    describe('once the owner said no', () => {
+      const tick = async () => { await new Promise((resolve) => setTimeout(resolve, 0)); };
+      let events = 0;
+      const press = async (t: ReturnType<typeof setup>, card: { messageId: string; card: OwnerCard } | undefined, button: number) => {
+        events += 1;
+        await t.engine.handle({ type: 'card_action', action: { eventId: `ev-declined-${events}`, operatorId: owner, cardMessageId: card?.messageId ?? '', value: (card?.card.buttons[button]?.value ?? {}) as CardAction['value'], formValue: {} } });
+        await tick();
+        await t.engine.idle({ workers: false });
+      };
+      const questions = (t: ReturnType<typeof setup>) => t.channel.cards.filter((c) => /^(?:要以你的身份执行|用完整环境运行)？/u.test(c.card.title));
+      const ask: BrainDecision = { kind: 'ask_owner', question: '接下来怎么办？', options: ['让助手执行', '先放着'], summary: '问主人' };
+
+      it('asks for it no more, whatever the brain calls it, and tells the brain so', async () => {
+        const worker = new FakeWorker();
+        const t = setup([act(), delegate({ brief: '排查一下 release 怎么打', fullEnvironment: true })], { fullEnvironment: true, maxDelegations: 5 }, [worker]);
+        await t.receive('om_1');
+        await press(t, questions(t)[0], 1);
+        expect(t.brain.inputs[1]).toMatchObject({ canDelegate: false, delegations: { declined: { by: 'owner', brief: '给 example/app 打 v1.2.3 的 release', answered: false } } });
+        expect(questions(t)).toHaveLength(1);
+        expect(worker.tasks).toEqual([]);
+      });
+
+      it('keeps to it in a later round of the same matter', async () => {
+        const t = setup([act(), ignoreDecision(), ignoreDecision()], { fullEnvironment: true, maxDelegations: 5 }, [new FakeWorker()]);
+        await t.receive('om_1');
+        const ticketId = t.store.getTask(t.brain.inputs[0]?.taskId ?? '')?.ticketId;
+        expect(ticketId).toBeTruthy();
+        await press(t, questions(t)[0], 1);
+        t.store.createTask('t-later', dm, 20_000, ticketId ?? null);
+        t.store.upsertMessage(makeMessage({ id: 'om_2', conversationId: dm, text: '可以了吗' }), 20_000, true);
+        t.store.assignMessages('t-later', ['om_2']);
+        t.engine.schedule();
+        await t.engine.idle();
+        expect(t.brain.inputs.at(-1)).toMatchObject({ taskId: 't-later', canDelegate: false, delegations: { declined: { by: 'owner' } } });
+      });
+
+      it('may ask again once the owner has answered a question about it, and a second no counts over that answer', async () => {
+        const worker = new FakeWorker();
+        const t = setup([act(), ask, act(), ignoreDecision()], { fullEnvironment: true, maxDelegations: 5 }, [worker]);
+        await t.receive('om_1');
+        await press(t, questions(t)[0], 1);
+        await press(t, t.channel.cards.find((c) => c.card.title.startsWith('需要你补充信息')), 1);
+        expect(t.brain.inputs[2]).toMatchObject({ canDelegate: true, delegations: { declined: { answered: true } } });
+        expect(questions(t)).toHaveLength(2);
+        await press(t, questions(t)[1], 1);
+        expect(t.brain.inputs[3]).toMatchObject({ canDelegate: false, delegations: { declined: { by: 'owner', answered: false } } });
+        expect(worker.tasks).toEqual([]);
+      });
+
+      it('forgets the no once the owner agrees to a run', async () => {
+        const worker = new FakeWorker();
+        const t = setup([act(), ask, act(), ignoreDecision()], { fullEnvironment: true, maxDelegations: 5 }, [worker]);
+        await t.receive('om_1');
+        await press(t, questions(t)[0], 1);
+        await press(t, t.channel.cards.find((c) => c.card.title.startsWith('需要你补充信息')), 1);
+        await press(t, questions(t)[1], 0);
+        worker.finish({ report: '已创建 release' });
+        await t.engine.idle();
+        expect(t.brain.inputs[3]?.canDelegate).toBe(true);
+        expect(t.brain.inputs[3]?.delegations?.declined).toBeUndefined();
+      });
+
+      it('waits for the owner after a question nobody answered, for a run and for an investigation alike', async () => {
+        const worker = new FakeWorker();
+        const t = setup([act(), ignoreDecision()], { fullEnvironment: true, maxDelegations: 5 }, [worker]);
+        await t.receive('om_1');
+        t.advance(11 * 60_000);
+        await t.engine.tick();
+        await tick();
+        await t.engine.idle();
+        expect(t.brain.inputs[1]).toMatchObject({ canDelegate: false, delegations: { declined: { by: 'timeout' } } });
+        expect(t.brain.inputs[1]?.workerReports[0]?.report).toContain('没有回应');
+
+        // The card said that no answer means the sandbox: that run still goes ahead, but nothing is asked again after it.
+        const other = new FakeWorker();
+        const u = setup([delegate({ fullEnvironment: true }), ignoreDecision()], { fullEnvironment: true, maxDelegations: 5 }, [other]);
+        await u.receive('om_1');
+        u.advance(11 * 60_000);
+        await u.engine.tick();
+        await tick();
+        expect(other.tasks[0]).toMatchObject({ environment: 'sandbox' });
+        other.finish({ report: '沙箱里看不到' });
+        await u.engine.idle();
+        expect(u.brain.inputs[1]).toMatchObject({ canDelegate: false, delegations: { declined: { by: 'timeout' } } });
+      });
+
+      it('leaves the choice of the sandbox for an investigation as it was: that is an answer, not a no', async () => {
+        const worker = new FakeWorker();
+        const t = setup([delegate({ fullEnvironment: true }), ignoreDecision()], { fullEnvironment: true, maxDelegations: 5 }, [worker]);
+        await t.receive('om_1');
+        await press(t, questions(t)[0], 1);
+        worker.finish({ report: 'r' });
+        await t.engine.idle();
+        expect(t.brain.inputs[1]?.canDelegate).toBe(true);
+      });
     });
 
     describe('on one card', () => {

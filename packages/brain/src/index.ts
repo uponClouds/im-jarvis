@@ -827,7 +827,7 @@ export class PiBrain implements Brain {
         const files = pickFiles(args.attachments, input.files);
         if (typeof files === 'string') return refuse(files);
         if (args.then !== undefined && !input.canDelegate) {
-          return refuse('当前任务已不能再委派（已达委派次数上限、没有可用助手，或助手正在办这件事），不能在 reply 中附带 then 承诺马上去办；请如实说明现状或改用 ask_owner。');
+          return refuse('当前任务已不能再委派（已达委派次数上限、没有可用助手、助手正在办这件事，或主人没有同意执行），不能在 reply 中附带 then 承诺马上去办；请如实说明现状或改用 ask_owner。');
         }
         return await take({
           kind: 'reply',

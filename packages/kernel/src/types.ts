@@ -427,6 +427,16 @@ export interface DelegationBudget {
   limit: number;
   /** An assistant is at work on this matter now: no other is started until it reports. */
   busy?: true;
+  /** The owner said no to a run of this matter, or did not answer in time. */
+  declined?: DeclinedRun;
+}
+
+/** A run the owner did not agree to. Nothing more is delegated on the matter until the owner's own word after it. */
+export interface DeclinedRun {
+  brief: string;
+  by: 'owner' | 'timeout';
+  /** The owner has answered something on the matter since: whether that asks for the run is for the brain to read. */
+  answered: boolean;
 }
 
 /**
